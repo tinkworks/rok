@@ -7,16 +7,16 @@ functions in the milestone-1 subset that each call the one before, every eighth 
 checks first that the program parses without an error and prints back byte for byte, then takes 200
 runs of each phase after 10 to warm up.
 
-2026-12-21, 20:46 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 4.1 to 4.5 (other
+2026-12-21, 21:43 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 4.8 to 5.1 (other
 builds on the machine), rustc 1.100.1, `cargo bench --bench parse` (the release profile), three runs each,
-alternating with the commit before (#25) built in another folder:
+alternating with the lexer before (main at e980204) built in another folder:
 
 | Phase | Min | Median | Before: median |
 |---|---|---|---|
-| Lex: 2,178,202 bytes to 735,548 tokens | 1.68 to 1.70 ms | 1.69 to 1.75 ms | 2.43 to 2.50 ms |
-| Lex and parse: the tree of 556,600 nodes | 3.55 to 3.62 ms | 3.59 to 3.69 ms | 4.33 to 4.40 ms |
+| Lex: 2,178,202 bytes to 735,548 tokens | 1.98 to 2.02 ms | 2.06 to 2.09 ms | 2.39 to 2.40 ms |
+| Lex and parse: the tree of 556,600 nodes | 3.83 to 3.88 ms | 3.95 to 4.02 ms | 4.30 to 4.37 ms |
 
-**The 2 ms goal is not met**: 3.6 ms, about 36 ns a line or 600 MB/s, from 7.2 ms. Each step, on the
+**The 2 ms goal is not met**: 4.0 ms, about 40 ns a line or 550 MB/s, from 7.2 ms. Each step, on the
 same machine the same day, `cargo bench --bench parse`, median of lex and parse (of lex alone):
 
 | Change | Median | Load |
@@ -30,32 +30,35 @@ same machine the same day, `cargo bench --bench parse`, median of lex and parse 
 | Parser: the cursor and `finish` inlined | 4.86 ms (3.04) | 1.4 |
 | Lexer: ordinary tokens skip the trivia and resume checks | 4.33 ms (2.51) | 1.6 |
 | A token's start and end in one array of spans | 4.22 ms (2.40) | 1.7 |
-| Again at 19:49 UTC, before #3's SIMD lexer | 4.18 ms (2.33) | 2.8 |
-| Byte classes with NEON (`src/syntax/lexer/simd.rs`); spans from a mask of token starts and one of ends | 3.94 ms (2.12) | not taken |
-| Spans written by one `extend` a block, kinds in a second pass over them | 3.54 ms (1.70) | not taken |
-| The two passes in their own functions | 3.54 ms (1.66) | not taken |
+| Lexer: spans from a mask of token starts and one of ends, byte classes the compiler vectorizes | 3.96 ms (2.07) | 4.8 |
 
 Tried and dropped: a branch-free step on the old byte-by-byte loop took 8.6 ms, because each token then
-waited on the loads of the one before; a table for binary operators changed nothing (4.20 ms). Classifying
-each block inside the token loop instead of in a pass before it, so that the vector unit works beside the
-integer one, took 3.60 ms (1.77): the loop is bound by how many instructions it issues, not by waiting.
+waited on the loads of the one before; a table for binary operators changed nothing (4.20 ms).
 
-Where the time goes, from 20:00 to 20:30 UTC the same day (the lexer's passes timed apart by a probe that is not
-committed; instruction counts read from the disassembly; cycles at 4 GHz):
+The byte classes are safe code: a loop of comparisons, and one that packs 16 bytes to 16 bits, which the
+compiler turns into `cmeq` and `addp` on aarch64 and `pcmpeqb` and `pmovmskb` on `x86_64`. That depends on
+how they are written (src/syntax/lexer.rs says what breaks it), so look at the machine code after a change
+there.
 
-- **Byte classes, 0.22 ms.** Four masks a block of 64 bytes (word, whitespace, single-byte punctuation,
-  newline) by two 64-byte table lookups a vector and a shift-and-insert movemask, about 90 instructions a
-  block. Each `vqtbl4q_u8` costs about a cycle (dropping half of them saved 0.04 ms).
-- **Tokens, 1.43 ms**, about 8 cycles and 37 instructions a token: 16 to write a span from the two masks,
-  21 to find its kind (an 8-byte load, the table of first two bytes, the keyword hash). Joining two-byte
-  punctuation and dropping line comments, a few bytes a block looked at one by one, costs nothing that
-  shows: the bench is no faster without it.
-- **Parser, about 1.9 ms**, mostly on branches it can't predict.
+The program above has no shift, float or block comment. 256 KiB of one line or piece repeated, `lex` alone,
+the same day at 21:43 UTC, load 4.8, medians of 200 runs, by a probe that is not committed:
 
-Under 2 ms would need about 6 cycles a token for lexer and parser together. The lexer could still lose
-a few instructions a token (kinds by vector lookup, words checked for keywords only when they could be
-one), but the parser alone is near the goal: what is left is items parsed in parallel (recovery ends any
-open block at `fn` or `struct`, docs/syntax.md) or a parser with fewer unpredictable branches.
+| Text | Before | Now |
+|---|---|---|
+| A shift a line | 0.35 ms | 0.29 ms |
+| A float a line | 0.36 ms | 0.34 ms |
+| A block comment after each line | 0.36 ms | 0.30 ms |
+| Only block comments | 0.44 ms | 0.30 ms |
+| Only line comments | 0.16 ms | 0.14 to 0.16 ms |
+| Lines of three floats | 0.55 ms | 0.56 ms |
+| `1.5 ` | 0.62 ms | 0.68 ms |
+| `é $ `, two errors | 0.84 ms | 1.09 ms |
+| Only spaces | 0.03 ms | 0.06 ms |
+
+The parser is about 1.9 ms by subtraction, mostly on branches it can't predict, so no lexer alone reaches
+2 ms: what is left is parsing parts of the text on several cores (recovery ends any open block at `fn` or
+`struct`, docs/syntax.md). The lexer carries nothing across a gap between two tokens that a piece starting
+there would need.
 
 ## rustc baseline
 

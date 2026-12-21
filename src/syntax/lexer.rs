@@ -3,10 +3,6 @@
 
 use super::{Diagnostic, Kind, Span, TooLarge};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[expect(unsafe_code, reason = "vector loads and calls: the one module that may use `unsafe` (AGENTS.md)")]
-mod simd;
-
 /// The tokens of one text: a kind and a span per token.
 ///
 /// The last token is `Eof`, empty, at the end of the text. Token `i` is `spans[i]`; the bytes
@@ -50,58 +46,13 @@ impl Tokens {
 
 /// Splits `text` into tokens. Fails only for a text of 4 GiB or more, whose offsets don't fit in `u32`.
 pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
-    lex_with(text, Engine::best())
-}
-
-/// How the bytes are classified, 64 at a time: the tokens are the same either way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Engine {
-    Scalar,
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    Simd(simd::Isa),
-}
-
-impl Engine {
-    /// The fastest this CPU has.
-    pub(super) fn best() -> Self {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        if let Some(isa) = simd::best() {
-            return Self::Simd(isa);
-        }
-        Self::Scalar
-    }
-
-    /// Every engine this CPU can run, the scalar one first.
-    #[cfg(test)]
-    pub(super) fn all() -> Vec<Self> {
-        std::iter::once(Self::Scalar).chain(vector_engines()).collect()
-    }
-}
-
-#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn vector_engines() -> Vec<Engine> {
-    simd::available().into_iter().map(Engine::Simd).collect()
-}
-
-#[cfg(all(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
-fn vector_engines() -> Vec<Engine> {
-    Vec::new()
-}
-
-/// [`lex`] with the given engine.
-pub(super) fn lex_with(text: &str, engine: Engine) -> Result<Tokens, TooLarge> {
     let b = text.as_bytes();
     let Ok(len) = u32::try_from(b.len()) else { return Err(TooLarge) };
     // At most a token a byte, and Eof. Reserving for the worst case costs only address space: pages
     // that are never written are never mapped.
     let guess = b.len().saturating_add(1);
     let mut out = Out { kinds: Vec::with_capacity(guess), spans: Vec::with_capacity(guess), errors: Vec::new() };
-    let classes = match engine {
-        Engine::Scalar => classes(b, Scalar),
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        Engine::Simd(isa) => simd::classes(isa, b),
-    };
-    tokens(b, &classes, &mut out);
+    tokens(b, &classes(b), &mut out);
     out.kinds.push(Kind::Eof);
     out.spans.push(Span { start: len, end: len });
     Ok(Tokens { kinds: out.kinds, spans: out.spans, errors: out.errors })
@@ -114,92 +65,69 @@ struct Out {
     errors: Vec<Diagnostic>,
 }
 
-impl Out {
-    fn last_end(&self) -> usize {
-        self.spans.last().map_or(0, |s| s.end as usize)
-    }
-}
-
 /// The classes of the bytes of one block of 64, a bit a byte: bit `j` of block `k` is byte `64 k + j`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Class64 {
+struct Class64 {
     /// Letters, digits and `_`: the bytes of a word.
     word: u64,
     /// Space, tab, newline and carriage return.
     space: u64,
-    /// Bytes that need a closer look: punctuation that may be one of two bytes, start a comment or a
-    /// float, and bytes that are no token at all. Not words, whitespace or `PLAIN` bytes.
-    attn: u64,
-    /// Newlines, which end a line comment.
-    nl: u64,
+    /// Brackets, `,`, `;` and `:`: always a token of one byte. A byte in none of the three masks needs a
+    /// closer look.
+    plain: u64,
 }
 
-impl Class64 {
-    pub(super) fn new(word: u64, space: u64, plain: u64, nl: u64) -> Self {
-        Self { word, space, attn: !(word | space | plain), nl }
-    }
-}
-
-/// The bits of `byte_class`: a word byte, whitespace, punctuation that is always a token of one byte, and
-/// a newline (which is whitespace too).
-pub(super) const WORD: u8 = 1;
-pub(super) const SPACE: u8 = 2;
-pub(super) const PLAIN: u8 = 4;
-pub(super) const NL: u8 = 8;
-
-pub(super) const fn byte_class(c: u8) -> u8 {
-    match c {
-        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => WORD,
-        b'\n' => SPACE | NL,
-        b' ' | b'\t' | b'\r' => SPACE,
-        b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b':' => PLAIN,
-        _ => 0,
-    }
-}
-
-/// Gives the classes of 64 bytes: the scalar engine here, a vector one for each instruction set in `simd`.
-pub(super) trait Classify: Copy {
-    fn classify(self, block: &[u8; 64]) -> Class64;
-
-    /// Appends the classes of each block to `out`.
-    #[inline]
-    fn classify_all(self, blocks: &[[u8; 64]], out: &mut Vec<Class64>) {
-        out.extend(blocks.iter().map(|b| self.classify(b)));
-    }
-}
-
-/// A byte at a time: the engine for CPUs without vector instructions, and what the vector ones are
-/// tested against.
-#[derive(Clone, Copy)]
-struct Scalar;
-
-impl Classify for Scalar {
-    fn classify(self, block: &[u8; 64]) -> Class64 {
-        let mut m = [0u64; 4];
-        for (j, &c) in (0u32..).zip(block) {
-            let class = byte_class(c);
-            for (bit, mask) in (0u32..).zip(&mut m) {
-                *mask |= u64::from(class.wrapping_shr(bit) & 1).wrapping_shl(j);
-            }
-        }
-        let [word, space, plain, nl] = m;
-        Class64::new(word, space, plain, nl)
-    }
-}
-
-/// A class block for each 64 bytes of `b`, the last padded with zeros, and one more of zeros.
+/// The classes of 64 bytes, without a branch or a table, so that the compiler does it 16 bytes at a time
+/// with the vector instructions every aarch64 and `x86_64` CPU has.
 #[inline]
-pub(super) fn classes<C: Classify>(b: &[u8], c: C) -> Vec<Class64> {
+fn classify(block: [u8; 64]) -> Class64 {
+    let (mut word, mut space, mut plain) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+    for i in 0..64 {
+        let c = block[i];
+        let lower = c | 0x20;
+        word[i] = u8::from(lower.wrapping_sub(b'a') < 26) | u8::from(c.wrapping_sub(b'0') < 10) | u8::from(c == b'_');
+        space[i] = u8::from(c == b' ') | u8::from(c == b'\n') | u8::from(c == b'\t') | u8::from(c == b'\r');
+        // `(` and `)`, `:` and `;` differ in bit 0; `[` and `{`, `]` and `}` in bit 5.
+        let pair = c & 0xFE;
+        plain[i] =
+            u8::from(pair == b'(') | u8::from(pair == b':') | u8::from(lower == b'{') | u8::from(lower == b'}') | u8::from(c == b',');
+    }
+    // One call of `pack`, not three, or the compiler doesn't inline it.
+    let [word, space, plain] = [word, space, plain].map(|class| pack(&class));
+    Class64 { word, space, plain }
+}
+
+/// 64 bytes of 0 or 1 to 64 bits.
+#[inline]
+fn pack(v: &[u8; 64]) -> u64 {
+    let mut m = 0u64;
+    for (k, part) in v.as_chunks::<16>().0.iter().enumerate() {
+        m |= u64::from(pack16(part)) << (k << 4);
+    }
+    m
+}
+
+/// 16 bytes of 0 or 1 to 16 bits. The compiler knows this loop as one operation: `pmovmskb` on `x86_64`,
+/// three `addp` on aarch64. Written for 64 bytes at once, or forced inline, it doesn't, and is slower.
+#[inline]
+fn pack16(v: &[u8; 16]) -> u16 {
+    let mut bits = 0u16;
+    for (j, &byte) in v.iter().enumerate() {
+        bits |= u16::from(byte != 0) << j;
+    }
+    bits
+}
+
+/// A class block for each 64 bytes of `b`, the last padded with zeros, and one more of no class.
+fn classes(b: &[u8]) -> Vec<Class64> {
     let mut out = Vec::with_capacity(b.len().div_ceil(64).saturating_add(1));
     let (blocks, rest) = b.as_chunks::<64>();
-    c.classify_all(blocks, &mut out);
-    if !rest.is_empty() {
-        let mut pad = [0u8; 64];
-        if let Some(head) = pad.get_mut(..rest.len()) {
-            head.copy_from_slice(rest);
-        }
-        out.push(c.classify(&pad));
+    let mut last = [0u8; 64];
+    for (to, from) in last.iter_mut().zip(rest) {
+        *to = *from;
     }
+    // One call of `classify` too.
+    out.extend((0..b.len().div_ceil(64)).map(|k| classify(*blocks.get(k).unwrap_or(&last))));
     out.push(Class64::default());
     out
 }
@@ -210,115 +138,167 @@ fn bit_range(from: u32, to: u32) -> u64 {
     below(to) & !below(from)
 }
 
-/// The tokens of `b` from its classes. Most blocks take the fast path: a token starts at the first byte
-/// of a word and at every byte that is not in a word or whitespace, and ends at the last byte of a word
-/// or at that byte, so two masks give every token's span, and a few bytes per block are looked at one by
-/// one to join two-byte punctuation and drop line comments. A block with anything rarer (a block comment,
-/// a shift, a float, a byte that is no token) is lexed byte by byte instead, from the end of the last
-/// token.
-// Not inlined into `lex_with`: with the vector loop beside it, the registers run short (1.9 ms against
-// 1.75 for the lexer in `cargo bench --bench parse`, 2026-12-21).
+/// The tokens of `b` from its classes. A token starts at the first byte of a word and at every byte that
+/// is not in a word or whitespace, and ends at the last byte of a word or at that byte, so two masks give
+/// every token's span. The few bytes per block that are neither words, whitespace nor `plain` are looked
+/// at one by one, in order, to join the bytes of a longer token and drop comments. No byte is read again
+/// for a token before it, so the work grows with the text (`the_work_grows_with_the_text`).
+// Not inlined into `lex`: with the vector loop beside it, the registers run short.
 #[inline(never)]
 fn tokens(b: &[u8], classes: &[Class64], out: &mut Out) {
     let blocks = b.len().div_ceil(64);
-    // The start of a token whose last byte is in a later block.
-    let mut open: Option<usize> = None;
-    // A line comment goes on into this block, to its first newline.
-    let mut in_comment = false;
-    // Byte 0 of this block is the second byte of a pair that started in the block before.
-    let mut skip_first = false;
-    // Bytes before this are lexed; set after the slow path, which stops after a token or trivia.
-    let mut resume = 0usize;
+    let mut now = State::default();
     let mut k = 0usize;
     while k < blocks {
         let (Some(class), Some(next)) = (classes.get(k), classes.get(k.wrapping_add(1))) else { break };
+        work(1);
         let prev_top = k.checked_sub(1).and_then(|p| classes.get(p)).map_or(0, |p| p.word.wrapping_shr(63));
         let base = k.wrapping_mul(64);
         let valid = bit_range(0, bit_u32(b.len().wrapping_sub(base).min(64)));
-        let from = bit_range(bit_u32(resume.saturating_sub(base).min(64)), 64);
-        let mut m = Marks::new(class, prev_top, next.word, valid & from);
-        if skip_first {
-            m.starts &= !1;
-            m.look &= !1;
-            skip_first = false;
-        }
-        if in_comment {
-            m.clear(if class.nl == 0 { u64::MAX } else { class.nl.wrapping_sub(1) & !class.nl });
-            in_comment = class.nl == 0;
-        }
-        let mut bail = false;
-        while m.look != 0 {
-            let bit = m.look.trailing_zeros();
-            m.look &= m.look.wrapping_sub(1);
-            let at_bit = base.wrapping_add(bit as usize);
-            let pair = u16::from_le_bytes([at(b, at_bit), at(b, at_bit.wrapping_add(1))]);
+        let m = Marks::new(class, prev_top, next.word, valid);
+        // The bytes that go on a token, all but its first, and those of comments.
+        let mut rest = std::mem::take(&mut now.over);
+        let mut comment = block_range(base, now.resume, base);
+        let mut look = m.look & !(rest | comment);
+        while look != 0 {
+            work(1);
+            let bit = look.trailing_zeros();
+            look &= look.wrapping_sub(1);
+            let i = base.wrapping_add(bit as usize);
+            let pair = u16::from_le_bytes([at(b, i), at(b, i.wrapping_add(1))]);
             let (_, len) = PAIRS[usize::from(pair)];
-            if len == 2 {
-                m.ends &= !1u64.wrapping_shl(bit);
-                if bit < 63 {
-                    let second = 1u64.wrapping_shl(bit.wrapping_add(1));
-                    m.starts &= !second;
-                    m.look &= !second;
+            if (len == 2 || (len == SHIFT && at(b, i.wrapping_add(2)) != b'=')) && bit < 63 {
+                let second = 2u64.wrapping_shl(bit);
+                rest |= second;
+                look &= !second;
+            } else if len != 1 || (pair & 0xFF == u16::from(b'.') && pair.wrapping_shr(8).wrapping_sub(u16::from(b'0')) < 10) {
+                let more = if len == SPECIAL {
+                    special(b, i, base, &mut now, &mut out.errors)
                 } else {
-                    skip_first = true;
-                }
-            } else if len == SPECIAL || (pair & 0xFF == u16::from(b'.') && pair.wrapping_shr(8).wrapping_sub(u16::from(b'0')) < 10) {
-                if pair != u16::from_le_bytes(*b"//") {
-                    bail = true;
-                    break;
-                }
-                let nl = class.nl & bit_range(bit.saturating_add(2).min(64), 64);
-                m.clear(bit_range(bit, if nl == 0 { 64 } else { nl.trailing_zeros() }));
-                in_comment = nl == 0;
+                    rare(b, i, base, m.starts & !(rest | comment), &mut now, out)
+                };
+                rest |= more.0;
+                comment |= more.1;
+                look &= !(more.0 | more.1);
             }
         }
-        if bail {
-            open = None;
-            in_comment = false;
-            skip_first = false;
-            // An integer just before may be the start of a float (`1` then `.5` at the next block's
-            // start, or after the slow path stopped): lex it again. It has no error to undo.
-            if out.kinds.last() == Some(&Kind::Int) {
-                out.kinds.pop();
-                out.spans.pop();
-            }
-            resume = slow(b, out.last_end(), base.wrapping_add(64), out);
-            k = resume.wrapping_shr(6);
-            continue;
+        // A token ends just before its next byte no more.
+        let before_rest = rest.wrapping_shr(1) | now.over.wrapping_shl(63);
+        let (starts, ends) = (m.starts & !(rest | comment), m.ends & !(before_rest | comment));
+        emit(b, base, starts, ends, &mut now.open, out);
+        if !now.kinds.is_empty() {
+            // All but that of an open token, which is not there yet.
+            now.kinds.retain(|&(i, kind)| out.kinds.get_mut(i).map(|k| *k = kind).is_none());
         }
-        let old = out.spans.len();
-        if let Some(start) = open
-            && m.ends != 0
-        {
-            let end = base.wrapping_add(m.ends.trailing_zeros() as usize).wrapping_add(1);
-            out.spans.push(span(start, end));
-            m.ends &= m.ends.wrapping_sub(1);
-            open = None;
-        }
-        if open.is_none() {
-            // Offsets are below 4 GiB (checked by `lex_with`), so they fit in `u32` and adding one
-            // can't overflow; `base` is a multiple of 64 and a bit is below 64, so `|` adds them.
-            #[expect(clippy::cast_possible_truncation, reason = "offsets fit in u32: checked by lex_with")]
-            let base32 = base as u32;
-            let (mut starts, mut ends) = (m.starts, m.ends);
-            out.spans.extend((0..ends.count_ones()).map(|_| {
-                let start = base32 | starts.trailing_zeros();
-                let end = (base32 | ends.trailing_zeros()).wrapping_add(1);
-                starts &= starts.wrapping_sub(1);
-                ends &= ends.wrapping_sub(1);
-                Span { start, end }
-            }));
-            if starts != 0 {
-                open = Some(base.wrapping_add(starts.trailing_zeros() as usize));
-            }
-            out.kinds.extend(out.spans.get(old..).unwrap_or_default().iter().map(|sp| kind_of(b, *sp)));
-        }
-        k = k.wrapping_add(1);
+        // A comment that goes on past this block: straight to the block it ends in.
+        k = k.wrapping_add(1).max(now.resume.wrapping_shr(6));
     }
 }
 
-/// The fast path's marks on one block, a bit a byte: where tokens start, where they end (their last
-/// byte), and the bytes still to look at.
+/// What `tokens` takes from one block to the next. Between two tokens outside a comment none of it
+/// matters, so a text cut there can be lexed in pieces.
+#[derive(Default)]
+struct State {
+    /// The start of a token whose last byte is in a later block.
+    open: Option<usize>,
+    /// The end of the last comment.
+    resume: usize,
+    /// The bytes of the next block, a bit a byte, that go on a token of this one that `rare` joined.
+    over: u64,
+    /// Where the digits after the dot of the last float start: they don't start a float themselves.
+    fraction: usize,
+    /// The tokens not yet in `out` whose kind their first two bytes don't tell, by index: floats, `<<=` and
+    /// `>>=`.
+    kinds: Vec<(usize, Kind)>,
+}
+
+impl State {
+    /// The bytes `from..to` go on a token: a mask of those in the block at `base`, and the others in `over`.
+    #[inline]
+    fn go_on(&mut self, from: usize, to: usize, base: usize) -> u64 {
+        let after = base.wrapping_add(64);
+        self.over = block_range(from.max(after), to, after);
+        block_range(from, to, base)
+    }
+}
+
+/// Appends the tokens of the block at `base`, which start and end at the bits of `starts` and `ends`.
+// Not inlined, for the registers.
+#[inline(never)]
+fn emit(b: &[u8], base: usize, mut starts: u64, mut ends: u64, open: &mut Option<usize>, out: &mut Out) {
+    let old = out.spans.len();
+    if let Some(start) = *open {
+        if ends == 0 {
+            return;
+        }
+        out.spans.push(span(start, base.wrapping_add(ends.trailing_zeros() as usize).wrapping_add(1)));
+        ends &= ends.wrapping_sub(1);
+        *open = None;
+    }
+    // Offsets are below 4 GiB (checked by `lex`), so they fit in `u32` and adding one can't overflow;
+    // `base` is a multiple of 64 and a bit is below 64, so `|` adds them.
+    #[expect(clippy::cast_possible_truncation, reason = "offsets fit in u32: checked by lex")]
+    let base32 = base as u32;
+    out.spans.extend((0..ends.count_ones()).map(|_| {
+        let start = base32 | starts.trailing_zeros();
+        let end = (base32 | ends.trailing_zeros()).wrapping_add(1);
+        starts &= starts.wrapping_sub(1);
+        ends &= ends.wrapping_sub(1);
+        Span { start, end }
+    }));
+    if starts != 0 {
+        *open = Some(base.wrapping_add(starts.trailing_zeros() as usize));
+    }
+    out.kinds.extend(out.spans.get(old..).unwrap_or_default().iter().map(|sp| kind_of(b, *sp)));
+}
+
+/// Looks at byte `i`, which starts a comment or a character that is no token. Gives two masks of bytes in
+/// the block: those that go on a token, and those of a comment.
+#[inline(never)]
+fn special(b: &[u8], i: usize, base: usize, now: &mut State, errors: &mut Vec<Diagnostic>) -> (u64, u64) {
+    let c = at(b, i);
+    if c == b'/' {
+        let two = i.wrapping_add(2);
+        now.resume = if at(b, i.wrapping_add(1)) == b'/' { line_end(b, two) } else { closed_comment(b, i, errors) };
+        (0, block_range(i, now.resume, base))
+    } else {
+        (now.go_on(i.wrapping_add(1), unexpected(b, i, c, errors), base), 0)
+    }
+}
+
+/// As `special`, for a shift or a pair that goes on into the next block, or a dot before a digit. `starts`
+/// are the block's tokens so far.
+#[inline(never)]
+fn rare(b: &[u8], i: usize, base: usize, starts: u64, now: &mut State, out: &mut Out) -> (u64, u64) {
+    let one = i.wrapping_add(1);
+    let two = i.wrapping_add(2);
+    let (from, to) = match [at(b, i), at(b, one)] {
+        [b'.', _] => match number_before(b, i) {
+            Some(start) if start != now.fraction || start == 0 => {
+                now.fraction = one;
+                if start < base && now.open.is_none() {
+                    // The digits ended the block before, as an integer: open it again.
+                    out.kinds.pop();
+                    out.spans.pop();
+                    now.open = Some(start);
+                }
+                now.kinds.push((index(starts, start, base, now.open, out), Kind::Float));
+                // The dot and the digit after it: the rest of its word goes on from there.
+                (i, two)
+            }
+            _ => return (0, 0),
+        },
+        [c @ (b'<' | b'>'), next] if next == c && at(b, two) == b'=' => {
+            now.kinds.push((index(starts, i, base, now.open, out), if c == b'<' { Kind::ShlEq } else { Kind::ShrEq }));
+            (one, two.wrapping_add(1))
+        }
+        _ => (one, two),
+    };
+    (now.go_on(from, to, base), 0)
+}
+
+/// The marks on one block, a bit a byte: where tokens start, where they end (their last byte), and the
+/// bytes still to look at.
 struct Marks {
     starts: u64,
     ends: u64,
@@ -335,52 +315,73 @@ impl Marks {
         Self {
             starts: ((word & !(word.wrapping_shl(1) | prev_top)) | single) & keep,
             ends: ((word & !(word.wrapping_shr(1) | next_word.wrapping_shl(63))) | single) & keep,
-            look: class.attn & keep,
+            look: single & !class.plain & keep,
         }
-    }
-
-    /// Drops the bytes of `mask`: a comment.
-    fn clear(&mut self, mask: u64) {
-        self.starts &= !mask;
-        self.ends &= !mask;
-        self.look &= !mask;
     }
 }
 
-/// The kind of a token that the fast path found: a word, or punctuation of one or two bytes.
+/// The index in `out`, once it is there, of the token that starts at `start`, in the block at `base` with
+/// these `starts`, or the `open` one.
+fn index(starts: u64, start: usize, base: usize, open: Option<usize>, out: &Out) -> usize {
+    let before = (starts & block_range(base, start, base)).count_ones() as usize;
+    let open = usize::from(open.is_some_and(|open| open < start));
+    out.spans.len().wrapping_add(open).wrapping_add(before)
+}
+
+/// The bits of the bytes `start..end` in the block at `base`.
+#[inline]
+fn block_range(start: usize, end: usize, base: usize) -> u64 {
+    let bit = |i: usize| bit_u32(i.saturating_sub(base).min(64));
+    bit_range(bit(start), bit(end))
+}
+
+/// Where the number starts whose digits end just before `dot`, if a fraction can follow it: a word of
+/// decimal digits and `_` that starts with a digit.
+fn number_before(b: &[u8], dot: usize) -> Option<usize> {
+    let head = b.get(..dot)?;
+    let digits = head.iter().rev().take_while(|&&c| class(c) & DIGIT != 0).count();
+    work(digits);
+    let start = dot.wrapping_sub(digits);
+    let whole_word = start.checked_sub(1).is_none_or(|p| class(at(b, p)) & IDENT == 0);
+    (whole_word && at(b, start).is_ascii_digit()).then_some(start)
+}
+
+/// How much the lexer has read, counted only in tests: blocks of 64 or 16 bytes, and bytes read alone.
+#[cfg(not(test))]
+fn work(_: usize) {}
+
+#[cfg(test)]
+thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(test)]
+fn work(n: usize) {
+    WORK.set(WORK.get().saturating_add(n));
+}
+
+/// The kind of a token from its first bytes: all but floats and `<<=` and `>>=`.
 #[inline]
 fn kind_of(b: &[u8], sp: Span) -> Kind {
     let w = load8(b, sp.start as usize);
     keyword_or(w, sp.end.wrapping_sub(sp.start) as usize, PAIRS[(w & 0xFFFF) as usize].0)
 }
 
-/// The tokens of `text` from `scan` alone, byte by byte: what every engine is tested against.
+/// The tokens of `text` from `scan` alone, byte by byte: what `lex` is tested against.
 #[cfg(test)]
 pub(super) fn reference(text: &str) -> Tokens {
     let b = text.as_bytes();
-    let mut out = Out { kinds: Vec::new(), spans: Vec::new(), errors: Vec::new() };
-    slow(b, 0, usize::MAX, &mut out);
-    out.kinds.push(Kind::Eof);
-    out.spans.push(span(b.len(), b.len()));
-    Tokens { kinds: out.kinds, spans: out.spans, errors: out.errors }
-}
-
-/// Lexes byte by byte with `scan` from `pos`, which is not inside a token or a comment, until a token or
-/// a piece of trivia ends at `limit` or after it; returns where that is.
-fn slow(b: &[u8], pos: usize, limit: usize, out: &mut Out) -> usize {
-    let mut i = pos;
+    let mut t = Tokens::default();
+    let mut i = 0;
     while let Some(&c) = b.get(i) {
-        let (kind, end) = scan(b, i, c, &mut out.errors);
+        let (kind, end) = scan(b, i, c, &mut t.errors);
         if !kind.is_trivia() {
-            out.kinds.push(kind);
-            out.spans.push(span(i, end));
+            t.kinds.push(kind);
+            t.spans.push(span(i, end));
         }
         i = end;
-        if end >= limit {
-            break;
-        }
     }
-    i
+    t.kinds.push(Kind::Eof);
+    t.spans.push(span(i, i));
+    t
 }
 
 /// The pieces of trivia in `span`, usually a gap between two tokens (`Tokens::trivia_before`):
@@ -407,11 +408,13 @@ fn bit_u32(bit: usize) -> u32 {
     u32::try_from(bit).unwrap_or(0)
 }
 
-/// A token that `scan` reads: comments, shifts, which may take a third byte, and errors.
+/// A comment or a character that is no token, whose length the first two bytes don't tell.
 const SPECIAL: u8 = u8::MAX;
+/// A shift, of two bytes or, with `=`, three.
+const SHIFT: u8 = 3;
 
 /// For the first two bytes of a token, as a little-endian `u16`, its kind and length: a length of 0 is
-/// a word, whose length is in the mask, and `SPECIAL` is left to `scan`. 128 KiB, of which a text
+/// a word, whose length is in the mask, and `SPECIAL` and `SHIFT` need a closer look. 128 KiB, of which a text
 /// touches a few lines.
 static PAIRS: [(Kind, u8); 65536] = {
     let mut t = [(Kind::ErrorToken, SPECIAL); 65536];
@@ -434,7 +437,9 @@ static PAIRS: [(Kind, u8); 65536] = {
             (b';', _) => (Kind::Semi, 1),
             (b':', _) => (Kind::Colon, 1),
             (b'.', _) => (Kind::Dot, 1),
-            (b'/', b'/' | b'*') | (b'<', b'<') | (b'>', b'>') => (Kind::ErrorToken, SPECIAL),
+            (b'/', b'/' | b'*') => (Kind::ErrorToken, SPECIAL),
+            (b'<', b'<') => (Kind::Shl, SHIFT),
+            (b'>', b'>') => (Kind::Shr, SHIFT),
             (b'-', b'>') => (Kind::Arrow, 2),
             (b'&', b'&') => (Kind::AmpAmp, 2),
             (b'|', b'|') => (Kind::PipePipe, 2),
@@ -510,17 +515,8 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             (keyword(b, i, end), end)
         }
         b'0'..=b'9' => number(b, i),
-        b'/' if next == b'/' => {
-            let end = b.get(two..).and_then(|rest| rest.iter().position(|&c| c == b'\n')).map_or(b.len(), |n| two.saturating_add(n));
-            (Kind::LineComment, end)
-        }
-        b'/' if next == b'*' => {
-            let (end, closed) = block_comment(b, two);
-            if !closed {
-                errors.push(Diagnostic { span: span(i, end), message: "unterminated block comment" });
-            }
-            (Kind::BlockComment, end)
-        }
+        b'/' if next == b'/' => (Kind::LineComment, line_end(b, two)),
+        b'/' if next == b'*' => (Kind::BlockComment, closed_comment(b, i, errors)),
         b'(' => (Kind::LParen, one),
         b')' => (Kind::RParen, one),
         b'{' => (Kind::LBrace, one),
@@ -540,12 +536,42 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             let (bare, with_eq) = operator(c);
             if next == b'=' { (with_eq, two) } else { (bare, one) }
         }
-        _ => {
-            let end = i.saturating_add(utf8_len(c)).min(b.len());
-            errors.push(Diagnostic { span: span(i, end), message: "unexpected character" });
-            (Kind::ErrorToken, end)
-        }
+        _ => (Kind::ErrorToken, unexpected(b, i, c, errors)),
     }
+}
+
+/// The end of the character at `i`, which starts no token and whose first byte is `c`; records the error.
+fn unexpected(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> usize {
+    let end = i.saturating_add(utf8_len(c)).min(b.len());
+    errors.push(Diagnostic { span: span(i, end), message: "unexpected character" });
+    end
+}
+
+/// The first newline from `i`, or the end of the text.
+fn line_end(b: &[u8], i: usize) -> usize {
+    let (parts, rest) = b.get(i..).unwrap_or_default().as_chunks::<16>();
+    let mut end = i;
+    for part in parts {
+        work(1);
+        let newlines = pack16(&part.map(|c| u8::from(c == b'\n')));
+        if newlines != 0 {
+            return end.wrapping_add(newlines.trailing_zeros() as usize);
+        }
+        end = end.wrapping_add(16);
+    }
+    work(rest.len());
+    end.wrapping_add(rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len()))
+}
+
+/// The end of the block comment that starts at `i`; records an error if it is not closed.
+#[inline(never)]
+fn closed_comment(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
+    let (end, closed) = block_comment(b, i.saturating_add(2));
+    work(end.saturating_sub(i));
+    if !closed {
+        errors.push(Diagnostic { span: span(i, end), message: "unterminated block comment" });
+    }
+    end
 }
 
 /// An operator alone and followed by `=`.
@@ -686,14 +712,14 @@ fn number(b: &[u8], i: usize) -> (Kind, usize) {
 fn block_comment(b: &[u8], mut i: usize) -> (usize, bool) {
     let mut depth = 1u32;
     while let Some(&c) = b.get(i) {
-        let next = at(b, i.saturating_add(1));
-        if c == b'*' && next == b'/' {
+        let before = |next| at(b, i.saturating_add(1)) == next;
+        if c == b'*' && before(b'/') {
             i = i.saturating_add(2);
             depth = depth.saturating_sub(1);
             if depth == 0 {
                 return (i, true);
             }
-        } else if c == b'/' && next == b'*' {
+        } else if c == b'/' && before(b'*') {
             i = i.saturating_add(2);
             depth = depth.saturating_add(1);
         } else {
@@ -779,33 +805,32 @@ mod tests {
         assert_eq!(pieces, [(Kind::Whitespace, Span { start: 1, end: 2 }), (Kind::LineComment, Span { start: 2, end: 9 })]);
     }
 
-    /// Every engine on the same block: every byte value at every position, on backgrounds of each
-    /// class, and random blocks.
+    /// Every byte value at every position, on backgrounds of each class, and random blocks.
     #[test]
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    fn every_vector_engine_classifies_as_the_scalar_one() {
-        let all = Engine::all();
-        let check = |block: &[u8; 64]| {
-            let want = Scalar.classify(block);
-            for engine in &all {
-                if let Engine::Simd(isa) = *engine {
-                    assert_eq!(simd::classify(isa, block), want, "{isa:?} on {block:?}");
+    fn classifies_every_byte_at_every_position() {
+        let check = |block: [u8; 64]| {
+            let mut want = Class64::default();
+            for (j, c) in block.iter().enumerate() {
+                match c {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => want.word |= 1 << j,
+                    b' ' | b'\t' | b'\n' | b'\r' => want.space |= 1 << j,
+                    b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b':' => want.plain |= 1 << j,
+                    _ => {}
                 }
             }
+            assert_eq!(classify(block), want, "{block:?}");
         };
-        // Under Miri, which is slow, one background and a position at each edge of 16 bytes.
-        let backgrounds = [b'a', 0u8, b' ', b'_', b'7', b'\n', b'(', b'=', b'/', 0x7F, 0x80, 0xC3, 0xFF];
-        for &background in backgrounds.iter().take(if cfg!(miri) { 1 } else { backgrounds.len() }) {
+        for background in [b'a', 0u8, b' ', b'_', b'7', b'\n', b'(', b'=', b'/', 0x7F, 0x80, 0xC3, 0xFF] {
             for v in 0..=255u8 {
-                for j in (0..64).filter(|j| !cfg!(miri) || matches!(j, 0 | 15 | 16 | 63)) {
+                for j in 0..64 {
                     let mut block = [background; 64];
                     block[j] = v;
-                    check(&block);
+                    check(block);
                 }
             }
         }
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for _ in 0..if cfg!(miri) { 4 } else { 20_000 } {
+        for _ in 0..20_000 {
             let mut block = [0u8; 64];
             for chunk in block.as_chunks_mut::<8>().0 {
                 x ^= x << 13;
@@ -813,37 +838,66 @@ mod tests {
                 x ^= x << 17;
                 *chunk = x.to_le_bytes();
             }
-            check(&block);
+            check(block);
         }
     }
 
+    /// Counts blocks and bytes read, not time. Found in review: a run of block comments was read again
+    /// from the last token at every block, 674 ms for 256 KiB.
     #[test]
-    fn the_scalar_classes_follow_byte_class() {
-        let block: [u8; 64] = std::array::from_fn(|j| u8::try_from(j * 4 + 1).unwrap());
-        let c = Scalar.classify(&block);
-        for (j, &b) in block.iter().enumerate() {
-            let class = byte_class(b);
-            assert_eq!(c.word >> j & 1 == 1, class & WORD != 0);
-            assert_eq!(c.space >> j & 1 == 1, class & SPACE != 0);
-            assert_eq!(c.nl >> j & 1 == 1, class & NL != 0);
-            assert_eq!(c.attn >> j & 1 == 1, class == 0, "byte {b}");
-        }
-    }
-
-    /// Found by the differential test: the fast path had sent `1` at the end of a block, and the slow
-    /// path, started for `.5` in the next one, read a dot and an integer instead of a float.
-    #[test]
-    fn an_integer_at_the_end_of_a_block_and_a_fraction_after_it() {
-        for text in [format!("{}1.5", " ".repeat(63)), format!("{}12.5", "a ".repeat(31))] {
-            for engine in Engine::all() {
-                let t = lex_with(&text, engine).unwrap();
-                assert_eq!(t.kinds.get(t.len() - 2), Some(&Kind::Float), "{engine:?}");
-                assert_eq!(t, reference(&text), "{engine:?}");
+    fn the_work_grows_with_the_text() {
+        let units = [
+            "/* c */\n",
+            "/* let x = a + b; */\n",
+            "// c\n",
+            "/*",
+            "/* /* */ ",
+            "1.5 ",
+            "1.",
+            "1",
+            "1_",
+            "a",
+            "a << 1; ",
+            ">>=",
+            "==",
+            ".",
+            "é",
+            "\u{1}",
+            "\n",
+            "x /* c */ 2.5 // d\n",
+        ];
+        for unit in units {
+            for head in ["", "a ", "1", "/* ", "// "] {
+                let text = format!("{head}{}", unit.repeat(65_536 / unit.len()));
+                WORK.set(0);
+                lex(&text).unwrap();
+                let work = WORK.get();
+                // At most each byte looked at and read once more, and a block for each 64.
+                assert!(work <= text.len() * 9 / 4, "{work} for {} bytes of {head:?} and {unit:?}", text.len());
             }
         }
     }
 
-    /// Each engine, on texts where the fast path's joins and hand-overs fall on a block's edge.
+    /// Found by the differential test: `1` at the end of a block was sent before `.5` in the next one was
+    /// read, and came out as an integer, a dot and an integer.
+    #[test]
+    fn an_integer_at_the_end_of_a_block_and_a_fraction_after_it() {
+        for text in [format!("{}1.5", " ".repeat(63)), format!("{}12.5", "a ".repeat(31))] {
+            let t = lex(&text).unwrap();
+            assert_eq!(t.kinds.get(t.len() - 2), Some(&Kind::Float));
+            assert_eq!(t, reference(&text));
+        }
+    }
+
+    #[test]
+    fn only_a_whole_decimal_number_takes_a_fraction() {
+        use Kind::*;
+        assert_eq!(kinds("1.5.6.7"), [Float, Dot, Float, Eof]);
+        assert_eq!(kinds("0x1.5 a1.5 _1.5 1e5.5"), [Int, Dot, Int, Ident, Dot, Int, Ident, Dot, Int, Int, Dot, Int, Eof]);
+        assert_eq!(kinds("x.1.5 1_.5 1.5e3 1..2"), [Ident, Dot, Float, Float, Float, Int, Dot, Dot, Int, Eof]);
+    }
+
+    /// Joined tokens and comments that fall on a block's edge.
     #[test]
     fn edges_of_blocks() {
         let pad = |n: usize, s: &str| format!("{}{s}", " ".repeat(n));
@@ -864,12 +918,12 @@ mod tests {
             format!("abc{}1.5 x", " ".repeat(70)),
             format!("{}\n/* {} */ y == z", "q".repeat(100), "*".repeat(130)),
             "1.5 ".repeat(40),
+            format!("{}.5", "1".repeat(130)),
+            format!("1.{}.5", "2".repeat(130)),
+            format!("{}😀", "a".repeat(61)),
         ];
         for text in &cases {
-            let want = reference(text);
-            for engine in Engine::all() {
-                assert_eq!(lex_with(text, engine).unwrap(), want, "{engine:?} on {text:?}");
-            }
+            assert_eq!(lex(text).unwrap(), reference(text), "{text:?}");
         }
     }
 }

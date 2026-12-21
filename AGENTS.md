@@ -11,20 +11,10 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
   error with its own exit code.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
-- No `unsafe` outside the paths in "Unsafe boundaries" below. There, every `unsafe` block has a `// SAFETY:`
-  comment (clippy's `undocumented_unsafe_blocks` denies one without).
+- No `unsafe`.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
-
-## Unsafe boundaries
-
-The only paths that may use `unsafe` (`unsafe_code` is denied everywhere else); another one is the owner's
-decision (docs/design.md, "Decided").
-
-- `src/syntax/lexer/simd.rs`: the lexer's byte classes with NEON, SSE2 or AVX2. Its blocks load vectors from
-  arrays whose length the type gives, or call functions that need an instruction set the CPU has. The scalar
-  engine in `lexer.rs` runs where none is available, and the tests check every engine against it.
 
 ## Validate
 

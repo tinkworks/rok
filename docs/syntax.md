@@ -30,15 +30,14 @@ punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / %
 Operators are read greedily: `a<<=b` is `a`, `<<=`, `b`. Any other character, a non-ASCII one
 included, is an error token of one character.
 
-How the lexer is fast, in [bench](../bench/README.md): it first classifies 64 bytes at a time with the
-CPU's vector instructions (NEON, AVX2 or SSE2, in `lexer/simd.rs`; a scalar loop elsewhere): which bytes
-are in a word, whitespace, punctuation that is always one byte, or newlines. A token starts at the first
-byte of a word and at every other byte that is not whitespace, and ends at the word's last byte or that
-byte, so a mask of starts and one of ends give every span, taken bit by bit, so that no token waits on
-the one before it and whitespace costs nothing. The few other bytes of a block are looked at one by one,
-to join two-byte punctuation such as `==` and drop line comments. Each token's kind then comes from its
-first eight bytes without a branch: a table of the first two bytes for punctuation and a perfect hash
-for keywords. A block with a block comment, a shift, a float or an error is read byte by byte instead.
+How the lexer is fast, in [bench](../bench/README.md): it first classifies 64 bytes at a time, in a loop
+the compiler vectorizes: which bytes are in a word, whitespace, or punctuation that is always one byte. A
+token starts at the first byte of a word and at every other byte that is not whitespace, and ends at the
+word's last byte or that byte, so a mask of starts and one of ends give every span, taken bit by bit, so
+that no token waits on the one before it and whitespace costs nothing. The few other bytes of a block are
+looked at one by one, in order, to join the bytes of `==`, `<<=` or a float and to drop comments. Each
+token's kind then comes from its first eight bytes without a branch: a table of the first two bytes for
+punctuation and a perfect hash for keywords; only floats, `<<=` and `>>=` are set apart.
 
 ## Grammar
 
@@ -128,7 +127,7 @@ flat vectors, has no lifetimes and can be stored or compared as it is.
 **Why flat and postorder, not a green/red tree.** A green/red tree (Roslyn, rust-analyzer's rowan)
 allocates each node and shares unchanged subtrees between versions of a file. Its sharing pays when
 the tree itself is the thing kept across edits. Here the incremental queries of #4 are keyed by
-definitions, not nodes: an edit re-lexes and reparses the file (about 42 ns a line, measured in
+definitions, not nodes: an edit re-lexes and reparses the file (about 40 ns a line, measured in
 [bench](../bench/README.md)), each top-level item (`Tree::items`) is cut out by its span, and a
 query's input is the item's text or a hash of its tokens. Two parses of an unchanged item give
 the same subtree, its offsets shifted by the text before it, so the query layer can compare them and skip what didn't change, without the tree
