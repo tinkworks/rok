@@ -32,7 +32,8 @@ traits or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
 aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write` and `exit`
-stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the definition store and in-place patching are there from the start, however simple.
+stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the
+definition store and in-place patching are there from the start, however simple.
 
 Programs: `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
 functions for throughput. The milestone is met when, on the same machine and harness as the baseline:
@@ -221,9 +222,9 @@ print.
 
 GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the
 maths are all rok, with only the vendors' drivers outside; a vendor's maths library can be plugged in, to compare
-speed. Until rok compiles itself (goal 9), the compiler is Rust. `quick` comes first and Cranelift
-after it, for optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelift once rok's optimizer matches its run time, the system
-linker everywhere a platform doesn't demand it, as App Store builds do.
+speed. Until rok compiles itself (goal 9), the compiler is Rust. `quick` comes first and Cranelift after it, for
+optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelift once
+rok's optimizer matches its run time, the system linker everywhere a platform doesn't demand it, as App Store builds do.
 
 Once SIMD and the GPU layer work, machine learning comes before games and rendering:
 
