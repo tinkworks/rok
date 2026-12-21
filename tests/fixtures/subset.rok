@@ -54,3 +54,21 @@ fn wide(
 ) -> bool {
     third && first_argument_with_a_long_name > 0 // the last expression is the value
 }
+
+fn broken(grid: Grid, first_condition: bool, second_condition: bool) -> i64 {
+    let total = first_long_factor_name * weight_of_first
+        + second_long_factor_name * weight_of_second
+        + third_value;
+    let short = if first_condition { 1 } else { 2 };
+    let table = [
+        2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+        97, 101,
+    ];
+    if first_condition && second_condition && total > another_function(short /* why */, table)
+        || grid.ok
+    {
+        return total // a comment in an expression
+            + 1;
+    }
+    short
+}

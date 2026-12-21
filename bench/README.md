@@ -43,25 +43,27 @@ parallel (recovery ends any open block at `fn` or `struct`, docs/syntax.md) or S
 
 The same run of `parse.rs` then times `rok fmt` (#26, [docs/fmt.md](../docs/fmt.md)) on the tree of that
 program, which comes out as 136,843 lines, and on the tree of what it printed: a file formatted already,
-as `rok fmt --check` sees in CI. The goal is under the parse time plus 50%.
+as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
+parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-21, 21:22 UTC, the same Apple M3 Max, macOS, 1-minute load 3.0, rustc 1.100.1,
-`cargo bench --bench parse`, three runs:
+2026-12-21, 21:59 to 22:01 UTC, the same Apple M3 Max, macOS, 1-minute load 2.3 at the start and 26 at the
+end (other builds started during the second run), rustc 1.100.1, `cargo bench --bench parse`, three runs:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.18 to 4.40 ms | 4.20 to 4.45 ms | |
-| Format the tree | 6.03 to 6.14 ms | 6.14 to 6.25 ms | 1.41 to 1.46 |
-| Format the tree of the formatted text | 5.68 to 5.85 ms | 5.88 to 6.14 ms | 1.37 to 1.39 |
+| Lex and parse | 4.17 to 4.18 ms | 4.23 to 4.39 ms | |
+| Format the tree | 5.58 to 5.71 ms | 5.74 to 5.83 ms | 1.31 to 1.38 |
+| Lex, parse and format | 9.86 to 10.38 ms | 10.00 to 12.42 ms | 2.37 to 2.83 |
+| Format the tree of the formatted text | 5.36 to 5.48 ms | 5.52 to 5.68 ms | 1.20 to 1.31 |
 
-**The goal is met.** The first version took 16.6 ms (median, same machine and command, 2026-12-21
-20:48 UTC, load 5 to 9). What made the difference: the space between two tokens from a table of their
-kinds; runs of text that are formatted already copied at once, line breaks included; comments found by
-a search for `//` and `/*` rather than gap by gap; and short paths in the printer for ordinary tokens,
-statements, blocks and lists that fit.
+**The goal is not met**: together they take about 2.4 times the parse (2.83 is the run with the other builds).
+Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
 
-What is left is in the printer's loop, about 8 ns a token: the class of each token, the check for a
-comment and the copy, with branches it can't predict.
+No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
+same machine and command, 2026-12-21 20:48 UTC, load 5 to 9). What made the difference: the space between two
+tokens from a table of their kinds; runs of text that are formatted already copied at once, line breaks
+included; comments found by a search for `//` and `/*` rather than gap by gap; and a line that fits as it is
+printed without looking for the lists and operators in it.
 
 ## rustc baseline
 
@@ -108,3 +110,34 @@ hyperfine -N --warmup 2 --runs 10 \
   'rustc -C opt-level=0 sieve.rs -o sieve0' 'rustc -C opt-level=3 sieve.rs -o sieve3'
 hyperfine -N --warmup 2 --runs 10 './fib0 35' './fib3 35' './sieve0 50000000' './sieve3 50000000'
 ```
+
+## Query
+
+`query.rs` times the query core (#4, [../docs/query.md](../docs/query.md)) on the same 100k-line program:
+an edit inside one function body (`f5000`'s, a byte longer or shorter, so every item after it moves), then
+a check that asks every stage that exists, for every one of the 10,526 definitions. The stages after
+each definition's parse are still placeholders. It asserts first that an edit parses one definition
+again, then takes 200 edits after 10 to warm up, and 30 cold checks with and without timing.
+
+2026-12-21, 21:15 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 3.9 to 6.2 (other
+builds running), rustc 1.100.1, `cargo bench --bench query` (the release profile), three runs:
+
+| | Min | Median |
+|---|---|---|
+| Edit and check | 4.89 to 5.20 ms | 4.93 to 5.33 ms |
+| Cold check: set the text, then every query | 18.1 to 19.6 ms | 18.2 to 20.2 ms |
+
+**The 20 ms goal is met** for the stages that exist. Of an edit, on average over 200, re-parsing the file
+takes 4.2 to 4.4 ms, as in the parse benchmark (4.16 to 4.41 ms in between these runs), and finding its items
+and comparing their text 0.4 to 0.7 ms; the one definition's parse and its placeholders take microseconds,
+and checking the other 10,525 definitions' memos the rest. The first edit after the cold check is slower: its
+parse took 4.9 ms or more, so timing that one alone overstates the step.
+
+Before BLAKE3, with a weak hash of every text (20:58 UTC, load 2.5 to 2.8, three runs), the edit's median
+was 5.87 to 5.94 ms and the cold check's 13.8 to 14.3 ms. The edit is faster because it compares texts
+instead of hashing the file. The cold check is slower because it hashes each definition's text, and three
+placeholder stages for each: without the stages' hashes its median was 16.4 to 16.6 ms (one run, load 13),
+and real stages won't have them.
+
+Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median by
+−0.2% to +0.1% against timing none, and the edit's by 0.0% to +0.6%, within the noise.

@@ -1,12 +1,14 @@
 //! A new Rust-like language and its compiler, built for compile and run speed: query-based and incremental, with its own back end and linker.
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use rok::fmt;
+use rok::syntax::Diagnostic;
+use rok::{files, fmt};
 
 #[derive(Parser)]
 #[command(name = "rok", version, about)]
@@ -45,17 +47,36 @@ fn main() -> ExitCode {
     }
 }
 
+/// Prints to stderr. If that is closed there is nobody to tell; the exit code still says it.
+fn complain(message: &str) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+/// Prints a changed file's name; false if stdout can't be written. A closed pipe, as after `| head -1`, is
+/// not an error: whoever read it has enough, and the files are still formatted.
+fn list(path: &Path) -> bool {
+    match writeln!(io::stdout().lock(), "{}", path.display()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+            complain(&format!("rok fmt: stdout: {e}"));
+            false
+        }
+        _ => true,
+    }
+}
+
 fn fmt_files(args: &FmtArgs) -> u8 {
     let mut code = 0u8;
     let mut files = Vec::new();
     for path in &args.paths {
-        if let Err(e) = find(path, true, &mut files) {
-            eprintln!("rok fmt: {}: {e}", path.display());
+        if !find(path, true, &mut files) {
             code = NO_INPUT;
         }
     }
     if files.is_empty() && code == 0 {
-        eprintln!("rok fmt: no .rok file in {}", args.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
+        complain(&format!(
+            "rok fmt: no .rok file in {}",
+            args.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
         return NO_INPUT;
     }
     for file in &files {
@@ -65,80 +86,85 @@ fn fmt_files(args: &FmtArgs) -> u8 {
 }
 
 /// Adds `path` if it is a file, or the `.rok` files under it, in name order, if it is a directory.
-/// Hidden directories are skipped; a named file is taken whatever its extension.
-fn find(path: &Path, named: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    let meta = if named { fs::metadata(path)? } else { fs::symlink_metadata(path)? };
+/// Hidden directories and symlinks are skipped; a named file is taken whatever its extension. False if
+/// something couldn't be read: it is reported and the search goes on.
+fn find(path: &Path, named: bool, out: &mut Vec<PathBuf>) -> bool {
+    let failed = |e: io::Error| {
+        complain(&format!("rok fmt: {}: {e}", path.display()));
+        false
+    };
+    let meta = match if named { fs::metadata(path) } else { fs::symlink_metadata(path) } {
+        Ok(meta) => meta,
+        Err(e) => return failed(e),
+    };
+    let mut ok = true;
     if meta.is_file() {
         if named || path.extension().is_some_and(|e| e == "rok") {
             out.push(path.to_path_buf());
         }
     } else if meta.is_dir() && (named || !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))) {
-        let mut entries = fs::read_dir(path)?.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>()?;
-        entries.sort();
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) => return failed(e),
+        };
+        let mut paths = Vec::new();
         for entry in entries {
-            find(&entry, false, out)?;
+            match entry {
+                Ok(entry) => paths.push(entry.path()),
+                Err(e) => ok = failed(e),
+            }
+        }
+        paths.sort();
+        for path in paths {
+            ok &= find(&path, false, out);
         }
     }
-    Ok(())
+    ok
 }
 
 fn fmt_file(path: &Path, check: bool) -> u8 {
+    let failed = |e: &dyn std::fmt::Display| {
+        complain(&format!("rok fmt: {}: {e}", path.display()));
+        NO_INPUT
+    };
     let text = match fs::read(path).map(String::from_utf8) {
         Ok(Ok(text)) => text,
-        Ok(Err(_)) => {
-            eprintln!("rok fmt: {}: not UTF-8", path.display());
-            return NO_INPUT;
-        }
-        Err(e) => {
-            eprintln!("rok fmt: {}: {e}", path.display());
-            return NO_INPUT;
-        }
+        Ok(Err(_)) => return failed(&"not UTF-8"),
+        Err(e) => return failed(&e),
     };
     let formatted = match fmt::format(&text) {
         Ok(f) => f,
         Err(fmt::Error::Syntax(diagnostics)) => {
-            for d in &diagnostics {
-                let (line, col) = line_col(&text, d.span.start as usize);
-                eprintln!("{}:{line}:{col}: {}", path.display(), d.message);
-            }
-            eprintln!("rok fmt: {}: not formatted: it has syntax errors", path.display());
+            complain(&format!("{}rok fmt: {}: not formatted: it has syntax errors", located(path, &text, &diagnostics), path.display()));
             return SYNTAX;
         }
-        Err(e @ fmt::Error::TooLarge) => {
-            eprintln!("rok fmt: {}: {e}", path.display());
-            return NO_INPUT;
-        }
+        Err(e @ fmt::Error::TooLarge) => return failed(&e),
     };
     if formatted == text {
         return 0;
     }
-    println!("{}", path.display());
-    if check {
-        return UNFORMATTED;
+    if !check && let Err(e) = files::replace(path, &text, &formatted) {
+        return failed(&e);
     }
-    match replace(path, &formatted) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("rok fmt: {}: {e}", path.display());
-            NO_INPUT
+    match (list(path), check) {
+        (false, _) => NO_INPUT,
+        (true, true) => UNFORMATTED,
+        (true, false) => 0,
+    }
+}
+
+/// A line for each diagnostic, with its 1-based line and column, in characters. Each is counted from the
+/// one before, which is before it in the text, so that many of them take one pass.
+fn located(path: &Path, text: &str, diagnostics: &[Diagnostic]) -> String {
+    let mut out = String::new();
+    let (mut at, mut line, mut col) = (0usize, 1usize, 1usize);
+    for d in diagnostics {
+        let start = d.span.start as usize;
+        for c in text.get(at..start).unwrap_or_default().chars() {
+            (line, col) = if c == '\n' { (line.saturating_add(1), 1) } else { (line, col.saturating_add(1)) };
         }
+        at = at.max(start);
+        let _ = writeln!(out, "{}:{line}:{col}: {}", path.display(), d.message);
     }
-}
-
-/// Writes beside the file and renames over it, so that a failed write leaves the file as it was.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".fmt-tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
-
-/// The 1-based line and column (in characters) of a byte offset.
-fn line_col(text: &str, at: usize) -> (usize, usize) {
-    let before = text.get(..at).unwrap_or(text);
-    let line = before.matches('\n').count().saturating_add(1);
-    let col = before.rsplit('\n').next().unwrap_or_default().chars().count().saturating_add(1);
-    (line, col)
+    out
 }

@@ -1,6 +1,5 @@
-//! Test input shared by the formatter's property tests: a fixed-seed generator of programs in the
-//! milestone-1 subset, the same as `syntax::props` (copied from there while the lexer is rewritten,
-//! #3; the syntax tests can move to this one), and damaged programs.
+//! Test input shared by the syntax tests and the formatter's: a fixed-seed generator of programs in the
+//! milestone-1 subset, and damaged programs.
 
 /// `SplitMix64`: enough randomness for test input, and no dependency.
 pub(crate) struct Rng(pub(crate) u64);
@@ -27,6 +26,22 @@ impl Rng {
     }
 }
 
+/// Comments in every place and with every kind of space in them.
+const COMMENTS: &[&str] = &[
+    " /* c */ ",
+    " // c\n",
+    "\n// own line\n",
+    "\n\n/* own line */\n",
+    " /* a */ /* b */ // c\n/* d */ ",
+    " // no-break\u{a0}\n",
+    " // \u{3000} \t \r\n",
+    " // c\r\r\n",
+    " /* two  \r\n\t lines\u{a0} \n */ ",
+    " /*\r\r\n \r */ ",
+    "\t/**/",
+    "\r\n\r\n",
+];
+
 /// Programs in the subset, with trivia between every two tokens so that no two of them glue into
 /// another (`/ *` is not `/*`).
 struct Gen {
@@ -38,7 +53,13 @@ struct Gen {
 impl Gen {
     fn tok(&mut self, s: &str) {
         self.out.push_str(s);
-        let gap = self.rng.pick(&[" ", " ", " ", "\n", "  ", "\n    ", "\t", " /* c */ ", " // c\n", "\r\n"]);
+        let gap = if self.wide && self.rng.chance(95) {
+            " "
+        } else if self.wide {
+            self.rng.pick(COMMENTS)
+        } else {
+            self.rng.pick(&[" ", " ", " ", "\n", "  ", "\n    ", "\t", " /* c */ ", " // c\n", "\r\n"])
+        };
         self.out.push_str(gap);
     }
 
@@ -287,6 +308,17 @@ impl Gen {
                         g.expr(d, true);
                     }
                 });
+                self.tok("}");
+            }
+            11 if self.wide && self.rng.chance(50) => {
+                self.tok("if");
+                self.expr(0, false);
+                self.tok("{");
+                self.expr(d, true);
+                self.tok("}");
+                self.tok("else");
+                self.tok("{");
+                self.expr(0, true);
                 self.tok("}");
             }
             11 => self.block_like(d),
