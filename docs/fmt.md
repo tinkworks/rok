@@ -1,0 +1,164 @@
+# rok fmt
+
+`rok fmt` prints the lossless syntax tree ([syntax.md](syntax.md)) in one layout. There are no options:
+two files with the same tokens and comments format to the same text whatever their spacing, but for
+the blank lines kept and on which line a comment was (below). The compiler still builds
+unformatted code ([design.md](design.md), goal 10).
+
+```bash
+rok fmt src/                 # rewrite the .rok files under src/ and list the ones it changed
+rok fmt --check tests/fixtures  # change nothing; list the files that aren't formatted
+```
+
+Exit codes: 0 all formatted; 1 `--check` found a file that isn't; 2 usage; 3 a file has syntax errors;
+4 no `.rok` file under the paths, or a file or directory that can't be read, isn't UTF-8 or can't be written.
+With several, the highest: after an error the other files are still formatted. A directory is searched for
+`.rok` files; hidden directories and symlinks in it are skipped, so a file behind a symlink is formatted only
+where it is, or by naming the link. A file named on the command line is formatted whatever its extension.
+
+## Writing a file
+
+The new text goes to a new file in the same directory, which then takes the old one's name, so a write that
+fails leaves the file as it was.
+
+- A symlink stays, and the file it points to is formatted. A hard link is broken: the file's other names
+  keep the old text.
+- The permissions are kept; a read-only file is an error and stays as it is.
+- The temporary file never replaces or follows anything that has its name already.
+- A file edited between reading and replacing it is an error, and the edit stays. The check is just before
+  the rename: an edit in the instant between the two would still be lost.
+
+## Layout
+
+- **Indent** 4 spaces, never tabs. Lines end in `\n`, with no trailing spaces; the file ends in one
+  `\n`, and an empty file stays empty. The inside of a block comment is the exception (below).
+- **Width 100**, counted in characters. A line that is wider is broken where it can be. 100 is rustfmt's default and leaves room for
+  two files side by side; this repository's Rust uses 140 (`rustfmt.toml`), but rok code is indented by
+  blocks more than by long signatures. A comment at the end of a line isn't counted.
+- **Braces** open on the line of what they belong to (`fn f() {`, `if x {`, `} else {`) and close on a
+  line of their own. An empty block or struct is `{}`. After a condition or a header whose last line is
+  indented, the `{` is on a line of its own, to set the block apart from it.
+- **One per line:** items, statements, the value at the end of a block and a struct's fields.
+- **Items** are one blank line apart. Elsewhere a run of blank lines becomes one, and none follows a `{`
+  or precedes a `}`.
+- **Strings** are printed as they are written, never changed or split over lines.
+- **Spaces** around binary and assignment operators, `->` and `=`; after `,`, `:` and the `;` of
+  `[T; n]`; none inside `()` and `[]`, after a prefix operator or around `.`. Two tokens that would lex
+  as others when joined keep a space: `& &x`, `- -x`, `t.0 .1`.
+- **An `if` used as a value** is one line if it fits: `let x = if a { 1 } else { 2 };`. Each of its two blocks
+  must be one expression, and not another `if`; one with an `else if` always takes lines, and so does an
+  `if` that is a statement or the value of a block.
+
+### Breaking a line
+
+Whatever fits on one line, up to the next place the line may break, is on one line. What doesn't is broken
+from the outside in, and where the author broke it doesn't matter. The rules are rustfmt's, but simpler:
+
+- **Lists** (arguments, parameters, array elements, a struct literal's fields): each element gets a line, one
+  level deeper, with a trailing comma, and the closing bracket a line of its own. A list on one line has
+  no trailing comma. A list with a block that takes lines in it, or a comment that ends a line, is always broken.
+- **Lists of short values** are filled: as many on each line as fit. An array or a call's arguments, if
+  every element is a literal or a name, perhaps after prefix operators, of at most 10 columns (rustfmt's
+  limit) and there is no comment in the list. An array of arrays isn't, so a matrix keeps a row a line:
+
+  ```rok
+  fn f() {
+      let primes = [
+          2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+          97, 101, 103, 107,
+      ];
+      let identity = [
+          [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+          [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+          [0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+      ];
+  }
+  ```
+
+- **Operators:** a line break before each operator of one precedence (`a + b - c`), one level deeper. An
+  operand that binds tighter is broken only if it doesn't fit on its own line, a level deeper again.
+- **Chains** of two or more `.`: a line break before each, one level deeper, but not after a first name of up
+  to 4 columns: `self.items` stays together. With a single `.`, the call's arguments are broken instead,
+  unless what is before them doesn't fit.
+- **Values** after `=`, an assignment operator or a field's `:` go on the next line, one level deeper, if they
+  fit there whole; otherwise they start on the line of the `=` and are broken by the rules above.
+- **`[x; n]`** and `[T; n]` break before the length, if it doesn't fit.
+- No break that would leave what follows no further left: `a + …` keeps a first operand of up to 3 columns,
+  and one of 4 if what follows fits.
+
+```rok
+fn f() -> i64 {
+    let total = first_long_condition_name * weight_of_first
+        + second_long_condition_name * weight_of_second
+        + third_value;
+    if first_long_condition_name && second_long_condition_name
+        || third_long_condition(with, some, arguments) && fourth
+    {
+        self.items
+            .filter(first_argument_value)
+            .map(second_argument_value)
+            .fold(third_argument_value, 12)
+            .finish_it();
+    }
+    let color = if index_of_the_cell % number_of_colors == 0 {
+        palette_first[index_of_the_cell]
+    } else {
+        palette_other[3]
+    };
+    let result =
+        compute_something(first_argument_value + 1, second_argument_value, third_argument_value, 4);
+}
+```
+
+What has none of these places, such as a long name alone in `()` or `[]`, a long type or a long comment, is
+left long.
+
+## Comments
+
+Every comment is kept, in order and byte for byte, but for two things:
+
+- a line comment loses the spaces, tabs and carriage returns at its end; a no-break space or any other
+  character stays;
+- in a block comment, a carriage return just before a line break goes, so CRLF becomes LF. Nothing else
+  changes: spaces at the ends of its lines stay, and its lines are not indented again.
+
+Where they go:
+
+- A comment on a line of its own stays on its own line, indented as the code after it (inside a block,
+  as the block's contents), with a blank line before it kept.
+- A comment after code on the same line stays after it, one space apart. A line comment ends the line,
+  and what it is in is broken there.
+- Before a `,` or `;` a block comment stays, on that line: `g(a /* c */, b)`. A line comment has to go after
+  it, since it would comment the `,` out: `a // c` with the `,` on the next line becomes `a, // c`.
+- When a line comment ends a line in the middle of an expression or a type, the rest goes on one level deeper:
+
+  ```rok
+  fn f() {
+      let x = a // c
+          + b;
+  }
+  ```
+
+## Files with errors
+
+A file with any syntax error is left exactly as it is: `rok fmt` prints the errors and exits 3. Formatting
+only around errors would move tokens the parser couldn't place, and an editor's format-on-save would
+then rewrite code the user is in the middle of typing. The language server can format a file again once
+it parses.
+
+## What formatting keeps
+
+Tested in `src/fmt.rs` (`props`) over the generated programs of `src/testgen.rs`, with short names, with
+names long enough to break lines and comments of every kind, and damaged, and over lists of 1 to 300 short
+elements (`ROK_FMT_CASES=200000 cargo test --release --lib fmt` for a long run):
+
+- `fmt(fmt(x)) == fmt(x)`;
+- the tokens are the same, but for a list's trailing comma; so a definition's hash (#4) must leave out
+  trivia and a trailing comma, and then formatting never changes it;
+- the comments are the same, in the same order, but for the two changes above;
+- without comments, the result is the same whatever spaces and line breaks were between the tokens;
+- no line over the width has a place left where it could break;
+- the result parses without an error, and a file with errors is refused, not changed.
+
+Speed: formatting the parsed tree of [bench](../bench/README.md#format)'s 100,000-line program takes 1.3 to 1.4
+times as long as parsing it, and both together about 2.4 times. The goal (#26) is 1.5 for both: not met.
