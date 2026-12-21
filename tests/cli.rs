@@ -244,3 +244,223 @@ fn the_repository_rok_files_are_formatted() {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     assert_eq!(rok(&["fmt", "--check", fixtures]), (Some(0), String::new(), String::new()));
 }
+
+/// The commands as one table: `--json`, `rok check` and `rok mcp` (docs/cli.md).
+mod table {
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use rok::cli::json::{Json, parse};
+    use rok::cli::schema::validate;
+
+    use super::{FORMATTED, UNFORMATTED, dir, rok};
+
+    fn at<'a>(json: &'a Json, path: &str) -> &'a Json {
+        path.split('.').fold(json, |json, name| match name.parse::<usize>() {
+            Ok(i) => &json.as_array().unwrap()[i],
+            Err(_) => json.get(name).unwrap_or_else(|| panic!("no {name} in {json}")),
+        })
+    }
+
+    /// `rok mcp` in `folder`, given these messages and then the end of its input.
+    fn mcp(folder: &Path, args: &[&str], messages: &[String]) -> Vec<Json> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rok"));
+        command.arg("mcp").args(args).current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(messages.join("\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+        String::from_utf8(out.stdout).unwrap().lines().map(|line| parse(line).unwrap()).collect()
+    }
+
+    fn request(id: usize, method: &str, params: &str) -> String {
+        let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+        let comma = if params.is_empty() { "" } else { "," };
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{{params}{comma}{meta}}}}}"#)
+    }
+
+    fn call(id: usize, tool: &str, arguments: &str) -> String {
+        request(id, "tools/call", &format!(r#""name":"{tool}","arguments":{arguments}"#))
+    }
+
+    #[test]
+    fn help_and_the_tool_list_show_the_same_schemas() {
+        let (code, help, _) = rok(&["help", "--json"]);
+        assert_eq!(code, Some(0));
+        let help = parse(&help).unwrap();
+        let commands: Vec<&Json> = at(&help, "commands").as_array().unwrap().iter().filter(|c| c.get("input").is_some()).collect();
+        let answers = mcp(Path::new("."), &[], &[request(1, "tools/list", "")]);
+        let tools = at(&answers[0], "result.tools").as_array().unwrap();
+        assert_eq!(tools.len(), commands.len());
+        for (tool, command) in tools.iter().zip(commands) {
+            for (theirs, ours) in [("name", "name"), ("inputSchema", "input"), ("outputSchema", "output")] {
+                assert_eq!(at(tool, theirs), at(command, ours));
+            }
+        }
+        let hint = |name: &str, hint: &str| {
+            let tool = tools.iter().find(|t| at(t, "name").as_str() == Some(name)).unwrap();
+            at(tool, "annotations").get(hint).unwrap() == &Json::Bool(true)
+        };
+        assert!(!hint("fmt", "readOnlyHint") && hint("fmt", "destructiveHint") && hint("check", "readOnlyHint"));
+    }
+
+    /// Each command with each of its exit codes, against the schema it declares.
+    #[test]
+    fn the_json_output_of_every_command_fits_its_schema() {
+        let d = dir("table-json", &[("ok.rok", FORMATTED), ("ugly.rok", UNFORMATTED), ("bad.rok", "fn f( {\n"), ("latin1.txt", "")]);
+        std::fs::write(d.join("latin1.txt"), b"\xe9").unwrap();
+        let file = |name: &str| d.join(name).to_str().unwrap().to_string();
+        let (ok, ugly, bad, latin1, missing) =
+            (&file("ok.rok"), &file("ugly.rok"), &file("bad.rok"), &file("latin1.txt"), &file("missing"));
+        let cases: &[(&[&str], i32)] = &[
+            (&["build", ok, "--output", missing], 5),
+            (&["run", ok, "--", "x"], 5),
+            (&["check", ok], 0),
+            (&["check", ok, bad], 3),
+            (&["check", bad, latin1], 4),
+            (&["fmt", "--check", ok], 0),
+            (&["fmt", "--check", ugly], 1),
+            (&["fmt", ugly, bad], 3),
+            (&["fmt", missing], 4),
+            (&["help"], 0),
+            (&["help", "fmt"], 0),
+            (&["help", "nope"], 2),
+            (&["version"], 0),
+        ];
+        let help = parse(&rok(&["help", "--json"]).1).unwrap();
+        let commands = at(&help, "commands").as_array().unwrap();
+        for (args, exit) in cases {
+            // Before the rest: after a `--` it would be the program's.
+            let args: Vec<&str> = [args[0], "--json"].into_iter().chain(args[1..].iter().copied()).collect();
+            let (code, stdout, stderr) = rok(&args);
+            assert_eq!((code, stderr.as_str()), (Some(*exit), ""), "{args:?}");
+            assert_eq!(stdout.lines().count(), 1, "{stdout}");
+            let json = parse(stdout.trim_end()).unwrap();
+            let command = commands.iter().find(|c| at(c, "name").as_str() == Some(args[0])).unwrap();
+            validate(at(command, "output"), &json).unwrap_or_else(|e| panic!("{args:?}: {e}\n{json}"));
+            assert_eq!(at(&json, "exit").to_string(), exit.to_string());
+            assert_eq!(at(&json, "diagnostics").as_array().unwrap().is_empty(), *exit < 2, "{json}");
+        }
+        for command in commands.iter().filter(|c| c.get("output").is_some()) {
+            let name = at(command, "name").as_str().unwrap();
+            assert!(cases.iter().any(|(args, _)| args[0] == name), "add {name} to the cases");
+        }
+    }
+
+    #[test]
+    fn check_shows_the_place_and_the_line() {
+        let d = dir("table-check", &[("bad.rok", "// é\nfn f() { é; }\n"), ("ok.rok", UNFORMATTED)]);
+        let file = d.join("bad.rok");
+        let (code, stdout, stderr) = rok(&["check", d.to_str().unwrap()]);
+        assert_eq!((code, stdout.as_str()), (Some(3), ""));
+        assert!(stderr.starts_with(&format!("{}:2:10: error: ", file.display())), "{stderr}");
+        assert!(stderr.contains("\n2 | fn f() { é; }\n  |          ^\n"), "{stderr}");
+        let json = parse(rok(&["check", "--json", file.to_str().unwrap()]).1.trim_end()).unwrap();
+        let place = at(&json, "diagnostics.0.place");
+        assert_eq!(at(place, "path").as_str(), file.to_str());
+        assert_eq!(at(place, "start").to_string(), r#"{"offset":15,"line":2,"column":10}"#);
+        assert_eq!(at(place, "source").as_str(), Some("fn f() { é; }"));
+        assert_eq!(rok(&["check", d.join("ok.rok").to_str().unwrap()]), (Some(0), String::new(), String::new()));
+    }
+
+    #[test]
+    fn what_is_not_built_yet_says_so() {
+        for (args, name) in [(["build", "a.rok"], "build"), (["run", "a.rok"], "run")] {
+            assert_eq!(rok(&args), (Some(5), String::new(), format!("rok {name}: not built yet\n")));
+        }
+        assert_eq!(rok(&["build"]).0, Some(2));
+    }
+
+    #[test]
+    fn version_and_help_are_the_options_of_the_same_name() {
+        assert_eq!(rok(&["version"]), rok(&["--version"]));
+        assert_eq!(rok(&["help"]), rok(&["--help"]));
+        assert_eq!(rok(&["help", "fmt"]), rok(&["fmt", "--help"]));
+        assert_eq!(rok(&["help", "nope"]).0, Some(2));
+    }
+
+    #[test]
+    fn an_mcp_session_formats_and_checks() {
+        let d = dir("table-mcp", &[("src/ugly.rok", UNFORMATTED), ("src/bad.rok", "fn f( {\n")]);
+        let answers = mcp(
+            &d,
+            &[],
+            &[
+                request(1, "server/discover", ""),
+                call(2, "fmt", r#"{"paths":["src/ugly.rok"],"check":true}"#),
+                call(3, "fmt", r#"{"paths":["src/ugly.rok"]}"#),
+                call(4, "check", r#"{"paths":["src"]}"#),
+                call(5, "check", r#"{"paths":["none"]}"#),
+            ],
+        );
+        assert_eq!(answers.iter().map(|a| at(a, "id").to_string()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5"]);
+        assert!(answers.iter().all(|a| at(a, "result.resultType").as_str() == Some("complete")));
+        assert_eq!(at(&answers[0], "result.supportedVersions").to_string(), r#"["2026-07-28"]"#);
+        let output = |i: usize| at(&answers[i], "result.structuredContent");
+        assert_eq!(output(1).to_string(), r#"{"exit":1,"diagnostics":[],"files":1,"changed":[],"unformatted":["src/ugly.rok"]}"#);
+        assert_eq!(output(2).to_string(), r#"{"exit":0,"diagnostics":[],"files":1,"changed":["src/ugly.rok"],"unformatted":[]}"#);
+        assert_eq!(std::fs::read_to_string(d.join("src/ugly.rok")).unwrap(), FORMATTED);
+        assert_eq!(at(output(3), "diagnostics.0.place.path").as_str(), Some("src/bad.rok"));
+        assert_eq!(at(output(3), "exit").to_string(), "3");
+        let failed: Vec<_> = answers[1..].iter().map(|a| at(a, "result.isError") == &Json::Bool(true)).collect();
+        assert_eq!(failed, [false, false, false, true]);
+        // The text says the same, for a client that reads only that.
+        assert_eq!(at(&answers[3], "result.content.0.text").as_str(), Some(output(3).to_string().as_str()));
+        // And it is what the command line prints.
+        let same = Command::new(env!("CARGO_BIN_EXE_rok")).args(["check", "--json", "src"]).current_dir(&d).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&same.stdout).trim_end(), output(3).to_string());
+    }
+
+    #[test]
+    fn a_client_that_knows_only_the_handshake_is_served() {
+        let d = dir("table-handshake", &[("a.rok", FORMATTED)]);
+        let plain =
+            |id: usize, method: &str, params: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#);
+        let list = plain(1, "tools/list", "{}");
+        let hello = r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}"#;
+        let answers = mcp(
+            &d,
+            &[],
+            &[
+                list.clone(),
+                plain(2, "initialize", hello),
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.into(),
+                plain(3, "ping", "{}"),
+                list,
+                plain(4, "tools/call", r#"{"name":"check","arguments":{"paths":["a.rok"]}}"#),
+            ],
+        );
+        assert_eq!(answers.len(), 5);
+        // Before the handshake, a request must name its revision; the error says which.
+        assert!(at(&answers[0], "error.message").as_str().unwrap().contains("2026-07-28"));
+        assert_eq!(at(&answers[1], "result.protocolVersion").as_str(), Some("2025-11-25"));
+        assert_eq!(at(&answers[2], "result").to_string(), "{}");
+        assert!(at(&answers[3], "result.tools").as_array().is_some());
+        assert_eq!(at(&answers[4], "result.isError"), &Json::Bool(false));
+    }
+
+    #[test]
+    fn a_tool_stays_in_its_folder() {
+        let d = dir("table-root", &[("in/a.rok", FORMATTED), ("out/b.rok", UNFORMATTED)]);
+        let outside = d.join("out/b.rok");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../out", d.join("in/link")).unwrap();
+        #[cfg(unix)]
+        let linked = ["link", "link/b.rok", "link/none", "link/none/x"];
+        #[cfg(not(unix))]
+        let linked = [];
+        let full = [outside.to_str().unwrap(), "..", "../out/b.rok", "../none", "../out/none", "none/../../out/b.rok", "/"];
+        for path in full.into_iter().chain(linked) {
+            let arguments = format!(r#"{{"paths":["a.rok",{}]}}"#, Json::from(path));
+            let answers = mcp(&d.join("in"), &[], &[call(1, "fmt", &arguments)]);
+            assert_eq!(at(&answers[0], "result.isError"), &Json::Bool(true), "{path}");
+            assert!(at(&answers[0], "result.content.0.text").as_str().unwrap().contains(" is outside "), "{path}: {}", answers[0]);
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), UNFORMATTED);
+        // Told otherwise, it may.
+        let answers = mcp(&d.join("in"), &["--root", ".."], &[call(1, "fmt", r#"{"paths":["out/b.rok"]}"#)]);
+        assert_eq!(at(&answers[0], "result.structuredContent.changed").to_string(), r#"["out/b.rok"]"#);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), FORMATTED);
+    }
+}
