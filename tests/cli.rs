@@ -109,6 +109,38 @@ fn replace_reports_an_edit_made_meanwhile_and_keeps_it() {
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "the temporary file is gone");
 }
 
+/// Another run was first: the file holds what this one would write.
+#[test]
+fn replace_is_done_if_the_file_holds_the_new_text() {
+    let d = dir("replace-done", &[("a.rok", FORMATTED)]);
+    rok::files::replace(&d.join("a.rok"), UNFORMATTED, FORMATTED).unwrap();
+    assert_eq!(std::fs::read_to_string(d.join("a.rok")).unwrap(), FORMATTED);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "the temporary file is gone");
+}
+
+#[test]
+fn runs_at_once_on_one_file_all_succeed() {
+    let d = dir("fmt-at-once", &[]);
+    let file = d.join("a.rok");
+    let formatted = vec![FORMATTED; 2000].join("\n");
+    for _ in 0..10 {
+        std::fs::write(&file, UNFORMATTED.repeat(2000)).unwrap();
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                let mut c = Command::new(env!("CARGO_BIN_EXE_rok"));
+                c.arg("fmt").arg(&file).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+                c.spawn().unwrap()
+            })
+            .collect();
+        for run in runs {
+            let out = run.wait_with_output().unwrap();
+            assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), formatted);
+    }
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "the temporary files are gone");
+}
+
 #[cfg(unix)]
 mod unix {
     use std::fs::{self, Permissions};
@@ -164,6 +196,29 @@ mod unix {
         assert_eq!(fs::read_to_string(name(0)).unwrap(), "taken");
         assert_eq!(fs::read_to_string(d.join("precious")).unwrap(), "precious");
         assert!(!name(2).exists(), "the temporary file is gone");
+    }
+
+    /// Only what a killed run left goes: this tool's names, on files, an hour old; and only where a file
+    /// was written.
+    #[test]
+    fn fmt_removes_the_temporary_files_of_killed_runs() {
+        let (old, new, other) = (".rok-fmt-1-0.tmp", ".rok-fmt-1-1.tmp", ".rok-fmt-mine.tmp");
+        let texts = [("a.rok", UNFORMATTED), (old, "x"), (new, "x"), (other, "x"), (".rok-fmt-1-2.tmp/x", "x"), ("sub/b.rok", FORMATTED)];
+        let d = dir("fmt-leftovers", &texts);
+        fs::write(d.join("sub").join(old), "x").unwrap();
+        symlink("a.rok", d.join(".rok-fmt-1-3.tmp")).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(2);
+        for name in [old, other, ".rok-fmt-1-2.tmp", "sub/.rok-fmt-1-0.tmp"] {
+            fs::File::open(d.join(name)).unwrap().set_modified(long_ago).unwrap();
+        }
+        let path = d.to_str().unwrap();
+        assert_eq!(rok(&["fmt", "--check", path]).0, Some(1));
+        assert!(d.join(old).exists(), "--check changes nothing");
+        assert_eq!(rok(&["fmt", path]).0, Some(0));
+        assert!(!d.join(old).exists());
+        for name in [new, other, ".rok-fmt-1-2.tmp/x", ".rok-fmt-1-3.tmp", "sub/.rok-fmt-1-0.tmp"] {
+            assert!(fs::symlink_metadata(d.join(name)).is_ok(), "{name} is gone");
+        }
     }
 
     #[test]

@@ -425,8 +425,8 @@ The owner, 2026-12-21:
 - **Lightweight tasks, proven encryption, a `secret` type and logging that hides by default,** the main lines of
   goals 15 to 18. The task design is final only once a benchmark against tokio confirms its speed and memory.
 - **The 2 ms parse goal of #3 is to be met on several cores,** by parsing parts of a program in parallel. It can
-  hold only when other cores are free, so the benchmark reports one core and several, and names the count. It isn't
-  met yet. The tree and the diagnostics are the same however many threads run.
+  hold only when other cores are free, so the benchmark reports one core and several, and names the count: it is met
+  from 3 cores on, on an M3 Max ([bench](../bench/README.md)). The tree and the diagnostics are the same however many threads run.
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
 - **Thirteen choices made now for GPUs, numeric work, games and mobile,** listed under Designed in now for later
   goals. They add shapes to milestones 1 and 2, not features.
