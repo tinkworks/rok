@@ -42,11 +42,42 @@ const COMMENTS: &[&str] = &[
     "\r\n\r\n",
 ];
 
+/// What a string literal is made of: text that would be code or a comment outside one, and escapes.
+const STRING_PIECES: &[&str] = &[
+    "Hello, world!",
+    "fn",
+    " fn f() { ",
+    "struct S {",
+    "{",
+    "}",
+    ")",
+    ";",
+    ",",
+    "//",
+    "/*",
+    "*/",
+    "  ",
+    "\t",
+    "'",
+    "é€😀",
+    "1.5",
+    r"\n",
+    r"\r",
+    r"\t",
+    r"\0",
+    r"\\",
+    r#"\""#,
+    r"\x7F",
+    r"\u{1F600}",
+];
+
 /// Programs in the subset, with trivia between every two tokens so that no two of them glue into
 /// another (`/ *` is not `/*`).
 struct Gen {
     rng: Rng,
     out: String,
+    /// The string literals in `out`, in order.
+    strings: Vec<String>,
     wide: bool,
 }
 
@@ -61,6 +92,17 @@ impl Gen {
             self.rng.pick(&[" ", " ", " ", "\n", "  ", "\n    ", "\t", " /* c */ ", " // c\n", "\r\n"])
         };
         self.out.push_str(gap);
+    }
+
+    /// A string literal, of pieces that would be other tokens, or trivia, outside one.
+    fn string(&mut self) {
+        let mut s = String::from("\"");
+        for _ in 0..self.rng.below(5) {
+            s.push_str(self.rng.pick(STRING_PIECES));
+        }
+        s.push('"');
+        self.tok(&s);
+        self.strings.push(s);
     }
 
     fn name(&mut self) {
@@ -243,6 +285,9 @@ impl Gen {
         let d = depth.saturating_sub(1);
         match choice {
             0 => {
+                if self.rng.chance(30) {
+                    return self.string();
+                }
                 let lit = self.rng.pick(&["0", "1_000", "0xff", "2.5", "true", "false", "7i64"]);
                 self.tok(lit);
             }
@@ -336,9 +381,14 @@ impl Gen {
 
 /// A program in the subset; with `wide`, its names are long enough that lists pass the line width.
 pub(crate) fn program(seed: u64, wide: bool) -> String {
-    let mut g = Gen { rng: Rng(seed), out: String::new(), wide };
+    program_and_strings(seed, wide).0
+}
+
+/// The same program, and the string literals in it, in order.
+pub(crate) fn program_and_strings(seed: u64, wide: bool) -> (String, Vec<String>) {
+    let mut g = Gen { rng: Rng(seed), out: String::new(), strings: Vec::new(), wide };
     g.file();
-    g.out
+    (g.out, g.strings)
 }
 
 /// A program with up to four pieces inserted, ranges deleted or the rest cut off: it may or may not
@@ -366,4 +416,5 @@ pub(crate) const PIECES: &[&str] = &[
     "fn", "struct", "let", "mut", "if", "else", "while", "loop", "break", "continue", "return", "true", "false", "x", "S", "0", "0x",
     "1.5", "1.", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "->", "=", "==", "!", "<", ">", "<<=", "+", "-", "*", "/", "%", "&",
     "&&", "|", "||", "^", "/*", "*/", "//", "\n", " ", "\t", "\r", "é", "€", "😀", "\"", "'", "#", "@", "\\", "\0", "~", "?", "$", "`",
+    "\"a\"", "\\\"", "\\n", "\\x", "\\u{", "\\u{41}",
 ];

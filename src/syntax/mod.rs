@@ -7,12 +7,14 @@
 mod kind;
 mod lexer;
 mod parser;
+mod string;
 mod tree;
 
 use std::fmt;
 
 pub use kind::Kind;
 pub use lexer::{Tokens, lex, trivia};
+pub use string::unescape;
 pub use tree::{Event, NodeId, Tree};
 
 /// A byte range in the text, `start..end`.
@@ -211,6 +213,44 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     }
 
     #[test]
+    fn hello_world_parses_clean() {
+        let text = include_str!("../../tests/fixtures/hello.rok");
+        let dump = dump(text);
+        let expected = "ArgList
+            LParen \"(\"
+            Literal
+              Str \"\\\"Hello, world!\\\"\"
+            RParen \")\"
+";
+        assert!(dump.contains(expected), "{dump}");
+    }
+
+    #[test]
+    fn a_string_is_a_literal_wherever_an_expression_is() {
+        let dump = dump(r#"fn f() { let a = "x"; "y"; if a == "{" { return "}"; } g("a", ["b"], S { c: "c" }); "z" }"#);
+        assert_eq!(dump.matches("Literal\n").count(), 8, "{dump}");
+    }
+
+    #[test]
+    fn an_unfinished_string_leaves_the_next_line_and_item_alone() {
+        for end in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{end}    let s = \"x;{end}    let t = 1;{end}}}{end}fn b() {{}}{end}");
+            let t = tree(&text);
+            assert_eq!(t.items().iter().map(|&n| t.kind(n)).collect::<Vec<_>>(), [Kind::Fn, Kind::Fn]);
+            let at = u32::try_from(text.find('"').unwrap()).unwrap();
+            let first = Diagnostic { span: Span { start: at, end: at.saturating_add(3) }, message: "unterminated string" };
+            assert_eq!(t.diagnostics().first(), Some(&first));
+            assert_eq!(messages(&text), ["unterminated string", "expected `;`"]);
+            assert_eq!(t.dump(&text).matches("LetStmt").count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_bad_escape_is_the_only_error() {
+        assert_eq!(messages(r#"fn f() { print("a\qb"); g(); }"#), ["unknown escape"]);
+    }
+
+    #[test]
     fn else_if_nests_each_if_in_the_one_before() {
         let dump = dump("fn f() -> i64 { if a { 1 } else if b { 2 } else { 3 } }");
         assert_eq!(dump.matches("IfExpr").count(), 2);
@@ -287,7 +327,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
 #[cfg(test)]
 mod props {
     use super::*;
-    use crate::testgen::{PIECES, Rng, damaged, program};
+    use crate::testgen::{PIECES, Rng, damaged, program_and_strings};
 
     const CASES: u64 = 1000;
 
@@ -326,11 +366,17 @@ mod props {
 
     #[test]
     fn a_generated_program_parses_clean_and_prints_back() {
+        let mut strings = 0usize;
         for seed in 0..CASES {
-            let text = program(seed, false);
+            let (text, written) = program_and_strings(seed, false);
             let t = round_trip(&text);
             assert_eq!(t.diagnostics(), [], "seed {seed}:\n{text}");
+            let read: Vec<&str> =
+                (0..t.tokens().len()).filter(|&i| t.tokens().kind(i) == Kind::Str).map(|i| t.token_text(&text, i)).collect();
+            assert_eq!(read, written, "seed {seed}:\n{text}");
+            strings = strings.saturating_add(read.len());
         }
+        assert!(strings > 1000, "only {strings} strings generated");
     }
 
     #[test]

@@ -127,9 +127,13 @@ struct Layout<'a> {
     lay: Vec<u16>,
     /// The top-level items, last first.
     items: Vec<NodeId>,
-    /// Where `//` or `/*` is in the text, in order: every comment starts at one, and no token does.
-    /// Some are inside comments.
+    /// Where `//` or `/*` is in the text but not in a string, in order: every comment starts at one, and
+    /// no token has one. Some are inside comments.
     slashes: Vec<u32>,
+    /// The string literals, in order.
+    strings: Vec<Span>,
+    /// The text is ASCII: a byte is a column.
+    ascii: bool,
 }
 
 /// One level of the printer's stack: a block, a struct's fields or a group.
@@ -255,6 +259,7 @@ fn word(k: Kind) -> bool {
         Kind::Ident
             | Kind::Int
             | Kind::Float
+            | Kind::Str
             | Kind::BreakKw
             | Kind::ContinueKw
             | Kind::ElseKw
@@ -273,7 +278,7 @@ fn word(k: Kind) -> bool {
 
 /// Every kind of punctuation, and a word of each kind: the tokens of a file without errors.
 const PUNCTUATION: &str = "( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %= & && &= | || |= ^ ^= !";
-const WORDS: &str = "x 1 1.5 break continue else false fn if let loop mut return struct true while";
+const WORDS: &str = "x 1 1.5 \"\" break continue else false fn if let loop mut return struct true while";
 
 const SLOTS: usize = 1 << 15;
 
@@ -334,6 +339,12 @@ fn flat_space(p: Kind, pt: &str, k: Kind, kt: &str, attached: bool) -> bool {
     !apart
 }
 
+/// The columns `text[from..to]` takes, which holds no line break: its characters.
+#[inline]
+fn columns(text: &str, ascii: bool, from: usize, to: usize) -> usize {
+    if ascii { to.saturating_sub(from) } else { text.get(from..to).map_or(0, |s| s.chars().count()) }
+}
+
 fn or(lay: &mut [u16], t: usize, flag: u16) {
     if let Some(l) = lay.get_mut(t) {
         *l |= flag;
@@ -343,7 +354,8 @@ fn or(lay: &mut [u16], t: usize, flag: u16) {
 impl<'a> Layout<'a> {
     fn new(tree: &'a Tree, text: &'a str) -> Self {
         let n = tree.tokens().len();
-        let mut layout = Layout { tree, text, lay: vec![0; n], items: Vec::new(), slashes: Vec::new() };
+        let mut layout =
+            Layout { tree, text, lay: vec![0; n], items: Vec::new(), slashes: Vec::new(), strings: Vec::new(), ascii: text.is_ascii() };
         layout.mark_nodes();
         layout.find_slashes();
         or(&mut layout.lay, n.saturating_sub(1), LINE);
@@ -358,9 +370,10 @@ impl<'a> Layout<'a> {
         self.lay.get(t).copied().unwrap_or(LINE)
     }
 
+    /// The columns token `t` takes.
     fn token_len(&self, t: usize) -> usize {
         let s = self.tree.tokens().span(t);
-        s.end.saturating_sub(s.start) as usize
+        columns(self.text, self.ascii, s.start as usize, s.end as usize)
     }
 
     /// Lines, levels and the lists' commas, from the nodes.
@@ -418,6 +431,7 @@ impl<'a> Layout<'a> {
                         or(&mut self.lay, tree.token_range(base).1, ATTACHED);
                     }
                 }
+                Kind::Literal if self.kind(start) == Kind::Str => self.strings.push(tree.tokens().span(start)),
                 Kind::PrefixExpr | Kind::RefExpr | Kind::RefType => or(&mut self.lay, start, PREFIX),
                 Kind::BinExpr | Kind::FieldExpr | Kind::ArrayRepeatExpr | Kind::ArrayType if has_block => {
                     or(&mut self.lay, start, FORCE);
@@ -478,9 +492,15 @@ impl<'a> Layout<'a> {
 
     fn find_slashes(&mut self) {
         let b = self.text.as_bytes();
+        let mut strings = self.strings.iter().peekable();
         let mut from = 0usize;
         while let Some(i) = self.text.get(from..).and_then(|r| r.find('/')) {
             let at = from.saturating_add(i);
+            while strings.next_if(|s| s.end as usize <= at).is_some() {}
+            if let Some(s) = strings.next_if(|s| (s.start as usize) < at) {
+                from = s.end as usize;
+                continue;
+            }
             if matches!(b.get(at.saturating_add(1)), Some(b'/' | b'*')) {
                 self.slashes.push(u32::try_from(at).unwrap_or(u32::MAX));
             }
@@ -668,7 +688,7 @@ impl<'a> Layout<'a> {
     /// most `SHORT` columns.
     fn is_short(&self, s: usize, e: usize) -> bool {
         let last = e.saturating_sub(1);
-        matches!(self.kind(last), Kind::Int | Kind::Float | Kind::TrueKw | Kind::FalseKw | Kind::Ident)
+        matches!(self.kind(last), Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw | Kind::Ident)
             && e.saturating_sub(s) <= SHORT
             && (s..last).all(|t| {
                 self.flags(t) & PREFIX != 0 || (self.kind(t) == Kind::MutKw && t > s && self.flags(t.saturating_sub(1)) & PREFIX != 0)
@@ -753,7 +773,7 @@ impl<'a> Layout<'a> {
     fn print(&self) -> String {
         let top = Frame { end: BLOCK, base: 0, indent: 0, broken: true, fill: false, col: 0 };
         let mut st = State {
-            p: Printer::new(self.text),
+            p: Printer::new(self.text, self.ascii),
             frames: vec![top],
             pending: Vec::new(),
             slash: 0,
@@ -1133,6 +1153,7 @@ fn comment_text(raw: &str, line: bool) -> Cow<'_, str> {
 /// token at a time but as a run of the text, `run.0..run.1`, copied when something else is written.
 struct Printer<'a> {
     text: &'a str,
+    ascii: bool,
     out: String,
     run: (usize, usize),
     /// Characters on the current line.
@@ -1144,9 +1165,9 @@ struct Printer<'a> {
 }
 
 impl<'a> Printer<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, ascii: bool) -> Self {
         let out = String::with_capacity(text.len().saturating_add(text.len() / 8));
-        Printer { text, out, run: (0, 0), col: 0, line_indent: 0, after_open: false }
+        Printer { text, ascii, out, run: (0, 0), col: 0, line_indent: 0, after_open: false }
     }
 
     /// Nothing printed yet.
@@ -1170,7 +1191,7 @@ impl<'a> Printer<'a> {
             self.run = (from, from);
         }
         self.run.1 = to;
-        self.col = self.col.saturating_add(to.saturating_sub(from));
+        self.col = self.col.saturating_add(columns(self.text, self.ascii, from, to));
     }
 
     /// Prints a token at `span`, with a space before it or none, copying the gap before it if it is that.
@@ -1182,7 +1203,7 @@ impl<'a> Printer<'a> {
         let blank = self.text.as_bytes().get(prev).copied().unwrap_or(0) == b' ';
         if start.wrapping_sub(prev) == usize::from(space) && (!space || blank) {
             self.run.1 = end;
-            self.col = self.col.wrapping_add(end.wrapping_sub(prev));
+            self.col = self.col.saturating_add(columns(self.text, self.ascii, prev, end));
         } else {
             if space {
                 self.space();
@@ -1231,7 +1252,7 @@ impl<'a> Printer<'a> {
         let (nl, sp) = gap.split_at(breaks.min(gap.len()));
         if nl.iter().all(|&b| b == b'\n') && sp.iter().all(|&b| b == b' ') {
             self.run.1 = end;
-            self.col = width.saturating_add(end.saturating_sub(start));
+            self.col = width.saturating_add(columns(self.text, self.ascii, start, end));
             self.line_indent = width;
             return true;
         }
@@ -1510,8 +1531,68 @@ mod tests {
 
     #[test]
     fn the_fixture_is_formatted() {
-        let text = include_str!("../tests/fixtures/subset.rok");
-        assert_eq!(format(text).unwrap(), text);
+        for text in [include_str!("../tests/fixtures/subset.rok"), include_str!("../tests/fixtures/hello.rok")] {
+            assert_eq!(format(text).unwrap(), text);
+        }
+    }
+
+    /// A new kind of token needs a place in `PUNCTUATION` or `WORDS` (and there in `word`).
+    #[test]
+    fn every_kind_of_token_is_in_the_spacing_table() {
+        let tokens = syntax::lex(&format!("{PUNCTUATION} {WORDS}")).unwrap();
+        let kinds: Vec<Kind> = (0..tokens.len()).map(|t| tokens.kind(t)).collect();
+        // Tokens are the kinds from `Ident` to `Eof`. One has no name here if it is missing, so name the
+        // one declared before it.
+        let mut before = Kind::BlockComment;
+        for n in Kind::Ident as u8..=Kind::Eof as u8 {
+            if n == Kind::ErrorToken as u8 {
+                continue;
+            }
+            let found = kinds.iter().find(|&&k| k as u8 == n);
+            before = *found.unwrap_or_else(|| panic!("the token kind declared after {before:?} is not in the table"));
+        }
+        for (words, text) in [(true, WORDS), (false, PUNCTUATION)] {
+            let tokens = syntax::lex(text).unwrap();
+            for t in 0..tokens.len().saturating_sub(1) {
+                assert_eq!(word(tokens.kind(t)), words, "{:?}", tokens.kind(t));
+            }
+        }
+        assert!((Kind::Eof as u8) < 128, "`slot` has seven bits for a kind");
+    }
+
+    #[test]
+    fn strings_are_spaced_as_words_and_keep_their_text() {
+        check(
+            "fn main(){print( \"Hello, world!\" );let s=\"a  // b   /* c \\\" \"  ;g(\"//\",\"{ fn\" , [ \"é\" ]);if s==\"a\"{return\"b\"}}",
+            "fn main() {\n    print(\"Hello, world!\");\n    let s = \"a  // b   /* c \\\" \";\n    g(\"//\", \"{ fn\", [\"é\"]);\n    \
+             if s == \"a\" {\n        return \"b\"\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn a_string_is_as_wide_as_its_characters() {
+        // `    g("…", b);` is 100 columns with 87 characters in the string, whatever their bytes.
+        for c in ["a", "é", "😀"] {
+            let (fits, wide) = (c.repeat(87), c.repeat(88));
+            check(&format!("fn f() {{ g(\"{fits}\", b); }}"), &format!("fn f() {{\n    g(\"{fits}\", b);\n}}\n"));
+            check(
+                &format!("fn f() {{\n    g(\"{wide}\", b);\n}}\n"),
+                &format!("fn f() {{\n    g(\n        \"{wide}\",\n        b,\n    );\n}}\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn slashes_in_a_string_are_no_comment() {
+        // A list of short strings is filled, whether or not they look like comments.
+        let list = |s: &str| format(&format!("fn f() {{ let a = [{}]; }}", vec![s; 40].join(", "))).unwrap();
+        assert_eq!(list("\"//\""), list("\"ab\"").replace("ab", "//"));
+        assert_eq!(list("\"/*\"").lines().count(), 7);
+        // A comment after one is still found, and a quote in a comment starts no string.
+        check("fn f() { g(\"//\" /* \" */, \"/*\"); // \"\n }", "fn f() {\n    g(\"//\" /* \" */, \"/*\"); // \"\n}\n");
+        // What follows the string has no space before it: exactly 100 columns.
+        let name = "a".repeat(87);
+        check(&format!("fn f() {{ g(\"//\").{name}; }}"), &format!("fn f() {{\n    g(\"//\").{name};\n}}\n"));
     }
 }
 
@@ -1576,7 +1657,7 @@ mod props {
         let (p, k) = (ts.kind(t - 1), ts.kind(t));
         let operand = matches!(
             p,
-            Kind::Ident | Kind::Int | Kind::Float | Kind::TrueKw | Kind::FalseKw | Kind::RParen | Kind::RBracket | Kind::RBrace
+            Kind::Ident | Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw | Kind::RParen | Kind::RBracket | Kind::RBrace
         ) || matches!(p, Kind::BreakKw | Kind::ContinueKw | Kind::ReturnKw)
             && !matches!(k, Kind::Minus | Kind::Star | Kind::Amp | Kind::AmpAmp);
         let assigns = level(p) == 0
@@ -1765,7 +1846,22 @@ mod props {
             let n = usize::try_from(case % 300).unwrap() + 1;
             let mut row = || {
                 let list: Vec<&str> = (0..n)
-                    .map(|_| rng.pick(&["0", "-1", "x", "true", "1.25", "0xffff_ffff", "0xffff_fff", "&mut abc", "!a", "name"]))
+                    .map(|_| {
+                        rng.pick(&[
+                            "0",
+                            "-1",
+                            "x",
+                            "true",
+                            "1.25",
+                            "0xffff_ffff",
+                            "0xffff_fff",
+                            "&mut abc",
+                            "!a",
+                            "name",
+                            "\"//\"",
+                            "\"é€😀\"",
+                        ])
+                    })
                     .collect();
                 list.join(",")
             };
@@ -1788,7 +1884,8 @@ mod props {
                     && b.ends_with(',')
                 {
                     let next = b.trim_start().split(',').next().unwrap();
-                    assert!(a.len() + 1 + next.len() + 1 > WIDTH && a.len() <= WIDTH, "{a}\n{b}");
+                    let len = |s: &str| s.chars().count();
+                    assert!(len(a) + 1 + len(next) + 1 > WIDTH && len(a) <= WIDTH, "{a}\n{b}");
                 }
             }
         }

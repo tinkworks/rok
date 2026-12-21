@@ -32,7 +32,7 @@ fails leaves the file as it was.
 
 - **Indent** 4 spaces, never tabs. Lines end in `\n`, with no trailing spaces; the file ends in one
   `\n`, and an empty file stays empty. The inside of a block comment is the exception (below).
-- **Width 100.** A line that is wider is broken where it can be. 100 is rustfmt's default and leaves room for
+- **Width 100**, counted in characters. A line that is wider is broken where it can be. 100 is rustfmt's default and leaves room for
   two files side by side; this repository's Rust uses 140 (`rustfmt.toml`), but rok code is indented by
   blocks more than by long signatures. A comment at the end of a line isn't counted.
 - **Braces** open on the line of what they belong to (`fn f() {`, `if x {`, `} else {`) and close on a
@@ -41,6 +41,7 @@ fails leaves the file as it was.
 - **One per line:** items, statements, the value at the end of a block and a struct's fields.
 - **Items** are one blank line apart. Elsewhere a run of blank lines becomes one, and none follows a `{`
   or precedes a `}`.
+- **Strings** are printed as they are written, never changed or split over lines.
 - **Spaces** around binary and assignment operators, `->` and `=`; after `,`, `:` and the `;` of
   `[T; n]`; none inside `()` and `[]`, after a prefix operator or around `.`. Two tokens that would lex
   as others when joined keep a space: `& &x`, `- -x`, `t.0 .1`.

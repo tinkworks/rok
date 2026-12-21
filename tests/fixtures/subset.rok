@@ -43,6 +43,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     let v = loop {
         break 7
     };
+    print("a string: // é \"\u{1F600}\"\n");
     print_i64(alloc_array(4)[0] + v + -z[1] + !true);
     ;
 }
