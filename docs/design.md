@@ -74,14 +74,15 @@ In the owner's words:
 1. **One cache per user, shared by every worktree.** `~/Library/Caches/rok` on macOS, `%LOCALAPPDATA%\rok`
    on Windows, `$XDG_CACHE_HOME/rok` on Linux (`~/.cache/rok` when it is unset); `ROK_CACHE` moves it. It is
    content-addressed by definition hash, safe for parallel writers, and swept to a size cap. Compiled
-   output holds no worktree path, so a
-   result made in one worktree is reused in another; the debugger maps paths back.
+   output holds no worktree path, so a result made in one worktree is reused in another; the debugger maps
+   paths back.
 2. **Faster than Blood, like for like.** rok dev builds against `blood --dev` for compile time, rok release
    builds against Blood's release for run time. Each must at least match, and 2x is the target. Blood's
    tools (bgrep, bjq, bfd, bdu, bawk) are ported to rok to compare run times.
 3. **A built-in debugger: step in, out and over in under 1 ms.** It uses rok's own debug data and patchable
    code, attaching slows nothing until a breakpoint is set, and a debug build runs within 10% of a plain
-   `quick` build. It speaks DAP, so editors use it.
+   `quick` build. It speaks DAP, so editors use it. The operating system's debug calls are one of rok's two
+   `unsafe` modules (see Decided).
 4. **Always-on monitoring under 1% of run time, in the compiler and in every program.** The compiler reports
    time per phase and query hits on every build. Every rok program samples stacks and keeps coarse
    counters, readable live from the same machine without a rebuild. Exact counts and remote export are
@@ -97,7 +98,8 @@ In the owner's words:
    Declaration generators (Kotlin's FIR extensions) come next. No IR rewriting before 1.0: it would cost
    compile time and break the debugger's mapping, the shared cache and the monitoring. Plugins are rok
    code run in the compiler, pure by capability: a plugin's signature can't ask for `Fs`, `Net` or `Clock`,
-   so its output depends only on its inputs, and its hash is part of the cache key.
+   so its output depends only on its inputs, and its hash is part of the cache key. The compiler runs them
+   in its MIR interpreter (see Compiling).
 7. **Property and model tests in the language,** as tear does for Rust [O10]: generators derived for every
    type, `property` and `model` (state-machine) tests that `rok test` runs, shrinking, failures saved and
    replayed first, and a fake clock through capabilities. Tests compile only under `rok test`.
@@ -151,7 +153,7 @@ expansion is cached like any query. What macros give up is Rust's procedural mac
 ### Not now
 
 - Verifying the compiler, and dependent types.
-- Resumable effect handlers, async and green threads.
+- Resumable effect handlers, resumable generators, async and green threads.
 - Procedural macros on token streams. Typed syntax macros and compile-time functions instead (goal 14).
 - Lifetime parameters in signatures, specialization, negative impls, auto traits leaking out.
 - Source compatibility with Rust, or a Rust FFI. A C ABI is enough.
@@ -223,6 +225,9 @@ build scripts, full debuginfo, and an external linker.
      linear-scan register allocation: the default in the edit loop [A4, O3].
   2. `cranelift`, through the Cranelift crates, for optimized builds that are still fast, and wasm [O2].
   3. LLVM, later and only if Cranelift's run time misses the goal.
+- **An interpreter for the same MIR,** small and without `unsafe`, runs plugins and compile-time functions
+  inside the compiler, with results cached per definition. So the MIR must be interpretable as well as
+  compilable. Compiling hot plugins with `quick` can come later.
 - **Our own linker**, which writes code per function and patches the previous executable in place
   (Rattle, Zig, Wild) [A3, O4, O5]. The system linker only links a release.
 - **Deterministic output:** the same store gives the same bytes, so mek can reuse a result by its inputs.
@@ -271,11 +276,18 @@ commenters doubted the numbers until the source ships [B4].
 
 The owner, 2026-12-21:
 
-- **Second-class borrows,** as described under Memory. Iterators and views become closures, indices or
-  generators instead of structs that hold references.
+- **Second-class borrows,** as described under Memory. Iterators and views become closures or
+  indices instead of structs that hold references.
+- **Internal iteration, fused.** `each`, `filter`, `map` and the rest take closures, and the compiler fuses a
+  chain into one loop. `break` and `return` work inside the closure, so the MIR needs closures that can break
+  out of the call or return from the enclosing function. There are no resumable generators.
+- **Plugins and compile-time functions run in a MIR interpreter** inside the compiler, as described under
+  Compiling (#16, #31).
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
-- **`unsafe` only in the lexer's SIMD module,** to reach the 2 ms parse goal of #3 on one core. It is
-  listed in AGENTS.md's unsafe boundaries, with its own tests and a scalar fallback.
+- **`unsafe` in two modules only,** each listed in AGENTS.md's unsafe boundaries when its code lands, with its
+  own tests:
+  - the lexer's SIMD module, to reach the 2 ms parse goal of #3 on one core, with a scalar fallback;
+  - `debug/os`, the debugger's Mach, ptrace and Windows debug calls (#14).
 - **Targets are set now and re-based when Blood ships:** milestone 1's targets are set now from rustc: its
   run time is relative to rustc, the compile times are absolute. When Blood's compiler is public, it is timed
   like for like and the targets rise to at least match it.
