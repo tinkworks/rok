@@ -4,12 +4,14 @@
 //! without an error (checked before timing). Prints the minimum and median of each phase.
 
 use std::hint::black_box;
+use std::num::NonZeroUsize;
+use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 mod program;
 
 use program::program;
-use rok::syntax::{lex, parse};
+use rok::syntax::{lex, parse, parse_on};
 
 const RUNS: usize = 200;
 
@@ -47,4 +49,31 @@ fn main() {
     let mb = f64::from(u32::try_from(text.len()).expect("under 4 GiB")) / 1e6;
     println!("lex:            min {lex_min:>10.3?}  median {lex_med:>10.3?}  ({:.0} MB/s at the median)", mb / lex_med.as_secs_f64());
     println!("lex and parse:  min {parse_min:>10.3?}  median {parse_med:>10.3?}  ({:.0} MB/s at the median)", mb / parse_med.as_secs_f64());
+    let all = available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let mut counts = vec![1, 2, 3, 4, 6, 8, 12, all.get()];
+    counts.retain(|&n| n <= all.get());
+    counts.dedup();
+    for threads in counts.into_iter().filter_map(NonZeroUsize::new) {
+        assert_eq!(parse_on(&text, threads).expect("parse"), tree);
+        let (min, med) = time(RUNS, || {
+            black_box(parse_on(black_box(&text), threads).expect("parse"));
+        });
+        println!("{threads:>2} threads:     min {min:>10.3?}  median {med:>10.3?}");
+    }
+
+    // Smaller files, around the size from which `parse_on` starts a second thread.
+    for kib in [1, 16, 32, 48, 64, 96, 128, 256, 512] {
+        let end = text[..kib * 1024].rfind("\n\n").expect("an item ends") + 2;
+        let small = &text[..end];
+        let (_, one) = time(RUNS, || {
+            black_box(parse(black_box(small)).expect("parse"));
+        });
+        let (_, two) = time(RUNS, || {
+            black_box(parse_on(black_box(small), NonZeroUsize::new(2).expect("two")).expect("parse"));
+        });
+        let (_, many) = time(RUNS, || {
+            black_box(parse_on(black_box(small), all).expect("parse"));
+        });
+        println!("{kib:>4} KiB: median on one thread {one:>10.3?}, up to 2 {two:>10.3?}, up to {all} {many:>10.3?}");
+    }
 }

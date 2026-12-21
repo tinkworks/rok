@@ -7,12 +7,14 @@
 mod kind;
 mod lexer;
 mod parser;
+mod pieces;
 mod tree;
 
 use std::fmt;
 
 pub use kind::Kind;
 pub use lexer::{Tokens, lex, trivia};
+pub use pieces::parse_on;
 pub use tree::{Event, NodeId, Tree};
 
 /// A byte range in the text, `start..end`.
@@ -41,21 +43,11 @@ impl fmt::Display for TooLarge {
 
 impl std::error::Error for TooLarge {}
 
-/// Parses a whole file. Never fails on what the text says, only on its size: errors are in
-/// [`Tree::diagnostics`], and the tree holds every byte whatever they are.
+/// Parses a whole file on this thread. Never fails on what the text says, only on its size: errors are
+/// in [`Tree::diagnostics`], and the tree holds every byte whatever they are. [`parse_on`] gives the same
+/// tree of a large file sooner, on several threads.
 pub fn parse(text: &str) -> Result<Tree, TooLarge> {
-    let mut tokens = lex(text)?;
-    let mut p = parser::Parser::new(&tokens);
-    p.file();
-    if p.overflow() {
-        return Err(TooLarge);
-    }
-    let nodes = std::mem::take(&mut p.nodes);
-    let parsed = std::mem::take(&mut p.diagnostics);
-    let mut diagnostics = std::mem::take(&mut tokens.errors);
-    diagnostics.extend(parsed);
-    diagnostics.sort_by_key(|d| d.span.start);
-    Ok(Tree { tokens, nodes, diagnostics })
+    pieces::parse_whole(text)
 }
 
 #[cfg(test)]
@@ -682,6 +674,214 @@ mod props {
                 }
             }
             round_trip(&text);
+        }
+    }
+
+    /// `lex` gives the tokens, spans and errors that `scan` gives byte by byte. Returns how many texts it
+    /// checked.
+    fn same_tokens(text: &str) -> usize {
+        assert!(lexer::lex(text).unwrap() == lexer::reference(text), "differs from scan on {text:?}");
+        1
+    }
+
+    /// Characters of one to four bytes, for text that is valid UTF-8 but not ASCII.
+    const WIDE: &[&str] = &["é", "ß", "€", "中", "😀", "\u{FEFF}", "\u{2028}", "\u{0301}"];
+
+    #[test]
+    fn lexes_generated_programs_and_their_prefixes_as_scan_does() {
+        let mut n = 0;
+        for seed in 0..1000 {
+            let text = program(seed);
+            n += same_tokens(&text);
+            // Cut at every length around the edges of 16, 32 and 64 bytes that the program reaches.
+            for edge in (16..text.len().min(1024)).step_by(16) {
+                for len in edge.saturating_sub(2)..=edge.saturating_add(2) {
+                    if let Some(prefix) = text.get(..len) {
+                        n += same_tokens(prefix);
+                    }
+                }
+            }
+        }
+        assert!(n >= 30_000, "{n} texts");
+    }
+
+    #[test]
+    fn lexes_random_pieces_and_bytes_as_scan_does() {
+        let mut rng = Rng(0x00D1_FFE5);
+        let mut n = 0;
+        for _ in 0..30_000 {
+            let mut text = String::new();
+            for _ in 0..rng.below(60) {
+                text.push_str(if rng.chance(10) { rng.pick(WIDE) } else { rng.pick(PIECES) });
+                if rng.chance(20) {
+                    text.push(' ');
+                }
+            }
+            n += same_tokens(&text);
+        }
+        for _ in 0..20_000 {
+            let bytes: Vec<u8> = (0..rng.below(200)).map(|_| u8::try_from(rng.next() & 0xFF).unwrap()).collect();
+            n += same_tokens(&String::from_utf8_lossy(&bytes));
+            let ascii: Vec<u8> = bytes.iter().map(|b| b & 0x7F).collect();
+            n += same_tokens(std::str::from_utf8(&ascii).unwrap());
+        }
+        assert!(n >= 70_000, "{n} texts");
+    }
+
+    /// Each piece, and each pair of pieces, at every offset around the first edges of a block, after
+    /// fillers that leave the bytes before it a word, whitespace, punctuation or a comment.
+    #[test]
+    fn lexes_pieces_at_every_block_edge_as_scan_does() {
+        let mut n = 0;
+        let fillers = ["a", " ", "(", "=", "é", "// c\n"];
+        for filler in fillers {
+            for at in 0..=136usize {
+                let mut head = filler.repeat(at);
+                while head.len() > at {
+                    head.pop();
+                }
+                for piece in PIECES.iter().chain(WIDE) {
+                    n += same_tokens(&format!("{head}{piece}"));
+                    n += same_tokens(&format!("{head}{piece}x y"));
+                }
+            }
+        }
+        for first in PIECES {
+            for second in PIECES.iter().chain(WIDE) {
+                for at in 60usize..=66 {
+                    let head = "a".repeat(at.saturating_sub(first.len()));
+                    n += same_tokens(&format!("{head}{first}{second}"));
+                }
+            }
+        }
+        assert!(n >= 100_000, "{n} texts");
+    }
+
+    /// What makes cuts go wrong: comments and nesting left open, and items that start in them.
+    fn trouble(rng: &mut Rng) -> String {
+        match rng.below(10) {
+            0 => "/*\n".into(),
+            1 => "\n*/".into(),
+            2 => "\n/* a\nfn b() {}\n*/\n".into(),
+            3 => "//".into(),
+            // Nested about as deep as the parser goes, then a keyword that it may take.
+            4 => rng.pick(&["(", "{", "[", "-", "f(", "while ", "&"]).repeat(rng.below(8).saturating_add(250)) + "\nfn b() {}\n",
+            5 => "\nfn\n".into(),
+            6 => "\nstruct\n".into(),
+            // Quotes, closed on their line or not: a string may hold a brace, a keyword or `/*`.
+            7 => "\"fn f() { /* \"".into(),
+            8 => "\"struct } */\nfn ".into(),
+            _ => rng.pick(PIECES).into(),
+        }
+    }
+
+    /// `text` with a line begun before most `fn`s and `struct`s, and up to two bits of trouble.
+    fn with_cuts(rng: &mut Rng, text: &str) -> String {
+        let mut out = String::new();
+        for word in text.split_inclusive(' ') {
+            if (word.starts_with("fn") || word.starts_with("struct")) && rng.chance(80) {
+                out.push('\n');
+            }
+            out.push_str(word);
+            if rng.chance(1) {
+                out.push_str(&trouble(rng));
+            }
+        }
+        out
+    }
+
+    /// The tree of a program, of a damaged one, of random pieces and of random bytes, cut into up to 1, 2,
+    /// 3, 8 and 16 pieces, is the tree of one piece. Returns the number of cases, and in how many of them
+    /// pieces were joined and were parsed again.
+    fn cut_anywhere(seed: u64) -> [usize; 3] {
+        let mut rng = Rng(seed);
+        let mut text = String::new();
+        for _ in 0..=rng.below(3) {
+            text.push_str(&program(rng.next()));
+        }
+        let damaged = with_cuts(&mut rng, &text);
+        let mut pieces = String::new();
+        let mut bytes = Vec::new();
+        for _ in 0..rng.below(100) {
+            pieces.push_str(rng.pick(PIECES));
+            pieces.push_str(rng.pick(&["", "", " ", "\nfn ", "\nstruct "]));
+            bytes.extend((0..rng.below(8)).map(|_| u8::try_from(rng.next() & 0xFF).unwrap()));
+            bytes.extend_from_slice(rng.pick(&["", "\nfn", "\nstruct", "/*", "*/"]).as_bytes());
+        }
+        let clean = text.replace("fn ", "\nfn ").replace("struct ", "\nstruct ");
+        let mut count = [0usize; 3];
+        for text in [clean, damaged, pieces, String::from_utf8_lossy(&bytes).into_owned()] {
+            let one = round_trip(&text);
+            let good: Vec<usize> = (0..text.len()).filter(|&at| pieces::item_keyword(text.as_bytes(), at).is_some()).collect();
+            for threads in [1usize, 2, 3, 8, 16] {
+                // Mostly where a cut can be, and anywhere else too.
+                let mut cuts: Vec<usize> = (1..threads)
+                    .map(|_| match good.get(rng.below(good.len())) {
+                        Some(&at) if rng.chance(80) => at,
+                        _ => rng.below(text.len().saturating_add(2)),
+                    })
+                    .collect();
+                cuts.sort_unstable();
+                let mut work = 0;
+                let cut = pieces::parse_cut(&text, &cuts, &mut work).unwrap();
+                assert!(cut == one, "seed {seed}, cut at {cuts:?}: {text:?}");
+                assert!(threads > 1 || work == text.len());
+                assert!(work <= text.len().saturating_mul(4), "seed {seed}, cut at {cuts:?}: {work} for {}", text.len());
+                let joined = cuts.iter().any(|at| good.contains(at));
+                for (n, yes) in count.iter_mut().zip([true, joined, work > text.len()]) {
+                    *n = n.saturating_add(usize::from(yes));
+                }
+            }
+            assert_eq!(one.print(&text), text);
+        }
+        count
+    }
+
+    fn cut_many(seeds: std::ops::Range<u64>) -> [usize; 3] {
+        let mut sum = [0usize; 3];
+        for seed in seeds {
+            for (total, n) in sum.iter_mut().zip(cut_anywhere(seed)) {
+                *total = total.saturating_add(n);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn any_cuts_give_the_tree_of_one_thread() {
+        let [cases, joined, again] = cut_many(0..500);
+        assert_eq!(cases, 10_000);
+        assert!(joined >= 5000 && again >= 500, "{joined} joined, {again} parsed again");
+    }
+
+    /// `cargo test --release a_million -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a million cases: by hand, after a change to the parser or to how pieces are joined"]
+    fn a_million_cuts_give_the_tree_of_one_thread() {
+        let [cases, joined, again] = cut_many(1_000_000..1_060_000);
+        println!("{cases} cases, {joined} with pieces to join, {again} with pieces parsed again");
+        assert!(cases >= 1_000_000);
+    }
+
+    /// The same through `parse_on`, which chooses the cuts, on files large enough for 16 threads.
+    #[test]
+    fn any_number_of_threads_gives_the_same_tree() {
+        let mut rng = Rng(0x7EAD);
+        let mut clean = String::new();
+        let mut seed = 0;
+        while clean.len() < 600 * 1024 {
+            clean.push('\n');
+            clean.push_str(&program(seed));
+            seed += 1;
+        }
+        let damaged = with_cuts(&mut rng, &clean);
+        for text in [&clean, &damaged] {
+            let one = round_trip(text);
+            for threads in [1, 2, 3, 8, 16] {
+                let cut = parse_on(text, std::num::NonZeroUsize::new(threads).unwrap()).unwrap();
+                assert!(cut == one, "{threads} threads");
+                assert_eq!(cut.print(text), **text);
+            }
         }
     }
 }
