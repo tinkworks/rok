@@ -111,3 +111,17 @@ references and algebraic effects, not anomalyco's.
 | O10 | anomalyco/tear, https://github.com/anomalyco/tear | MIT | Property and model tests with shrinking and saved failures |
 | O11 | Aeneas, https://github.com/AeneasVerif/aeneas | Apache-2.0 | A pure functional model of safe code, proved in Lean |
 | O12 | Charon, https://github.com/AeneasVerif/charon | Apache-2.0 | The intermediate form Aeneas reads |
+
+### Targets rok designs for
+
+"Terms" means the publisher's own terms: we cite facts and copy nothing.
+
+| Tag | Source | License | Used for |
+|---|---|---|---|
+| T1 | Metal Shading Language Specification, https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf | Terms (Apple) | No `goto` in shaders |
+| T2 | WebGPU Shading Language, https://www.w3.org/TR/WGSL/ | Terms (W3C) | Structured control flow |
+| T3 | SPIR-V specification, https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html | Terms (Khronos) | Structured control flow for shaders |
+| T4 | ExecuTorch, https://github.com/pytorch/executorch | BSD-3-Clause | Lowering part of a program to a chosen target ahead of time |
+| T5 | Android's libunwindstack, https://android.googlesource.com/platform/system/unwinding/+/main/libunwindstack/AndroidVersions.md | Apache-2.0, with a BSD part | Crash reports read call-frame tables |
+| T6 | Flutter issue 163984, https://github.com/flutter/flutter/issues/163984 | GitHub terms | From iOS 26 an app on a device can't make code it wrote itself executable; code a debugger writes still runs |
+| T7 | Rune's rune-gpu and rune-wgsl, https://github.com/anomalyco/rune | MIT | The model for rok's GPU layer |
