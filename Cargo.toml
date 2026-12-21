@@ -13,6 +13,11 @@ name = "parse"
 path = "bench/parse.rs"
 harness = false
 
+[[bench]]
+name = "query"
+path = "bench/query.rs"
+harness = false
+
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 

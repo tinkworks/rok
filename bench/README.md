@@ -84,3 +84,27 @@ hyperfine -N --warmup 2 --runs 10 \
   'rustc -C opt-level=0 sieve.rs -o sieve0' 'rustc -C opt-level=3 sieve.rs -o sieve3'
 hyperfine -N --warmup 2 --runs 10 './fib0 35' './fib3 35' './sieve0 50000000' './sieve3 50000000'
 ```
+
+## Query
+
+`query.rs` times the query core (#4, [../docs/query.md](../docs/query.md)) on the same 100k-line program:
+an edit inside one function body (`f5000`'s, a byte longer or shorter, so every item after it moves), then
+a check that asks every stage that exists, for every one of the 10,526 definitions. The stages after
+each definition's parse are still placeholders. It asserts first that the edit parses one definition
+again, then takes 200 edits after 10 to warm up, and 30 cold checks with and without timing.
+
+2026-12-21, 20:45 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 3.7 to 4.3 (other
+builds running), rustc 1.100.1, `cargo bench --bench query` (the release profile), three runs:
+
+| | Min | Median |
+|---|---|---|
+| Edit and check | 6.01 to 6.28 ms | 6.29 to 6.43 ms |
+| Cold check: set the text, then every query | 14.3 to 14.7 ms | 14.87 to 14.96 ms |
+
+**The 20 ms goal is met** for the stages that exist. Of one edit, re-parsing the file takes about
+5.3 ms and finding its items and hashing their text about 1.4 ms; the one definition's parse and its
+placeholders take microseconds, and checking the other 10,525 definitions' memos the rest.
+
+Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median by
+−0.2% to +0.3% against timing none, within the noise; on the edit loop the medians moved −10% to +1.4%
+between runs, which the load on the machine doesn't let us tell from noise.
