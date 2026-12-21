@@ -22,6 +22,36 @@ fn text(b: &[u8], at: u64) -> String {
     String::from_utf8(rest[..rest.iter().position(|c| *c == 0).unwrap()].to_vec()).unwrap()
 }
 
+/// The load command `id` of the file, by its offset.
+fn command(b: &[u8], id: u32) -> u64 {
+    let mut at = 32;
+    while u32_at(b, at) != id {
+        at += u64::from(u32_at(b, at + 4));
+    }
+    at
+}
+
+/// A symbol as the file lists it.
+pub(crate) struct Listed {
+    pub(crate) name: String,
+    /// Its address, from the image's start. An import has none.
+    pub(crate) at: Option<usize>,
+    /// Where the file lists it: its name's offset is here, and its address 8 bytes on.
+    pub(crate) row: usize,
+}
+
+pub(crate) fn symbols(b: &[u8]) -> Vec<Listed> {
+    let table = command(b, 2);
+    let word = |i| u64::from(u32_at(b, table + i));
+    let row = |i| word(8) + 16 * i;
+    let one = |i| Listed {
+        name: text(b, word(16) + u64::from(u32_at(b, row(i)))),
+        at: u64_at(b, row(i) + 8).checked_sub(BASE).map(|at| usize::try_from(at).unwrap()),
+        row: usize::try_from(row(i)).unwrap(),
+    };
+    (0..word(12)).map(one).collect()
+}
+
 /// The file with its pointers bound, its segments, its entry and the functions bound, in order.
 struct Loaded {
     file: Vec<u8>,
@@ -67,6 +97,7 @@ fn load(b: &[u8]) -> Loaded {
             }
             let mut pointer = start + page * page_size + u64::from(first);
             loop {
+                assert_eq!((pointer - start) / page_size, page, "a chain runs on into the next page");
                 let value = u64_at(b, pointer);
                 assert_eq!(value >> 63, 1, "every pointer is a bind");
                 let import = u32_at(b, imports + 4 * (value & 0xff_ffff));
@@ -76,6 +107,7 @@ fn load(b: &[u8]) -> Loaded {
                 bound.push(text(b, names + u64::from(import >> 9)));
                 match (value >> 51) & 0xfff {
                     0 => break,
+                    // A chain ends with its page: the system starts the next page's chain itself.
                     next => pointer += 4 * next,
                 }
             }
@@ -84,11 +116,11 @@ fn load(b: &[u8]) -> Loaded {
     Loaded { file, segments, entry: entry.expect("the file has an entry"), bound }
 }
 
-struct Machine {
+pub(crate) struct Machine {
     image: Loaded,
     stack: Vec<u8>,
     /// x0 to x30, and the stack pointer.
-    x: [u64; 32],
+    pub(crate) x: [u64; 32],
 }
 
 impl Machine {
@@ -102,7 +134,7 @@ impl Machine {
         &self.image.file[usize::try_from(at - start + file).unwrap()..]
     }
 
-    fn load(&self, at: u64) -> u64 {
+    pub(crate) fn load(&self, at: u64) -> u64 {
         u64_at(self.memory(at, 1), 0)
     }
 
@@ -119,6 +151,11 @@ impl Machine {
 
 /// Runs the program to its call of `_exit`: what it wrote to its output, and its exit code.
 pub(crate) fn run(file: &[u8]) -> (Vec<u8>, i32) {
+    watch(file, |_, _| {})
+}
+
+/// `run`, and shows each instruction's address and the state before it to `see`.
+pub(crate) fn watch(file: &[u8], mut see: impl FnMut(u64, &Machine)) -> (Vec<u8>, i32) {
     let image = load(file);
     let mut pc = image.entry;
     let mut cpu = Machine { image, stack: vec![0; STACK_SIZE], x: [0; 32] };
@@ -140,22 +177,34 @@ pub(crate) fn run(file: &[u8]) -> (Vec<u8>, i32) {
             pc = cpu.x[30];
             continue;
         }
+        see(pc, &cpu);
         let w = u32_at(cpu.memory(pc, 4), 0);
         let (d, n, k) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
         let unsigned = u64::from((w >> 10) & 0xfff);
         let branch = i64::from((w << 6).cast_signed() >> 4);
         let mut next = pc + 4;
         match w {
-            0xa9be_7bfd => {
+            // stp x20, x19, [sp, #-32]!
+            0xa9be_4ff4 => {
                 let sp = cpu.x[31] - 32;
                 cpu.x[31] = sp;
-                cpu.store(sp, cpu.x[29]);
-                cpu.store(sp + 8, cpu.x[30]);
+                cpu.store(sp, cpu.x[20]);
+                cpu.store(sp + 8, cpu.x[19]);
             }
-            0xa8c2_7bfd => {
+            // stp x29, x30, [sp, #16]
+            0xa901_7bfd => {
+                cpu.store(cpu.x[31] + 16, cpu.x[29]);
+                cpu.store(cpu.x[31] + 24, cpu.x[30]);
+            }
+            // ldp x29, x30, [sp, #16]
+            0xa941_7bfd => (cpu.x[29], cpu.x[30]) = (cpu.load(cpu.x[31] + 16), cpu.load(cpu.x[31] + 24)),
+            // ldp x20, x19, [sp], #32
+            0xa8c2_4ff4 => {
                 let sp = cpu.x[31];
-                (cpu.x[29], cpu.x[30], cpu.x[31]) = (cpu.load(sp), cpu.load(sp + 8), sp + 32);
+                (cpu.x[20], cpu.x[19], cpu.x[31]) = (cpu.load(sp), cpu.load(sp + 8), sp + 32);
             }
+            // sub sp, sp, #16
+            0xd100_43ff => cpu.x[31] -= 16,
             0xd65f_03c0 => next = cpu.x[30],
             0x3600_005f => next = pc + 8,
             0x9240_1e60 => cpu.x[0] = cpu.x[19] & 0xff,

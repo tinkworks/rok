@@ -10,7 +10,7 @@ use super::bytes::{array, be32, put, slice, slice_mut};
 
 /// What the signature hashes at a time, whatever the size of a page of memory.
 pub(super) const PAGE: u32 = 4096;
-pub(super) const HASH: u32 = 32;
+const HASH: u32 = 32;
 
 const SUPER_BLOB: u32 = 0xfade_0cc0;
 const CODE_DIRECTORY: u32 = 0xfade_0c02;
@@ -90,7 +90,7 @@ fn page_of<'a>(bytes: &'a [u8], at: &Layout, page: u32) -> Option<&'a [u8]> {
 }
 
 /// Where the hash of `page` is.
-pub(super) fn slot(at: &Layout, page: u32) -> Option<u32> {
+fn slot(at: &Layout, page: u32) -> Option<u32> {
     if page >= at.pages {
         return None;
     }

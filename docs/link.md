@@ -8,22 +8,42 @@ file. arm64 macOS only so far. The back end doesn't exist yet: the tests use han
 ## Artifacts (`src/artifact.rs`)
 
 One artifact is the code or constant data of one definition, instance and target. `Artifacts::push` copies it
-into flat arrays shared by the build, so a back end reuses its buffers. It has:
+into flat arrays shared by the build, so a back end reuses its buffers. A store is for one `Target`
+(`src/target.rs`), page size included; nothing here or in the linker reads the host. An artifact has:
 
-- **its symbol**, a `SymbolId` into one `Symbols` table. Like `DefId`, an id means nothing outside the process:
-  a stored artifact must write names (#13);
+- **its symbol**, a `SymbolId` into one `Symbols` table. Two definitions, or two instances of one, need two names;
 - **bytes** that are position-independent. What depends on an address is a relocation: a call, an address's
-  4 KiB page, or the rest of that address. Data can't hold a pointer yet;
-- **a source map** of (code offset, source offset) pairs, both from the definition's start, and no path;
-- **the prologue** (where the frame pointer is set, where it ends, the registers saved) and **the frame size**;
+  4 KiB page, or the rest of that address. **Only data takes an addend.** A function that was patched may have only
+  a branch at its address, so `f + 16` is an error; a function reaches its own labels, a jump table's
+  included, by `adr` or a branch. Data can't hold a pointer yet;
+- **a source map**: from which byte on the code comes from which offset in which definition. The definition is
+  the artifact's own or one that was inlined or fused into it. Offsets count from its start, with no path. It
+  doesn't say where an inlined body was called from;
+- **the prologue, the epilogues and the frame size**. `Prologue` gives the exact frame, with an example:
+  the frame record on top, saved registers below it, then locals. Where the frame isn't up, x29 is the
+  caller's and x30 the return address, so a sampler never decodes instructions;
 - **the functions it calls**: its call relocations, so the list can't disagree with the code. It marks a
   function that calls through a pointer and one that calls itself. Recursion through others shows only in the
   whole graph;
 - **bindings**, for GPU kernels. Machine code has none.
 
 The writer uses the symbol, bytes and relocations. The rest is for the debugger (#14), the monitoring (#15) and
-crash tables. `Target` (`src/target.rs`) says what it is all made for, page size included; nothing in either
-file, or in the linker, reads the host.
+crash tables. Locals for the debugger have no place yet.
+
+**After an edit,** `Artifacts::replace` puts the new artifact in the old one's row. `Image::link` takes the ids to link,
+in order: leave one out to remove a definition, insert one to add it.
+
+**Several back-end threads** each fill a `Symbols` and an `Artifacts` of their own, without locks.
+`Artifacts::append` then joins them on one thread: it interns the names and gives the new ids. The caller puts the
+ids in the definitions' order, so neither the number of threads nor who made what changes the output.
+
+**In the shared cache** (#13) an artifact can't hold a `SymbolId`, which means nothing outside its process. An
+entry holds the artifact and a small table of the symbols it names, in order: its own, those it calls or
+loads, and those in its source map. Each is an origin and a name. The name is made from the definition's stable
+key (path, namespace, name, `nth`; docs/query.md) and a hash of the instance's arguments, or is the system's own.
+Relocations and marks hold a place in that table. Loading an entry makes a store of one artifact with that
+`Symbols`, and `append` maps it to the build's ids, as it does for a thread's. The entry's format is #13's work;
+so far no name is made from a key.
 
 ## The file (`src/link/macho.rs`)
 
@@ -34,20 +54,21 @@ file, or in the linker, reads the host.
 | `__LINKEDIT` | the fixups, the symbol table, the names, the signature |
 
 - Everything is at the same offset in the file and in memory.
-- Imports are functions of libSystem. All that were interned are bound, used or not, so a patch may start to
-  use one. One that the system doesn't have stops the program from starting.
+- Imports are functions of libSystem. One that the system doesn't have stops the program from starting.
 - Every function has a symbol, so `nm`, `otool` and debuggers name it.
 - `__rok_link` says where each function's place is, so a later process can patch the file.
 - The signature is ad hoc: SHA-256 of every 4 KiB page, by the `sha2` crate, which uses the processor's SHA-256
   instructions and has portable code without them. The UUID is a hash of those hashes.
-- The same input gives the same bytes, with any number of threads.
+- The same artifacts in the same order give the same bytes, with any number of threads. Only the names of what is
+  linked or used are written, so names from earlier edits, and the order names came up in, change nothing.
 
 `aarch64.rs` fills in relocations and knows no file format; `macho.rs` is one writer over the artifacts. A
 library or an ELF file would be another.
 
 ## Patching (`src/link/patch.rs`)
 
-`Image::patch` replaces one function, or one constant of no greater size:
+`Image::patch` replaces any number of functions, and constants that don't outgrow their places, all of them or
+none. For each:
 
 1. If the new code fits the function's place, it goes there, and the rest of the place is zeroed: zeros trap.
 2. If not, it goes to the spare room, with a quarter more than it needs, and its old place becomes a branch to
@@ -55,11 +76,12 @@ library or an ELF file would be another.
    function's address stays the same. A call then costs one more branch.
 3. Later code goes back to the old place if it fits there, else to the function's room if it fits that, else to
    new room. Room that was left is not used again.
-4. The pages that changed are hashed again, and the first page, which has the UUID.
+
+Then the pages that changed are hashed again, once, and the first page, which has the UUID.
 
 **When the spare room runs out** (128 KiB unless the caller asks for more), the patch is refused with
-`Relink::NoRoom` and the image is unchanged. So is a patch that uses a symbol the file doesn't have, or grows a
-constant. The answer is a full link, which places every function afresh with all the room free.
+`Relink::NoRoom` and the image is unchanged. So is a patch that adds a function, uses a symbol the file doesn't
+have, or grows a constant. The answer is a full link, which places every function afresh with all the room free.
 
 ### On disk
 
@@ -67,15 +89,19 @@ constant. The answer is a full link, which places every function afresh with all
 of the same size: after one's bytes were written into the other's file while that ran, starting the file again
 was killed (exit 137), though `codesign` accepted it. With the old program ended, it ran.
 
-So `write` and `write_patch` make a new file next to the old one and rename it over it. A running program keeps
-its own file. `write_patch` copies the old file, which on APFS clones it without copying data, and writes only
-the changed bytes. It first checks the copy's UUID and size: if the file is not the one that was patched, it
-writes everything. Neither waits for the disk, so a power failure can leave a damaged file.
+So `write` makes a new file next to the old one and renames it over it. A running program keeps its own file. It
+always writes the whole image: after a clone of the old file with only the changes written, macOS took more than twice as
+long to start the program, which cost more than the clone saved at any size tried (bench/README.md). It doesn't wait for the disk, so a power failure can
+leave a damaged file.
+
+A writer that is killed leaves its draft, `.NAME.PID-N.rok-draft`. The next write of the same output removes drafts
+older than a minute.
 
 ## Reading
 
 `Image::parse` takes anyone's bytes: what this version of rok didn't write for this target is an error, never a
-panic. `Image::verify` checks every hash.
+panic. That covers the tables a patch uses, where no two places may overlap and no two symbols share a name.
+`Image::verify` checks every hash.
 
 ## Tests
 
@@ -89,6 +115,6 @@ them as `SKIP`, and `cargo test` prints why. They must pass on a Mac before the 
 
 - Pointers in constant data (tables of functions or strings), and data that is written to.
 - Imports of data, and from other libraries.
-- Adding or removing a function by a patch.
+- Adding or removing a function by a patch: a full link does it.
 - Call-frame tables for crash reporters, from the prologues.
 - Code over 128 MiB, which a call can't cross: an error today.

@@ -14,13 +14,12 @@ mod program;
 
 use program::{Program, Rng, Step};
 use rok::artifact::{ArtifactId, Artifacts, Symbols};
-use rok::link::{DEFAULT_SPARE, Image, Options, Patch, Times, Wrote, write, write_patch};
+use rok::link::{DEFAULT_SPARE, Image, Options, Times, write};
 use rok::target::Target;
 
 /// `program.rs`'s functions; the rest of its definitions are structs.
 const FUNCTIONS: usize = 9211;
 const RUNS: usize = 200;
-const TARGET: Target = Target::AARCH64_MACOS;
 
 /// About what the quick back end should make of `program.rs`'s functions: each has 58 to 82 instructions, with one
 /// call to the function before, three checks that call the panic function and a load of a constant.
@@ -65,9 +64,29 @@ fn run(path: &Path, p: &Program) -> Duration {
 fn one(p: &Program, i: usize, steps: Vec<Step>) -> (Program, Symbols, Artifacts, ArtifactId) {
     let mut p = p.clone();
     p.functions[i] = steps;
-    let (mut symbols, mut artifacts) = (Symbols::new(), Artifacts::new());
+    let (mut symbols, mut artifacts) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
     let id = p.function(&mut symbols, &mut artifacts, i);
     (p, symbols, artifacts, id)
+}
+
+/// The functions made by `parts` threads, joined into one store.
+fn join(p: &Program, parts: usize) {
+    let part = |part: usize| {
+        let (mut symbols, mut artifacts) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
+        for i in p.functions.len() * part / parts..p.functions.len() * (part + 1) / parts {
+            p.function(&mut symbols, &mut artifacts, i);
+        }
+        (symbols, artifacts)
+    };
+    let made: Vec<_> = (0..parts).map(part).collect();
+    let join = || {
+        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
+        for (theirs, part) in &made {
+            all.append(&mut symbols, part, theirs).expect("they join");
+        }
+        (symbols, all)
+    };
+    print(&format!("joining the stores of {parts} threads"), sample(|| time(join).0));
 }
 
 fn main() {
@@ -78,8 +97,9 @@ fn main() {
 
     let p = large();
     let (symbols, artifacts, entry) = p.build();
+    let ids: Vec<ArtifactId> = artifacts.ids().collect();
     let options = |threads| Options { entry, identifier: "large", spare: DEFAULT_SPARE, threads };
-    let link = |threads| Image::link(&TARGET, &symbols, &artifacts, &options(threads)).expect("it links");
+    let link = |threads| Image::link(&symbols, &artifacts, &ids, &options(threads)).expect("it links");
     let (image, _) = link(1);
     let code: usize = artifacts.iter().map(|a| a.bytes.len()).sum();
     let relocs: usize = artifacts.iter().map(|a| a.relocs.len()).sum();
@@ -89,6 +109,7 @@ fn main() {
     if runs_here {
         println!("  first run of a new file {:.1?}, second {:.1?}", run(&path, &p), run(&path, &p));
     }
+    join(&p, 8);
 
     for threads in [1, 2, 4, 8] {
         println!("full link, {threads} threads:");
@@ -119,33 +140,31 @@ fn main() {
         println!("patch of one function that {what}:");
         let bodies = [a, b].map(|steps| one(&p, 5000, steps.clone()));
         let (mut image, _) = link(1);
-        write(&path, &image).expect("it is written");
         let mut i = 0;
-        let mut edit = |image: &mut Image| -> (Duration, Patch) {
-            let (_, symbols, artifacts, id) = &bodies[i % 2];
+        let mut edit = || {
+            let (program, symbols, artifacts, id) = &bodies[i % 2];
             i += 1;
-            time(|| image.patch(symbols, artifacts, *id).expect("it can be patched"))
+            let (memory, change) = time(|| image.patch(symbols, artifacts, &[*id]).expect("it can be patched"));
+            let (file, ()) = time(|| write(&path, &image).expect("it is written"));
+            let (first, second) = if runs_here { (run(&path, program), run(&path, program)) } else { Default::default() };
+            (memory, file, first, second, change)
         };
-        let (first, change) = edit(&mut image);
+        let (first, .., change) = edit();
         println!("  the first, which indexes the names: {first:.1?}, {} pages hashed", change.pages);
-        assert_eq!(write_patch(&path, &image, &change).expect("it is written"), Wrote::Changes);
-        if runs_here {
-            println!("  first run of the patched file {:.1?}", run(&path, &bodies[0].0));
-        }
-        let times = sample(|| {
-            let (memory, change) = edit(&mut image);
-            let (file, how) = time(|| write_patch(&path, &image, &change).expect("it is written"));
-            assert_eq!(how, Wrote::Changes);
-            (memory, file)
-        });
+        let times = sample(&mut edit);
         print("in memory, signing included", times.iter().map(|t| t.0).collect());
-        print("file: clone, changes and rename", times.iter().map(|t| t.1).collect());
-        print("both", times.iter().map(|t| t.0 + t.1).collect());
+        print("file write and rename", times.iter().map(|t| t.1).collect());
+        print("patch and file", times.iter().map(|t| t.0 + t.1).collect());
+        if runs_here {
+            print("first run, to its end", times.iter().map(|t| t.2).collect());
+            print("second run", times.iter().map(|t| t.3).collect());
+            print("edit to output: patch, file, first run", times.iter().map(|t| t.0 + t.1 + t.2).collect());
+        }
         image.verify().expect("the signature is right");
         assert!(fs::read(&path).expect("it is there") == image.bytes());
     }
     println!("reading a file to patch it:");
-    let read = || Image::parse(&TARGET, fs::read(&path).expect("it is there")).expect("it is rok's");
+    let read = || Image::parse(&Target::AARCH64_MACOS, fs::read(&path).expect("it is there")).expect("it is rok's");
     print("read and parse", sample(|| time(read).0));
     fs::remove_dir_all(&folder).expect("the folder can be removed");
 }

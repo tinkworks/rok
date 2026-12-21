@@ -4,7 +4,8 @@
 
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Range;
+
+use crate::target::Target;
 
 /// A symbol in one `Symbols` table. Like `DefId`, it means nothing outside this process: a stored
 /// artifact has to write names (#13).
@@ -33,19 +34,12 @@ struct Symbol {
     origin: Origin,
 }
 
-/// Names to ids. The names are one array, each followed by a NUL, so a writer copies it whole.
-#[derive(Clone, Debug)]
+/// Names to ids. The names are one array. Two names in one build must be two definitions.
+#[derive(Clone, Debug, Default)]
 pub struct Symbols {
     text: Vec<u8>,
     rows: Vec<Symbol>,
     index: NameIndex,
-}
-
-impl Default for Symbols {
-    fn default() -> Self {
-        // Offset 0 is the empty name.
-        Self { text: vec![0], rows: Vec::new(), index: NameIndex::default() }
-    }
 }
 
 impl Symbols {
@@ -66,9 +60,8 @@ impl Symbols {
         }
         let id = fit(self.rows.len())?;
         let row = Symbol { name: fit(self.text.len())?, len: fit(name.len())?, origin };
-        fit(self.text.len().saturating_add(name.len()).saturating_add(1))?;
+        fit(self.text.len().saturating_add(name.len()))?;
         self.text.extend_from_slice(name.as_bytes());
-        self.text.push(0);
         self.rows.push(row);
         self.index.insert(hash, id);
         Ok(SymbolId(id))
@@ -84,27 +77,22 @@ impl Symbols {
 
     /// The name, or `"?"` for an id of another table.
     pub fn name(&self, id: SymbolId) -> &str {
-        let range = self.rows.get(id.index()).map(|s| s.name as usize..(s.name as usize).saturating_add(s.len as usize));
-        range.and_then(|r| self.text.get(r)).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
+        self.name_bytes(id).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
     }
 
-    /// The symbols the system defines, in the order they were interned.
-    pub fn imports(&self) -> impl Iterator<Item = SymbolId> + '_ {
-        (0u32..).zip(&self.rows).filter(|(_, s)| s.origin == Origin::System).map(|(i, _)| SymbolId(i))
+    /// The name, without the time it takes to check that it is text.
+    pub(crate) fn name_bytes(&self, id: SymbolId) -> Option<&[u8]> {
+        let s = self.rows.get(id.index())?;
+        self.text.get(s.name as usize..(s.name as usize).checked_add(s.len as usize)?)
+    }
+
+    /// Every symbol's origin, by id.
+    pub(crate) fn origins(&self) -> impl Iterator<Item = Origin> + '_ {
+        self.rows.iter().map(|s| s.origin)
     }
 
     pub fn origin(&self, id: SymbolId) -> Option<Origin> {
         self.rows.get(id.index()).map(|s| s.origin)
-    }
-
-    /// All names, each followed by a NUL, after a first NUL.
-    pub(crate) fn text(&self) -> &[u8] {
-        &self.text
-    }
-
-    /// Where `id`'s name starts in `text`.
-    pub(crate) fn name_offset(&self, id: SymbolId) -> Option<u32> {
-        self.rows.get(id.index()).map(|s| s.name)
     }
 }
 
@@ -177,7 +165,9 @@ pub struct Reloc {
     pub offset: u32,
     pub kind: RelocKind,
     pub target: SymbolId,
-    /// Bytes past the symbol.
+    /// Bytes past the symbol, which must be data. For a function it must be 0, and the linker refuses any other:
+    /// a patched function's code may be elsewhere, with only a branch to it at the symbol. A function reaches
+    /// its own labels, a jump table's included, by `adr` or a branch, without a relocation.
     pub addend: i32,
 }
 
@@ -199,25 +189,51 @@ pub struct Binding {
     pub writable: bool,
 }
 
-/// From `code` on, the bytes come from the source at `source`. Both count from the definition's start, so
-/// moving a definition changes nothing here, and no path is held.
+/// From `code` on, until the next mark, the bytes come from the source at `source` in the definition `of`. That
+/// is the artifact's own symbol, or the one whose body was inlined or fused into it: it needs a symbol, but not
+/// an artifact. `code` counts from the artifact's start and `source` from that definition's, so moving a
+/// definition changes nothing here, and no path is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceMark {
     pub code: u32,
     pub source: u32,
+    pub of: SymbolId,
 }
 
-/// How a function sets its frame up, for the call-frame tables that crash reporters read.
+/// How a function sets its frame up. On aarch64, once it has:
+///
+/// - the frame record, the caller's x29 and then x30, is the top 16 bytes of the frame: x29 points to it, and
+///   the caller's stack pointer was x29 + 16;
+/// - the pairs in `saved` lie directly below it, in the order of their bits, 16 bytes each, a pair's
+///   lower-numbered register at the higher address: with x19/x20 alone, x19 is at x29 - 8 and x20 at x29 - 16;
+/// - locals are below those, and the stack pointer is x29 + 16 - `frame_size`.
+///
+/// ```text
+/// stp x20, x19, [sp, #-32]!
+/// stp x29, x30, [sp, #16]
+/// add x29, sp, #16           // frame_at: 12
+/// sub sp, sp, #16            // end: 16, frame_size: 48, saved: 1
+/// ```
+///
+/// Before `frame_at`, and in an `Epilogue`, x29 is still or again the caller's, and x30 holds the return address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prologue {
-    /// The offset from which the frame pointer is this function's.
+    /// The offset after the instruction that sets the frame pointer.
     pub frame_at: u32,
     /// The offset after the last instruction of the prologue.
     pub end: u32,
-    /// Callee-saved registers stored directly below the frame record, in this order. On aarch64 a bit is a
-    /// pair, numbered as in Apple's compact unwind format: 0 to 4 are x19/x20 to x27/x28, 8 to 11 are
-    /// d8/d9 to d14/d15.
+    /// The callee-saved registers stored. On aarch64 a bit is a pair, numbered as in Apple's compact unwind
+    /// format: 0 to 4 are x19/x20 to x27/x28, 8 to 11 are d8/d9 to d14/d15.
     pub saved: u16,
+}
+
+/// A way out of a function that has a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Epilogue {
+    /// The offset after the instruction that restores the caller's frame pointer and x30.
+    pub start: u32,
+    /// The offset after the return or tail call.
+    pub end: u32,
 }
 
 /// One artifact: what a back end hands to `Artifacts::push`, and what `Artifacts::get` gives back.
@@ -235,6 +251,8 @@ pub struct Artifact<'a> {
     pub source_map: &'a [SourceMark],
     /// `None` for data, and for a function that makes no frame.
     pub prologue: Option<Prologue>,
+    /// In order. Empty without a prologue, and for a function that never returns.
+    pub epilogues: &'a [Epilogue],
     /// How far the function moves the stack pointer, the frame record included.
     pub frame_size: u32,
     /// It calls through a pointer, so `calls` isn't everything.
@@ -254,16 +272,29 @@ impl<'a> Artifact<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An artifact's row in one `Artifacts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ArtifactId(u32);
 
-/// Where each array ends for one artifact; it starts where the one before ends.
+/// A part of a shared array.
 #[derive(Clone, Copy, Debug, Default)]
-struct Ends {
-    bytes: u32,
-    relocs: u32,
-    bindings: u32,
-    source_map: u32,
+struct Span {
+    start: u32,
+    len: u32,
+}
+
+impl Span {
+    fn of<T>(self, all: &[T]) -> &[T] {
+        all.get(self.start as usize..(self.start as usize).saturating_add(self.len as usize)).unwrap_or(&[])
+    }
+
+    /// Copies `more` to the end of `all`.
+    fn add<T: Copy>(all: &mut Vec<T>, more: &[T]) -> Result<Self, ArtifactError> {
+        let span = Self { start: fit(all.len())?, len: fit(more.len())? };
+        span.start.checked_add(span.len).ok_or(ArtifactError::TooLarge)?;
+        all.extend_from_slice(more);
+        Ok(span)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -271,79 +302,186 @@ struct Row {
     symbol: SymbolId,
     kind: ArtifactKind,
     align: u32,
-    ends: Ends,
+    bytes: Span,
+    relocs: Span,
+    bindings: Span,
+    source_map: Span,
+    epilogues: Span,
     prologue: Option<Prologue>,
     frame_size: u32,
     calls_indirectly: bool,
 }
 
-/// The artifacts of one build, in flat arrays.
+/// The shared arrays.
 #[derive(Clone, Debug, Default)]
-pub struct Artifacts {
-    rows: Vec<Row>,
+struct Arrays {
     bytes: Vec<u8>,
     relocs: Vec<Reloc>,
     bindings: Vec<Binding>,
     source_map: Vec<SourceMark>,
+    epilogues: Vec<Epilogue>,
 }
 
-fn part<T>(all: &[T], start: u32, end: u32) -> &[T] {
-    all.get(start as usize..end as usize).unwrap_or(&[])
-}
-
-/// The end of an array of `len` once `more` is added.
-fn end(len: usize, more: usize) -> Result<u32, ArtifactError> {
-    fit(len.checked_add(more).ok_or(ArtifactError::TooLarge)?)
+/// The artifacts of one build, all for one target, in flat arrays.
+#[derive(Clone, Debug)]
+pub struct Artifacts {
+    target: Target,
+    rows: Vec<Row>,
+    arrays: Arrays,
+    /// Elements of the arrays that belonged to replaced artifacts.
+    dead: usize,
 }
 
 fn fit(n: usize) -> Result<u32, ArtifactError> {
     u32::try_from(n).map_err(|_| ArtifactError::TooLarge)
 }
 
-impl Artifacts {
-    pub fn new() -> Self {
-        Self::default()
+impl Arrays {
+    fn len(&self) -> usize {
+        [self.bytes.len(), self.relocs.len(), self.bindings.len(), self.source_map.len(), self.epilogues.len()].iter().sum()
     }
 
-    /// Copies one artifact in, so a back end can reuse its buffers for the next. An error adds nothing.
-    pub fn push(&mut self, a: Artifact<'_>) -> Result<ArtifactId, ArtifactError> {
-        let len = fit(a.bytes.len())?;
-        if !a.align.is_power_of_two() {
-            return Err(ArtifactError::BadAlign);
-        }
-        if a.kind == ArtifactKind::Code && (len == 0 || !a.bindings.is_empty()) {
-            return Err(ArtifactError::BadCode);
-        }
-        if a.relocs.iter().any(|r| r.offset >= len) {
-            return Err(ArtifactError::BadReloc);
-        }
-        if a.source_map.iter().any(|m| m.code > len) || !a.source_map.is_sorted_by_key(|m| m.code) {
-            return Err(ArtifactError::BadSourceMap);
-        }
-        if a.prologue.is_some_and(|p| p.frame_at > p.end || p.end > len) {
-            return Err(ArtifactError::BadPrologue);
-        }
-        let id = fit(self.rows.len())?;
-        let ends = Ends {
-            bytes: end(self.bytes.len(), a.bytes.len())?,
-            relocs: end(self.relocs.len(), a.relocs.len())?,
-            bindings: end(self.bindings.len(), a.bindings.len())?,
-            source_map: end(self.source_map.len(), a.source_map.len())?,
-        };
-        self.bytes.extend_from_slice(a.bytes);
-        self.relocs.extend_from_slice(a.relocs);
-        self.bindings.extend_from_slice(a.bindings);
-        self.source_map.extend_from_slice(a.source_map);
-        self.rows.push(Row {
+    fn add(&mut self, a: &Artifact<'_>) -> Result<Row, ArtifactError> {
+        Ok(Row {
             symbol: a.symbol,
             kind: a.kind,
             align: a.align,
-            ends,
+            bytes: Span::add(&mut self.bytes, a.bytes)?,
+            relocs: Span::add(&mut self.relocs, a.relocs)?,
+            bindings: Span::add(&mut self.bindings, a.bindings)?,
+            source_map: Span::add(&mut self.source_map, a.source_map)?,
+            epilogues: Span::add(&mut self.epilogues, a.epilogues)?,
             prologue: a.prologue,
             frame_size: a.frame_size,
             calls_indirectly: a.calls_indirectly,
-        });
+        })
+    }
+
+    fn view(&self, row: &Row) -> Artifact<'_> {
+        Artifact {
+            symbol: row.symbol,
+            kind: row.kind,
+            align: row.align,
+            bytes: row.bytes.of(&self.bytes),
+            relocs: row.relocs.of(&self.relocs),
+            bindings: row.bindings.of(&self.bindings),
+            source_map: row.source_map.of(&self.source_map),
+            epilogues: row.epilogues.of(&self.epilogues),
+            prologue: row.prologue,
+            frame_size: row.frame_size,
+            calls_indirectly: row.calls_indirectly,
+        }
+    }
+}
+
+impl Artifact<'_> {
+    fn check(&self) -> Result<(), ArtifactError> {
+        let len = fit(self.bytes.len())?;
+        if !self.align.is_power_of_two() {
+            return Err(ArtifactError::BadAlign);
+        }
+        if self.kind == ArtifactKind::Code && (len == 0 || !self.bindings.is_empty()) {
+            return Err(ArtifactError::BadCode);
+        }
+        if self.relocs.iter().any(|r| r.offset >= len) {
+            return Err(ArtifactError::BadReloc);
+        }
+        if self.source_map.iter().any(|m| m.code > len) || !self.source_map.is_sorted_by_key(|m| m.code) {
+            return Err(ArtifactError::BadSourceMap);
+        }
+        // Each epilogue starts after the prologue, or the epilogue before it, has ended.
+        let mut before = match self.prologue {
+            Some(p) if p.frame_at <= p.end && p.end <= len => p.end,
+            None if self.epilogues.is_empty() => 0,
+            _ => return Err(ArtifactError::BadFrame),
+        };
+        for e in self.epilogues {
+            if e.start < before || e.end <= e.start || e.end > len {
+                return Err(ArtifactError::BadFrame);
+            }
+            before = e.end;
+        }
+        Ok(())
+    }
+
+    /// How many elements of the arrays it takes.
+    fn elements(&self) -> usize {
+        [self.bytes.len(), self.relocs.len(), self.bindings.len(), self.source_map.len(), self.epilogues.len()].iter().sum()
+    }
+}
+
+impl Artifacts {
+    pub fn new(target: Target) -> Self {
+        Self { target, rows: Vec::new(), arrays: Arrays::default(), dead: 0 }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Copies one artifact in, so a back end can reuse its buffers for the next. A refused one is not added.
+    pub fn push(&mut self, a: Artifact<'_>) -> Result<ArtifactId, ArtifactError> {
+        a.check()?;
+        let id = fit(self.rows.len())?;
+        let row = self.arrays.add(&a)?;
+        self.rows.push(row);
         Ok(ArtifactId(id))
+    }
+
+    /// Puts a new artifact of the same symbol in the place of `id`, which stays valid, so after an edit only
+    /// what changed is compiled and pushed. The old one's space is taken back once half of all is unused.
+    pub fn replace(&mut self, id: ArtifactId, a: Artifact<'_>) -> Result<(), ArtifactError> {
+        a.check()?;
+        let old = self.get(id).ok_or(ArtifactError::NotHere)?;
+        if old.symbol != a.symbol {
+            return Err(ArtifactError::OtherSymbol);
+        }
+        let dead = old.elements();
+        let new = self.arrays.add(&a)?;
+        if let Some(row) = self.rows.get_mut(id.0 as usize) {
+            *row = new;
+        }
+        self.dead = self.dead.saturating_add(dead);
+        if self.dead > self.arrays.len() / 2 {
+            let mut arrays = Arrays::default();
+            let rows = self.rows.iter().map(|row| arrays.add(&self.arrays.view(row))).collect::<Result<_, _>>()?;
+            (self.rows, self.arrays, self.dead) = (rows, arrays, 0);
+        }
+        Ok(())
+    }
+
+    /// Copies in every artifact of another store, whose ids mean names in `theirs`, and gives back their new ids,
+    /// in order. This joins what several threads made, and brings in what was stored (docs/link.md). An
+    /// error adds no artifact.
+    pub fn append(&mut self, symbols: &mut Symbols, other: &Self, theirs: &Symbols) -> Result<Vec<ArtifactId>, ArtifactError> {
+        if self.target != other.target {
+            return Err(ArtifactError::OtherTarget);
+        }
+        let all = (0..fit(theirs.len())?).map(SymbolId);
+        let ids = all.map(|id| symbols.intern(theirs.name(id), theirs.origin(id).ok_or(ArtifactError::NotHere)?));
+        let ids: Vec<SymbolId> = ids.collect::<Result<_, _>>()?;
+        let ours = |id: SymbolId| ids.get(id.index()).copied().ok_or(ArtifactError::NotHere);
+
+        let before = self.rows.len();
+        let (mut relocs, mut marks) = (Vec::new(), Vec::new());
+        let mut add = |a: Artifact<'_>| {
+            relocs.clear();
+            marks.clear();
+            for r in a.relocs {
+                relocs.push(Reloc { target: ours(r.target)?, ..*r });
+            }
+            for m in a.source_map {
+                marks.push(SourceMark { of: ours(m.of)?, ..*m });
+            }
+            self.push(Artifact { symbol: ours(a.symbol)?, relocs: &relocs, source_map: &marks, ..a })
+        };
+        let added: Result<_, _> = other.iter().map(&mut add).collect();
+        if added.is_err() {
+            for a in self.rows.drain(before..) {
+                self.dead = self.dead.saturating_add(self.arrays.view(&a).elements());
+            }
+        }
+        added
     }
 
     pub fn len(&self) -> usize {
@@ -355,47 +493,30 @@ impl Artifacts {
     }
 
     pub fn get(&self, id: ArtifactId) -> Option<Artifact<'_>> {
-        let row = self.rows.get(id.0 as usize)?;
-        let start = match id.0.checked_sub(1) {
-            Some(before) => self.rows.get(before as usize)?.ends,
-            None => Ends::default(),
-        };
-        Some(self.view(start, row))
+        self.rows.get(id.0 as usize).map(|row| self.arrays.view(row))
     }
 
-    fn view(&self, start: Ends, row: &Row) -> Artifact<'_> {
-        Artifact {
-            symbol: row.symbol,
-            kind: row.kind,
-            align: row.align,
-            bytes: part(&self.bytes, start.bytes, row.ends.bytes),
-            relocs: part(&self.relocs, start.relocs, row.ends.relocs),
-            bindings: part(&self.bindings, start.bindings, row.ends.bindings),
-            source_map: part(&self.source_map, start.source_map, row.ends.source_map),
-            prologue: row.prologue,
-            frame_size: row.frame_size,
-            calls_indirectly: row.calls_indirectly,
-        }
+    /// What layout needs of an artifact: its symbol, kind, alignment and size.
+    pub(crate) fn outline(&self, id: ArtifactId) -> Option<(SymbolId, ArtifactKind, u32, u32)> {
+        self.rows.get(id.0 as usize).map(|row| (row.symbol, row.kind, row.align, row.bytes.len))
+    }
+
+    pub(crate) fn relocs(&self, id: ArtifactId) -> &[Reloc] {
+        self.rows.get(id.0 as usize).map_or(&[], |row| row.relocs.of(&self.arrays.relocs))
+    }
+
+    pub(crate) fn bytes(&self, id: ArtifactId) -> &[u8] {
+        self.rows.get(id.0 as usize).map_or(&[], |row| row.bytes.of(&self.arrays.bytes))
     }
 
     /// In the order they were pushed.
     pub fn iter(&self) -> impl Iterator<Item = Artifact<'_>> {
-        let mut start = Ends::default();
-        self.rows.iter().map(move |row| {
-            let a = self.view(start, row);
-            start = row.ends;
-            a
-        })
+        self.rows.iter().map(|row| self.arrays.view(row))
     }
 
-    /// Every artifact's symbol, kind, alignment and range in `bytes`, without the rest: what layout needs.
-    pub(crate) fn sizes(&self) -> impl Iterator<Item = (SymbolId, ArtifactKind, u32, Range<u32>)> + '_ {
-        let mut start = 0;
-        self.rows.iter().map(move |row| {
-            let range = start..row.ends.bytes;
-            start = row.ends.bytes;
-            (row.symbol, row.kind, row.align, range)
-        })
+    /// All ids, in the order they were pushed.
+    pub fn ids(&self) -> impl Iterator<Item = ArtifactId> + use<> {
+        (0..u32::try_from(self.rows.len()).unwrap_or(u32::MAX)).map(ArtifactId)
     }
 }
 
@@ -408,7 +529,13 @@ pub enum ArtifactError {
     BadCode,
     BadReloc,
     BadSourceMap,
-    BadPrologue,
+    BadFrame,
+    /// The id is another store's.
+    NotHere,
+    /// A replacement is for another symbol.
+    OtherSymbol,
+    /// Two stores are for two targets.
+    OtherTarget,
     TooLarge,
 }
 
@@ -421,7 +548,10 @@ impl fmt::Display for ArtifactError {
             Self::BadCode => "machine code is empty or has bindings",
             Self::BadReloc => "a relocation is outside its artifact",
             Self::BadSourceMap => "a source map is out of order or outside its artifact",
-            Self::BadPrologue => "a prologue is outside its artifact",
+            Self::BadFrame => "a prologue or epilogue is out of order or outside its artifact",
+            Self::NotHere => "an id is not from this store",
+            Self::OtherSymbol => "a replacement has another symbol",
+            Self::OtherTarget => "the artifacts are for two targets",
             Self::TooLarge => "more than 4 GiB of artifacts or names",
         })
     }
@@ -442,6 +572,7 @@ mod tests {
             relocs: &[],
             bindings: &[],
             source_map: &[],
+            epilogues: &[],
             prologue: None,
             frame_size: 0,
             calls_indirectly: false,
@@ -468,11 +599,20 @@ mod tests {
         let mut s = Symbols::new();
         let (f, g) = (s.intern("f", Origin::Rok).unwrap(), s.intern("g", Origin::Rok).unwrap());
         let relocs = [f, g, g].map(|target| Reloc { offset: 4, kind: RelocKind::Call, target, addend: 0 });
-        let marks = [SourceMark { code: 0, source: 3 }, SourceMark { code: 4, source: 9 }];
+        let marks = [SourceMark { code: 0, source: 3, of: f }, SourceMark { code: 4, source: 9, of: g }];
+        let epilogues = [Epilogue { start: 8, end: 12 }];
         let prologue = Some(Prologue { frame_at: 4, end: 8, saved: 1 });
-        let mut all = Artifacts::new();
+        let mut all = Artifacts::new(Target::AARCH64_MACOS);
         let first = all.push(code(g, &[1; 4])).unwrap();
-        let full = Artifact { relocs: &relocs, source_map: &marks, prologue, frame_size: 32, calls_indirectly: true, ..code(f, &[2; 8]) };
+        let full = Artifact {
+            relocs: &relocs,
+            source_map: &marks,
+            prologue,
+            epilogues: &epilogues,
+            frame_size: 32,
+            calls_indirectly: true,
+            ..code(f, &[2; 12])
+        };
         let second = all.push(full).unwrap();
 
         let refused = [
@@ -480,8 +620,12 @@ mod tests {
             (Artifact { bytes: &[], relocs: &[], ..full }, ArtifactError::BadCode),
             (Artifact { bindings: &[Binding { parameter: 0, slot: 0, writable: true }], ..full }, ArtifactError::BadCode),
             (Artifact { bytes: &[2; 4], ..full }, ArtifactError::BadReloc),
+            (Artifact { bytes: &[2; 8], ..full }, ArtifactError::BadFrame),
+            (Artifact { epilogues: &[Epilogue { start: 4, end: 12 }], ..full }, ArtifactError::BadFrame),
+            (Artifact { epilogues: &[epilogues[0]; 2], ..full }, ArtifactError::BadFrame),
+            (Artifact { prologue: None, ..full }, ArtifactError::BadFrame),
             (Artifact { source_map: &[marks[1], marks[0]], ..full }, ArtifactError::BadSourceMap),
-            (Artifact { prologue: Some(Prologue { frame_at: 0, end: 12, saved: 0 }), ..full }, ArtifactError::BadPrologue),
+            (Artifact { prologue: Some(Prologue { frame_at: 0, end: 13, saved: 0 }), ..full }, ArtifactError::BadFrame),
         ];
         for (a, why) in refused {
             assert_eq!(all.push(a), Err(why));
@@ -490,10 +634,76 @@ mod tests {
         assert_eq!((all.len(), all.iter().count()), (2, 2));
         assert_eq!(all.get(first).unwrap().bytes, [1; 4]);
         let a = all.get(second).unwrap();
-        assert_eq!((a.bytes, a.relocs, a.source_map, a.prologue), (&[2; 8][..], &relocs[..], &marks[..], prologue));
+        assert_eq!((a.bytes, a.relocs, a.source_map, a.prologue), (&[2; 12][..], &relocs[..], &marks[..], prologue));
         assert_eq!(a.calls().collect::<Vec<_>>(), [f, g, g]);
         assert!(a.calls_itself() && a.calls_indirectly && a.frame_size == 32);
         assert!(!all.get(first).unwrap().calls_itself());
         assert!(all.get(ArtifactId(2)).is_none());
+    }
+    /// Everything a store says, by name, so that two stores can be compared.
+    fn say(symbols: &Symbols, all: &Artifacts) -> Vec<String> {
+        let name = |id| symbols.name(id).to_string();
+        let one = |a: Artifact<'_>| {
+            let relocs: Vec<_> = a.relocs.iter().map(|r| (r.offset, r.kind, name(r.target), r.addend)).collect();
+            let marks: Vec<_> = a.source_map.iter().map(|m| (m.code, m.source, name(m.of))).collect();
+            format!("{} {:?} {relocs:?} {marks:?} {:?} {:?}", name(a.symbol), a.bytes, a.prologue, a.epilogues)
+        };
+        all.iter().map(one).collect()
+    }
+
+    /// Artifacts of the functions `from` to `to`, each of which calls the next and has a mark of the one before.
+    fn made(from: u8, to: u8) -> (Symbols, Artifacts) {
+        let (mut s, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
+        for i in from..to {
+            let mut id = |i: u8| s.intern(&format!("f{i}"), Origin::Rok).unwrap();
+            let (before, own, next) = (id(i.saturating_sub(1)), id(i), id(i + 1));
+            let relocs = [Reloc { offset: 0, kind: RelocKind::Call, target: next, addend: 0 }];
+            let source_map = [SourceMark { code: 0, source: 1, of: own }, SourceMark { code: 4, source: 2, of: before }];
+            all.push(Artifact { relocs: &relocs, source_map: &source_map, ..code(own, &[i; 8]) }).unwrap();
+        }
+        (s, all)
+    }
+
+    #[test]
+    fn parts_made_apart_and_joined_in_order_are_what_one_thread_makes() {
+        let (one, all) = made(0, 9);
+        let (mut s, mut joined) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
+        let mut ids = Vec::new();
+        for (from, to) in [(0, 4), (4, 5), (5, 5), (5, 9)] {
+            let (theirs, part) = made(from, to);
+            ids.extend(joined.append(&mut s, &part, &theirs).unwrap());
+        }
+        assert_eq!(say(&s, &joined), say(&one, &all));
+        assert_eq!(ids, all.ids().collect::<Vec<_>>());
+
+        // One name that is the system's here, and a store for another target.
+        let (mut other, mut empty) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
+        other.intern("f3", Origin::System).unwrap();
+        assert_eq!(empty.append(&mut other, &all, &one), Err(ArtifactError::TwoOrigins));
+        // Ids that `theirs` doesn't have.
+        assert_eq!(empty.append(&mut Symbols::new(), &all, &Symbols::new()), Err(ArtifactError::NotHere));
+        let mut linux = Artifacts::new(Target { page_size: 0x1000, ..Target::AARCH64_MACOS });
+        assert_eq!(linux.append(&mut Symbols::new(), &all, &one), Err(ArtifactError::OtherTarget));
+        assert!(empty.is_empty() && linux.is_empty());
+    }
+
+    #[test]
+    fn a_replaced_artifact_keeps_its_id_and_the_old_ones_space_is_taken_back() {
+        let (s, mut all) = made(0, 9);
+        let before = say(&s, &all);
+        let (id, other) = (all.ids().nth(4).unwrap(), all.ids().nth(5).unwrap());
+        let (symbol, size) = (all.get(id).unwrap().symbol, all.arrays.len());
+        for i in 0..1000u32 {
+            let bytes = i.to_le_bytes();
+            all.replace(id, code(symbol, &bytes)).unwrap();
+            assert_eq!(all.get(id).unwrap().bytes, bytes);
+            assert!(all.arrays.len() <= 2 * size, "{} elements after {i}", all.arrays.len());
+        }
+        let after = say(&s, &all);
+        assert!(after.iter().zip(&before).enumerate().all(|(i, (a, b))| (a == b) == (i != 4)));
+        assert_eq!(all.replace(other, code(symbol, &[0; 4])), Err(ArtifactError::OtherSymbol));
+        assert_eq!(all.replace(ArtifactId(9), code(symbol, &[0; 4])), Err(ArtifactError::NotHere));
+        assert_eq!(all.replace(id, code(symbol, &[])), Err(ArtifactError::BadCode));
+        assert_eq!(say(&s, &all), after);
     }
 }

@@ -1,7 +1,10 @@
 //! Hand-assembled aarch64 programs for the linker's tests and benchmark, until there is a back end (#6), and
 //! what each one prints. A program is a list of functions from `u64` to `u64`, each a list of steps.
 
-use rok::artifact::{Artifact, ArtifactId, ArtifactKind, Artifacts, Origin, Prologue, Reloc, RelocKind, SourceMark, SymbolId, Symbols};
+use rok::artifact::{
+    Artifact, ArtifactId, ArtifactKind, Artifacts, Epilogue, Origin, Prologue, Reloc, RelocKind, SourceMark, SymbolId, Symbols,
+};
+use rok::target::Target;
 
 /// `SplitMix64`: enough randomness for test input, and no dependency.
 pub(crate) struct Rng(pub(crate) u64);
@@ -42,13 +45,23 @@ pub(crate) struct Program {
 }
 
 /// A function's code as it is written.
-#[derive(Default)]
 struct Code {
     bytes: Vec<u8>,
     relocs: Vec<Reloc>,
+    prologue: Prologue,
+    epilogues: Vec<Epilogue>,
+    frame: u32,
 }
 
 impl Code {
+    /// A function that has set up its frame.
+    fn new() -> Self {
+        let prologue = Prologue { frame_at: 0, end: 0, saved: 0 };
+        let mut code = Self { bytes: Vec::new(), relocs: Vec::new(), prologue, epilogues: Vec::new(), frame: 0 };
+        code.prologue();
+        code
+    }
+
     fn at(&self) -> u32 {
         u32::try_from(self.bytes.len()).unwrap()
     }
@@ -70,9 +83,26 @@ impl Code {
         self.reloc(0x9400_0000, RelocKind::Call, target);
     }
 
-    /// `stp x29, x30, [sp, #-32]!; mov x29, sp; str x19, [sp, #16]`
+    /// `stp x20, x19, [sp, #-32]!; stp x29, x30, [sp, #16]; add x29, sp, #16`, as `Prologue` says.
     fn prologue(&mut self) {
-        self.words(&[0xa9be_7bfd, 0x9100_03fd, 0xf900_0bf3]);
+        self.words(&[0xa9be_4ff4, 0xa901_7bfd, 0x9100_43fd]);
+        self.prologue = Prologue { frame_at: 12, end: 12, saved: 1 };
+        self.frame = 32;
+    }
+
+    /// `sub sp, sp, #16`: room for a local. Right after `prologue`.
+    fn local(&mut self) {
+        self.word(0xd100_43ff);
+        self.prologue.end = 16;
+        self.frame = 48;
+    }
+
+    /// `ldp x29, x30, [sp, #16]; ldp x20, x19, [sp], #32; ret`
+    fn epilogue(&mut self) {
+        self.word(0xa941_7bfd);
+        let start = self.at();
+        self.words(&[0xa8c2_4ff4, 0xd65f_03c0]);
+        self.epilogues.push(Epilogue { start, end: self.at() });
     }
 
     fn push(&self, to: &mut Artifacts, symbol: SymbolId) -> ArtifactId {
@@ -83,9 +113,10 @@ impl Code {
             bytes: &self.bytes,
             relocs: &self.relocs,
             bindings: &[],
-            source_map: &[SourceMark { code: 0, source: 0 }, SourceMark { code: 12, source: 20 }],
-            prologue: Some(Prologue { frame_at: 8, end: 12, saved: 1 }),
-            frame_size: 32,
+            source_map: &[SourceMark { code: 0, source: 0, of: symbol }, SourceMark { code: 12, source: 20, of: symbol }],
+            prologue: Some(self.prologue),
+            epilogues: &self.epilogues,
+            frame_size: self.frame,
             calls_indirectly: false,
         })
         .unwrap()
@@ -144,8 +175,7 @@ impl Program {
 
     /// Adds function `i` to `to`.
     pub(crate) fn function(&self, symbols: &mut Symbols, to: &mut Artifacts, i: usize) -> ArtifactId {
-        let mut c = Code::default();
-        c.prologue();
+        let mut c = Code::new();
         c.word(0xaa00_03f3); // mov x19, x0
         for step in &self.functions[i] {
             match *step {
@@ -169,8 +199,8 @@ impl Program {
                 }
             }
         }
-        // mov x0, x19; ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; ret
-        c.words(&[0xaa13_03e0, 0xf940_0bf3, 0xa8c2_7bfd, 0xd65f_03c0]);
+        c.word(0xaa13_03e0); // mov x0, x19
+        c.epilogue();
         c.push(to, rok(symbols, &function_name(i)))
     }
 
@@ -189,6 +219,7 @@ impl Program {
             bindings: &[],
             source_map: &[],
             prologue: None,
+            epilogues: &[],
             frame_size: 0,
             calls_indirectly: false,
         };
@@ -198,18 +229,18 @@ impl Program {
     /// Every function and constant, and a `main` that prints what the last function returns for 1, in 8 bytes,
     /// then the message, and exits with the low byte.
     pub(crate) fn build(&self) -> (Symbols, Artifacts, SymbolId) {
-        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new());
+        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
         let main = rok(&mut symbols, MAIN);
         let write = symbols.intern("_write", Origin::System).unwrap();
         let exit = symbols.intern("_exit", Origin::System).unwrap();
         let message = rok(&mut symbols, "rok.message");
 
-        let mut c = Code::default();
-        c.prologue();
+        let mut c = Code::new();
+        c.local();
         c.word(movz(0, 1));
         c.call(rok(&mut symbols, &function_name(self.functions.len() - 1)));
-        // mov x19, x0; str x0, [sp, #24]; add x1, sp, #24
-        c.words(&[0xaa00_03f3, 0xf900_0fe0, movz(0, 1), 0x9100_63e1, movz(2, 8)]);
+        // mov x19, x0; str x0, [sp]; mov x1, sp
+        c.words(&[0xaa00_03f3, 0xf900_03e0, movz(0, 1), 0x9100_03e1, movz(2, 8)]);
         c.call(write);
         c.word(movz(0, 1));
         c.reloc(0x9000_0001, RelocKind::Page, message); // adrp x1
@@ -220,8 +251,7 @@ impl Program {
         c.call(exit);
         c.push(&mut all, main);
 
-        let mut c = Code::default();
-        c.prologue();
+        let mut c = Code::new();
         c.word(movz(0, 101));
         c.call(exit);
         c.push(&mut all, rok(&mut symbols, PANIC));
@@ -233,6 +263,23 @@ impl Program {
         for i in 0..self.data.len() {
             self.constant(&mut symbols, &mut all, i);
         }
+        (symbols, all, main)
+    }
+
+    /// A program that only prints: `_write(1, text, its length)`, with the text in read-only data, and exit code 0.
+    pub(crate) fn print(text: &str) -> (Symbols, Artifacts, SymbolId) {
+        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
+        let (main, string) = (rok(&mut symbols, MAIN), rok(&mut symbols, "rok.string0"));
+        let mut c = Code::new();
+        c.word(movz(0, 1));
+        c.reloc(0x9000_0001, RelocKind::Page, string); // adrp x1
+        c.reloc(0x9100_0021, RelocKind::PageOffset, string); // add x1, x1
+        c.word(movz(2, u16::try_from(text.len()).unwrap()));
+        c.call(symbols.intern("_write", Origin::System).unwrap());
+        c.word(movz(0, 0));
+        c.call(symbols.intern("_exit", Origin::System).unwrap());
+        c.push(&mut all, main);
+        Self::bytes(&mut symbols, &mut all, "rok.string0", text.as_bytes());
         (symbols, all, main)
     }
 

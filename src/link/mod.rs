@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::artifact::{ArtifactId, Artifacts, SymbolId, Symbols};
 use crate::target::Target;
 
-pub use file::{Wrote, write, write_patch};
+pub use file::write;
 pub use patch::{Patch, PatchError, Relink};
 
 /// Room for functions that outgrow their place, unless a caller asks for another size.
@@ -50,26 +50,29 @@ pub struct Times {
 #[derive(Clone, Debug)]
 pub struct Image {
     bytes: Vec<u8>,
+    target: Target,
     map: macho::Map,
     /// The defined symbols by name, made by the first patch.
     names: Option<crate::artifact::NameIndex>,
 }
 
 impl Image {
-    /// Links every artifact, in the order they were pushed. The same input gives the same bytes.
-    pub fn link(target: &Target, symbols: &Symbols, artifacts: &Artifacts, options: &Options<'_>) -> Result<(Self, Times), LinkError> {
-        let (bytes, mut times) = macho::build(target, symbols, artifacts, options)?;
+    /// Links the artifacts in `ids`, in that order. The bytes depend only on those, their order, their target and the
+    /// options: not on ids, on other artifacts and names, or on the order things were made in. So a caller
+    /// gives the definitions' order, whatever order they were compiled in.
+    pub fn link(symbols: &Symbols, artifacts: &Artifacts, ids: &[ArtifactId], options: &Options<'_>) -> Result<(Self, Times), LinkError> {
+        let (bytes, mut times) = macho::build(symbols, artifacts, ids, options)?;
         let start = std::time::Instant::now();
-        let map = macho::Map::read(target, &bytes).map_err(LinkError::Broken)?;
+        let image = Self::parse(artifacts.target(), bytes).map_err(LinkError::Broken)?;
         times.reading = start.elapsed();
-        Ok((Self { bytes, map, names: None }, times))
+        Ok((image, times))
     }
 
     /// Reads an executable that `link` made, patched or not. The bytes may be anyone's: what is not such a
     /// file is an error. It doesn't hash the pages; `verify` does.
     pub fn parse(target: &Target, bytes: Vec<u8>) -> Result<Self, Malformed> {
         let map = macho::Map::read(target, &bytes)?;
-        Ok(Self { bytes, map, names: None })
+        Ok(Self { bytes, target: *target, map, names: None })
     }
 
     /// Checks the signature: every page against its hash, and the UUID against all of them.
@@ -77,10 +80,11 @@ impl Image {
         sign::verify(&self.bytes, &self.map.signature)
     }
 
-    /// Replaces the function or data of `id`'s name, and signs the pages that changed. An error changes
-    /// nothing; after `PatchError::Relink`, link everything instead.
-    pub fn patch(&mut self, symbols: &Symbols, artifacts: &Artifacts, id: ArtifactId) -> Result<Patch, PatchError> {
-        patch::patch(self, symbols, artifacts, id)
+    /// Replaces the functions and data named by the artifacts in `ids`, all of them or none, and signs the pages that
+    /// changed. An error changes nothing. After `PatchError::Relink`, link everything instead; an edit that adds
+    /// a function always needs that today. `write` puts the result on disk.
+    pub fn patch(&mut self, symbols: &Symbols, artifacts: &Artifacts, ids: &[ArtifactId]) -> Result<Patch, PatchError> {
+        patch::patch(self, symbols, artifacts, ids)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -110,6 +114,8 @@ pub enum LinkError {
     /// No writer for this target.
     Target(&'static str),
     BadIdentifier,
+    /// An id isn't from these artifacts.
+    NoArtifact,
     /// The entry symbol isn't a function in the artifacts.
     NoEntry(String),
     Undefined(String),
@@ -133,6 +139,7 @@ impl fmt::Display for LinkError {
         match self {
             Self::Target(why) => write!(f, "can't link for this target: {why}"),
             Self::BadIdentifier => f.write_str("the signature's identifier is empty, longer than 255 bytes or holds a NUL"),
+            Self::NoArtifact => f.write_str("an artifact is not from this store"),
             Self::NoEntry(name) => write!(f, "the entry `{name}` is not a function"),
             Self::Undefined(name) => write!(f, "`{name}` is not defined"),
             Self::Duplicate(name) => write!(f, "`{name}` is defined twice"),

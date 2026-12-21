@@ -11,18 +11,36 @@ pub(super) const INSTRUCTION: u32 = 4;
 /// Bytes of a stub.
 pub(super) const STUB: u32 = 12;
 
+/// Why an instruction can't hold an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// It is out of reach from here. From another place it may not be.
+    Far(&'static str),
+    Wrong(&'static str),
+}
+
 /// Why a relocation can't be filled in, or the symbol that has no address.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failed {
     Undefined(SymbolId),
-    At(u32, &'static str),
+    At(u32, Refused),
 }
 
-/// Fills in the relocations of an artifact that will be at `at`.
-pub(super) fn relocate(code: &mut [u8], at: u32, relocs: &[Reloc], address: impl Fn(SymbolId) -> Option<u32>) -> Result<(), Failed> {
+/// Fills in the relocations of an artifact that will be at `at`. Addresses from `data` on are constants; those
+/// before are functions, and what follows a function's address may not be its code.
+pub(super) fn relocate(
+    code: &mut [u8],
+    at: u32,
+    relocs: &[Reloc],
+    data: u32,
+    address: impl Fn(SymbolId) -> Option<u32>,
+) -> Result<(), Failed> {
     for r in relocs {
         let target = address(r.target).ok_or(Failed::Undefined(r.target))?;
-        let bad = |why| Failed::At(r.offset, why);
+        let bad = |why| Failed::At(r.offset, Refused::Wrong(why));
+        if r.addend != 0 && target < data {
+            return Err(bad("only data takes an addend, not a function"));
+        }
         let place = at.checked_add(r.offset).filter(|p| p.is_multiple_of(INSTRUCTION)).ok_or(bad("it is not on an instruction"))?;
         let target = target.checked_add_signed(r.addend).ok_or(bad("its target is outside the image"))?;
         let old = le32(code, r.offset).ok_or(bad("it is outside the code"))?;
@@ -31,43 +49,44 @@ pub(super) fn relocate(code: &mut [u8], at: u32, relocs: &[Reloc], address: impl
             RelocKind::Page => page(old, place, target),
             RelocKind::PageOffset => page_offset(old, target),
         };
-        put(code, r.offset, &new.map_err(bad)?.to_le_bytes()).ok_or(bad("it is outside the code"))?;
+        let new = new.map_err(|why| Failed::At(r.offset, why))?;
+        put(code, r.offset, &new.to_le_bytes()).ok_or(bad("it is outside the code"))?;
     }
     Ok(())
 }
 
 /// `b` from `place` to `target`.
-pub(super) fn branch(place: u32, target: u32) -> Result<u32, &'static str> {
+pub(super) fn branch(place: u32, target: u32) -> Result<u32, Refused> {
     call(0x1400_0000, place, target)
 }
 
 /// A jump through the pointer at `pointer`: `adrp x16`, `ldr x16, [x16]`, `br x16`.
-pub(super) fn stub(at: u32, pointer: u32) -> Result<[u32; 3], &'static str> {
+pub(super) fn stub(at: u32, pointer: u32) -> Result<[u32; 3], Refused> {
     Ok([page(0x9000_0010, at, pointer)?, page_offset(0xf940_0210, pointer)?, 0xd61f_0200])
 }
 
-fn call(old: u32, place: u32, target: u32) -> Result<u32, &'static str> {
+fn call(old: u32, place: u32, target: u32) -> Result<u32, Refused> {
     if old & 0x7c00_0000 != 0x1400_0000 {
-        return Err("a call must be a `bl` or `b`");
+        return Err(Refused::Wrong("a call must be a `bl` or `b`"));
     }
     let by = i64::from(target).wrapping_sub(i64::from(place));
     if by & 3 != 0 {
-        return Err("a call's target is not an instruction");
+        return Err(Refused::Wrong("a call's target is not an instruction"));
     }
-    let field = signed(by >> 2, 26).ok_or("a call reaches 128 MiB, and its target is farther")?;
+    let field = signed(by >> 2, 26).ok_or(Refused::Far("a call reaches 128 MiB, and its target is farther"))?;
     Ok((old & 0xfc00_0000) | field)
 }
 
-fn page(old: u32, place: u32, target: u32) -> Result<u32, &'static str> {
+fn page(old: u32, place: u32, target: u32) -> Result<u32, Refused> {
     if old & 0x9f00_0000 != 0x9000_0000 {
-        return Err("a page must be an `adrp`");
+        return Err(Refused::Wrong("a page must be an `adrp`"));
     }
     let by = i64::from(target >> 12).wrapping_sub(i64::from(place >> 12));
-    let field = signed(by, 21).ok_or("the page is too far")?;
+    let field = signed(by, 21).ok_or(Refused::Far("the page is too far"))?;
     Ok((old & 0x9f00_001f) | ((field & 3) << 29) | ((field >> 2) << 5))
 }
 
-fn page_offset(old: u32, target: u32) -> Result<u32, &'static str> {
+fn page_offset(old: u32, target: u32) -> Result<u32, Refused> {
     let low = target & 0xfff;
     let scale = if old & 0xffc0_0000 == 0x9100_0000 {
         0
@@ -75,10 +94,10 @@ fn page_offset(old: u32, target: u32) -> Result<u32, &'static str> {
         // The size field, and 16 bytes for a whole vector register.
         if old & 0xc480_0000 == 0x0480_0000 { 4 } else { old >> 30 }
     } else {
-        return Err("a page offset must be an `add`, or a load or store with an unsigned offset");
+        return Err(Refused::Wrong("a page offset must be an `add`, or a load or store with an unsigned offset"));
     };
     if low & (1u32 << scale).wrapping_sub(1) != 0 {
-        return Err("the address isn't aligned for this load or store");
+        return Err(Refused::Wrong("the address isn't aligned for this load or store"));
     }
     Ok((old & 0xffc0_03ff) | ((low >> scale) << 10))
 }
@@ -128,8 +147,13 @@ mod tests {
         let mut symbols = crate::artifact::Symbols::new();
         let target = symbols.intern("f", crate::artifact::Origin::Rok).unwrap();
         let r = Reloc { offset: 0, kind: RelocKind::Call, target, addend: 0 };
-        let run = |r: Reloc, at, to| relocate(&mut 0x9400_0000u32.to_le_bytes(), at, &[r], |_| to);
+        let relocated = |r: Reloc, at, data, to| relocate(&mut 0x9400_0000u32.to_le_bytes(), at, &[r], data, |_| to);
+        // As constants, which take addends.
+        let run = |r, at, to| relocated(r, at, 0, to);
         assert_eq!(run(r, 0, Some(8)), Ok(()));
+        assert_eq!(run(Reloc { addend: 4, ..r }, 0, Some(8)), Ok(()));
+        assert_eq!(relocated(r, 0, 12, Some(8)), Ok(()));
+        assert!(matches!(relocated(Reloc { addend: 4, ..r }, 0, 12, Some(8)), Err(Failed::At(0, Refused::Wrong(_)))));
         assert_eq!(run(r, 0, None), Err(Failed::Undefined(target)));
         for (r, at, to) in [
             (Reloc { offset: 2, ..r }, 0, 8),

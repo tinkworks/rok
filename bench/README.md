@@ -121,37 +121,57 @@ Monitoring (#15): the counters are always on. Timing one run in 64 changed the c
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
 are hand-assembled, at about the size the back end should reach for the 100k-line program: 9,211 functions, one
 for each of that program's, of 58 to 82 instructions, each with a call to the one before, three to a panic function
-and one constant loaded. That is 9,219 artifacts of 2,585,766 bytes with 55,272 relocations, and a file of 3,270,706
-bytes. It runs the program first, fresh and patched, and then takes 200 links and patches after 10 to warm up.
+and one constant loaded. That is 9,219 artifacts of 2,585,770 bytes with 55,272 relocations, and a file of 3,270,706
+bytes. It takes 200 links and 200 edits of each kind, after 10 to warm up. Each edit patches one function, writes
+the file and runs it twice; a run calls every function.
 
-2026-12-21, 21:44 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 3.9 to 4.1 (other builds
+2026-12-21, 22:26 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 7.5 to 9.4 (other builds
 running), rustc 1.100.1, `cargo bench --bench link` (the release profile), three runs, medians:
 
 | Full link | 1 thread | 2 | 4 | 8 |
 |---|---|---|---|---|
-| Layout | 35 to 36 µs | 35 µs | 34 to 35 µs | 36 to 38 µs |
-| Headers, code and symbols | 138 to 142 µs | 140 to 141 µs | 139 to 141 µs | 152 to 154 µs |
-| Relocations | 137 to 138 µs | 137 µs | 137 µs | 137 µs |
-| Signing | 1.3 ms | 0.70 ms | 0.38 ms | 0.26 to 0.29 ms |
-| Reading the tables back | 41 to 42 µs | 42 µs | 43 µs | 43 µs |
-| **All, in memory** | 1.6 to 1.7 ms | 1.1 ms | 0.74 ms | 0.63 to 0.66 ms |
-| File write and rename | 0.33 to 0.35 ms | 0.33 to 0.35 ms | 0.33 to 0.35 ms | 0.35 ms |
-| **With the file** | 2.0 ms | 1.4 ms | 1.1 ms | 1.0 ms |
+| Layout, with the names and imports in use | 0.12 ms | 0.12 ms | 0.12 ms | 0.12 ms |
+| Headers, code and symbols | 0.16 ms | 0.16 ms | 0.16 ms | 0.16 ms |
+| Relocations | 0.15 ms | 0.15 ms | 0.15 ms | 0.15 ms |
+| Signing | 1.3 ms | 0.71 ms | 0.39 ms | 0.30 to 0.31 ms |
+| Reading the tables back | 0.04 ms | 0.04 ms | 0.04 ms | 0.04 ms |
+| **All, in memory** | 1.8 ms | 1.2 ms | 0.86 to 0.87 ms | 0.78 to 0.79 ms |
+| File write and rename | 0.44 to 0.75 ms | 0.42 to 0.53 ms | 0.41 to 0.44 ms | 0.41 to 0.42 ms |
+| **With the file** | 2.2 to 2.5 ms | 1.6 to 1.7 ms | 1.3 ms | 1.2 ms |
 
-| Patch of one function | In memory | File | Both |
-|---|---|---|---|
-| It fits its place | 18 µs | 0.32 to 0.34 ms | 0.33 to 0.36 ms |
-| It lives in the spare room | 18 to 19 µs | 0.50 to 0.53 ms | 0.52 to 0.55 ms |
+| Edit of one function | It fits its place | It lives in the spare room |
+|---|---|---|
+| Patch in memory, signing included | 23 to 24 µs | 23 to 24 µs |
+| File write and rename | 0.68 to 0.71 ms | 0.62 to 0.71 ms |
+| First run, to its end | 3.6 to 3.7 ms | 3.5 to 3.7 ms |
+| **Edit to output**, all three | 4.3 to 4.4 ms | 4.2 to 4.4 ms |
+| A second run | 2.5 to 2.7 ms | 2.3 to 2.6 ms |
 
-**The 1 ms goal is met in memory from 4 threads on; with the file it takes 8, and only just** (medians of 1.0 ms).
+**The 1 ms goal is met in memory from 4 threads on, and missed with the file:** 1.2 ms on 8. An earlier version
+took 1.0 ms with the file at a load of 4. Writing only the names in use, so that an edit and a first build give the
+same bytes, added about 0.08 ms to the layout; the busier machine probably accounts for much of the rest, as parts that
+didn't change got slower too.
 Hashing 3.2 MB on one core takes longer than the goal alone, at about 2.5 GB/s with the processor's SHA-256
-instructions. Only the signing uses the threads. Relocations cost 2.5 ns each, 14% of 1 ms: the price of
-position-independent code, kept. Next, if it matters: copying and relocating on the threads too, or comparing each
-page with the last link's and hashing only those that changed.
+instructions. Only the signing uses the threads. Relocations cost 2.7 ns each: the price of position-independent
+code, kept. Next, if it matters: copying and relocating on the threads too, or comparing each page with the last
+link's and hashing only those that changed.
 
-The first patch of an image takes 0.45 to 0.50 ms in memory, because it indexes the names. A process that starts
-from the file reads and parses it first, in 0.13 ms.
+Joining the stores of 8 back-end threads takes another 1.1 ms on one thread, mostly for names and copying. The first
+patch of an image takes 0.45 to 0.48 ms in memory, because it indexes the names. A process that starts from the
+file reads and parses it first, in 0.13 to 0.14 ms.
 
-macOS checks a new file when it first runs. That run took 3.5 to 3.9 ms for the linked program and 5.5 to 10.4 ms for
-the patched one, once 33 ms, against 2.1 to 2.2 ms for a second run (one sample each). This counts against the
-20 ms goal for an edit, and the linker can't change it.
+**Why a patch writes the whole file.** macOS checks a new file when it first runs. A file cloned from the old one with
+only the changes written was slower to start than one written whole. The same edit both ways, in turn, 100 times
+(30 for the larger file), three rounds, medians, 22:05 UTC, 1-minute load 12 to 19, with a program that is no longer in
+the tree, since only the faster way was kept:
+
+| | Clone and changes | Whole file |
+|---|---|---|
+| 3.3 MB: write | 0.73 to 1.1 ms | 0.49 to 0.64 ms |
+| 3.3 MB: first run | 7.2 to 8.3 ms | 3.1 to 3.5 ms |
+| 3.3 MB: edit to output | 8.1 to 9.5 ms | 3.6 to 4.1 ms |
+| 31 MB: write | 2.1 to 2.3 ms | 4.5 to 4.7 ms |
+| 31 MB: first run | 59 to 62 ms | 21 to 23 ms |
+| 31 MB: edit to output | 62 to 65 ms | 26 to 28 ms |
+
+A second run took the same time either way: about 2 ms, and 17 ms for the larger file.
