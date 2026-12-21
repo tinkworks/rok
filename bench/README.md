@@ -111,6 +111,11 @@ tokens from a table of their kinds; runs of text that are formatted already copi
 included; comments found by a search for `//` and `/*` rather than gap by gap; and a line that fits as it is
 printed without looking for the lists and operators in it.
 
+## rok against rustc
+
+`cargo bench --bench compare` times rustc, and rok once it can compile, on six programs: compile, rebuild after an edit, run,
+size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
+
 ## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled

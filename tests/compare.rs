@@ -1,0 +1,269 @@
+//! The benchmark harness of bench/compare/, with shell scripts for compilers: nothing here is timed for real.
+
+#[path = "../bench/compare/mod.rs"]
+mod compare;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use compare::machine::{Machine, load, parse_load};
+use compare::process::{answer, peak_memory, run};
+use compare::programs::{Program, Version, all, generated};
+use compare::report::{Context, markdown, perf_report, quote, samples_json};
+use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median};
+
+/// An empty folder for one test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("compare-test-{name}"));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+
+fn plan(dir: &Path) -> Plan {
+    Plan { warmups: 2, runs: 3, limit: Duration::from_secs(20), work: dir.join("work") }
+}
+
+/// A fake compiler: a shell script that gets the source as `$1`, the output as `$2` and the cache as `$3`.
+fn tool(name: &str, script: &str) -> Tool {
+    Tool {
+        name: name.to_owned(),
+        version: "1.0".to_owned(),
+        language: Language::Rust,
+        compile: ["sh", "-c", script, "sh", "{src}", "{out}", "{cache}"].map(str::to_owned).to_vec(),
+        incremental: false,
+        missing: None,
+        hidden: vec![],
+    }
+}
+
+/// The fake programs are shell scripts too, so copying one compiles it.
+const COPY: &str = "cp \"$1\" \"$2\" && chmod +x \"$2\"";
+
+fn version(output: &str) -> Version {
+    Version { rust: format!("#!/bin/sh\necho {output}\n"), rok: "not a script".to_owned(), output: format!("{output}\n") }
+}
+
+fn program(edits: bool) -> Program {
+    let edit = |n: usize| version(&format!("edit {n}"));
+    Program { name: "fake".to_owned(), base: version("42"), edit: edits.then(|| Box::new(edit) as Box<_>) }
+}
+
+fn samples(rows: &[Row], tool: usize, metric: Metric) -> &Result<Vec<f64>, Gap> {
+    let mut found = rows.iter().filter(|r| r.tool == tool && r.metric == metric);
+    let row = found.next().unwrap_or_else(|| panic!("no {metric:?} for {tool}"));
+    assert!(found.next().is_none(), "{metric:?} twice for {tool}");
+    &row.samples
+}
+
+/// The one failure of a tool, which every metric of it must give.
+fn failure(dir: &Path, script: &str, limit: Duration) -> String {
+    let tools = [tool("broken", script), tool("good", COPY)];
+    let rows = measure(&Plan { limit, ..plan(dir) }, &[program(true)], &tools, |_| {}).unwrap();
+    let Err(Gap::Failed(why)) = samples(&rows, 0, Metric::Run) else { panic!("it has a run time") };
+    assert!(rows.iter().filter(|r| r.tool == 0 && r.metric != Metric::Compile).all(|r| r.samples == Err(Gap::Failed(why.clone()))));
+    // The compiler beside it is timed all the same.
+    assert_eq!(samples(&rows, 1, Metric::Run).as_ref().unwrap().len(), 3);
+    why.clone()
+}
+
+#[test]
+fn median_is_the_middle_sample_or_the_mean_of_two() {
+    assert_eq!(median(&[]), None);
+    assert_eq!(median(&[5.0]), Some(5.0));
+    assert_eq!(median(&[9.0, 1.0, 100.0]), Some(9.0));
+    assert_eq!(median(&[4.0, 1.0, 100.0, 2.0]), Some(3.0));
+}
+
+#[test]
+fn every_rok_program_parses_and_the_written_ones_are_formatted() {
+    let programs = all();
+    assert_eq!(
+        programs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["hello", "fib", "sieve", "structs", "10k lines", "100k lines"]
+    );
+    for program in &programs {
+        let edited = program.edit.as_ref().map(|edit| edit(3).rok);
+        for text in edited.iter().chain([&program.base.rok]) {
+            let tree = rok::syntax::parse(text).unwrap();
+            assert!(tree.diagnostics().is_empty(), "{}: {:?}", program.name, tree.diagnostics().first());
+            assert!(rok::fmt::format(text).unwrap() == *text, "{} is not formatted", program.name);
+        }
+    }
+}
+
+#[test]
+fn the_structs_program_is_the_same_text_in_both_languages() {
+    let structs = &all()[3].base;
+    assert_eq!(structs.rok.replace("print_i64(pull)", "println!(\"{pull}\")"), structs.rust);
+}
+
+#[test]
+fn a_generated_program_has_its_lines_and_an_edit_changes_one_function() {
+    let program = generated("10k", 10_000);
+    assert_eq!(program.base.rok.lines().count(), 10_000);
+    assert_eq!(program.base.rust, generated("again", 10_000).base.rust, "two calls gave two programs");
+    let edit = program.edit.unwrap();
+    let mut outputs = vec![program.base.output];
+    for n in 0..12 {
+        let edited = edit(n);
+        for (before, after) in [(&program.base.rust, &edited.rust), (&program.base.rok, &edited.rok)] {
+            assert_eq!(before.lines().count(), after.lines().count());
+            let changed: Vec<usize> = before.lines().zip(after.lines()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+            let (first, last) = (changed[0], changed[changed.len() - 1]);
+            let between: Vec<&str> = after.lines().skip(first).take(last - first).collect();
+            assert!(!between.iter().any(|l| l.contains("fn ")), "more than one body changed");
+        }
+        assert!(!outputs.contains(&edited.output), "edit {n} doesn't show in the output");
+        outputs.push(edited.output);
+    }
+}
+
+#[test]
+fn warm_ups_are_dropped_and_only_an_edit_finds_the_cache() {
+    let dir = scratch("counts");
+    let log = dir.join("log");
+    // Says whether the cache was empty, and whether there was an output already.
+    let script = format!(
+        "{{ ls \"$3\" | grep -q used && printf kept || printf empty; test -e \"$2\" && echo ' old' || echo ' none'; }} >> '{}'; touch \"$3/used\"; {COPY}",
+        log.display()
+    );
+    let tools = [Tool { incremental: true, ..tool("fake", &script) }, tool("plain", COPY)];
+    let mut heard = Vec::new();
+    let rows = measure(&plan(&dir), &[program(true)], &tools, |name| heard.push(name.to_owned())).unwrap();
+    assert_eq!(heard, ["fake"]);
+    for metric in [Metric::Compile, Metric::Run, Metric::Edit, Metric::EditToOutput] {
+        let samples = samples(&rows, 0, metric).as_ref().unwrap();
+        assert_eq!(samples.len(), 3, "{metric:?}");
+        assert!(samples.iter().all(|&s| s > 0.0));
+    }
+    let size = f64::from(u32::try_from(program(false).base.rust.len()).unwrap());
+    assert_eq!(samples(&rows, 0, Metric::Size), &Ok(vec![size]));
+    let [edit, to_output] = [Metric::Edit, Metric::EditToOutput].map(|m| samples(&rows, 0, m).as_ref().unwrap());
+    assert!(edit.iter().zip(to_output).all(|(edit, output)| edit < output));
+    assert!(!rows.iter().any(|r| r.tool == 1 && r.metric == Metric::Edit), "an edit was timed without a cache");
+
+    let log = fs::read_to_string(log).unwrap();
+    let memory = if Path::new("/usr/bin/time").exists() { 3 } else { 0 };
+    assert_eq!(log, "empty none\n".repeat(5 + memory) + &"kept old\n".repeat(5));
+    assert!(!dir.join("work").exists(), "the work folder was left behind");
+}
+
+#[test]
+fn a_wrong_output_gives_no_time() {
+    let script = "printf '#!/bin/sh\\necho 41\\n' > \"$2\"; chmod +x \"$2\"";
+    let why = failure(&scratch("wrong"), script, Duration::from_secs(20));
+    assert_eq!(why, r#"wrong output: "41\n" instead of "42\n""#);
+}
+
+#[test]
+fn an_edit_that_changes_nothing_gives_no_time() {
+    let dir = scratch("stale");
+    // A compiler that never builds a second time.
+    let script = format!("test -e \"$2\" || {{ {COPY}; }}");
+    let tools = [Tool { incremental: true, ..tool("stale", &script) }];
+    let rows = measure(&plan(&dir), &[program(true)], &tools, |_| {}).unwrap();
+    assert!(samples(&rows, 0, Metric::Run).is_ok());
+    let wrong = Err(Gap::Failed(r#"wrong output: "42\n" instead of "edit 0\n""#.to_owned()));
+    assert_eq!(samples(&rows, 0, Metric::Edit), &wrong);
+    assert_eq!(samples(&rows, 0, Metric::EditToOutput), &wrong);
+}
+
+#[test]
+fn a_compiler_that_fails_says_why() {
+    let limit = Duration::from_secs(20);
+    let why = failure(&scratch("fails"), "echo 'warning: x' >&2; echo 'error: no such thing' >&2; exit 3", limit);
+    assert_eq!(why, "compile: exit status 3: error: no such thing");
+    assert_eq!(failure(&scratch("signal"), "kill -KILL $$", limit), "compile: signal 9");
+    assert_eq!(failure(&scratch("nothing"), "exit 0", limit), "compile: it made no file");
+}
+
+#[test]
+fn a_command_that_hangs_is_stopped_with_what_it_started() {
+    // The process in the background holds the output open: if it were left alive, `run` would say so.
+    let argv = ["sh", "-c", "sleep 1000 & sleep 1000"].map(str::to_owned);
+    assert_eq!(run(&argv, Duration::from_millis(200)).err().unwrap(), "still running after 200ms");
+}
+
+#[test]
+fn a_missing_compiler_is_never_started() {
+    let dir = scratch("missing");
+    let marker = dir.join("started");
+    let script = format!("touch '{}'", marker.display());
+    let missing = |gap| Tool { incremental: true, missing: Some(gap), language: Language::Rok, ..tool("none", &script) };
+    let tools = [missing(Gap::NotYet), missing(Gap::NotInstalled)];
+    let rows = measure(&plan(&dir), &[program(true)], &tools, |_| {}).unwrap();
+    assert_eq!(rows.len(), 16);
+    assert!(rows.iter().all(|r| r.samples == Err(if r.tool == 0 { Gap::NotYet } else { Gap::NotInstalled })));
+    assert!(!marker.exists());
+}
+
+fn context(high: f64) -> Context {
+    let machine = Machine { cpu: "Fast \"1\"".to_owned(), cpus: 16, memory_gib: 128, system: "macOS 1".to_owned() };
+    Context { machine, date: "today".to_owned(), commit: "abc".to_owned(), load: Some((1.0, high)), warmups: 3, runs: 3 }
+}
+
+#[test]
+fn reports_hold_every_sample_and_no_number_for_a_gap() {
+    let row = |tool, metric, samples| Row { program: "fib".to_owned(), tool, metric, samples };
+    let tools = [tool("a", COPY), tool("b", COPY)];
+    let rows = [
+        row(0, Metric::Compile, Ok(vec![90.0, 85.06, 100.4])),
+        row(1, Metric::Compile, Err(Gap::NotYet)),
+        row(0, Metric::Size, Ok(vec![497_000.0])),
+        row(1, Metric::Size, Err(Gap::Failed("a | b".to_owned()))),
+        row(1, Metric::Edit, Err(Gap::NotInstalled)),
+    ];
+    let table = markdown(&context(1.5), &tools, &rows);
+    assert!(table.contains("| Program | a | b |\n|---|---|---|\n| fib | 90.0 ms (85.1 to 100) | not yet |\n"), "{table}");
+    assert!(table.contains("| fib | 497 kB | failed: a \\| b |\n"), "{table}");
+    assert!(table.contains("| Program | b |\n|---|---|\n| fib | not installed |\n"), "{table}");
+
+    let json = samples_json(&context(1.5), &tools, &rows);
+    assert!(json.contains(r#"{ "name": "fib / a / compile", "unit": "ms", "samples": [90.0000, 85.0600, 100.4000] }"#), "{json}");
+    assert!(json.contains(r#"{ "name": "fib / b / compile", "unit": "ms", "missing": "not yet" }"#), "{json}");
+
+    let report = perf_report(&context(1.5), &tools, &rows).unwrap();
+    let expected = format!(
+        r#"{{
+  "version": 1,
+  "machine": {{ "os": "{}", "arch": "{}", "cpu": "Fast \"1\"", "cpus": 16, "memory_gib": 128, "label": "abc" }},
+  "metrics": [
+    {{ "name": "fib / a / compile", "value": 90, "unit": "ms", "better": "lower" }},
+    {{ "name": "fib / a / size", "value": 497000, "unit": "bytes", "better": "lower" }}
+  ]
+}}
+"#,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    assert_eq!(report, expected);
+    assert_eq!(perf_report(&context(1.5), &tools, &rows[1..2]), None);
+    assert_eq!(quote("a\"\\\n"), r#""a\"\\\u000a""#);
+}
+
+#[test]
+fn a_high_load_is_warned_about() {
+    let tools = [tool("a", COPY)];
+    assert_eq!(context(4.0).warning(), None);
+    assert!(!markdown(&context(4.0), &tools, &[]).contains("**"));
+    assert!(markdown(&context(4.1), &tools, &[]).contains("**The load was high** (over 4 on 16 cores)"));
+    assert!(Context { load: None, ..context(1.0) }.warning().unwrap().contains("unknown"));
+}
+
+#[test]
+fn facts_about_the_machine_are_read_from_what_its_commands_print() {
+    assert_eq!(parse_load("17:06  up 1 day, 18:52, 1 user, load averages: 9.13 9.64 8.88"), Some(9.13));
+    assert_eq!(parse_load("10:00:00 up 1 min,  0 users,  load average: 0.52, 0.58, 0.59"), Some(0.52));
+    assert_eq!(parse_load("up 1 day"), None);
+    assert_eq!(peak_memory("0.01 real\n   1654784  maximum resident set size\n   0  average shared memory size\n"), Some(1_654_784));
+    assert_eq!(peak_memory("\tMaximum resident set size (kbytes): 2048\n\tPage size (bytes): 4096\n"), Some(2_097_152));
+    assert_eq!(peak_memory("error"), None);
+    assert_eq!(answer(&["false"]), None);
+    let machine = Machine::read().unwrap();
+    assert!(machine.cpus > 0 && machine.memory_gib > 0 && !machine.cpu.is_empty() && !machine.system.is_empty());
+    assert!(load().is_some());
+}

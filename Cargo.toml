@@ -9,6 +9,11 @@ repository = "https://github.com/tinkworks/rok"
 publish = false
 
 [[bench]]
+name = "compare"
+path = "bench/compare/main.rs"
+harness = false
+
+[[bench]]
 name = "link"
 path = "bench/link.rs"
 harness = false
@@ -74,7 +79,3 @@ incremental = false
 codegen-units = 1
 lto = "thin"
 strip = true
-
-# bench/fib.rs and bench/sieve.rs are programs the benchmark harness runs (bench/README.md), not targets.
-[package.metadata.cargo-shear]
-ignored-paths = ["bench/fib.rs", "bench/sieve.rs"]
