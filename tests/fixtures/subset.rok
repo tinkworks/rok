@@ -1,0 +1,74 @@
+// Every construct of docs/syntax.md once, in the layout of docs/fmt.md: `rok fmt --check` in CI
+// and the formatter's tests keep it formatted.
+struct Point {
+    x: i64,
+    y: u64,
+}
+
+struct Grid {
+    cells: [bool; 64],
+    ok: bool,
+}
+
+struct Empty {}
+
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        return n;
+    }
+    fib(n - 1) + fib(n - 2)
+}
+
+/* A block comment /* nested */ here. */
+fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
+    let mut i = 0;
+    let p: Point = Point { x: 1, y: 2 }; // a trailing comment
+    let a = [1, 2, 3];
+    let z = [0; 8];
+
+    while i < 3 {
+        *out += xs[i] * a[i] + p.x;
+        i += 1;
+    }
+    loop {
+        if k == 0 {
+            break;
+        } else if k > 9 {
+            k -= 2;
+            continue;
+        } else {
+            k = k - 1
+        }
+    }
+    let v = loop {
+        break 7
+    };
+    print_i64(alloc_array(4)[0] + v + -z[1] + !true);
+    ;
+}
+
+fn wide(
+    first_argument_with_a_long_name: i64,
+    second_argument_with_a_long_name: &mut [u64],
+    third: bool,
+) -> bool {
+    third && first_argument_with_a_long_name > 0 // the last expression is the value
+}
+
+fn broken(grid: Grid, first_condition: bool, second_condition: bool) -> i64 {
+    let total = first_long_factor_name * weight_of_first
+        + second_long_factor_name * weight_of_second
+        + third_value;
+    let short = if first_condition { 1 } else { 2 };
+    let table = [
+        2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+        97, 101,
+    ];
+    if first_condition && second_condition && total > another_function(short /* why */, table)
+        || grid.ok
+    {
+        return total // a comment in an expression
+            + 1;
+    }
+    short
+}
