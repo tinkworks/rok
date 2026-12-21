@@ -8,7 +8,8 @@ milestone: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion
 
 ## Tokens
 
-Every byte of a file is in exactly one token, so the tokens give the text back.
+The input is UTF-8 text (`&str`). Every byte of that text is in exactly one token, so the tokens give the text back.
+A file that isn't UTF-8 never reaches the lexer: what happens to one is not decided yet.
 
 ```text
 whitespace    = (' ' | '\t' | '\n' | '\r')+
@@ -136,4 +137,4 @@ alone: items are independent, and the lexer can start at any item's first byte.
   recovery, spans, nesting of 100,000 levels and chains of 100,000 links.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset
   parse without an error and print back byte for byte; random pieces of the language, random bytes
-  and damaged programs print back byte for byte, keep the tree's shape and never panic.
+  (decoded as UTF-8 first, invalid sequences replaced) and damaged programs print back byte for byte, keep the tree's shape and never panic.
