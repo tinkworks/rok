@@ -39,6 +39,30 @@ there are no SIMD loads, and `std::simd` is nightly only; the masks are already 
 compiler. Under 2 ms would need about 6 cycles a token for both, so it takes either items parsed in
 parallel (recovery ends any open block at `fn` or `struct`, docs/syntax.md) or SIMD in the lexer.
 
+## Format
+
+The same run of `parse.rs` then times `rok fmt` (#26, [docs/fmt.md](../docs/fmt.md)) on the tree of that
+program, which comes out as 136,843 lines, and on the tree of what it printed: a file formatted already,
+as `rok fmt --check` sees in CI. The goal is under the parse time plus 50%.
+
+2026-12-21, 21:22 UTC, the same Apple M3 Max, macOS, 1-minute load 3.0, rustc 1.100.1,
+`cargo bench --bench parse`, three runs:
+
+| Phase | Min | Median | Median / lex and parse |
+|---|---|---|---|
+| Lex and parse | 4.18 to 4.40 ms | 4.20 to 4.45 ms | |
+| Format the tree | 6.03 to 6.14 ms | 6.14 to 6.25 ms | 1.41 to 1.46 |
+| Format the tree of the formatted text | 5.68 to 5.85 ms | 5.88 to 6.14 ms | 1.37 to 1.39 |
+
+**The goal is met.** The first version took 16.6 ms (median, same machine and command, 2026-12-21
+20:48 UTC, load 5 to 9). What made the difference: the space between two tokens from a table of their
+kinds; runs of text that are formatted already copied at once, line breaks included; comments found by
+a search for `//` and `/*` rather than gap by gap; and short paths in the printer for ordinary tokens,
+statements, blocks and lists that fit.
+
+What is left is in the printer's loop, about 8 ns a token: the class of each token, the check for a
+comment and the copy, with branches it can't predict.
+
 ## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled
