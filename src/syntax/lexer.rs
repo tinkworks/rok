@@ -1,15 +1,16 @@
-//! Text to tokens. Every byte is in exactly one token, so the tokens give back the text.
+//! Text to tokens. Trivia (whitespace and comments) is not a token: it is the gap between one token's
+//! end and the next one's start, so the tokens and their gaps give back every byte of the text.
 
 use super::{Diagnostic, Kind, Span, TooLarge};
 
-/// The tokens of one text: a kind per token and where each starts.
+/// The tokens of one text: a kind and a span per token.
 ///
-/// The last token is `Eof`, empty, at the end of the text. `starts` has one entry more than `kinds`, the
-/// length of the text, so that token `i` is `starts[i]..starts[i + 1]`.
+/// The last token is `Eof`, empty, at the end of the text. Token `i` is `spans[i]`; the bytes
+/// before it, from the end of token `i - 1` (or 0), are trivia.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tokens {
     pub(super) kinds: Vec<Kind>,
-    pub(super) starts: Vec<u32>,
+    pub(super) spans: Vec<Span>,
     pub(super) errors: Vec<Diagnostic>,
 }
 
@@ -24,16 +25,22 @@ impl Tokens {
         self.kinds.is_empty()
     }
 
-    /// The kind of token `i`.
+    /// The kind of token `i`. Never trivia.
     pub fn kind(&self, i: usize) -> Kind {
         self.kinds.get(i).copied().unwrap_or(Kind::Eof)
     }
 
     /// The bytes of token `i`.
     pub fn span(&self, i: usize) -> Span {
-        let start = self.starts.get(i).copied().unwrap_or(0);
-        let end = self.starts.get(i.saturating_add(1)).copied().unwrap_or(start);
-        Span { start, end }
+        self.spans.get(i).copied().unwrap_or_default()
+    }
+
+    /// The trivia before token `i`: from the end of the token before it, or the start of the text, to
+    /// its start. Empty if there is none. [`trivia`] splits it into whitespace and comments.
+    pub fn trivia_before(&self, i: usize) -> Span {
+        let end = self.span(i).start;
+        let start = i.checked_sub(1).map_or(0, |p| self.span(p).end);
+        Span { start: start.min(end), end }
     }
 }
 
@@ -43,22 +50,195 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
     let Ok(len) = u32::try_from(b.len()) else { return Err(TooLarge) };
     // At most a token a byte, and Eof. Reserving for the worst case costs only address space: pages
     // that are never written are never mapped.
-    let guess = b.len().saturating_add(2);
+    let guess = b.len().saturating_add(1);
     let mut kinds = Vec::with_capacity(guess);
-    let mut starts = Vec::with_capacity(guess);
+    let mut spans = Vec::with_capacity(guess);
     let mut errors = Vec::new();
-    let mut i = 0usize;
-    while let Some(&c) = b.get(i) {
-        let (kind, end) = scan(b, i, c, &mut errors);
-        kinds.push(kind);
-        starts.push(offset(i));
-        i = end;
+    let (ident, first) = masks(b);
+    let mut block = 0usize;
+    let mut bits = first.first().copied().unwrap_or(0);
+    loop {
+        // The next token's first byte is the next bit: no token waits on the one before it.
+        while bits == 0 {
+            block = block.saturating_add(1);
+            let Some(&next) = first.get(block) else { break };
+            bits = next;
+        }
+        if bits == 0 {
+            break;
+        }
+        // Offsets are below 4 GiB (checked above), so adding a few to one can't overflow.
+        let i = block.wrapping_mul(64).wrapping_add(bits.trailing_zeros() as usize);
+        bits &= bits.wrapping_sub(1);
+        if i >= b.len() {
+            break;
+        }
+        // Everything about the token comes from its first eight bytes and the word mask, with no branch
+        // on its kind: a word's length is in the mask (0 for anything else), punctuation's in the table
+        // (0 for a word).
+        let w = load8(b, i);
+        let run = ident_end(&ident, i).wrapping_sub(i);
+        let after = i.wrapping_add(run);
+        let (base, len) = PAIRS[(w & 0xFFFF) as usize];
+        let (start, stop) = (offset(i), offset(after.wrapping_add(usize::from(len))));
+        if len == SPECIAL || (base == Kind::Int && at(b, after) == b'.') {
+            // Comments, floats, shifts and errors: rare, read byte by byte. Bytes inside them may be
+            // marked as first bytes, so go on from the end.
+            let (kind, end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
+            if !kind.is_trivia() {
+                kinds.push(kind);
+                spans.push(Span { start, end: offset(end) });
+            }
+            block = end.wrapping_shr(6);
+            bits = first.get(block).copied().unwrap_or(0) & u64::MAX.wrapping_shl(bit_u32(end & 63));
+        } else {
+            kinds.push(keyword_or(w, run, base));
+            spans.push(Span { start, end: stop });
+            // The second byte of punctuation such as `==` is marked too: it is the next bit.
+            if len == 2 {
+                if bits == 0 {
+                    block = block.wrapping_add(1);
+                    bits = first.get(block).copied().unwrap_or(0);
+                }
+                bits &= bits.wrapping_sub(1);
+            }
+        }
     }
     kinds.push(Kind::Eof);
-    starts.push(len);
-    starts.push(len);
-    Ok(Tokens { kinds, starts, errors })
+    spans.push(Span { start: len, end: len });
+    Ok(Tokens { kinds, spans, errors })
 }
+
+/// The pieces of trivia in `span`, a gap between two tokens (`Tokens::trivia_before`): whitespace, line
+/// comments and block comments, in order.
+pub fn trivia(text: &str, span: Span) -> impl Iterator<Item = (Kind, Span)> + '_ {
+    let b = text.as_bytes();
+    let mut i = span.start as usize;
+    let end = (span.end as usize).min(b.len());
+    let mut sink = Vec::new();
+    std::iter::from_fn(move || {
+        let c = *b.get(i).filter(|_| i < end)?;
+        let (kind, next) = scan(b, i, c, &mut sink);
+        let piece = (kind, self::span(i, next));
+        i = next;
+        Some(piece)
+    })
+}
+
+/// Bit `j` of word `k` of each mask is about byte `64 k + j`: one mask of the bytes that can be in a word
+/// (letters, digits, `_`), one of the bytes a token may start at: the first byte of a word and every byte
+/// that is neither in a word nor whitespace. Past the end the bytes count as such starts, and one more
+/// word of zeros ends every run.
+fn masks(b: &[u8]) -> (Vec<u64>, Vec<u64>) {
+    let words = b.len().div_ceil(64).saturating_add(1);
+    let mut ident = Vec::with_capacity(words);
+    let mut first = Vec::with_capacity(words);
+    let mut carry = 0u64;
+    let mut emit = |(word, space): (u64, u64)| {
+        first.push((word & !(word.wrapping_shl(1) | carry)) | !(word | space));
+        carry = word.wrapping_shr(63);
+        ident.push(word);
+    };
+    let (chunks, rest) = b.as_chunks::<64>();
+    for chunk in chunks {
+        emit(classify(chunk));
+    }
+    if !rest.is_empty() {
+        let mut pad = [0u8; 64];
+        if let Some(head) = pad.get_mut(..rest.len()) {
+            head.copy_from_slice(rest);
+        }
+        emit(classify(&pad));
+    }
+    ident.push(0);
+    (ident, first)
+}
+
+/// The word and whitespace masks of 64 bytes: a byte of 0 or 1 per input byte, which the compiler
+/// computes 16 at a time, then eight of those bytes to eight bits by one multiplication.
+#[inline]
+fn classify(chunk: &[u8]) -> (u64, u64) {
+    let mut word = [0u8; 64];
+    let mut space = [0u8; 64];
+    for ((&c, w), s) in chunk.iter().zip(&mut word).zip(&mut space) {
+        let lower = c | 0x20;
+        *w = u8::from(lower.wrapping_sub(b'a') < 26) | u8::from(c.wrapping_sub(b'0') < 10) | u8::from(c == b'_');
+        *s = u8::from(c == b' ') | u8::from(c == b'\n') | u8::from(c == b'\t') | u8::from(c == b'\r');
+    }
+    (pack(&word), pack(&space))
+}
+
+/// 64 bytes of 0 or 1 to 64 bits.
+#[inline]
+fn pack(v: &[u8; 64]) -> u64 {
+    let mut m = 0u64;
+    for (k, &eight) in (0u32..).zip(v.as_chunks::<8>().0) {
+        let w = u64::from_le_bytes(eight);
+        m |= w.wrapping_mul(0x0102_0408_1020_4080).wrapping_shr(56).wrapping_shl(k.saturating_mul(8));
+    }
+    m
+}
+
+fn bit_u32(bit: usize) -> u32 {
+    u32::try_from(bit).unwrap_or(0)
+}
+
+/// Where the word that starts at `i` ends: the next byte not in `ident`, found a block at a time.
+#[inline]
+fn ident_end(ident: &[u64], i: usize) -> usize {
+    let (mut block, mut bit) = (i.wrapping_shr(6), i & 63);
+    let mut end = i;
+    loop {
+        // Shifted in from the top are zeros, which end the run at the block's end: look at the next one.
+        let run = (!ident.get(block).copied().unwrap_or(0).wrapping_shr(bit_u32(bit))).trailing_zeros() as usize;
+        end = end.wrapping_add(run);
+        if run.wrapping_add(bit) < 64 {
+            return end;
+        }
+        block = block.wrapping_add(1);
+        bit = 0;
+    }
+}
+
+/// A token that `scan` reads: comments, shifts, which may take a third byte, and errors.
+const SPECIAL: u8 = u8::MAX;
+
+/// For the first two bytes of a token, as a little-endian `u16`, its kind and length: a length of 0 is
+/// a word, whose length is in the mask, and `SPECIAL` is left to `scan`. 128 KiB, of which a text
+/// touches a few lines.
+static PAIRS: [(Kind, u8); 65536] = {
+    let mut t = [(Kind::ErrorToken, SPECIAL); 65536];
+    let mut index = 0usize;
+    while index < 65536 {
+        #[expect(clippy::cast_possible_truncation, reason = "the low byte")]
+        let c = index as u8;
+        #[expect(clippy::cast_possible_truncation, reason = "the high byte")]
+        let next = (index >> 8) as u8;
+        t[index] = match (c, next) {
+            (b'a'..=b'z' | b'A'..=b'Z' | b'_', _) => (Kind::Ident, 0),
+            (b'0'..=b'9', _) => (Kind::Int, 0),
+            (b'(', _) => (Kind::LParen, 1),
+            (b')', _) => (Kind::RParen, 1),
+            (b'{', _) => (Kind::LBrace, 1),
+            (b'}', _) => (Kind::RBrace, 1),
+            (b'[', _) => (Kind::LBracket, 1),
+            (b']', _) => (Kind::RBracket, 1),
+            (b',', _) => (Kind::Comma, 1),
+            (b';', _) => (Kind::Semi, 1),
+            (b':', _) => (Kind::Colon, 1),
+            (b'.', _) => (Kind::Dot, 1),
+            (b'/', b'/' | b'*') | (b'<', b'<') | (b'>', b'>') => (Kind::ErrorToken, SPECIAL),
+            (b'-', b'>') => (Kind::Arrow, 2),
+            (b'&', b'&') => (Kind::AmpAmp, 2),
+            (b'|', b'|') => (Kind::PipePipe, 2),
+            (b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^', b'=') => (operator(c).1, 2),
+            (b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^', _) => (operator(c).0, 1),
+            _ => (Kind::ErrorToken, SPECIAL),
+        };
+        index += 1;
+    }
+    t
+};
 
 /// An offset already known to be at most the length, which fits in `u32`.
 fn offset(i: usize) -> u32 {
@@ -78,7 +258,7 @@ const WS: u8 = 1;
 const IDENT: u8 = 2;
 const DIGIT: u8 = 4;
 
-const CLASS: [u8; 256] = {
+static CLASS: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut c = 0usize;
     while c < 256 {
@@ -111,6 +291,7 @@ fn skip(b: &[u8], i: usize, keep: u8) -> usize {
 }
 
 /// The token that starts at `i`, whose first byte is `c`, and where it ends. Records lexical errors.
+#[inline(never)]
 fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize) {
     let one = i.saturating_add(1);
     let two = i.saturating_add(2);
@@ -119,7 +300,7 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
         b' ' | b'\t' | b'\n' | b'\r' => (Kind::Whitespace, skip(b, one, WS)),
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
             let end = skip(b, one, IDENT);
-            (keyword(b.get(i..end).unwrap_or_default()), end)
+            (keyword(b, i, end), end)
         }
         b'0'..=b'9' => number(b, i),
         b'/' if next == b'/' => {
@@ -161,7 +342,7 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
 }
 
 /// An operator alone and followed by `=`.
-fn operator(c: u8) -> (Kind, Kind) {
+const fn operator(c: u8) -> (Kind, Kind) {
     match c {
         b'=' => (Kind::Eq, Kind::EqEq),
         b'!' => (Kind::Bang, Kind::Neq),
@@ -203,39 +384,78 @@ const fn word(w: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-fn keyword(w: &[u8]) -> Kind {
-    const BREAK: u64 = word(b"break");
-    const CONTINUE: u64 = word(b"continue");
-    const ELSE: u64 = word(b"else");
-    const FALSE: u64 = word(b"false");
-    const FN: u64 = word(b"fn");
-    const IF: u64 = word(b"if");
-    const LET: u64 = word(b"let");
-    const LOOP: u64 = word(b"loop");
-    const MUT: u64 = word(b"mut");
-    const RETURN: u64 = word(b"return");
-    const STRUCT: u64 = word(b"struct");
-    const TRUE: u64 = word(b"true");
-    const WHILE: u64 = word(b"while");
-    if !(2..=8).contains(&w.len()) {
-        return Kind::Ident;
+const KEYWORDS: [(&[u8], Kind); 13] = [
+    (b"break", Kind::BreakKw),
+    (b"continue", Kind::ContinueKw),
+    (b"else", Kind::ElseKw),
+    (b"false", Kind::FalseKw),
+    (b"fn", Kind::FnKw),
+    (b"if", Kind::IfKw),
+    (b"let", Kind::LetKw),
+    (b"loop", Kind::LoopKw),
+    (b"mut", Kind::MutKw),
+    (b"return", Kind::ReturnKw),
+    (b"struct", Kind::StructKw),
+    (b"true", Kind::TrueKw),
+    (b"while", Kind::WhileKw),
+];
+
+/// A multiplier under which the top six bits of the keywords' words differ: a perfect hash, checked
+/// when the table is built.
+const KEYWORD_HASH: u64 = 0xC2CE_6F44_7ED4_D57B;
+
+const fn keyword_slot(w: u64) -> usize {
+    (w.wrapping_mul(KEYWORD_HASH) >> 58) as usize
+}
+
+/// Each keyword's word in its slot; the others hold `u64::MAX`, which no word of at most eight bytes
+/// of letters and digits is.
+static KEYWORD_TABLE: [(u64, Kind); 64] = {
+    let mut t = [(u64::MAX, Kind::Ident); 64];
+    let mut k = 0;
+    while k < KEYWORDS.len() {
+        let w = word(KEYWORDS[k].0);
+        let slot = keyword_slot(w);
+        assert!(t[slot].0 == u64::MAX, "two keywords in one slot: pick another KEYWORD_HASH");
+        t[slot] = (w, KEYWORDS[k].1);
+        k += 1;
     }
-    match word(w) {
-        BREAK => Kind::BreakKw,
-        CONTINUE => Kind::ContinueKw,
-        ELSE => Kind::ElseKw,
-        FALSE => Kind::FalseKw,
-        FN => Kind::FnKw,
-        IF => Kind::IfKw,
-        LET => Kind::LetKw,
-        LOOP => Kind::LoopKw,
-        MUT => Kind::MutKw,
-        RETURN => Kind::ReturnKw,
-        STRUCT => Kind::StructKw,
-        TRUE => Kind::TrueKw,
-        WHILE => Kind::WhileKw,
-        _ => Kind::Ident,
+    t
+};
+
+/// The eight bytes from `i`, zeros past the end.
+#[inline]
+fn load8(b: &[u8], i: usize) -> u64 {
+    match b.get(i..i.wrapping_add(8)) {
+        Some(&[b0, b1, b2, b3, b4, b5, b6, b7]) => u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        _ => word(b.get(i..).unwrap_or_default()),
     }
+}
+
+/// The low `len` bytes of a word for `len` up to 8, and none past it: no keyword is longer.
+static LOW_BYTES: [u64; 16] = {
+    let mut t = [0u64; 16];
+    let mut n = 0;
+    while n < 8 {
+        t[n] = (1u64 << (n * 8)).wrapping_sub(1);
+        n += 1;
+    }
+    t[8] = u64::MAX;
+    t
+};
+
+/// The word `i..end` as a keyword or a name.
+fn keyword(b: &[u8], i: usize, end: usize) -> Kind {
+    keyword_or(load8(b, i), end.saturating_sub(i), Kind::Ident)
+}
+
+/// The keyword of `len` bytes at the start of `w`, or `base`: one multiplication, one lookup and one
+/// comparison.
+#[inline]
+fn keyword_or(w: u64, len: usize, base: Kind) -> Kind {
+    let w = w & LOW_BYTES[len.min(15)];
+    let (kw, kind) = KEYWORD_TABLE[keyword_slot(w)];
+    if w == kw { kind } else { base }
 }
 
 /// Digits, then a fraction if a digit follows the dot, then any letters as a suffix, which the type
@@ -281,8 +501,7 @@ mod tests {
     use super::*;
 
     fn kinds(text: &str) -> Vec<Kind> {
-        let t = lex(text).unwrap();
-        t.kinds.into_iter().filter(|k| !k.is_trivia()).collect()
+        lex(text).unwrap().kinds
     }
 
     #[test]
@@ -308,8 +527,13 @@ mod tests {
 
     #[test]
     fn nests_block_comments_and_flags_an_open_one() {
-        let t = lex("/* a /* b */ c */ x /* open").unwrap();
-        assert_eq!(t.kinds, [Kind::BlockComment, Kind::Whitespace, Kind::Ident, Kind::Whitespace, Kind::BlockComment, Kind::Eof]);
+        let text = "/* a /* b */ c */ x /* open";
+        let t = lex(text).unwrap();
+        assert_eq!(t.kinds, [Kind::Ident, Kind::Eof]);
+        let pieces: Vec<Kind> = trivia(text, t.trivia_before(0)).map(|(k, _)| k).collect();
+        assert_eq!(pieces, [Kind::BlockComment, Kind::Whitespace]);
+        let pieces: Vec<Kind> = trivia(text, t.trivia_before(1)).map(|(k, _)| k).collect();
+        assert_eq!(pieces, [Kind::Whitespace, Kind::BlockComment]);
         assert_eq!(t.errors.len(), 1);
         assert_eq!(t.errors.first().map(|d| d.span), Some(Span { start: 20, end: 27 }));
     }
@@ -317,7 +541,8 @@ mod tests {
     #[test]
     fn a_comment_of_slash_star_slash_is_not_closed() {
         let t = lex("/*/").unwrap();
-        assert_eq!(t.kinds, [Kind::BlockComment, Kind::Eof]);
+        assert_eq!(t.kinds, [Kind::Eof]);
+        assert_eq!(t.trivia_before(0), Span { start: 0, end: 3 });
         assert_eq!(t.errors.len(), 1);
     }
 
@@ -334,12 +559,16 @@ mod tests {
     fn keeps_a_non_ascii_character_whole() {
         let t = lex("aé€😀").unwrap();
         assert_eq!(t.kinds, [Kind::Ident, Kind::ErrorToken, Kind::ErrorToken, Kind::ErrorToken, Kind::Eof]);
-        assert_eq!(t.starts, [0, 1, 3, 6, 10, 10]);
+        let spans: Vec<(u32, u32)> = t.spans.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(spans, [(0, 1), (1, 3), (3, 6), (6, 10), (10, 10)]);
     }
 
     #[test]
     fn a_comment_at_the_end_without_a_newline() {
-        let t = lex("x // done").unwrap();
-        assert_eq!(t.kinds, [Kind::Ident, Kind::Whitespace, Kind::LineComment, Kind::Eof]);
+        let text = "x // done";
+        let t = lex(text).unwrap();
+        assert_eq!(t.kinds, [Kind::Ident, Kind::Eof]);
+        let pieces: Vec<(Kind, Span)> = trivia(text, t.trivia_before(1)).collect();
+        assert_eq!(pieces, [(Kind::Whitespace, Span { start: 1, end: 2 }), (Kind::LineComment, Span { start: 2, end: 9 })]);
     }
 }

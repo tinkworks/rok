@@ -12,7 +12,7 @@ mod tree;
 use std::fmt;
 
 pub use kind::Kind;
-pub use lexer::{Tokens, lex};
+pub use lexer::{Tokens, lex, trivia};
 pub use tree::{Event, NodeId, Tree};
 
 /// A byte range in the text, `start..end`.
@@ -47,7 +47,7 @@ pub fn parse(text: &str) -> Result<Tree, TooLarge> {
     let mut tokens = lex(text)?;
     let mut p = parser::Parser::new(&tokens);
     p.file();
-    if p.overflow {
+    if p.overflow() {
         return Err(TooLarge);
     }
     let nodes = std::mem::take(&mut p.nodes);
@@ -297,7 +297,21 @@ mod props {
             panic!("{e}\n{text:?}");
         }
         assert_eq!(t.print(text), text);
+        gaps_are_trivia(text, t.tokens());
         t
+    }
+
+    /// Every gap between two tokens splits into whitespace and comments that cover it exactly.
+    fn gaps_are_trivia(text: &str, tokens: &Tokens) {
+        for i in 0..tokens.len() {
+            let gap = tokens.trivia_before(i);
+            let mut at = gap.start;
+            for (kind, span) in trivia(text, gap) {
+                assert!(kind.is_trivia() && span.start == at, "token {i}: {kind:?} at {span:?} in {gap:?}\n{text:?}");
+                at = span.end;
+            }
+            assert_eq!(at, gap.end, "token {i}: gap {gap:?}\n{text:?}");
+        }
     }
 
     /// Programs in the subset, with trivia between every two tokens so that no two of them glue into

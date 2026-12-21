@@ -7,20 +7,37 @@ functions in the milestone-1 subset that each call the one before, every eighth 
 checks first that the program parses without an error and prints back byte for byte, then takes 200
 runs of each phase after 10 to warm up.
 
-2026-12-21, 16:41 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 4.5 (other
-builds running), rustc 1.100.1, `cargo bench --bench parse` (the release profile):
+2026-12-21, 18:41 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 1.6, rustc 1.100.1,
+`cargo bench --bench parse` (the release profile), three runs:
 
 | Phase | Min | Median |
 |---|---|---|
-| Lex: 2,178,202 bytes to 1,265,829 tokens | 4.08 ms | 4.33 ms |
-| Lex and parse: the tree of 556,600 nodes | 7.07 ms | 7.16 ms |
+| Lex: 2,178,202 bytes to 735,548 tokens | 2.31 to 2.37 ms | 2.32 to 2.38 ms |
+| Lex and parse: the tree of 556,600 nodes | 4.11 to 4.18 ms | 4.18 to 4.21 ms |
 
-**The 2 ms goal is not met**: 7.2 ms, about 72 ns a line or 300 MB/s. The lexer is 60% of it. With
-the tokens not stored, the lexer alone took 3.5 ms in a probe on the same machine: the time is in
-deciding, token by token, what the next byte starts, not in writing the arrays. Half the tokens are
-whitespace, kept as tokens so that the tree is lossless. The parser takes the other 2.9 ms. What
-might close the gap, not tried yet: classifying bytes many at a time with SIMD before splitting, and
-leaving whitespace out of the token array and finding it again between tokens.
+**The 2 ms goal is not met**: 4.2 ms, about 42 ns a line or 520 MB/s, from 7.2 ms. Each step, on the
+same machine the same day, `cargo bench --bench parse`, median of lex and parse (of lex alone):
+
+| Change | Median | Load |
+|---|---|---|
+| Before (#10) | 7.20 ms (3.96) | 2.6 |
+| Trivia out of the token array: the gaps between tokens' spans, so the parser no longer skips it | 6.50 ms (4.31) | 2.4 |
+| Word and whitespace masks 64 bytes at a time, tokens from a mask of first bytes, keywords by table | 6.18 ms (3.97) | 2.2 |
+| Parser: no overflow flag per node, no `Vec` per `if` | 6.28 ms (3.88) | 2.0 |
+| One 8-byte load a token: a table of the first two bytes, keywords by a perfect hash | 5.18 ms (3.03) | 1.8 |
+| Parser: a node per token reserved | 5.17 ms (3.01) | 1.5 |
+| Parser: the cursor and `finish` inlined | 4.86 ms (3.04) | 1.4 |
+| Lexer: ordinary tokens skip the trivia and resume checks | 4.33 ms (2.51) | 1.6 |
+| A token's start and end in one array of spans | 4.22 ms (2.40) | 1.7 |
+
+Tried and dropped: a branch-free step on the old byte-by-byte loop took 8.6 ms, because each token then
+waited on the loads of the one before; a table for binary operators changed nothing (4.20 ms).
+
+What is left: building the masks takes 0.25 ms; the lexer spends about 2.1 ms, some 50 instructions a
+token, and the parser about 1.8 ms, mostly on branches it can't predict. Without `unsafe` (AGENTS.md)
+there are no SIMD loads, and `std::simd` is nightly only; the masks are already vectorized by the
+compiler. Under 2 ms would need about 6 cycles a token for both, so it takes either items parsed in
+parallel (recovery ends any open block at `fn` or `struct`, docs/syntax.md) or SIMD in the lexer.
 
 ## rustc baseline
 

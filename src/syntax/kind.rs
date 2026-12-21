@@ -4,7 +4,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Kind {
-    // Trivia: kept in the tree so that it gives back every byte.
+    // Trivia: never a token. The tree keeps it as the gaps between tokens' spans, and `trivia` names
+    // the pieces of a gap with these kinds.
     Whitespace,
     LineComment,
     BlockComment,

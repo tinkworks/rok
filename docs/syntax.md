@@ -8,8 +8,11 @@ milestone: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion
 
 ## Tokens
 
-The input is UTF-8 text (`&str`). Every byte of that text is in exactly one token, so the tokens give the text back.
-A file that isn't UTF-8 never reaches the lexer: what happens to one is not decided yet.
+The input is UTF-8 text (`&str`). Every byte of that text is in exactly one token or in the trivia
+(whitespace and comments) between two tokens. Trivia is not stored as tokens: it is the gap between one
+token's span and the next, so the tokens and their gaps give the text back. `Tokens::trivia_before`
+gives a token's gap and `trivia` splits it into whitespace and comments. A file that isn't UTF-8 never
+reaches the lexer: what happens to one is not decided yet.
 
 ```text
 whitespace    = (' ' | '\t' | '\n' | '\r')+
@@ -26,6 +29,13 @@ punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / %
 
 Operators are read greedily: `a<<=b` is `a`, `<<=`, `b`. Any other character, a non-ASCII one
 included, is an error token of one character.
+
+How the lexer is fast, in [bench](../bench/README.md): it first marks, 64 bytes at a time, which bytes
+can be in a word and which are whitespace, in a loop the compiler vectorizes; from those it makes a bit
+for every byte a token starts at. It then takes the tokens bit by bit, so that no token waits on the
+one before it and whitespace costs nothing. Each token's kind and length come from its first eight bytes
+without a branch: a table of the first two bytes for punctuation, the word mask for a word's length and
+a perfect hash for keywords. Comments, floats, shifts and errors are rare and read byte by byte.
 
 ## Grammar
 
@@ -101,7 +111,8 @@ So every token is in the tree whatever the input, and printing the tree gives th
 
 A parse gives a `Tree` of three flat arrays:
 
-- **tokens**: a kind (one byte) and a start offset (`u32`) for each token, trivia included;
+- **tokens**: a kind (one byte) and a span (two `u32`) for each token; trivia is the gap between two
+  spans, so the tree is lossless without storing it;
 - **nodes**: 16 bytes each, a kind, the range of tokens it covers and the index of the first node of
   its subtree, stored in **postorder**: children before their parent, the root (`File`) last;
 - **diagnostics**: a span and a message.
@@ -114,7 +125,7 @@ flat vectors, has no lifetimes and can be stored or compared as it is.
 **Why flat and postorder, not a green/red tree.** A green/red tree (Roslyn, rust-analyzer's rowan)
 allocates each node and shares unchanged subtrees between versions of a file. Its sharing pays when
 the tree itself is the thing kept across edits. Here the incremental queries of #4 are keyed by
-definitions, not nodes: an edit re-lexes and reparses the file (about 72 ns a line, measured in
+definitions, not nodes: an edit re-lexes and reparses the file (about 42 ns a line, measured in
 [bench](../bench/README.md)), each top-level item (`Tree::items`) is cut out by its span, and a
 query's input is the item's text or a hash of its tokens. Two parses of an unchanged item give
 the same subtree, its offsets shifted by the text before it, so the query layer can compare them and skip what didn't change, without the tree
