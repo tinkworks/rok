@@ -219,11 +219,14 @@ lowering part of a program to a chosen target ahead of time [T4].
 A GPU kernel is a `kernel fn`: ordinary rok that also runs on the CPU, and that can't allocate, open files or
 print.
 
-GPU back ends come in this order: Metal, Vulkan, then CUDA. The compiler, the GPU layer and the maths are all rok,
-and only the vendors' drivers are outside it; a vendor's maths library can be plugged in, to compare speed.
+GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the
+maths are all rok, with only the vendors' drivers outside; a vendor's maths library can be plugged in, to compare
+speed. Until rok compiles itself (goal 9), the compiler is Rust and uses Cranelift, and releases use the system
+linker.
 
 Not decided yet: what rok takes from MLIR, what an out-of-bounds access does on a GPU, inline assembly, how a guest
-is sampled without signals on Linux and Android, and the shape of the mobile packages.
+is sampled without signals on Linux and Android, whether Cranelift, a possible LLVM back end and the system linker
+stay once rok compiles itself, and the shape of the mobile packages.
 
 ### Not now
 
