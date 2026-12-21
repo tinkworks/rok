@@ -31,8 +31,8 @@ parameters; built-in `print_i64` and, for string literals only, `print` (#76); a
 as the only heap. No generics, traits, `String` or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
-aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write` and `exit`
-stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the
+aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write`, `exit` and, for
+`alloc_array`, `mmap` stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the
 definition store and in-place patching are there from the start, however simple.
 
 Programs: hello world, `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
