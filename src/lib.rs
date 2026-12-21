@@ -2,6 +2,7 @@
 
 pub mod artifact;
 pub mod check;
+pub mod codegen;
 pub mod files;
 pub mod fmt;
 pub mod link;

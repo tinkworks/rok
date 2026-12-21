@@ -227,6 +227,35 @@ and of 10,000 over one function:
 MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
 unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 1.9 to 2.0 ms.
 
+## Code generation
+
+`codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. There is no
+emitter yet, so the benchmark plays one that knows already what to emit: 9,211 functions, one for each of the 100k-line
+program's, with a frame of four slots, eight source marks, loads and stores around checked operations, bounds checks,
+branches and a call. That makes 2,906,668 bytes, 727,000 instructions, with 27,632 relocations. Each of 200 runs starts with an empty
+store.
+
+2026-12-21, 23:43 to 23:45 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 10 to 24 (other builds
+running), rustc 1.100.1, `cargo bench --bench codegen` (the release profile), three runs:
+
+| | Min | Median | Bytes a second | Instructions a second |
+|---|---|---|---|---|
+| Functions, from names to artifacts | 2.9 to 3.0 ms | 3.1 to 3.2 ms | 0.90 to 0.95 GB | 226 to 237 million |
+| The same without prologues and the copy into the store | 2.0 to 2.1 ms | 2.2 ms | 1.33 GB | 333 to 336 million |
+| The encoder alone: `add` of registers | 0.58 to 0.61 ms | 0.61 ms | 4.8 GB | 1,190 million |
+| The encoder alone: a load with an offset | 0.58 to 0.61 ms | 0.61 ms | 4.8 GB | 1,190 million |
+| The encoder alone: `and` with a logical immediate | 1.5 to 1.6 ms | 1.6 ms | 1.8 GB | 460 million |
+
+**The encoder is a small part of the 3 ms goal** for 100k lines, about 0.55 ms for the 2.6 MB expected. **The whole machine layer
+is not:** at this speed it needs 2.8 ms for 2.6 MB, so on one thread nearly nothing is left for walking the MIR and giving out registers.
+Each thread fills a store of its own, so several threads can share the work; that isn't measured here. In a profile no part
+stands out: the largest are the code of failed checks with the functions' names, the copies into the store, and interning names.
+
+It then runs small programs that do one operation 240 million times, plain and checked, the best of 7 runs each, less an
+empty loop. docs/codegen.md has the table, from the first run. The other two, at a load up to 24, differ by up to 0.17 ns, but for four
+values that were disturbed: a chain of checked i64 multiplications at 3.14 ns, plain ones side by side at 0.99 and checked at 0.55, and a chain of
+plain divisions at 2.85.
+
 ## Link
 
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
