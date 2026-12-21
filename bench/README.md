@@ -39,6 +39,32 @@ there are no SIMD loads, and `std::simd` is nightly only; the masks are already 
 compiler. Under 2 ms would need about 6 cycles a token for both, so it takes either items parsed in
 parallel (recovery ends any open block at `fn` or `struct`, docs/syntax.md) or SIMD in the lexer.
 
+## Format
+
+The same run of `parse.rs` then times `rok fmt` (#26, [docs/fmt.md](../docs/fmt.md)) on the tree of that
+program, which comes out as 136,843 lines, and on the tree of what it printed: a file formatted already,
+as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
+parsing and formatting together in at most 1.5 times the parse.
+
+2026-12-21, 21:59 to 22:01 UTC, the same Apple M3 Max, macOS, 1-minute load 2.3 at the start and 26 at the
+end (other builds started during the second run), rustc 1.100.1, `cargo bench --bench parse`, three runs:
+
+| Phase | Min | Median | Median / lex and parse |
+|---|---|---|---|
+| Lex and parse | 4.17 to 4.18 ms | 4.23 to 4.39 ms | |
+| Format the tree | 5.58 to 5.71 ms | 5.74 to 5.83 ms | 1.31 to 1.38 |
+| Lex, parse and format | 9.86 to 10.38 ms | 10.00 to 12.42 ms | 2.37 to 2.83 |
+| Format the tree of the formatted text | 5.36 to 5.48 ms | 5.52 to 5.68 ms | 1.20 to 1.31 |
+
+**The goal is not met**: together they take about 2.4 times the parse (2.83 is the run with the other builds).
+Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
+
+No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
+same machine and command, 2026-12-21 20:48 UTC, load 5 to 9). What made the difference: the space between two
+tokens from a table of their kinds; runs of text that are formatted already copied at once, line breaks
+included; comments found by a search for `//` and `/*` rather than gap by gap; and a line that fits as it is
+printed without looking for the lists and operators in it.
+
 ## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled

@@ -111,3 +111,29 @@ references and algebraic effects, not anomalyco's.
 | O10 | anomalyco/tear, https://github.com/anomalyco/tear | MIT | Property and model tests with shrinking and saved failures |
 | O11 | Aeneas, https://github.com/AeneasVerif/aeneas | Apache-2.0 | A pure functional model of safe code, proved in Lean |
 | O12 | Charon, https://github.com/AeneasVerif/charon | Apache-2.0 | The intermediate form Aeneas reads |
+
+### Targets rok designs for
+
+"Terms" means the publisher's own terms: we cite facts and copy nothing.
+
+| Tag | Source | License | Used for |
+|---|---|---|---|
+| T1 | Metal Shading Language Specification, https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf | Terms (Apple) | No `goto` in shaders |
+| T2 | WebGPU Shading Language, https://www.w3.org/TR/WGSL/ | Terms (W3C) | Structured control flow |
+| T3 | SPIR-V specification, https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html | Terms (Khronos) | Structured control flow for shaders |
+| T4 | ExecuTorch, https://github.com/pytorch/executorch | BSD-3-Clause | Lowering part of a program to a chosen target ahead of time |
+| T5 | Android's libunwindstack, https://android.googlesource.com/platform/system/unwinding/+/main/libunwindstack/AndroidVersions.md | Apache-2.0, with a BSD part | Crash reports read call-frame tables |
+| T6 | Flutter issue 163984, https://github.com/flutter/flutter/issues/163984 | GitHub terms | From iOS 26 an app on a device can't make code it wrote itself executable; code a debugger writes still runs |
+| T7 | Rune's rune-gpu and rune-wgsl, https://github.com/anomalyco/rune | MIT | The model for rok's GPU layer |
+
+### Tasks, encryption and logging
+
+| Tag | Source | License | Used for |
+|---|---|---|---|
+| N1 | fiat-crypto, https://github.com/mit-plv/fiat-crypto | MIT, Apache-2.0 or BSD-1-Clause | Field arithmetic generated with proofs |
+| N2 | s2n-bignum, https://github.com/awslabs/s2n-bignum | Apache-2.0, ISC or MIT-0 | Proven big-number routines for arm64 and x86-64 |
+| N3 | rustls, https://github.com/rustls/rustls | Apache-2.0, ISC or MIT | A TLS layer with no input or output of its own |
+| N4 | Swift's OSLogPrivacy, https://developer.apple.com/documentation/os/oslogprivacy | Terms (Apple) | Privacy options on logged values; strings and objects hidden by default, numbers shown |
+| N5 | secrecy, https://github.com/iqlusioninc/crates/tree/main/secrecy | Apache-2.0 or MIT | A type that keeps a value out of logs |
+| N6 | tokio, https://github.com/tokio-rs/tokio | MIT | The runtime to measure against |
+| N7 | StableHLO, https://github.com/openxla/stablehlo | Apache-2.0 | A later export format for tensor programs |
