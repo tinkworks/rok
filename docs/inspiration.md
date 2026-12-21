@@ -133,6 +133,7 @@ references and algebraic effects, not anomalyco's.
 | N1 | fiat-crypto, https://github.com/mit-plv/fiat-crypto | MIT, Apache-2.0 or BSD-1-Clause | Field arithmetic generated with proofs |
 | N2 | s2n-bignum, https://github.com/awslabs/s2n-bignum | Apache-2.0, ISC or MIT-0 | Proven big-number routines for arm64 and x86-64 |
 | N3 | rustls, https://github.com/rustls/rustls | Apache-2.0, ISC or MIT | A TLS layer with no input or output of its own |
-| N4 | Swift's OSLogPrivacy, https://developer.apple.com/documentation/os/oslogprivacy | Terms (Apple) | Values hidden in logs unless marked public |
+| N4 | Swift's OSLogPrivacy, https://developer.apple.com/documentation/os/oslogprivacy | Terms (Apple) | Privacy options on logged values; strings and objects hidden by default, numbers shown |
 | N5 | secrecy, https://github.com/iqlusioninc/crates/tree/main/secrecy | Apache-2.0 or MIT | A type that keeps a value out of logs |
 | N6 | tokio, https://github.com/tokio-rs/tokio | MIT | The runtime to measure against |
+| N7 | StableHLO, https://github.com/openxla/stablehlo | Apache-2.0 | A later export format for tensor programs |
