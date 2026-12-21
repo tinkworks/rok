@@ -86,7 +86,8 @@ In the owner's words:
 4. **Always-on monitoring under 1% of run time, in the compiler and in every program.** The compiler reports
    time per phase and query hits on every build. Every rok program samples stacks and keeps coarse
    counters, readable live from the same machine without a rebuild. Exact counts and remote export are
-   switched on per run; nothing listens on the network by default. The 1% is measured in CI.
+   switched on per run; nothing listens on the network by default. The 1% is measured in CI. The one
+   exception is rok built as a library inside someone else's app: there the host app switches the sampler on.
 5. **Frame pointers in every build.** They cost one register. The run-time cost on x86_64-linux, against rustc
    without them, is to be measured; the limit is set from that measurement. On aarch64-darwin there is
    nothing to measure: Apple's arm64 ABI requires a frame record ("Writing ARM64 code for Apple
@@ -150,6 +151,83 @@ More, the same day:
 These cost little: formatting and explicit signatures are part of parsing and checking anyway, and macro
 expansion is cached like any query. What macros give up is Rust's procedural macros on token streams.
 
+### Designed in now for later goals
+
+The owner, 2026-12-21, on what rok should grow into (dictated, so "Roc" is rok; shortened):
+
+> built-in, native assembly lowering capabilities, similar to how PyTorch ExecuTorch does. [...] native GPU
+> abilities [...] written purely in Roc. And it should have the ability to go to any of the various graphics
+> backends. [...] iOS and Android support [...] data science and LLM training and inference with Roc's highly
+> optimized language and compiler and debugger [...] a really fun, awesome, and powerful language to make
+> video game engines, rendering engines, real-time ray tracing
+
+> Most importantly, we should have some of those things in mind so we can build all of the language, compiler,
+> and debugger tools that will best support those end goals and experiences
+
+None of these features is in milestone 1, and mobile is low priority. But thirteen choices are cheap to make
+now and expensive to change later, so the owner chose to make them now. Milestone 1's time targets are
+unchanged.
+
+For GPUs, numeric work and games:
+
+1. **MIR keeps structured control flow** (#5, #6). `if`, `loop`, `break`, `continue` and `return` stay nested
+   regions in the flat arrays, and `quick` flattens them as it emits. A closure's `break` or `return` out of its
+   call is an explicit exit in the MIR: a back end lowers it to a checked return value, or to a branch where the
+   closure is inlined. Metal's shading language has no `goto` and WGSL and Vulkan's SPIR-V need
+   structure [T1, T2, T3]; fusing loops, vectorizing and differentiating want it too.
+2. **Scalar and vector types are data** (#5): interned as kind, bits and lanes, with size and alignment read
+   from the type. Nothing assumes a value is 8 bytes. `quick` rejects what it can't emit yet.
+3. **MIR pointers carry an address space** (#5). It is always `host` for now, and inferred: users don't
+   write it.
+4. **One set of float rules** (#5, #6): strict IEEE by default in the CPU back ends and the interpreter. Fused
+   multiply-add is explicit, and "may reorder" is a flag on an operation. There is no global fast-math. GPU
+   languages allow some differences, so a GPU back end follows the same rules where it can and documents the rest.
+5. **A back end returns an artifact** (#6, #7): its kind, bytes, relocations, bindings and source map, for one
+   definition, instance and target. Source-map offsets are relative to the definition and hold no path, so moving
+   text above it changes nothing. Machine code for this executable is one kind.
+6. **An artifact's cache key names what made it** (#4, #13): beside the compiler version, options and plugin
+   hashes, it has the back end, the `Target`, the instance's arguments and the artifact kind. A front-end result
+   is keyed by the compiler version and by what its query read, options and plugin hashes included, so parsing and
+   checking are reused across targets and back ends, and between `rok build` and `rok lsp`. What the interpreter
+   computes is the exception: it uses the target's memory layout, so its results name the `Target` too.
+
+For mobile, and for rok inside other programs:
+
+7. **One `Target` record** (#13): architecture, OS, device or simulator, minimum OS, SDK, page size, object
+   format, and CPU or GPU features with a fixed baseline per architecture. Code is keyed by all of it; a front-end
+   query only if it asks, for a layout or a target condition. Only the command line reads the host, once, to fill
+   in the default.
+8. **Code blobs are position-independent with symbolic relocations** (#6, #7). The Mach-O executable is one
+   writer over them; static and shared libraries are others, later. Page size comes from `Target`.
+9. **The runtime can be a guest** (#6, #15). Start-up can run twice without harm, from `main` or from an exported
+   function; any thread may enter; as a guest it takes over no signals; and its symbols carry a prefix per
+   library, so two rok libraries fit in one app.
+10. **Panics abort, and leave enough for crash tables** (#6), as described under Memory.
+11. **The debugger's controller is separate from the process it controls** (#14). It talks to a small interface:
+    memory, registers, breakpoints, write code. `debug/os` implements it for local processes. From iOS 26 an
+    app on a device can't make code it wrote itself executable [T6], so a remote implementation comes later, and so
+    can a GPU one.
+12. **Interpreted and compiled code can share values** (#16). The interpreter keeps values in the target's memory
+    layout, as typed buffers: pointers in them are symbolic (a buffer and an offset) and padding is zeroed, so
+    results stay deterministic. A call doesn't assume how its callee runs. For now everything inside the compiler
+    is interpreted, so this needs no `unsafe` there.
+13. **The host app switches monitoring on when rok is a library** (#15): the exception in requirement 4.
+
+The GPU layer takes after Rune's rune-gpu and rune-wgsl [T7], written in rok. From ExecuTorch it takes the idea of
+lowering part of a program to a chosen target ahead of time [T4].
+
+A GPU kernel is a `kernel fn`: ordinary rok that also runs on the CPU, and that can't allocate, open files or
+print.
+
+GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the
+maths are all rok, with only the vendors' drivers outside; a vendor's maths library can be plugged in, to compare
+speed. Until rok compiles itself (goal 9), the compiler is Rust and uses Cranelift, and releases use the system
+linker.
+
+Not decided yet: what rok takes from MLIR, what an out-of-bounds access does on a GPU, inline assembly, how a guest
+is sampled without signals on Linux and Android, whether Cranelift, a possible LLVM back end and the system linker
+stay once rok compiles itself, and the shape of the mobile packages.
+
 ### Not now
 
 - Verifying the compiler, and dependent types.
@@ -199,7 +277,9 @@ build scripts, full debuginfo, and an external linker.
   runtime. Sharing goes through `Rc`, `Arc` and arena indices. An `Arena` capability gives bump
   allocation with a lexical lifetime [B5].
 - **Bounds** are checked, and a check goes away when the type checker can prove the range. No SMT solver.
-- **Drop** happens at the end of scope. A panic aborts, with no unwinding tables [A3].
+- **Drop** happens at the end of scope. A panic aborts: there is no language unwinding [A3]. The back end
+  records each prologue, so a writer can emit the call-frame tables that crash reporters and system
+  unwinders read, on targets that need them [T5].
 - Generational references stay a possible escape hatch for graph-shaped data, not the default: they
   cost a check on every dereference [B8, O6].
 
@@ -284,6 +364,8 @@ The owner, 2026-12-21:
 - **Plugins and compile-time functions run in a MIR interpreter** inside the compiler, as described under
   Compiling (#16, #31).
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
+- **Thirteen choices made now for GPUs, numeric work, games and mobile,** listed under Designed in now for later
+  goals. They add shapes to milestones 1 and 2, not features.
 - **`unsafe` in two modules only,** each listed in AGENTS.md's unsafe boundaries when its code lands, with its
   own tests:
   - the lexer's SIMD module, to reach the 2 ms parse goal of #3 on one core, with a scalar fallback;
