@@ -52,7 +52,7 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
     // that are never written are never mapped.
     let guess = b.len().saturating_add(1);
     let mut kinds = Vec::with_capacity(guess);
-    let mut spans = Vec::with_capacity(guess);
+    let mut spans: Vec<Span> = Vec::with_capacity(guess);
     let mut errors = Vec::new();
     let (ident, first) = masks(b);
     work(b.len());
@@ -85,10 +85,25 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
         if len == SPECIAL || (base == Kind::Int && at(b, after) == b'.') {
             // Comments, strings, floats, shifts and errors: rare, read byte by byte. Bytes inside them may
             // be marked as first bytes, so go on from the end.
-            let (kind, end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
-            if !kind.is_trivia() {
-                kinds.push(kind);
-                spans.push(Span { start, end: offset(end) });
+            let known = errors.len();
+            let (kind, mut end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
+            match (spans.last_mut(), kinds.last_mut()) {
+                _ if kind.is_trivia() => {}
+                // A name touching the quote is a prefix, part of the string's token: every one is reserved.
+                (Some(name), Some(last))
+                    if matches!(kind, Kind::Str | Kind::ErrorToken)
+                        && *last == Kind::Ident
+                        && name.end == start
+                        && let Some(after) = string::prefixed(b, *name, end, known, &mut errors) =>
+                {
+                    end = after;
+                    name.end = offset(end);
+                    *last = Kind::Str;
+                }
+                _ => {
+                    kinds.push(kind);
+                    spans.push(Span { start, end: offset(end) });
+                }
             }
             work(end.wrapping_sub(i));
             block = end.wrapping_shr(6);
@@ -130,8 +145,19 @@ pub(super) fn reference(text: &str) -> Tokens {
     let mut t = Tokens::default();
     let mut i = 0;
     while let Some(&c) = b.get(i) {
-        let (kind, end) = scan(b, i, c, &mut t.errors);
-        if !kind.is_trivia() {
+        let known = t.errors.len();
+        let (kind, mut end) = scan(b, i, c, &mut t.errors);
+        // A string takes the name right before it as its prefix.
+        let prefix = t.spans.last().copied().filter(|s| t.kinds.last() == Some(&Kind::Ident) && s.end == offset(i));
+        if let Some(prefix) = prefix.filter(|_| matches!(c, b'"' | b'#'))
+            && let Some(after) = string::prefixed(b, prefix, end, known, &mut t.errors)
+        {
+            end = after;
+            t.kinds.pop();
+            t.spans.pop();
+            t.kinds.push(Kind::Str);
+            t.spans.push(Span { start: prefix.start, end: offset(end) });
+        } else if !kind.is_trivia() {
             t.kinds.push(kind);
             t.spans.push(span(i, end));
         }
@@ -343,11 +369,14 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
         b'0'..=b'9' => number(b, i),
         b'"' => (Kind::Str, string::scan(b, i, errors)),
         b'/' if next == b'/' => {
-            let end = b.get(two..).and_then(|rest| rest.iter().position(|&c| c == b'\n')).map_or(b.len(), |n| two.saturating_add(n));
+            let end = line_end(b, two);
+            string::comment_directions(b, i, end, errors);
             (Kind::LineComment, end)
         }
         b'/' if next == b'*' => {
             let (end, closed) = block_comment(b, two);
+            // Before the error of an open comment, which is always the last (`pieces.rs`).
+            string::comment_directions(b, i, end, errors);
             if !closed {
                 errors.push(Diagnostic { span: span(i, end), message: UNTERMINATED });
             }
@@ -378,6 +407,17 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             (Kind::ErrorToken, end)
         }
     }
+}
+
+/// The first line break from `i`, or the end: 16 bytes at a time, which the compiler vectorizes, then one
+/// by one.
+fn line_end(b: &[u8], i: usize) -> usize {
+    let rest = b.get(i..).unwrap_or_default();
+    let (chunks, _) = rest.as_chunks::<16>();
+    let without = chunks.iter().take_while(|chunk| chunk.iter().fold(0, |found, &c| found | u8::from(c == b'\n')) == 0).count();
+    let near = without.saturating_mul(16);
+    let n = rest.get(near..).unwrap_or_default().iter().position(|&c| c == b'\n');
+    n.map_or(b.len(), |n| i.saturating_add(near).saturating_add(n))
 }
 
 /// An operator alone and followed by `=`.
@@ -640,6 +680,17 @@ mod tests {
             "\u{1}",
             "\n",
             "x /* c */ 2.5 // d\n",
+            "\"",
+            "\"\n",
+            "\"a\\q\" ",
+            "f\"",
+            "f\"a\" ",
+            "r#",
+            "r#\"",
+            "r##\"#\"#",
+            "\u{202E}",
+            "// \u{202E}\n",
+            "\"\u{202E}\" ",
         ];
         for unit in units {
             for head in ["", "a ", "1", "/* ", "// "] {

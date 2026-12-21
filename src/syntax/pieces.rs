@@ -165,7 +165,8 @@ struct Piece {
 
 impl Piece {
     fn parse(text: &str, from: usize, to: usize) -> Result<Self, TooLarge> {
-        let mut tokens = lex(text.get(from..to).unwrap_or_default())?;
+        let own = text.get(from..to).unwrap_or_default();
+        let mut tokens = lex(own)?;
         if let (Some((kind, len)), Some(last), Some(span)) =
             (item_keyword(text.as_bytes(), to), tokens.kinds.last_mut(), tokens.spans.last_mut())
         {
@@ -175,7 +176,7 @@ impl Piece {
         // An open comment runs to the end, so its error is the last.
         let open = tokens.errors.last().filter(|e| e.message == lexer::UNTERMINATED);
         let open = open.map(|e| from.saturating_add(e.span.start as usize));
-        let mut p = Parser::new(&tokens);
+        let mut p = Parser::new(&tokens, own);
         p.items();
         let overran = p.overran;
         let nodes = std::mem::take(&mut p.nodes);
@@ -269,6 +270,59 @@ mod tests {
         same(text, &all_cuts(text));
     }
 
+    /// What the parser drops after an unfinished string ends at the next item, whichever piece that is in.
+    #[test]
+    fn a_cut_after_an_unfinished_string_changes_no_error() {
+        let unfinished = "unterminated string";
+        let ends = ["\n", "\r\n", "\n\n", "\n// c\n", "\n/* c */\n"];
+        for line in [
+            "\"abc",
+            "g(\"abc);",
+            "g(\"abc",
+            "g(1, g(\"abc));",
+            "g(g(g(\"abc,",
+            "g([S { a: g(\"abc) }]);",
+            "let s = [1, (\"abc;",
+            "x[\"abc];",
+            "if g(\"abc) {",
+            "return -\"abc\\",
+            "x = f\"abc;",
+            "g(f\"\u{202E}abc\\q);",
+        ] {
+            for end in ends {
+                for next in
+                    ["fn b() { g(1 2) }", "struct S { a: b }", "fn", "struct", "fn (", "fn \"x", "fn f\"x\"", "struct \"x;", "fn b(\"x"]
+                {
+                    let text = format!("fn a() {{\n    {line}{end}{next}\nfn c() {{ {line}{end}{next}");
+                    let cuts = all_cuts(&text);
+                    assert!(cuts.len() >= 3, "{text:?}");
+                    same(&text, &cuts);
+                    for &cut in &cuts {
+                        assert_eq!(same(&text, &[cut]), text.len());
+                    }
+                }
+                // The first item has the string's own errors and its missing `}`: none about the list.
+                let text = format!("fn a() {{\n    {line}{end}fn b() {{}}");
+                let tree = parse_cut(&text, &all_cuts(&text), &mut 0).unwrap();
+                let parsed = tree.diagnostics().iter().map(|d| d.message).filter(|m| m.starts_with("expected"));
+                assert_eq!(parsed.collect::<Vec<_>>(), ["expected `}`"], "{text:?}");
+                assert_eq!(tree.diagnostics().iter().filter(|d| d.message == unfinished).count(), 1, "{text:?}");
+            }
+        }
+    }
+
+    /// The error of an open comment is the lexer's last, whatever is in the comment.
+    #[test]
+    fn a_comment_with_a_text_direction_character_over_a_cut_is_seen() {
+        for text in [
+            "/* \u{202E}\nfn a() {}",
+            "/*\nfn a() {} \u{2066} */\nfn b() {}",
+            "fn a() { \"x\n/* \u{2066}\nfn b() {}\n\u{202E}*/\nfn c() {}",
+        ] {
+            assert!(same(text, &all_cuts(text)) > text.len(), "{text:?}");
+        }
+    }
+
     /// A comment over some cuts: the piece it starts in is parsed again up to the first cut after it, and
     /// the others are kept.
     #[test]
@@ -326,6 +380,9 @@ mod tests {
             ("one item", format!("fn f() {{{}}}", "\n    x = 1;".repeat(n / 11))),
             ("one line", "fn f() {} ".repeat(n / 10)),
             ("lines", "\n".repeat(n)),
+            ("unfinished strings", "\nfn f() { g(g(\"abc));".repeat(n / 21)),
+            ("prefixes", "\nfn f() { f\"\\q\" }".repeat(n / 17)),
+            ("text-direction characters in an open comment", format!("/*{}", "\nfn f() {\u{202E}}".repeat(n / 13))),
         ];
         for (name, text) in texts {
             let one = parse(&text).unwrap();
