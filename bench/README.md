@@ -89,17 +89,20 @@ program, which comes out as 136,843 lines, and on the tree of what it printed: a
 as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
 parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-21, 21:59 to 22:01 UTC, the same Apple M3 Max, macOS, 1-minute load 2.3 at the start and 26 at the
-end (other builds started during the second run), rustc 1.100.1, `cargo bench --bench parse`, three runs:
+2026-12-21, 22:39 to 22:41 UTC, the same Apple M3 Max, macOS, 1-minute load 5, rustc 1.100.1, `cargo bench --bench parse`, three runs:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.17 to 4.18 ms | 4.23 to 4.39 ms | |
-| Format the tree | 5.58 to 5.71 ms | 5.74 to 5.83 ms | 1.31 to 1.38 |
-| Lex, parse and format | 9.86 to 10.38 ms | 10.00 to 12.42 ms | 2.37 to 2.83 |
-| Format the tree of the formatted text | 5.36 to 5.48 ms | 5.52 to 5.68 ms | 1.20 to 1.31 |
+| Lex and parse | 4.11 to 4.15 ms | 4.37 to 4.43 ms | |
+| Format the tree | 5.20 to 5.34 ms | 5.62 to 5.68 ms | 1.27 to 1.30 |
+| The same with `// é` as a first line | 5.27 to 5.49 ms | 5.56 to 5.64 ms | |
+| Lex, parse and format | 9.58 to 9.89 ms | 9.98 to 10.04 ms | 2.26 to 2.30 |
+| Format the tree of the formatted text | 5.00 to 5.06 ms | 5.32 to 5.34 ms | 1.20 to 1.21 |
 
-**The goal is not met**: together they take about 2.4 times the parse (2.83 is the run with the other builds).
+One character that isn't ASCII used to make the whole format a quarter slower (median 7.15 to 7.30 ms against
+5.64 to 5.69 ms, three runs the same day at 22:31 UTC, load 16 to 21): every token's characters were counted.
+
+**The goal is not met**: together they take about 2.3 times the parse.
 Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
 
 No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
@@ -184,3 +187,65 @@ and real stages won't have them.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median by
 −0.2% to +0.1% against timing none, and the edit's by 0.0% to +0.6%, within the noise.
+
+## Link
+
+`link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
+are hand-assembled, at about the size the back end should reach for the 100k-line program: 9,211 functions, one
+for each of that program's, of 58 to 82 instructions, each with a call to the one before, three to a panic function
+and one constant loaded. That is 9,219 artifacts of 2,585,770 bytes with 55,272 relocations, and a file of 3,270,706
+bytes. It takes 200 links and 200 edits of each kind, after 10 to warm up. Each edit patches one function, writes
+the file and runs it twice; a run calls every function.
+
+2026-12-21, 22:48 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 6.1 to 6.8 (other builds
+running), rustc 1.100.1, `cargo bench --bench link` (the release profile), three runs, medians:
+
+| Full link, threads and stores | 1 and 1 | 2 and 1 | 4 and 1 | 8 and 1 | 8 and 8 |
+|---|---|---|---|---|---|
+| Names the stores share | 4 µs | 4 µs | 4 µs | 4 µs | 56 to 57 µs |
+| Layout, with the imports in use | 0.15 ms | 0.15 ms | 0.15 ms | 0.15 ms | 0.16 to 0.17 ms |
+| Headers, code and symbols | 0.14 to 0.15 ms | 0.14 ms | 0.14 to 0.15 ms | 0.15 to 0.16 ms | 0.15 to 0.16 ms |
+| Relocations | 0.18 ms | 0.18 ms | 0.18 ms | 0.18 ms | 0.18 ms |
+| Signing | 1.3 ms | 0.70 ms | 0.38 to 0.39 ms | 0.27 to 0.30 ms | 0.29 to 0.31 ms |
+| Reading the tables back | 0.04 ms | 0.04 ms | 0.04 ms | 0.04 ms | 0.04 to 0.05 ms |
+| **All, in memory** | 1.8 ms | 1.2 ms | 0.91 to 0.92 ms | 0.82 to 0.84 ms | 0.90 to 0.91 ms |
+| File write and rename | 0.45 to 0.49 ms | 0.44 to 0.61 ms | 0.44 to 0.49 ms | 0.43 to 0.51 ms | 0.45 to 0.48 ms |
+| **With the file** | 2.3 ms | 1.7 to 1.8 ms | 1.4 ms | 1.3 ms | 1.4 ms |
+
+| Edit of one function | It fits its place | It lives in the spare room |
+|---|---|---|
+| Patch in memory, signing included | 21 µs | 21 to 25 µs |
+| File write and rename | 0.62 to 0.67 ms | 0.60 to 0.77 ms |
+| First run, to its end | 3.5 to 3.6 ms | 3.5 to 3.9 ms |
+| **Edit to output**, all three | 4.1 to 4.3 ms | 4.1 to 4.7 ms |
+| A second run | 2.1 ms | 2.1 to 2.7 ms |
+
+**The 1 ms goal is met in memory from 4 threads on, and missed with the file:** 1.3 ms on 8 threads, 1.4 ms out of 8
+stores. Hashing 3.2 MB on one core takes longer than the goal alone, at about 2.5 GB/s with the processor's SHA-256
+instructions. Only the signing uses the threads. Relocations cost 3.3 ns each: the price of position-independent
+code, kept. Next, if it matters: copying and relocating on the threads too, or comparing each page with the last
+link's and hashing only those that changed.
+
+**Linking straight from the 8 stores** of 8 back-end threads takes 0.07 to 0.09 ms more than from one. Joining them into
+one first, as an earlier version did, took 1.0 to 1.1 ms (22:26 UTC, load 7.5 to 9.4). The ids that make this safe name
+their store, which made relocations 4 bytes larger: a link from one store took 0.78 to 0.79 ms in memory before.
+
+The first patch of an image takes 0.41 to 0.43 ms in memory, because it indexes the names. A process that starts from the
+file reads and parses it first, in 0.13 to 0.14 ms. In a folder that holds 10,000 other files, writing the output takes
+0.44 to 0.47 ms, as in an empty one.
+
+**Why a patch writes the whole file.** macOS checks a new file when it first runs. A file cloned from the old one with
+only the changes written was slower to start than one written whole. The same edit both ways, in turn, 100 times
+(30 for the larger file), three rounds, medians, 22:05 UTC, 1-minute load 12 to 19, with a program that is no longer in
+the tree, since only the faster way was kept:
+
+| | Clone and changes | Whole file |
+|---|---|---|
+| 3.3 MB: write | 0.73 to 1.1 ms | 0.49 to 0.64 ms |
+| 3.3 MB: first run | 7.2 to 8.3 ms | 3.1 to 3.5 ms |
+| 3.3 MB: edit to output | 8.1 to 9.5 ms | 3.6 to 4.1 ms |
+| 31 MB: write | 2.1 to 2.3 ms | 4.5 to 4.7 ms |
+| 31 MB: first run | 59 to 62 ms | 21 to 23 ms |
+| 31 MB: edit to output | 62 to 65 ms | 26 to 28 ms |
+
+A second run took the same time either way: about 2 ms, and 17 ms for the larger file.

@@ -7,3 +7,5 @@ fail-fast = false
 # No retries: a retry hides a real bug.
 retries = 0
 failure-output = "immediate-final"
+# Names the tests that were skipped: those that run a linked file need a Mac (docs/link.md).
+status-level = "skip"

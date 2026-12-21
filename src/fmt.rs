@@ -97,8 +97,10 @@ const BREAK: u8 = 0b111;
 /// `{` of an `if` used as a value.
 const OPEN: u8 = 1 << 3;
 
-/// The widest element of a list that is filled, as rustfmt's `short_array_element_width_threshold`.
-const SHORT: usize = 10;
+/// The widest name in a list that is filled, as rustfmt's `short_array_element_width_threshold`.
+const SHORT_NAME: usize = 10;
+/// The widest literal in one: every 64-bit integer, with `_` between groups, in decimal or hexadecimal.
+const SHORT_LITERAL: usize = 26;
 
 /// A comment. It is printed before the token it precedes; before a `,` or `;` inside a statement, a line
 /// comment and those after it wait for the next token, so that a comma never starts a line.
@@ -107,18 +109,48 @@ struct Comment {
     span: Span,
     /// `LineComment` or `BlockComment`.
     kind: Kind,
-    /// On a line of its own in the text: at the start of the file or after a line break.
-    own_line: bool,
-    /// A blank line before it.
-    blank: bool,
+    /// The line breaks between it and what is before it in the text; one at least at the start of the file.
+    breaks: usize,
     /// A block comment over several lines.
     multi: bool,
+    /// A block comment with code after it on the line it ends on, so about that code: a label. Not with
+    /// a closing bracket, a `,` or a `;` there.
+    label: bool,
+    /// A block comment right after `(` or `[`: no space before it.
+    tight: bool,
 }
 
 impl Comment {
     fn is_line(&self) -> bool {
         self.kind == Kind::LineComment
     }
+
+    /// On a line of its own in the text, but for what follows.
+    fn own_line(&self) -> bool {
+        self.breaks > 0
+    }
+}
+
+/// Where the comments before a token go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The token starts a line, a statement's or a list element's: its labels start that line.
+    Start,
+    /// An element of a list on one line: so are its labels.
+    Flat,
+    /// Anywhere else.
+    Inside,
+}
+
+/// Where the comments before a token leave it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// On the line they are on, if any.
+    Same,
+    /// It must start a line.
+    Newline,
+    /// Its labels have started its line.
+    Label,
 }
 
 struct Layout<'a> {
@@ -132,8 +164,6 @@ struct Layout<'a> {
     slashes: Vec<u32>,
     /// The string literals, in order.
     strings: Vec<Span>,
-    /// The text is ASCII: a byte is a column.
-    ascii: bool,
 }
 
 /// One level of the printer's stack: a block, a struct's fields or a group.
@@ -341,8 +371,20 @@ fn flat_space(p: Kind, pt: &str, k: Kind, kt: &str, attached: bool) -> bool {
 
 /// The columns `text[from..to]` takes, which holds no line break: its characters.
 #[inline]
-fn columns(text: &str, ascii: bool, from: usize, to: usize) -> usize {
-    if ascii { to.saturating_sub(from) } else { text.get(from..to).map_or(0, |s| s.chars().count()) }
+fn columns(text: &str, from: usize, to: usize) -> usize {
+    text.get(from..to).map_or(0, |s| if s.is_ascii() { s.len() } else { s.chars().count() })
+}
+
+/// Where the first byte at or past `from` that isn't ASCII is, or the end.
+fn ascii_until(text: &str, from: usize) -> usize {
+    let mut at = from;
+    for chunk in text.as_bytes().get(from..).unwrap_or_default().chunks(256) {
+        if !chunk.is_ascii() {
+            return at.saturating_add(chunk.iter().position(|b| !b.is_ascii()).unwrap_or(0));
+        }
+        at = at.saturating_add(chunk.len());
+    }
+    at
 }
 
 fn or(lay: &mut [u16], t: usize, flag: u16) {
@@ -354,8 +396,7 @@ fn or(lay: &mut [u16], t: usize, flag: u16) {
 impl<'a> Layout<'a> {
     fn new(tree: &'a Tree, text: &'a str) -> Self {
         let n = tree.tokens().len();
-        let mut layout =
-            Layout { tree, text, lay: vec![0; n], items: Vec::new(), slashes: Vec::new(), strings: Vec::new(), ascii: text.is_ascii() };
+        let mut layout = Layout { tree, text, lay: vec![0; n], items: Vec::new(), slashes: Vec::new(), strings: Vec::new() };
         layout.mark_nodes();
         layout.find_slashes();
         or(&mut layout.lay, n.saturating_sub(1), LINE);
@@ -373,7 +414,7 @@ impl<'a> Layout<'a> {
     /// The columns token `t` takes.
     fn token_len(&self, t: usize) -> usize {
         let s = self.tree.tokens().span(t);
-        columns(self.text, self.ascii, s.start as usize, s.end as usize)
+        columns(self.text, s.start as usize, s.end as usize)
     }
 
     /// Lines, levels and the lists' commas, from the nodes.
@@ -540,16 +581,33 @@ impl<'a> Layout<'a> {
     fn comments_before(&self, t: usize, out: &mut Vec<Comment>) {
         let mut newlines = 0usize;
         let mut first = t == 0;
+        let k = self.kind(t);
+        let opened = t > 0 && matches!(self.kind(t.saturating_sub(1)), Kind::LParen | Kind::LBracket);
+        let before = out.len();
+        // The first comment with no line break between its end and the token.
+        let mut labels = before;
         for (kind, span) in syntax::trivia(self.text, self.tree.tokens().trivia_before(t)) {
             let piece = self.text.get(span.start as usize..span.end as usize).unwrap_or_default();
             if kind == Kind::Whitespace {
                 newlines = newlines.saturating_add(piece.bytes().filter(|&b| b == b'\n').count());
+                if newlines > 0 {
+                    labels = out.len();
+                }
                 continue;
             }
             let multi = kind == Kind::BlockComment && piece.contains('\n');
-            out.push(Comment { span, kind, own_line: first || newlines > 0, blank: newlines > 1, multi });
+            if multi {
+                labels = out.len();
+            }
+            let tight = opened && out.len() == before && kind == Kind::BlockComment;
+            out.push(Comment { span, kind, breaks: newlines.max(usize::from(first)), multi, label: false, tight });
             newlines = 0;
             first = false;
+        }
+        if !matches!(k, Kind::Comma | Kind::Semi | Kind::RParen | Kind::RBracket | Kind::RBrace | Kind::Eof) {
+            for c in out.iter_mut().skip(labels) {
+                c.label = true;
+            }
         }
     }
 
@@ -667,7 +725,7 @@ impl<'a> Layout<'a> {
         if close <= open.saturating_add(1) {
             return;
         }
-        let mut fill = matches!(kind, Kind::ArgList | Kind::ArrayExpr) && !self.comment_in(open, close);
+        let mut fill = matches!(kind, Kind::ArgList | Kind::ArrayExpr);
         for c in tree.children_rev(n) {
             let (s, e) = tree.token_range(c);
             g.set(s, ELEM);
@@ -677,23 +735,27 @@ impl<'a> Layout<'a> {
         g.list.push(Group { start: open, end, shape: Shape::List { fill } });
     }
 
-    /// A comment between tokens `open` and `close`.
-    fn comment_in(&self, open: usize, close: usize) -> bool {
-        let tokens = self.tree.tokens();
-        let i = self.slashes.partition_point(|&s| s < tokens.span(open).start);
-        self.has_comment(i, close)
+    /// The first of `slashes` past the start of token `t`.
+    fn slashes_from(&self, t: usize) -> usize {
+        let start = self.tree.tokens().span(t).start;
+        self.slashes.partition_point(|&s| s < start)
     }
 
     /// Whether an element, tokens `s..e`, is a literal or a name, perhaps after prefix operators, of at
-    /// most `SHORT` columns.
+    /// most `SHORT_LITERAL` or `SHORT_NAME` columns, with no comment in it.
     fn is_short(&self, s: usize, e: usize) -> bool {
         let last = e.saturating_sub(1);
-        matches!(self.kind(last), Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw | Kind::Ident)
-            && e.saturating_sub(s) <= SHORT
+        let widest = match self.kind(last) {
+            Kind::Ident => SHORT_NAME,
+            Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw => SHORT_LITERAL,
+            _ => return false,
+        };
+        e.saturating_sub(s) <= widest
             && (s..last).all(|t| {
                 self.flags(t) & PREFIX != 0 || (self.kind(t) == Kind::MutKw && t > s && self.flags(t.saturating_sub(1)) & PREFIX != 0)
             })
-            && self.element_width(s, e) <= SHORT
+            && self.element_width(s, e) <= widest
+            && (s == last || !self.has_comment(self.slashes_from(s), last))
     }
 
     fn element_width(&self, s: usize, e: usize) -> usize {
@@ -721,6 +783,7 @@ impl<'a> Layout<'a> {
             // After a comment of several lines, what follows is on its last line.
             let mut last_line = false;
             let mut space = self.space(t);
+            let mark = st.groups.mark(t) & BREAK;
             if self.has_comment(slash, t) {
                 found.clear();
                 self.comments_before(t, &mut found);
@@ -731,11 +794,14 @@ impl<'a> Layout<'a> {
                         deferred = true;
                         break;
                     }
-                    if ends || c.is_line() || (c.own_line && !hold) {
+                    // In front of an element a label is on its line, wherever it was; another comment
+                    // ends the line.
+                    let own = if mark == ELEM { !c.label || c.multi } else { c.own_line() && !hold };
+                    if ends || c.is_line() || own {
                         ends = true;
                         break;
                     }
-                    comments = comments.saturating_add(1).saturating_add(self.raw(c).chars().count());
+                    comments = comments.saturating_add(usize::from(!c.tight)).saturating_add(self.raw(c).chars().count());
                     if c.multi {
                         (ends, last_line) = (true, true);
                         break;
@@ -743,7 +809,6 @@ impl<'a> Layout<'a> {
                 }
                 space |= !tight(k);
             }
-            let mark = st.groups.mark(t) & BREAK;
             let past = end.is_none_or(|e| t >= e);
             let line_ends = l & LINE != 0 || ends;
             if line_ends && !past {
@@ -773,7 +838,7 @@ impl<'a> Layout<'a> {
     fn print(&self) -> String {
         let top = Frame { end: BLOCK, base: 0, indent: 0, broken: true, fill: false, col: 0 };
         let mut st = State {
-            p: Printer::new(self.text, self.ascii),
+            p: Printer::new(self.text),
             frames: vec![top],
             pending: Vec::new(),
             slash: 0,
@@ -864,6 +929,7 @@ impl<'a> Layout<'a> {
         }
         let span = self.tree.tokens().span(t);
         let mut blank_due = l & ITEM != 0;
+        let mut after = After::Same;
         if self.has_comment(st.slash, t) || !st.pending.is_empty() {
             self.comments_before(t, &mut st.pending);
             st.slash = self.skip_slashes(st.slash, t);
@@ -871,7 +937,7 @@ impl<'a> Layout<'a> {
                 self.add_comma(st);
             }
             let indent = st.top().indent;
-            self.comments(st, indent, &mut blank_due);
+            after = self.comments(st, indent, &mut blank_due, Place::Start);
         } else if l & NEEDS_COMMA != 0 {
             st.p.push(",");
         }
@@ -879,6 +945,10 @@ impl<'a> Layout<'a> {
             st.frames.pop();
         }
         if t.saturating_add(1) == self.lay.len() {
+            return;
+        }
+        if after == After::Label {
+            st.p.token(span, true);
             return;
         }
         let indent = st.top().indent;
@@ -981,7 +1051,13 @@ impl<'a> Layout<'a> {
             return;
         }
         let top = st.top();
-        let mark = if top.broken { st.groups.mark(i) & BREAK } else { 0 };
+        let mark = st.groups.mark(i) & BREAK;
+        let place = match (mark, top.broken) {
+            (ELEM, true) => Place::Start,
+            (ELEM, false) => Place::Flat,
+            _ => Place::Inside,
+        };
+        let mark = if top.broken { mark } else { 0 };
         let commented = !st.pending.is_empty() || self.printed_comment_before(st, i);
         if mark == CLOSE_COMMA {
             self.add_comma(st);
@@ -999,11 +1075,12 @@ impl<'a> Layout<'a> {
             // The line goes on after a comment that ended it.
             _ => (deeper, deeper),
         };
-        let mut newline = self.comments(st, comments, &mut false);
+        let after = self.comments(st, comments, &mut false, place);
+        let mut newline = after == After::Newline;
         match mark {
             ELEM => {
                 let first = self.kind(i.saturating_sub(1)) != Kind::Comma;
-                newline |= !top.fill || first || !self.fills(st, i);
+                newline = after != After::Label && (!top.fill || first || commented || !self.fills(st, i));
             }
             CLOSE | CLOSE_COMMA => newline = true,
             OP | DOT | WEAK => {
@@ -1045,10 +1122,23 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// Whether the short element at token `i` and its comma fit on the line.
+    /// Whether the short element at token `i`, its comma and the block comments before that fit on the line.
     fn fills(&self, st: &State<'_>, i: usize) -> bool {
         let end = (i..st.top().end).find(|&t| matches!(self.kind(t), Kind::Comma | Kind::RParen | Kind::RBracket)).unwrap_or(i);
-        st.p.col.saturating_add(2).saturating_add(self.element_width(i, end)) <= WIDTH
+        let mut width = st.p.col.saturating_add(2).saturating_add(self.element_width(i, end));
+        if self.has_comment(st.slash, end) {
+            let mut found = Vec::new();
+            self.comments_before(end, &mut found);
+            let comma = self.kind(end) == Kind::Comma;
+            for c in found.iter().take_while(|c| !c.is_line() && (comma || !c.own_line())) {
+                let text = self.comment_text(c);
+                width = width.saturating_add(1).saturating_add(text.lines().next().map_or(0, |l| l.chars().count()));
+                if c.multi {
+                    break;
+                }
+            }
+        }
+        width <= WIDTH
     }
 
     /// A comment before the comma, just printed or dropped, before token `i`, with nothing after it.
@@ -1062,7 +1152,7 @@ impl<'a> Layout<'a> {
 
     /// Adds a comma after the last element, and after block comments on its line.
     fn add_comma(&self, st: &mut State<'a>) {
-        let line = st.pending.iter().position(|c| c.is_line() || c.own_line).unwrap_or(st.pending.len());
+        let line = st.pending.iter().position(|c| c.is_line() || c.own_line()).unwrap_or(st.pending.len());
         for c in st.pending.drain(..line) {
             st.p.push(" ");
             st.p.push(&self.comment_text(&c));
@@ -1070,36 +1160,46 @@ impl<'a> Layout<'a> {
         st.p.push(",");
     }
 
-    /// Prints the pending comments, those on lines of their own at `indent`. Whether the next token must
-    /// start a line.
-    fn comments(&self, st: &mut State<'a>, indent: usize, blank_due: &mut bool) -> bool {
-        let mut newline = false;
+    /// Prints the pending comments, those on lines of their own at `indent`, and says where the next token
+    /// goes. The labels of one that starts a line start it, and one of several lines goes above it.
+    fn comments(&self, st: &mut State<'a>, indent: usize, blank_due: &mut bool, place: Place) -> After {
+        let mut after = After::Same;
         for c in std::mem::take(&mut st.pending) {
             let raw = self.raw(&c);
             let text = self.comment_text(&c);
             // As written and on one line: copied from the text where it is in place already.
             let copy = text.len() == raw.len() && !c.multi && raw.is_ascii();
             let p = &mut st.p;
-            if c.own_line || newline || p.is_empty() {
-                let blank = (c.blank || *blank_due) && !p.after_open;
+            let label = place == Place::Start && c.label;
+            let starts = match place {
+                Place::Flat => false,
+                _ if label => after != After::Label,
+                _ => c.own_line() || after == After::Newline || p.is_empty(),
+            };
+            if starts {
+                let blank = (c.breaks > 1 || *blank_due) && !p.after_open;
                 if !(copy && p.copy_line(indent, blank, c.span)) {
                     p.newline(indent, blank);
                     p.push(&text);
                 }
                 *blank_due = false;
-                newline = true;
+                after = if label && !c.multi { After::Label } else { After::Newline };
             } else {
                 if copy {
-                    p.token(c.span, true);
+                    p.token(c.span, !c.tight);
                 } else {
-                    p.push(" ");
+                    if !c.tight {
+                        p.push(" ");
+                    }
                     p.push(&text);
                 }
-                newline = c.is_line();
+                if after != After::Label {
+                    after = if c.is_line() { After::Newline } else { After::Same };
+                }
             }
             p.after_open = false;
         }
-        newline
+        after
     }
 
     fn raw(&self, c: &Comment) -> &'a str {
@@ -1153,7 +1253,8 @@ fn comment_text(raw: &str, line: bool) -> Cow<'_, str> {
 /// token at a time but as a run of the text, `run.0..run.1`, copied when something else is written.
 struct Printer<'a> {
     text: &'a str,
-    ascii: bool,
+    /// Where the next character that isn't ASCII is, or the end: up to there a byte is a column.
+    ascii: usize,
     out: String,
     run: (usize, usize),
     /// Characters on the current line.
@@ -1165,9 +1266,24 @@ struct Printer<'a> {
 }
 
 impl<'a> Printer<'a> {
-    fn new(text: &'a str, ascii: bool) -> Self {
+    fn new(text: &'a str) -> Self {
         let out = String::with_capacity(text.len().saturating_add(text.len() / 8));
-        Printer { text, ascii, out, run: (0, 0), col: 0, line_indent: 0, after_open: false }
+        Printer { text, ascii: ascii_until(text, 0), out, run: (0, 0), col: 0, line_indent: 0, after_open: false }
+    }
+
+    /// The columns `text[from..to]` takes. Only a token or comment that isn't ASCII itself has its characters
+    /// counted: what is copied goes forward through the text, but for comments held until after a comma,
+    /// and those are copied only if they are ASCII.
+    #[inline]
+    fn columns(&mut self, from: usize, to: usize) -> usize {
+        if to <= self.ascii { to.saturating_sub(from) } else { self.count(from, to) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn count(&mut self, from: usize, to: usize) -> usize {
+        self.ascii = ascii_until(self.text, to);
+        columns(self.text, from, to)
     }
 
     /// Nothing printed yet.
@@ -1191,7 +1307,8 @@ impl<'a> Printer<'a> {
             self.run = (from, from);
         }
         self.run.1 = to;
-        self.col = self.col.saturating_add(columns(self.text, self.ascii, from, to));
+        let columns = self.columns(from, to);
+        self.col = self.col.saturating_add(columns);
     }
 
     /// Prints a token at `span`, with a space before it or none, copying the gap before it if it is that.
@@ -1203,7 +1320,8 @@ impl<'a> Printer<'a> {
         let blank = self.text.as_bytes().get(prev).copied().unwrap_or(0) == b' ';
         if start.wrapping_sub(prev) == usize::from(space) && (!space || blank) {
             self.run.1 = end;
-            self.col = self.col.saturating_add(columns(self.text, self.ascii, prev, end));
+            let columns = self.columns(prev, end);
+            self.col = self.col.saturating_add(columns);
         } else {
             if space {
                 self.space();
@@ -1252,7 +1370,7 @@ impl<'a> Printer<'a> {
         let (nl, sp) = gap.split_at(breaks.min(gap.len()));
         if nl.iter().all(|&b| b == b'\n') && sp.iter().all(|&b| b == b' ') {
             self.run.1 = end;
-            self.col = width.saturating_add(columns(self.text, self.ascii, start, end));
+            self.col = width.saturating_add(self.columns(start, end));
             self.line_indent = width;
             return true;
         }
@@ -1435,9 +1553,78 @@ mod tests {
             &format!("fn f() {{ let m = [[{}], [{}], [1]]; }}", row(9), row(9)),
             &format!("fn f() {{\n    let m = [\n        [{}],\n        [{}],\n        [1],\n    ];\n}}\n", row(9), row(9)),
         );
-        // A comment or a longer element, and it is one a line.
-        let out = format(&format!("fn f() {{ let t = [{}, /* c */ 1]; let u = [{}, 12345678901]; }}", row(20), row(20))).unwrap();
-        assert_eq!(out.matches("        1000,").count(), 40, "{out}");
+        // A longer element, and it is one a line: past 26 columns for a literal, 10 for a name.
+        for (short, long) in [("-9_223_372_036_854_775_808", "123456789012345678901234567"), ("ten_column", "eleven_cols")] {
+            let list = |last: &str| format(&format!("fn f() {{ let t = [{}, {last}]; }}", row(20))).unwrap();
+            assert_eq!(list(short).lines().count(), 6, "{}", list(short));
+            assert_eq!(list(long).lines().count(), 25, "{}", list(long));
+        }
+    }
+
+    #[test]
+    fn a_comment_splits_a_filled_list_into_runs() {
+        let row = |n: usize| vec!["1000"; n].join(", ");
+        // The rows of a table stay, however long the lines in them were.
+        check(
+            "fn f() { let m = [1,\n2, 3, // first\n4, 5,\n6 // second\n]; }",
+            "fn f() {\n    let m = [\n        1, 2, 3, // first\n        4, 5, 6, // second\n    ];\n}\n",
+        );
+        check(
+            &format!("fn f() {{ let m = [// head\n{}, // one\n// two\n\n// three\n1, 2 /* a */, 3, /* end */\n4]; }}", row(16)),
+            &format!(
+                "fn f() {{\n    let m = [ // head\n        {},\n        1000, // one\n        // two\n\n        // three\n        \
+                 1, 2 /* a */, 3, /* end */\n        4,\n    ];\n}}\n",
+                row(15)
+            ),
+        );
+        // An element with a label starts a line.
+        check(
+            &format!("fn f() {{ let m = [/* 0 */ {}, /* 1 */ 2, 3]; }}", row(16)),
+            &format!("fn f() {{\n    let m = [\n        /* 0 */ {},\n        1000, 1000,\n        /* 1 */ 2, 3,\n    ];\n}}\n", row(14)),
+        );
+        // A comment before the comma counts toward the line.
+        check(
+            &format!("fn f() {{ let m = [{}, 1 /* {} */, 2]; }}", row(14), "c".repeat(20)),
+            &format!("fn f() {{\n    let m = [\n        {},\n        1 /* {} */, 2,\n    ];\n}}\n", row(14), "c".repeat(20)),
+        );
+    }
+
+    #[test]
+    fn a_label_goes_with_its_element() {
+        // On one line, wherever the breaks were.
+        for gap in [" ", "\n", "\n\n    "] {
+            check(
+                &format!("fn f() {{ g({gap}/* title */ a,{gap}/* bold */ true); }}"),
+                "fn f() {\n    g(/* title */ a, /* bold */ true);\n}\n",
+            );
+        }
+        let (a, b) = ("a".repeat(45), "b".repeat(45));
+        for gap in [" ", "\n", "\n\n    "] {
+            let blank = if gap.len() > 2 { "\n" } else { "" };
+            check(
+                &format!("fn f() {{ g( /* title */ {a},{gap}/* bold */ /* x */ true, {b} /* last */); }}"),
+                &format!(
+                    "fn f() {{\n    g(\n        /* title */ {a},\n{blank}        /* bold */ /* x */ true,\n        {b} /* last */,\n    );\n}}\n"
+                ),
+            );
+        }
+        // With nothing after it on its line, it stays with what comes before, and the list is broken.
+        check(
+            "fn f() { g( /* open */\na, /* a */\nb /* b */\n); }",
+            "fn f() {\n    g(/* open */\n        a, /* a */\n        b /* b */,\n    );\n}\n",
+        );
+        // One of several lines goes above the element, and what is before it stays.
+        check(
+            "fn f() { g(a, /* a */ /* x\ny */ /* b */ b); }",
+            "fn f() {\n    g(\n        a, /* a */\n        /* x\ny */\n        /* b */ b,\n    );\n}\n",
+        );
+        // Statements, fields and items too.
+        check(
+            "/* f */ fn f() { /* why */ let x = 1; /* y */ let y = 2; /* end */ }",
+            "/* f */ fn f() {\n    /* why */ let x = 1;\n    /* y */ let y = 2; /* end */\n}\n",
+        );
+        check("struct P { /* x */ x: i64, /* y */\ny: i64 }", "struct P {\n    /* x */ x: i64, /* y */\n    y: i64,\n}\n");
+        check("fn f() {}\n\n\n/* a\nb */ fn g() {}", "fn f() {}\n\n/* a\nb */\nfn g() {}\n");
     }
 
     #[test]
@@ -1475,7 +1662,7 @@ mod tests {
     fn comments_keep_their_place() {
         check(
             "// lead\nfn f() { // after the brace\n    let a = 1; /* inline */ let b = 2;\n        // own line\n\n\n    // after a blank\n    g(a, /* c */ b);\n} // end\n// tail\n",
-            "// lead\nfn f() { // after the brace\n    let a = 1; /* inline */\n    let b = 2;\n    // own line\n\n    // after a blank\n    g(a, /* c */ b);\n} // end\n// tail\n",
+            "// lead\nfn f() { // after the brace\n    let a = 1;\n    /* inline */ let b = 2;\n    // own line\n\n    // after a blank\n    g(a, /* c */ b);\n} // end\n// tail\n",
         );
         // Before a comma or a semicolon a block comment stays; a line comment goes after it and breaks its list.
         check("fn f() { g(a /* c */, b) /* d */; }", "fn f() {\n    g(a /* c */, b) /* d */;\n}\n");
@@ -1526,7 +1713,7 @@ mod tests {
             assert_eq!(format(&code).unwrap(), code);
             examples += 1;
         }
-        assert_eq!(examples, 3);
+        assert_eq!(examples, 4);
     }
 
     #[test]
@@ -1678,7 +1865,8 @@ mod props {
         (operand && level(k) > 0) || k == Kind::Dot || assigns || matches!(p, Kind::Comma | Kind::Semi) || starts.contains(&t)
     }
 
-    /// No line that could be broken is over the width, but for a comment at its end.
+    /// No line that could be broken is over the width, but for a comment at its end. A break before an
+    /// element is before its labels.
     fn check_width(out: &str) {
         if out.lines().all(|l| l.chars().count() <= WIDTH) {
             return;
@@ -1702,10 +1890,14 @@ mod props {
             }
             if token > first {
                 let col = |b: u32| out.get(at..b as usize).unwrap().chars().count();
-                let indent = col(ts.span(first).start);
+                // A label may start the line.
+                let indent =
+                    if line.trim_start().starts_with("/*") { line.len() - line.trim_start().len() } else { col(ts.span(first).start) };
                 if col(ts.span(token - 1).end) > WIDTH {
                     for t in first + 1..token {
-                        let gains = col(ts.span(t).start) > indent + INDENT.len();
+                        let element = ts.kind(t - 1) == Kind::Comma || starts.contains(&t);
+                        let label = syntax::trivia(out, ts.trivia_before(t)).find(|&(kind, _)| element && kind == Kind::BlockComment);
+                        let gains = col(label.map_or(ts.span(t), |l| l.1).start) > indent + INDENT.len();
                         assert!(
                             !(gains && may_break(&tree, &starts, t)),
                             "over the width, and token {t} could start a line:\n{line}\nin:\n{out}"
@@ -1839,32 +2031,54 @@ mod props {
         }
     }
 
+    /// Values short enough to fill a line with.
+    const SHORT: &[&str] = &[
+        "0",
+        "-1",
+        "x",
+        "true",
+        "1.25",
+        "0xffff_ffff",
+        "0xffff_fff",
+        "100_000_000",
+        "0xffffffffffffffff",
+        "-9223372036854775808",
+        "&mut abc",
+        "!a",
+        "name",
+        "ten_column",
+        "\"//\"",
+        "\"é€😀\"",
+        "\"/* 18 columns */\"",
+    ];
+
+    /// Every line of elements but the last before a comment on a line of its own, a label or the end of
+    /// its list has no room for the first element of the next.
+    fn check_filled(out: &str) {
+        let len = |s: &str| s.chars().count();
+        // The elements on a line and whether a comment ends it; none if it isn't a line of elements.
+        let elements = |l: &str| -> Option<(usize, bool)> {
+            let code = l.find(" // c").map_or(l, |i| &l[..i]);
+            (l.starts_with("        ") && code.ends_with(',')).then_some((len(code), len(code) < len(l)))
+        };
+        for (a, b) in out.lines().zip(out.lines().skip(1)) {
+            let (Some((wide, commented)), Some(_)) = (elements(a), elements(b)) else { continue };
+            assert!(wide <= WIDTH, "{a}");
+            if commented || b.trim_start().starts_with("/* l") {
+                continue;
+            }
+            // With the comment before its comma.
+            let next = b.trim_start().split(',').next().unwrap();
+            assert!(wide + 1 + len(next) + 1 > WIDTH, "room for {next:?}:\n{a}\n{b}");
+        }
+    }
+
     #[test]
     fn a_list_of_short_elements_is_filled_however_spaced() {
         let mut rng = Rng(0xF111);
         for case in 0..cases() {
             let n = usize::try_from(case % 300).unwrap() + 1;
-            let mut row = || {
-                let list: Vec<&str> = (0..n)
-                    .map(|_| {
-                        rng.pick(&[
-                            "0",
-                            "-1",
-                            "x",
-                            "true",
-                            "1.25",
-                            "0xffff_ffff",
-                            "0xffff_fff",
-                            "&mut abc",
-                            "!a",
-                            "name",
-                            "\"//\"",
-                            "\"é€😀\"",
-                        ])
-                    })
-                    .collect();
-                list.join(",")
-            };
+            let mut row = || (0..n).map(|_| rng.pick(SHORT)).collect::<Vec<_>>().join(",");
             let nested = case % 7 == 0;
             let text = if nested {
                 format!("fn f() {{ let m = [[{}],[{}]]; }}", row(), row())
@@ -1872,22 +2086,124 @@ mod props {
                 format!("fn f() {{ let t = [{}]; g({}); }}", row(), row())
             };
             assert!(holds_however_spaced(&text, &mut rng), "{text}");
-            let out = format(&text).unwrap();
-            if nested || text.contains("0xffff_ffff") {
-                continue;
-            }
-            // Every line but a list's last has no room for the first element of the next.
-            let lines: Vec<&str> = out.lines().collect();
-            for w in lines.windows(2) {
-                if let [a, b] = w
-                    && a.ends_with(',')
-                    && b.ends_with(',')
-                {
-                    let next = b.trim_start().split(',').next().unwrap();
-                    let len = |s: &str| s.chars().count();
-                    assert!(len(a) + 1 + len(next) + 1 > WIDTH && len(a) <= WIDTH, "{a}\n{b}");
-                }
+            if !nested {
+                check_filled(&format(&text).unwrap());
             }
         }
+    }
+
+    #[test]
+    fn a_table_with_comments_is_filled_between_them() {
+        // Adds `s` to both, with other space after it.
+        let add = |to: [&mut String; 2], rng: &mut Rng, s: &str| {
+            for out in to {
+                out.push_str(s);
+                out.push_str(rng.pick(&["", " ", "\n", "  \n    "]));
+            }
+        };
+        let mut rng = Rng(0x7AB1E);
+        for case in 0..cases() {
+            let n = usize::try_from(case % 300).unwrap() + 1;
+            // From a comment every other element to a few in a table.
+            let often = *[50, 10, 2].get(rng.below(3)).unwrap();
+            // The same table twice, with other line breaks: only a comment that ends a line keeps its own.
+            let (mut one, mut two) = (String::from("fn f() { let t = ["), String::from("fn f() { let t = ["));
+            let mut lines = 0usize;
+            for i in 0..n {
+                if rng.chance(often) {
+                    // A label: its element is on the same line.
+                    for out in [&mut one, &mut two] {
+                        out.push_str(rng.pick(&["/* l */", "/* l */ ", "/* l */\t"]));
+                    }
+                }
+                let value = rng.pick(SHORT);
+                add([&mut one, &mut two], &mut rng, value);
+                if i + 1 < n || rng.chance(50) {
+                    // With no comma after it, one on a line of its own would stay there.
+                    if rng.chance(often) {
+                        add([&mut one, &mut two], &mut rng, "/* before */");
+                    }
+                    add([&mut one, &mut two], &mut rng, ",");
+                }
+                if rng.chance(often) {
+                    let comment = rng.pick(&[" // c\n", "\n// c own line\n", " // c\n// c\n"]);
+                    for out in [&mut one, &mut two] {
+                        // On the line of what is before it, or not.
+                        out.truncate(out.trim_end().len());
+                        out.push_str(comment);
+                    }
+                    lines += 1;
+                }
+            }
+            for out in [&mut one, &mut two] {
+                out.push_str("]; }");
+            }
+            assert!(holds(&one) && holds(&two), "{one}");
+            let out = format(&one).unwrap();
+            // Blank lines are kept before a comment on its own line and a label, and nowhere else.
+            let squeezed = |s: &str| s.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+            assert_eq!(squeezed(&out), squeezed(&format(&two).unwrap()), "line breaks matter, in:\n{one}\nand:\n{two}");
+            check_filled(&out);
+            assert!(lines == 0 || out.contains("[\n"), "a comment that ends a line breaks its list:\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_label_stays_on_the_line_of_its_argument() {
+        let mut rng = Rng(0x1ABE1);
+        let mut broken = 0u64;
+        for case in 0..cases() {
+            let n = usize::try_from(case % 300).unwrap() + 1;
+            let open = rng.pick(&["g(", "[", "S { "]);
+            let mut text = format!("fn f() {{ {open}");
+            // What must be on one line of the result.
+            let mut together = Vec::new();
+            for i in 0..n {
+                let long = rng.pick(&["", "_long_enough_for_a_line", "()"]);
+                let arg = if open == "S { " { format!("f{i}: 1") } else { format!("a{i}{long}") };
+                if rng.chance(50) {
+                    // Labels may have been on a line of their own, with the argument.
+                    text.push_str(rng.pick(&["", " ", "\n", "\n\n  "]));
+                    let label = rng.pick(&["/**/", "/* é */", "/* a */ /* b */"]);
+                    text.push_str(&format!("{label}{}{arg}", rng.pick(&["", " ", "\t"])));
+                    together.push(format!("{label} {arg}"));
+                } else {
+                    text.push_str(&arg);
+                }
+                match rng.below(4) {
+                    0 => {
+                        text.push_str(&format!(" /* t{i} */,"));
+                        together.push(format!("{arg} /* t{i} */"));
+                    }
+                    1 => {
+                        // Nothing after it on its line: about the argument before it.
+                        text.push_str(&format!(", /* t{i} */\n"));
+                        let comma = if i + 1 < n { "," } else { "" };
+                        together.push(format!("{arg}{comma} /* t{i} */"));
+                    }
+                    _ => text.push(','),
+                }
+            }
+            text.push_str(if open == "[" {
+                "]; }"
+            } else if open == "g(" {
+                "); }"
+            } else {
+                "}; }"
+            });
+            assert!(holds(&text), "{text}");
+            let out = format(&text).unwrap();
+            broken += u64::from(out.lines().count() > 3);
+            for t in &together {
+                // The last argument's comma is there only in a broken list.
+                let found = out.contains(t.as_str()) || out.contains(&t.replacen(" /* t", ", /* t", 1));
+                assert!(found, "{t:?} is not on one line in:\n{out}\nfrom:\n{text}");
+            }
+            for l in out.lines() {
+                // A label is never at the end of a line: only `t` comments are.
+                assert!(!l.ends_with("*/") || l.rfind("/* t") == l.rfind("/*"), "{l:?} in:\n{out}\nfrom:\n{text}");
+            }
+        }
+        assert!(broken > cases() / 2 && broken < cases(), "{broken} broken lists");
     }
 }

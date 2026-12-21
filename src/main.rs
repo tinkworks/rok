@@ -1,5 +1,6 @@
 //! A new Rust-like language and its compiler, built for compile and run speed: query-based and incremental, with its own back end and linker.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
@@ -79,8 +80,13 @@ fn fmt_files(args: &FmtArgs) -> u8 {
         ));
         return NO_INPUT;
     }
+    // Where a file was written: only there is a directory read again, once.
+    let mut written = BTreeSet::new();
     for file in &files {
-        code = code.max(fmt_file(file, args.check));
+        code = code.max(fmt_file(file, args.check, &mut written));
+    }
+    for dir in &written {
+        files::remove_leftovers(dir);
     }
     code
 }
@@ -122,7 +128,8 @@ fn find(path: &Path, named: bool, out: &mut Vec<PathBuf>) -> bool {
     ok
 }
 
-fn fmt_file(path: &Path, check: bool) -> u8 {
+/// Formats one file, and adds its directory to `written` if it was replaced.
+fn fmt_file(path: &Path, check: bool, written: &mut BTreeSet<PathBuf>) -> u8 {
     let failed = |e: &dyn std::fmt::Display| {
         complain(&format!("rok fmt: {}: {e}", path.display()));
         NO_INPUT
@@ -143,8 +150,11 @@ fn fmt_file(path: &Path, check: bool) -> u8 {
     if formatted == text {
         return 0;
     }
-    if !check && let Err(e) = files::replace(path, &text, &formatted) {
-        return failed(&e);
+    if !check {
+        match files::replace(path, &text, &formatted) {
+            Ok(dir) => _ = written.insert(dir),
+            Err(e) => return failed(&e),
+        }
     }
     match (list(path), check) {
         (false, _) => NO_INPUT,
