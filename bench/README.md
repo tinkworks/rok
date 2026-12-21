@@ -115,3 +115,43 @@ and real stages won't have them.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median by
 −0.2% to +0.1% against timing none, and the edit's by 0.0% to +0.6%, within the noise.
+
+## Link
+
+`link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
+are hand-assembled, at about the size the back end should reach for the 100k-line program: 9,211 functions, one
+for each of that program's, of 58 to 82 instructions, each with a call to the one before, three to a panic function
+and one constant loaded. That is 9,219 artifacts of 2,585,766 bytes with 55,272 relocations, and a file of 3,270,706
+bytes. It runs the program first, fresh and patched, and then takes 200 links and patches after 10 to warm up.
+
+2026-12-21, 21:44 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 3.9 to 4.1 (other builds
+running), rustc 1.100.1, `cargo bench --bench link` (the release profile), three runs, medians:
+
+| Full link | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Layout | 35 to 36 µs | 35 µs | 34 to 35 µs | 36 to 38 µs |
+| Headers, code and symbols | 138 to 142 µs | 140 to 141 µs | 139 to 141 µs | 152 to 154 µs |
+| Relocations | 137 to 138 µs | 137 µs | 137 µs | 137 µs |
+| Signing | 1.3 ms | 0.70 ms | 0.38 ms | 0.26 to 0.29 ms |
+| Reading the tables back | 41 to 42 µs | 42 µs | 43 µs | 43 µs |
+| **All, in memory** | 1.6 to 1.7 ms | 1.1 ms | 0.74 ms | 0.63 to 0.66 ms |
+| File write and rename | 0.33 to 0.35 ms | 0.33 to 0.35 ms | 0.33 to 0.35 ms | 0.35 ms |
+| **With the file** | 2.0 ms | 1.4 ms | 1.1 ms | 1.0 ms |
+
+| Patch of one function | In memory | File | Both |
+|---|---|---|---|
+| It fits its place | 18 µs | 0.32 to 0.34 ms | 0.33 to 0.36 ms |
+| It lives in the spare room | 18 to 19 µs | 0.50 to 0.53 ms | 0.52 to 0.55 ms |
+
+**The 1 ms goal is met in memory from 4 threads on; with the file it takes 8, and only just** (medians of 1.0 ms).
+Hashing 3.2 MB on one core takes longer than the goal alone, at about 2.5 GB/s with the processor's SHA-256
+instructions. Only the signing uses the threads. Relocations cost 2.5 ns each, 14% of 1 ms: the price of
+position-independent code, kept. Next, if it matters: copying and relocating on the threads too, or comparing each
+page with the last link's and hashing only those that changed.
+
+The first patch of an image takes 0.45 to 0.50 ms in memory, because it indexes the names. A process that starts
+from the file reads and parses it first, in 0.13 ms.
+
+macOS checks a new file when it first runs. That run took 3.5 to 3.9 ms for the linked program and 5.5 to 10.4 ms for
+the patched one, once 33 ms, against 2.1 to 2.2 ms for a second run (one sample each). This counts against the
+20 ms goal for an edit, and the linker can't change it.
