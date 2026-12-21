@@ -27,14 +27,15 @@ The subset, on aarch64-darwin, from source to a running executable:
 
 What the subset holds: `i64`, `u64` and `bool`; `let` and `let mut`; functions and recursion; `if`,
 `while` and `loop`; structs passed by value; fixed arrays and slices with bounds checks; `&` and `&mut`
-parameters; a built-in `print_i64`; and one `alloc_array` intrinsic as the only heap. No generics,
-traits or other heap yet. `f64` comes in if it fits, for `nbody`.
+parameters; built-in `print_i64` and, for string literals only, `print` (#76); and one `alloc_array` intrinsic
+as the only heap. No generics, traits, `String` or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
 aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write` and `exit`
-stubs. Queries, the definition store and in-place patching are there from the start, however simple.
+stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the
+definition store and in-place patching are there from the start, however simple.
 
-Programs: `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
+Programs: hello world, `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
 functions for throughput. The milestone is met when, on the same machine and harness as the baseline:
 
 - the three numbers above hold, and a cold compile of the 100k-line program takes under 500 ms;
@@ -182,9 +183,9 @@ For GPUs, numeric work and games:
 4. **One set of float rules** (#5, #6): strict IEEE by default in the CPU back ends and the interpreter. Fused
    multiply-add is explicit, and "may reorder" is a flag on an operation. There is no global fast-math. GPU
    languages allow some differences, so a GPU back end follows the same rules where it can and documents the rest.
-5. **A back end returns an artifact** (#6, #7): its kind, bytes, relocations, bindings and source map, for one
-   definition, instance and target. Source-map offsets are relative to the definition and hold no path, so moving
-   text above it changes nothing. Machine code for this executable is one kind.
+5. **A back end returns an artifact** (#6, #7): its kind, bytes, relocations, bindings, source map, frame
+   size and callees, for one definition, instance and target. Source-map offsets are relative to the definition
+   and hold no path, so moving text above it changes nothing. Machine code for this executable is one kind.
 6. **An artifact's cache key names what made it** (#4, #13): beside the compiler version, options and plugin
    hashes, it has the back end, the `Target`, the instance's arguments and the artifact kind. A front-end result
    is keyed by the compiler version and by what its query read, options and plugin hashes included, so parsing and
@@ -221,17 +222,74 @@ print.
 
 GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the
 maths are all rok, with only the vendors' drivers outside; a vendor's maths library can be plugged in, to compare
-speed. Until rok compiles itself (goal 9), the compiler is Rust and uses Cranelift, and releases use the system
-linker.
+speed. Until rok compiles itself (goal 9), the compiler is Rust. `quick` comes first and Cranelift after it, for
+optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelift once
+rok's optimizer matches its run time, the system linker everywhere a platform doesn't demand
+it, as App Store builds may.
 
-Not decided yet: what rok takes from MLIR, what an out-of-bounds access does on a GPU, inline assembly, how a guest
-is sampled without signals on Linux and Android, whether Cranelift, a possible LLVM back end and the system linker
-stay once rok compiles itself, and the shape of the mobile packages.
+Once SIMD and the GPU layer work, machine learning comes before games and rendering:
+
+- **Tensors on rok's own small IR,** which fuses and plans memory with rok's cache and debugger. MLIR isn't linked
+  in. An export to StableHLO [N7], for accelerators that need it, comes later.
+- **An access out of bounds in a kernel is skipped on a GPU,** and the first one is reported with its source line.
+  What that costs is to be measured. On the CPU the same kernel aborts, like any other rok code. The proposal is
+  that a skipped read gives zero.
+- **Safe, portable SIMD types and intrinsics for everyone; inline assembly only in modules the project lists as
+  trusted,** since rok can't check it.
+
+Not decided yet: how a guest is sampled without signals on Linux and Android, and the shape of the mobile
+packages.
+
+### Built in: tasks, networking, encryption and logging
+
+The owner, 2026-12-21:
+
+> One thing rok needs built in is the equivalent of tokio, rustls, ring, and related concurrency and networking
+> basic components
+
+> Also need built in logging that can leverage rust and swift concepts to do best possible redacting
+
+They ship with rok's standard library, and a program that doesn't use them doesn't contain them. The owner chose
+the main line of each goal. These details are proposals and may change: kqueue, io_uring and IOCP; the 100,000
+idle connections, a test size nobody has measured yet; s2n-bignum beside fiat-crypto; crash reports following the
+logging rules; and testing `secret` code for timing on the machine code.
+
+15. **Lightweight tasks, with no `async`.** Code is written as plain blocking code, and any function that has the
+    capability for it can wait. A task lives in a scope that waits for it or cancels it, so none leak, and it may
+    borrow from that scope. A cancelled task's wait returns an error, so it leaves through ordinary returns and
+    drops its values; a panic in a task aborts the whole program. There is one scheduler per core, over kqueue,
+    io_uring (epoll where that is blocked) and IOCP. Each task has its own stack: the compiler works out its size
+    where it can, from the frame sizes and callees each artifact records, and a guard page catches overflow. So a
+    function checks nothing on entry, unless its frame is larger than the guard page: then it touches each page of
+    the frame in order, so it can't step over the guard (#6). Before the design is final, a benchmark against
+    tokio [N6] has to confirm it, on throughput, latency, and memory with 100,000 idle connections, naming the page
+    size: at one 16 KB page each, stacks alone would take 1.6 GB on Apple silicon.
+16. **Encryption from proven algorithms, and TLS in rok.** The core arithmetic uses algorithms from projects with
+    machine-checked proofs, such as fiat-crypto and s2n-bignum [N1, N2]; we don't invent any. Their proofs cover
+    their own code: fiat-crypto's generated arithmetic, and s2n-bignum's machine code. They don't cover code we
+    write from the same algorithms. How proven code itself could be used, for example a rok back end for
+    fiat-crypto, is not decided, because [inspiration.md](inspiration.md) allows no line-by-line translation. So
+    published test vectors, differential tests and an outside security review come before anyone relies on it. TLS
+    follows rustls's design [N3]: no input or output of its own, and safe defaults only.
+17. **A `secret` type.** Code on secrets may not branch on them, index by them or use an instruction whose time
+    depends on them, such as division. The mark stays on the type in MIR, so a back end knows; no back end may add
+    a timing difference, and tests on the machine code check it. A secret can't be logged: that is a compile error.
+    Nor may one appear in a literal or a compile-time function, since the shared cache or `--json` would keep it.
+18. **Logging that hides by default.** Fixed text shows, and every logged value is hidden unless its type or the log
+    line marks it public. That is stricter than Swift's unified logging [N4], which hides strings and objects by
+    default but shows numbers. As with Rust's secrecy crate [N5], a type can carry the rule, so it holds wherever
+    the value goes. A hidden value can show as a code that is stable for one run, made with a random key for that
+    run, so two lines can be matched and the value can't be guessed from it. The debugger, `rok top`, crash reports
+    and the MCP tools follow the same rules, so an agent reading them sees no secret either. Logging needs a
+    capability, as waiting and starting a task do, so plugins and compile-time functions stay pure.
+
+Not decided yet: what stops two tasks from racing on shared data, how the sampler sees waiting tasks and stays off
+small task stacks, how Cranelift can be held to the rules for secrets, and where TLS's ciphers and hashes come from.
 
 ### Not now
 
 - Verifying the compiler, and dependent types.
-- Resumable effect handlers, resumable generators, async and green threads.
+- Resumable effect handlers, resumable generators and `async` functions. Lightweight tasks instead (goal 15).
 - Procedural macros on token streams. Typed syntax macros and compile-time functions instead (goal 14).
 - Lifetime parameters in signatures, specialization, negative impls, auto traits leaking out.
 - Source compatibility with Rust, or a Rust FFI. A C ABI is enough.
@@ -330,7 +388,8 @@ build scripts, full debuginfo, and an external linker.
 6. Blood's own workloads (a grep, a find, a jq and an awk) on its published inputs and method:
    hyperfine with 3 warm-ups and 9 runs, the median, outputs hash-checked [B2, B3]. This is the direct
    test of "at least as fast as Blood".
-7. For each: wall time, peak memory, stripped binary size, and the start-up time of an empty `main`.
+7. Levenshtein distance over many word pairs, in plain, bit-parallel, SIMD and Metal rows that are never mixed (#77).
+8. For each: wall time, peak memory, stripped binary size, and the start-up time of an empty `main`.
 
 **The compiler itself:** IR bytes per source line, the query hit rate after an edit, and time per phase,
 from the first day.
@@ -363,13 +422,21 @@ The owner, 2026-12-21:
   out of the call or return from the enclosing function. There are no resumable generators.
 - **Plugins and compile-time functions run in a MIR interpreter** inside the compiler, as described under
   Compiling (#16, #31).
+- **Lightweight tasks, proven encryption, a `secret` type and logging that hides by default,** the main lines of
+  goals 15 to 18. The task design is final only once a benchmark against tokio confirms its speed and memory.
+- **The 2 ms parse goal of #3 is to be met on several cores,** by parsing parts of a program in parallel. It can
+  hold only when other cores are free, so the benchmark reports one core and several, and names the count. It isn't
+  met yet. The tree and the diagnostics are the same however many threads run.
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
 - **Thirteen choices made now for GPUs, numeric work, games and mobile,** listed under Designed in now for later
   goals. They add shapes to milestones 1 and 2, not features.
 - **`unsafe` in two modules only,** each listed in AGENTS.md's unsafe boundaries when its code lands, with its
   own tests:
-  - the lexer's SIMD module, to reach the 2 ms parse goal of #3 on one core, with a scalar fallback;
+  - the runtime's, which holds the memory under `Box`, `Vec` and the rest of the heap, switches task stacks and calls
+    the system's fast network interfaces (goal 15);
   - `debug/os`, the debugger's Mach, ptrace and Windows debug calls (#14).
+
+  The lexer has none: the owner chose the safe version.
 - **Targets are set now and re-based when Blood ships:** milestone 1's targets are set now from rustc: its
   run time is relative to rustc, the compile times are absolute. When Blood's compiler is public, it is timed
   like for like and the targets rise to at least match it.
