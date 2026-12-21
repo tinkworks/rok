@@ -4,6 +4,7 @@ pub mod artifact;
 pub mod files;
 pub mod fmt;
 pub mod link;
+pub mod num;
 pub mod query;
 pub mod syntax;
 pub mod target;
