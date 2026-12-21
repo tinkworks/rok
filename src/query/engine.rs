@@ -192,6 +192,12 @@ impl Memos {
         )
     }
 
+    /// Whether someone waits for a query.
+    #[cfg(test)]
+    pub(super) fn is_waited<Q: Query>(&self, key: Q::Key) -> bool {
+        Q::table(self).slots[key.index() as usize].state.0.load(Ordering::Acquire) & WAITED != 0
+    }
+
     /// How many memos a key has.
     #[cfg(test)]
     pub(super) fn count<K: Key>(&self, key: K) -> usize {
@@ -338,8 +344,6 @@ struct Waiter {
     on: Dep,
     /// The queries it is in the middle of, innermost last: they all wait too.
     stack: Vec<Dep>,
-    /// Set by the thread that closed a cycle through it.
-    cycle: Option<Cycle>,
 }
 
 impl Waits {
@@ -488,7 +492,7 @@ impl<'db> Cx<'db> {
             match slot.state.checked_at() {
                 Some(at) if at == now => {
                     self.stats.kind(Q::KIND).hits += 1;
-                    return Ok(slot.current());
+                    return Ok(self.done(slot));
                 }
                 Some(at) if slot.state.claim(at, self.worker) => break at,
                 Some(_) => {}
@@ -503,7 +507,17 @@ impl<'db> Cx<'db> {
         }
         self.stack.pop();
         self.release(&slot.state, now);
-        Ok(slot.current())
+        Ok(self.done(slot))
+    }
+
+    /// The memo of a query that is up to date. If it is a cycle, the queries in the stack that it names are
+    /// told: another thread found it, or this one runs them again after a panic.
+    fn done<V>(&mut self, slot: &'db Slot<V>) -> &'db Memo<V> {
+        let memo = slot.current();
+        if let Err(cycle) = &memo.value {
+            self.join(cycle);
+        }
+        memo
     }
 
     /// The reads of the query running, in order.
@@ -651,7 +665,8 @@ impl<'db> Cx<'db> {
     }
 
     /// Waits until the thread that claimed `on` is done with it, unless that thread waits for this one:
-    /// then the queries between are a cycle, and each is told.
+    /// then the queries between are a cycle. This thread's are told at once and end with it as their result.
+    /// That wakes the next thread, which finds its own queries named in it ([`Cx::done`]), and so on round.
     fn wait(&mut self, on: Dep, state: &State) -> Result<(), Cycle> {
         let waits = &self.db.waits;
         let mut list = lock(&waits.list);
@@ -661,26 +676,16 @@ impl<'db> Cx<'db> {
         let stack: Vec<Dep> = self.stack.iter().map(|f| f.query).collect();
         if let Some(queries) = self.find_cycle(&list, &stack, on) {
             let cycle = Cycle::new(self.db, queries);
-            for w in list.iter_mut().filter(|w| w.stack.last().is_some_and(|&q| cycle.contains(q))) {
-                w.cycle = Some(cycle.clone());
-            }
-            drop(list);
-            waits.wake.notify_all();
-            return Err(self.join(cycle));
+            self.join(&cycle);
+            return Err(cycle);
         }
-        list.push(Waiter { worker: self.worker, on, stack, cycle: None });
-        loop {
-            let me = list.iter().position(|w| w.worker == self.worker).expect("only a waiter takes itself off the list");
-            if let Some(cycle) = list[me].cycle.take() {
-                list.swap_remove(me);
-                return Err(self.join(cycle));
-            }
-            if state.owner().is_none() {
-                list.swap_remove(me);
-                return Ok(());
-            }
+        list.push(Waiter { worker: self.worker, on, stack });
+        // Said again each time: after a panic another waiter may have claimed it, and doesn't know of this one.
+        while state.wait_for() {
             list = waits.wake.wait(list).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        list.retain(|w| w.worker != self.worker);
+        Ok(())
     }
 
     /// Follows who waits for whom from `on`. The queries on the way, if it leads back to this thread.
@@ -689,8 +694,7 @@ impl<'db> Cx<'db> {
         let mut next = on;
         loop {
             let owner = self.db.memos.state(next).owner()?;
-            // A thread already told of a cycle is about to go on.
-            let waiter = list.iter().find(|w| w.worker == owner && w.cycle.is_none());
+            let waiter = list.iter().find(|w| w.worker == owner);
             let theirs = if owner == self.worker { stack } else { &waiter?.stack };
             let from = theirs.iter().position(|&q| q == next)?;
             queries.extend(&theirs[from..]);
@@ -702,11 +706,10 @@ impl<'db> Cx<'db> {
     }
 
     /// Tells this thread's queries in the cycle.
-    fn join(&mut self, cycle: Cycle) -> Cycle {
+    fn join(&mut self, cycle: &Cycle) {
         for frame in self.stack.iter_mut().filter(|f| cycle.contains(f.query)) {
             frame.cycle = Some(cycle.clone());
         }
-        cycle
     }
 }
 

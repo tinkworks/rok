@@ -57,13 +57,14 @@ struct Thread {
     stack: Vec<Frame>,
     asked: usize,
     woken: bool,
+    /// A query of its own panicked: it lets go of its claims, outermost first, and is no more.
+    panicking: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Waiter {
     thread: usize,
     on: usize,
-    cycle: Option<Set>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -74,6 +75,8 @@ struct World {
     lock: Option<usize>,
     waiters: Vec<Waiter>,
     threads: Vec<Thread>,
+    /// How many queries may still panic.
+    panics: usize,
 }
 
 /// Mistakes the engine could make; the checker must find each.
@@ -88,8 +91,10 @@ enum Bug {
     WakeWithoutLock,
     /// Find a cycle only when this thread has all of it.
     OwnCyclesOnly,
-    /// Don't tell the other threads in a cycle.
-    TellNobody,
+    /// Say that someone waits only before the first sleep, not again after a wake-up.
+    MarkOnce,
+    /// Don't look whether a memo that is a cycle names this thread's queries.
+    NotToldByMemo,
 }
 
 struct Program {
@@ -100,14 +105,15 @@ struct Program {
 }
 
 impl Program {
-    fn start(&self) -> World {
-        let thread = Thread { step: Step::Go, stack: Vec::new(), asked: 0, woken: false };
+    fn start(&self, panics: usize) -> World {
+        let thread = Thread { step: Step::Go, stack: Vec::new(), asked: 0, woken: false, panicking: false };
         World {
             states: vec![State::Stale; self.reads.len()],
             memos: vec![None; self.reads.len()],
             lock: None,
             waiters: Vec::new(),
             threads: vec![thread; self.asks.len()],
+            panics,
         }
     }
 
@@ -116,6 +122,13 @@ impl Program {
         let mut w = world.clone();
         let me = &mut w.threads[t];
         let next = match me.step.clone() {
+            Step::Go if me.panicking => {
+                if me.stack.is_empty() {
+                    return None;
+                }
+                let q = me.stack.remove(0).query;
+                release(bug, &mut w.states[q], State::Stale)
+            }
             Step::Go => match me.stack.last_mut() {
                 None => {
                     let ask = *self.asks[t].get(me.asked)?;
@@ -132,8 +145,15 @@ impl Program {
                 },
             },
             Step::Look(q) => match w.states[q] {
-                State::Checked if w.memos[q].is_none() => return Some(Err(format!("query {q} has no memo"))),
-                State::Checked => Step::Go,
+                State::Checked => match w.memos[q] {
+                    None => return Some(Err(format!("query {q} has no memo"))),
+                    Some(cycle) => {
+                        if cycle != 0 && bug != Bug::NotToldByMemo {
+                            join(me, cycle);
+                        }
+                        Step::Go
+                    }
+                },
                 State::Stale => Step::Claim(q),
                 State::Claimed { .. } => Step::Lock(q),
             },
@@ -152,13 +172,7 @@ impl Program {
             }
             Step::Release => {
                 let q = me.stack.pop()?.query;
-                let waited = matches!(w.states[q], State::Claimed { waited: true, .. });
-                w.states[q] = State::Checked;
-                match (waited, bug) {
-                    (false, _) => Step::Go,
-                    (true, Bug::WakeWithoutLock) => Step::Wake,
-                    (true, _) => Step::LockToWake,
-                }
+                release(bug, &mut w.states[q], State::Checked)
             }
             Step::LockToWake if w.lock.is_none() => Step::Wake,
             Step::Wake => {
@@ -180,17 +194,11 @@ impl Program {
             }
             Step::Follow { on, next, path } => Self::follow(bug, &mut w, t, on, next, path),
             Step::Check(q) => {
-                let i = w.waiters.iter().position(|x| x.thread == t)?;
-                let claimed = matches!(w.states[q], State::Claimed { .. });
-                if let Some(cycle) = w.waiters[i].cycle {
-                    w.waiters.remove(i);
-                    w.lock = None;
-                    join(me, cycle);
-                    Step::Go
-                } else if claimed {
+                if let State::Claimed { waited, .. } = &mut w.states[q] {
+                    *waited |= !matches!(bug, Bug::NoMark | Bug::MarkOnce);
                     Step::Sleep(q)
                 } else {
-                    w.waiters.remove(i);
+                    w.waiters.retain(|x| x.thread != t);
                     w.lock = None;
                     Step::Look(q)
                 }
@@ -213,7 +221,7 @@ impl Program {
 
     fn follow(bug: Bug, w: &mut World, t: usize, on: usize, next: usize, path: Set) -> Step {
         let sleep = |w: &mut World| {
-            w.waiters.push(Waiter { thread: t, on, cycle: None });
+            w.waiters.push(Waiter { thread: t, on });
             Step::Check(on)
         };
         let State::Claimed { by, .. } = w.states[next] else { return sleep(w) };
@@ -221,34 +229,38 @@ impl Program {
         let from = theirs.iter().position(|f| f.query == next).unwrap_or(theirs.len());
         let path = theirs[from..].iter().fold(path, |p, f| p | 1 << f.query);
         if by != t {
-            return match w.waiters.iter().find(|x| x.thread == by && x.cycle.is_none()) {
+            return match w.waiters.iter().find(|x| x.thread == by) {
                 Some(x) if bug != Bug::OwnCyclesOnly => Step::Follow { on, next: x.on, path },
                 _ => sleep(w),
             };
         }
-        if bug != Bug::TellNobody {
-            for x in &mut w.waiters {
-                if w.threads[x.thread].stack.last().is_some_and(|f| path & 1 << f.query != 0) {
-                    x.cycle = Some(path);
-                }
-            }
-        }
         join(&mut w.threads[t], path);
         w.lock = None;
-        Step::Wake
+        Step::Go
     }
 
-    /// Tries every order. The results, which must be the same at every end, and how many states there are.
-    fn explore(&self, bug: Bug) -> Result<(Vec<Set>, usize), String> {
-        let start = self.start();
+    /// `world` with thread `t`'s innermost query panicking, if it runs one.
+    fn panic(world: &World, t: usize) -> Option<World> {
+        let me = &world.threads[t];
+        let running = me.step == Step::Go && !me.panicking && !me.stack.is_empty();
+        let panics = world.panics.checked_sub(1).filter(|_| running)?;
+        let mut w = World { panics, ..world.clone() };
+        w.threads[t].panicking = true;
+        Some(w)
+    }
+
+    /// Tries every order, with up to `panics` queries panicking at any point. At every end the results must be
+    /// `want`, but a query whose asker panicked may have none. How many states there are.
+    fn explore(&self, bug: Bug, want: &[Set], panics: usize) -> Result<usize, String> {
+        let start = self.start(panics);
         let mut seen = HashSet::from([start.clone()]);
         let mut todo = vec![start];
-        let mut end: Option<Vec<_>> = None;
         while let Some(world) = todo.pop() {
             let mut moved = false;
             for t in 0..world.threads.len() {
-                if let Some(next) = self.step(bug, &world, t) {
-                    moved = true;
+                let step = self.step(bug, &world, t);
+                moved |= step.is_some();
+                for next in step.into_iter().chain(Self::panic(&world, t).map(Ok)) {
                     let next = next?;
                     if seen.insert(next.clone()) {
                         todo.push(next);
@@ -258,16 +270,28 @@ impl Program {
             if moved {
                 continue;
             }
-            let done = |(t, asks): (&Thread, &&[usize])| t.step == Step::Go && t.stack.is_empty() && t.asked == asks.len();
+            let done = |(t, asks): (&Thread, &&[usize])| t.step == Step::Go && t.stack.is_empty() && (t.panicking || t.asked == asks.len());
             if !world.threads.iter().zip(self.asks).all(done) || !world.waiters.is_empty() {
                 return Err(format!("nobody can go on: {world:?}"));
             }
-            let memos: Vec<_> = world.memos.iter().map(|m| m.ok_or("a query was never run")).collect::<Result<_, _>>()?;
-            if end.get_or_insert_with(|| memos.clone()) != &memos {
-                return Err(format!("two results: {end:?} and {memos:?}"));
+            let nobody_panicked = world.panics == panics;
+            let right = |(memo, want): (&Option<Set>, &Set)| memo.map_or(!nobody_panicked, |m| m == *want);
+            if !world.memos.iter().zip(want).all(right) {
+                return Err(format!("the results are not {want:?}: {world:?}"));
             }
         }
-        Ok((end.ok_or("no end")?, seen.len()))
+        Ok(seen.len())
+    }
+}
+
+/// `Cx::release`: what a thread does next.
+fn release(bug: Bug, state: &mut State, to: State) -> Step {
+    let waited = matches!(state, State::Claimed { waited: true, .. });
+    *state = to;
+    match bug {
+        _ if !waited => Step::Go,
+        Bug::WakeWithoutLock => Step::Wake,
+        _ => Step::LockToWake,
     }
 }
 
@@ -297,15 +321,19 @@ const PROGRAMS: &[(Program, &[Set])] = &[
 #[test]
 fn every_order_of_steps_ends_with_the_same_results() {
     for (i, (program, want)) in PROGRAMS.iter().enumerate() {
-        let (results, states) = program.explore(Bug::None).unwrap_or_else(|e| panic!("program {i}: {e}"));
-        assert_eq!(results, *want, "program {i}");
-        assert!(states > 50, "program {i} has only {states} states");
+        for panics in [0, 1] {
+            let states = program.explore(Bug::None, want, panics).unwrap_or_else(|e| panic!("program {i}, {panics} panics: {e}"));
+            assert!(states > 50, "program {i} has only {states} states");
+        }
     }
 }
 
 #[test]
 fn the_checker_finds_each_mistake() {
-    for bug in [Bug::ClaimBlindly, Bug::NoMark, Bug::WakeWithoutLock, Bug::OwnCyclesOnly, Bug::TellNobody] {
-        assert!(PROGRAMS.iter().any(|(p, _)| p.explore(bug).is_err()), "{bug:?}");
+    let found = |bug, panics| PROGRAMS.iter().any(|(p, want)| p.explore(bug, want, panics).is_err());
+    for bug in [Bug::ClaimBlindly, Bug::NoMark, Bug::WakeWithoutLock, Bug::OwnCyclesOnly, Bug::NotToldByMemo] {
+        assert!(found(bug, 0), "{bug:?}");
     }
+    // This one needs a panic.
+    assert!(!found(Bug::MarkOnce, 0) && found(Bug::MarkOnce, 1));
 }

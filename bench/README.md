@@ -119,24 +119,25 @@ a check that asks every stage that exists, for every one of the 10,526 definitio
 The stages after each definition's signature are still placeholders. It asserts first that an edit parses one
 definition again, then takes 200 edits after 10 to warm up, and 30 cold checks after 3.
 
-2026-12-21, 22:43 to 22:47 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 4.3 to 6.2,
+2026-12-21, 22:58 to 23:00 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.9 to 10.5
+(other builds running),
 rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs, each taken in turn
 with one of the commit before (9c8caea), which had one thread:
 
 | | Before | 1 thread | 4 threads | 16 threads |
 |---|---|---|---|---|
-| Edit and check | 5.04 to 5.21 ms | 5.13 to 5.34 ms | 5.13 to 5.74 ms | 5.13 to 5.55 ms |
-| Cold check: set the text, then every query | 18.8 to 19.0 ms | 22.4 to 22.6 ms | 11.7 to 11.8 ms | 8.6 to 8.7 ms |
+| Edit and check | 5.16 to 5.46 ms | 5.24 to 5.86 ms | 5.26 to 5.68 ms | 5.31 to 5.90 ms |
+| Cold check: set the text, then every query | 19.4 to 20.3 ms | 21.2 to 22.0 ms | 12.6 to 13.6 ms | 9.0 to 10.5 ms |
 
 **The 20 ms goal for an edit is met** for the stages that exist, on one thread. Of an edit, parsing the file takes
 4.3 ms, finding its items and comparing their text 0.4 ms, and checking the other 10,525 definitions' memos
-0.54 ms; the one definition's own queries take microseconds. An edit starts no thread, so more of them don't
-help it or cost it: the medians differ by noise, and the fastest edits took 5.02 to 5.13 ms on any number
-(4.97 to 5.01 before).
+0.6 ms; the one definition's own queries take microseconds. An edit starts no thread, so more of them don't
+help it or cost it: the medians differ by noise, and the fastest edits took 5.00 to 5.26 ms on any number
+(4.89 to 4.91 before).
 
-**A cold check on one thread is about 3.6 ms slower than before.** It runs one more query for each definition, its
+**A cold check on one thread is 1.2 to 2.6 ms slower than before.** It runs one more query for each definition, its
 signature, and hashes each one's tokens where it hashed its text. On more threads, what doesn't get faster
 is parsing the one file and finding its items, about 7 ms; a program of several files parses them in parallel.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
-thread by −0.8% to +0.3% against timing none, within the noise.
+thread by −0.4% to +1.3% against timing none, within the noise.
