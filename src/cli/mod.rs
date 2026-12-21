@@ -10,18 +10,20 @@ mod help;
 mod input;
 pub mod json;
 mod mcp;
+pub mod output;
 pub mod schema;
 #[cfg(test)]
 mod tests;
 mod version;
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use args::{Arg, Args};
+use diagnostic::shown;
 pub use diagnostic::{Diagnostic, Edit, Fix, Place, Position, Range, Related, Severity, Source};
 use json::Json;
 use schema::{Field, Shape};
@@ -77,7 +79,7 @@ enum Exit {
     Source = 3,
     /// There was no input, or a file couldn't be read or written.
     Input = 4,
-    /// The command is declared but doesn't exist yet.
+    /// The command is declared but doesn't exist yet. Temporary: it goes away with `rok build` (#28).
     NotBuilt = 5,
 }
 
@@ -86,9 +88,14 @@ const COMMON: &[Field] = &[
     Field::new(
         "exit",
         Shape::Integer,
-        "The exit code: 0 done, 1 the answer is no, 2 usage, 3 the code has errors, 4 no input or a file that can't be read or written, 5 not built yet.",
+        "The exit code: 0 done, 1 the answer is no, 2 usage, 3 the code has errors, 4 no input or a file that can't be read or written; for now also 5, not built yet. `run` exits with the program's own code once that ran.",
     ),
-    Field::new("diagnostics", Shape::Array(&Diagnostic::SHAPE), "What is wrong, in the order it was found."),
+    Field::new(
+        "diagnostics",
+        Shape::Array(&Diagnostic::SHAPE),
+        "What is wrong, in the order it was found. At most 100 for a file and 1,000 in all, but always the first for each file.",
+    ),
+    Field::new("omitted", Shape::Integer, "How many more diagnostics there were. With `all-errors`, none is left out."),
 ];
 
 /// What a command answers: its exit code, and its own fields of the JSON output.
@@ -103,13 +110,43 @@ struct Context<'a> {
     text: bool,
     cancelled: &'a AtomicBool,
     diagnostics: Vec<Diagnostic>,
+    /// Whether to report every error in the code, however many.
+    all: bool,
+    /// How many errors in the code are reported so far, and how many were left out.
+    reported: usize,
+    omitted: usize,
+    /// How many files were read.
+    read: usize,
 }
 
-impl Context<'_> {
+/// The most errors in the code that are reported for a file, and in one answer.
+const PER_FILE: usize = 100;
+const PER_ANSWER: usize = 1000;
+
+impl<'a> Context<'a> {
+    fn new(command: &'static str, text: bool, cancelled: &'a AtomicBool) -> Context<'a> {
+        Context { command, text, cancelled, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, read: 0 }
+    }
+
+    /// How many of a file's `errors` to report. The rest count as left out. It is never none of them, so that
+    /// every file with errors is named.
+    fn room(&mut self, errors: usize) -> usize {
+        let left = PER_ANSWER.saturating_sub(self.reported).clamp(1, PER_FILE);
+        let room = if self.all { errors } else { errors.min(left) };
+        self.reported += room;
+        self.omitted += errors - room;
+        room
+    }
+
     /// Prints a line of the answer, in text only; false if stdout can't be written. A closed pipe, as after
     /// `| head -1`, is not an error: whoever read it has enough, and the work is still done.
     fn print(&self, line: &str) -> bool {
         !self.text || print(self.command, line)
+    }
+
+    /// Prints a file's name as a line of the answer. A program that reads the names gets them as they are.
+    fn print_name(&self, name: &str) -> bool {
+        if self.text && io::stdout().is_terminal() { self.print(&shown(name)) } else { self.print(name) }
     }
 
     /// Prints to stderr, in text only.
@@ -121,14 +158,14 @@ impl Context<'_> {
 
     /// Reports something about a whole file.
     fn failed(&mut self, path: &Path, e: &dyn std::fmt::Display) -> Exit {
-        self.complain(&format!("rok {}: {}: {e}", self.command, path.display()));
+        self.complain(&format!("rok {}: {}: {e}", self.command, shown(&path.display().to_string())));
         self.diagnostics.push(Diagnostic::error(Some(Place::file(path)), e.to_string()));
         Exit::Input
     }
 
     /// Reports something about no file in particular.
     fn failed_at_all(&mut self, message: String, exit: Exit) -> Exit {
-        self.complain(&format!("rok {}: {message}", self.command));
+        self.complain(&format!("rok {}: {}", self.command, shown(&message)));
         self.diagnostics.push(Diagnostic::error(None, message));
         exit
     }
@@ -198,10 +235,11 @@ fn clap() -> clap::Command {
 
 /// A command's whole JSON output. `run` is a tool's.
 fn answer_json(run: fn(&Args, &mut Context) -> Answer, command: &Command, args: &Args, cancelled: &AtomicBool) -> (Exit, Json) {
-    let mut context = Context { command: command.name, text: false, cancelled, diagnostics: Vec::new() };
+    let mut context = Context::new(command.name, false, cancelled);
     let answer = run(args, &mut context);
     let diagnostics = Json::Array(context.diagnostics.iter().map(Diagnostic::to_json).collect());
-    let common = [("exit", usize::from(answer.exit as u8).into()), ("diagnostics", diagnostics)];
+    let exit = usize::from(answer.exit as u8);
+    let common = [("exit", exit.into()), ("diagnostics", diagnostics), ("omitted", context.omitted.into())];
     (answer.exit, Json::object(common.into_iter().chain(answer.fields)))
 }
 
@@ -220,7 +258,12 @@ pub fn main() -> ExitCode {
             if print(command.name, &json.to_string()) { exit } else { exit.max(Exit::Input) }
         }
         Run::Tool { run, .. } => {
-            run(&args, &mut Context { command: command.name, text: true, cancelled: &cancelled, diagnostics: Vec::new() }).exit
+            let mut context = Context::new(command.name, true, &cancelled);
+            let exit = run(&args, &mut context).exit;
+            if context.omitted > 0 {
+                complain(&format!("rok {}: {} more not shown: `--all-errors` shows every one", command.name, context.omitted));
+            }
+            exit
         }
     };
     ExitCode::from(exit as u8)

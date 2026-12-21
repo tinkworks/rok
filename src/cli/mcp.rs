@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak, mpsc};
 use super::args::{Arg, Args, Kind};
 use super::json::{self, Json};
 use super::version::VERSION;
-use super::{COMMANDS, Command, Effect, Exit, Run, answer_json, complain, find};
+use super::{COMMANDS, Command, Effect, Exit, Run, answer_json, complain, find, shown};
 
 /// The revision this server is written to.
 const REVISION: &str = "2026-07-28";
@@ -45,7 +45,7 @@ fn run(args: &Args) -> Exit {
     let root = match std::env::set_current_dir(root).and_then(|()| std::env::current_dir()?.canonicalize()) {
         Ok(root) => root,
         Err(e) => {
-            complain(&format!("rok mcp: {}: {e}", root.display()));
+            complain(&format!("rok mcp: {}: {e}", shown(&root.display().to_string())));
             return Exit::Input;
         }
     };
@@ -334,7 +334,13 @@ impl Server<'_> {
         }
         let text = |text: String| ("content", Json::Array(vec![Json::object([("type", "text".into()), ("text", text.into())])]));
         let args = Args::from_json(command.args, arguments).and_then(|args| {
-            args.all_paths().try_for_each(|path| self.inside(path))?;
+            for path in args.all_paths() {
+                // Nobody reads the answer then: with many paths, asking about each takes a while.
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                self.inside(path)?;
+            }
             Ok(args)
         });
         let args = match args {
@@ -350,8 +356,17 @@ impl Server<'_> {
     /// Whether `path` is in the root, with symlinks followed. One that doesn't exist is judged by the part
     /// of it that does. This stops a mistake, not another process that swaps a folder for a symlink meanwhile.
     fn inside(&self, path: &Path) -> Result<(), String> {
-        let full = self.root.join(path);
-        let there = full.ancestors().find_map(|part| Some((part.canonicalize().ok()?, full.strip_prefix(part).ok()?)));
+        // By its components, so without a `.` or a `/` at the end, which would hide that a part is a symlink.
+        let full: PathBuf = self.root.join(path).components().collect();
+        // The whole path first. If a part exists, so do all before it, which makes this a binary search: a
+        // long path takes a few steps, not one for each part.
+        let parts: Vec<&Path> = full.ancestors().collect();
+        let missing = parts.partition_point(|part| part.canonicalize().is_err());
+        // There, but it leads nowhere: writing to it would create a file wherever it points.
+        if missing.checked_sub(1).is_some_and(|i| parts[i].symlink_metadata().is_ok()) {
+            return Err(format!("{} goes through a symlink that leads nowhere", path.display()));
+        }
+        let there = parts.get(missing).and_then(|part| Some((part.canonicalize().ok()?, full.strip_prefix(part).ok()?)));
         // After a part that doesn't exist, nobody can say yet where a `..` leads.
         if there.is_some_and(|(there, rest)| there.starts_with(self.root) && !rest.components().any(|c| c == Component::ParentDir)) {
             return Ok(());

@@ -1,5 +1,6 @@
 //! What a command has to say about a file: one shape for all of them, in text and in JSON.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 
@@ -14,6 +15,8 @@ pub struct Diagnostic {
     pub severity: Severity,
     /// `None` if it is about no file in particular.
     pub place: Option<Place>,
+    /// The line `place` starts on, without its line break. `None` if it is longer than [`LONGEST_LINE`].
+    pub source: Option<String>,
     pub message: String,
     /// Other places that explain it.
     pub related: Vec<Related>,
@@ -38,8 +41,6 @@ pub struct Range {
     pub start: Position,
     /// Just after the last character.
     pub end: Position,
-    /// The line `start` is on, without its line break. `None` if it is longer than [`LONGEST_LINE`].
-    pub source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,14 +84,18 @@ const PLACE: Shape = Shape::Object(&[
     Field::new("path", Shape::String, "The file, as it was named or found."),
     Field::optional("start", POSITION, "Left out if the whole file is meant."),
     Field::optional("end", POSITION, "Just after the last character. There whenever `start` is."),
-    Field::optional("source", Shape::String, "The line `start` is on. Left out if it is longer than 200 characters."),
 ]);
 
 impl Diagnostic {
     pub const SHAPE: Shape = Shape::Object(&[
         Field::optional("code", Shape::String, "Stable, if it has one."),
-        Field::new("severity", Shape::OneOf(&["error", "warning"]), "An error stops a build; a warning doesn't."),
+        Field::new(
+            "severity",
+            Shape::OneOf(&["error", "warning"]),
+            "An error stops a build; a warning doesn't. Later versions may add words.",
+        ),
         Field::optional("place", PLACE, "Left out if it is about no file in particular."),
+        Field::optional("source", Shape::String, "The line that `place` starts on. Left out if it is longer than 200 characters."),
         Field::new("message", Shape::String, "What is wrong."),
         Field::new(
             "related",
@@ -115,7 +120,7 @@ impl Diagnostic {
     ]);
 
     pub fn error(place: Option<Place>, message: impl Into<String>) -> Diagnostic {
-        Diagnostic { code: None, severity: Severity::Error, place, message: message.into(), related: Vec::new(), fix: None }
+        Diagnostic { code: None, severity: Severity::Error, place, source: None, message: message.into(), related: Vec::new(), fix: None }
     }
 
     pub fn to_json(&self) -> Json {
@@ -126,6 +131,9 @@ impl Diagnostic {
         fields.push(("severity", self.severity.as_str().into()));
         if let Some(place) = &self.place {
             fields.push(("place", place.to_json()));
+        }
+        if let Some(source) = &self.source {
+            fields.push(("source", source.as_str().into()));
         }
         fields.push(("message", self.message.as_str().into()));
         let related = |r: &Related| Json::object([("place", r.place.to_json()), ("message", r.message.as_str().into())]);
@@ -158,9 +166,6 @@ impl Place {
         if let Some(range) = &self.range {
             fields.push(("start", range.start.to_json()));
             fields.push(("end", range.end.to_json()));
-            if let Some(source) = &range.source {
-                fields.push(("source", source.as_str().into()));
-            }
         }
         Json::object(fields)
     }
@@ -172,10 +177,28 @@ impl Position {
     }
 }
 
+/// Whether a terminal would act on `c` rather than show it: a control character, a line separator, or a mark
+/// that changes the direction of the text around it.
+fn acts(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text`, such as a file's name, as it can be printed: what a terminal would act on is written as `\u{1b}`.
+pub(super) fn shown(text: &str) -> Cow<'_, str> {
+    if !text.contains(acts) {
+        return text.into();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if acts(c) { out.extend(c.escape_unicode()) } else { out.push(c) }
+    }
+    out.into()
+}
+
 /// `path:line:column`, or the path alone.
 impl fmt::Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.path)?;
+        f.write_str(&shown(&self.path))?;
         match &self.range {
             Some(range) => write!(f, ":{}:{}", range.start.line, range.start.column),
             None => Ok(()),
@@ -195,14 +218,11 @@ impl fmt::Display for Diagnostic {
             write!(f, "[{code}]")?;
         }
         write!(f, ": {}", self.message)?;
-        if let Some(range) = self.place.as_ref().and_then(|p| p.range.as_ref()) {
-            range.mark(f)?;
+        if let (Some(range), Some(source)) = (self.place.as_ref().and_then(|p| p.range.as_ref()), &self.source) {
+            range.mark(source, f)?;
         }
         for related in &self.related {
             write!(f, "\n{}: note: {}", related.place, related.message)?;
-            if let Some(range) = &related.place.range {
-                range.mark(f)?;
-            }
         }
         if let Some(fix) = &self.fix {
             write!(f, "\nfix: {}", fix.message)?;
@@ -212,11 +232,10 @@ impl fmt::Display for Diagnostic {
 }
 
 impl Range {
-    /// The source line, with `^` under the part of it that is meant.
-    fn mark(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(source) = &self.source else { return Ok(()) };
-        // One column each, and nothing a terminal would act on.
-        let shown: String = source.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    /// The line it starts on, with `^` under the part of it that is meant.
+    fn mark(&self, source: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // One column each, so that the marks stay below what they mark.
+        let shown: String = source.chars().map(|c| if acts(c) { ' ' } else { c }).collect();
         let before = self.start.column.saturating_sub(1);
         let rest = shown.chars().count().saturating_sub(before);
         let marked = if self.end.line == self.start.line { self.end.column.saturating_sub(self.start.column) } else { rest };
@@ -250,13 +269,24 @@ impl<'a> Source<'a> {
     pub fn place(&mut self, span: Span) -> Place {
         let start = self.position(0, span.start);
         let end = self.position(1, span.end.max(span.start));
-        let line = self.text.get(self.line_start(start.line)..).unwrap_or_default();
+        Place { path: self.path.clone(), range: Some(Range { start, end }) }
+    }
+
+    /// An error at `span`, with its source line.
+    pub fn error(&mut self, span: Span, message: impl Into<String>) -> Diagnostic {
+        let place = self.place(span);
+        let source = place.range.as_ref().and_then(|range| self.line(range.start.line));
+        Diagnostic { source, ..Diagnostic::error(Some(place), message) }
+    }
+
+    /// A line without its line break; `None` if it is longer than [`LONGEST_LINE`].
+    fn line(&self, number: usize) -> Option<String> {
+        let line = self.text.get(self.line_start(number)..).unwrap_or_default();
         // As far as it may go, and one more character: enough to see that it is too long.
         let shown = line.char_indices().nth(LONGEST_LINE + 1).map_or(line, |(i, _)| &line[..i]);
         let shown = shown.split('\n').next().unwrap_or_default();
         let shown = shown.strip_suffix('\r').unwrap_or(shown);
-        let source = (shown.chars().count() <= LONGEST_LINE).then(|| shown.to_string());
-        Place { path: self.path.clone(), range: Some(Range { start, end, source }) }
+        (shown.chars().count() <= LONGEST_LINE).then(|| shown.to_string())
     }
 
     fn line_start(&self, line: usize) -> usize {
@@ -289,6 +319,7 @@ mod tests {
             code: Some("E0101"),
             severity: Severity::Error,
             place: Some(place.clone()),
+            source: source.line(2),
             message: "nothing is named `x`".into(),
             related: vec![Related { place: source.place(Span { start: 3, end: 4 }), message: "in this function".into() }],
             fix: Some(Fix { message: "write `y`".into(), edits: vec![Edit { place, replacement: "y".into() }] }),
@@ -302,8 +333,6 @@ a.rok:2:10: error[E0101]: nothing is named `x`
 2 |  let é = x;
   |          ^
 a.rok:1:4: note: in this function
-1 | fn f() {
-  |    ^
 fix: write `y`";
         assert_eq!(full().to_string(), expected);
         assert_eq!(Diagnostic::error(None, "no").to_string(), "error: no");
@@ -315,25 +344,29 @@ fix: write `y`";
     fn a_diagnostic_as_json_fits_its_shape() {
         let json = full().to_json();
         validate(&Diagnostic::SHAPE.schema(), &json).unwrap();
-        let place = r#"{"path":"a.rok","start":{"offset":20,"line":2,"column":10},"end":{"offset":21,"line":2,"column":11},"source":"\tlet é = x;"}"#;
+        let place = r#"{"path":"a.rok","start":{"offset":20,"line":2,"column":10},"end":{"offset":21,"line":2,"column":11}}"#;
         assert_eq!(json.get("place").unwrap().to_string(), place);
+        assert_eq!(json.get("source"), Some(&"\tlet é = x;".into()));
         validate(&Diagnostic::SHAPE.schema(), &Diagnostic::error(None, "no").to_json()).unwrap();
         // The check itself can fail.
         assert!(validate(&Diagnostic::SHAPE.schema(), &Json::object([("message", "no".into())])).is_err());
     }
 
     #[test]
-    fn a_control_character_in_the_source_is_not_shown() {
-        let mut source = Source::new(Path::new("a"), "\u{1b}[2J x");
-        assert!(!Diagnostic::error(Some(source.place(Span { start: 5, end: 6 })), "no").to_string().contains('\u{1b}'));
+    fn a_terminal_gets_nothing_it_would_act_on() {
+        let bad = "\u{1b}\u{7f}\u{9b}\r\u{202e}\u{2066}\u{2028}\u{200f}";
+        let text = Source::new(Path::new(bad), &format!("{bad} x")).error(Span { start: 0, end: 1 }, "no").to_string();
+        assert!(!text.contains(|c| c != '\n' && acts(c)), "{text:?}");
+        assert!(text.starts_with("\\u{1b}\\u{7f}"), "{text:?}");
+        assert_eq!(shown("é 😀.rok"), "é 😀.rok");
     }
 
     #[test]
     fn a_line_that_is_too_long_is_left_out() {
         for (length, shown) in [(LONGEST_LINE, true), (LONGEST_LINE + 1, false), (LONGEST_LINE * 9, false)] {
             let text = format!("{}\nb", "é".repeat(length));
-            let range = Source::new(Path::new("a"), &text).place(Span { start: 2, end: 4 }).range.unwrap();
-            assert_eq!(range.source.is_some(), shown, "{length}");
+            let error = Source::new(Path::new("a"), &text).error(Span { start: 2, end: 4 }, "no");
+            assert_eq!(error.source.is_some(), shown, "{length}");
         }
     }
 

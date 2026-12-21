@@ -1,22 +1,42 @@
 //! Finding and reading the rok files a command is given.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::args::{Arg, Kind};
+use super::schema::{Field, Shape};
 use super::{Context, Exit};
 
 pub(super) const PATHS: Arg = Arg { name: "paths", help: "Files, and directories to search for `.rok` files", kind: Kind::Paths };
 
-/// The files that `paths` name or hold. What can't be read is reported and the search goes on; the exit code
+pub(super) const ALL: Arg =
+    Arg { name: "all-errors", help: "Report every error, not only the first 100 of a file and 1,000 in all", kind: Kind::Flag };
+
+pub(super) const FILE_COUNT: Field =
+    Field::new("file_count", Shape::Integer, "How many files it read, each counted once however often it is named.");
+
+/// The files that `paths` name or hold, each once. What can't be read is reported and the search goes on; the exit code
 /// says so, or that there was nothing.
 pub(super) fn find(paths: &[PathBuf], context: &mut Context) -> (Vec<PathBuf>, Exit) {
     let mut exit = Exit::Done;
     let mut files = Vec::new();
+    // One path never finds a file twice: symlinks in a directory are skipped.
+    let several = paths.len() > 1;
+    let mut seen = HashSet::new();
     for path in paths {
-        if !search(path, true, &mut files, context) {
+        if several && path.canonicalize().is_ok_and(|path| !seen.insert(path)) {
+            continue;
+        }
+        let mut found = Vec::new();
+        if !search(path, true, &mut found, context) {
             exit = Exit::Input;
         }
+        if several {
+            // `path` itself, if it is a file, was looked for above.
+            found.retain(|file| file == path || file.canonicalize().map_or(true, |file| seen.insert(file)));
+        }
+        files.append(&mut found);
     }
     if files.is_empty() && exit == Exit::Done {
         let paths = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
@@ -70,7 +90,10 @@ fn search(path: &Path, named: bool, out: &mut Vec<PathBuf>, context: &mut Contex
 /// A file's text, or `None` after reporting why there is none.
 pub(super) fn read(path: &Path, context: &mut Context) -> Option<String> {
     match fs::read(path).map(String::from_utf8) {
-        Ok(Ok(text)) => return Some(text),
+        Ok(Ok(text)) => {
+            context.read += 1;
+            return Some(text);
+        }
         Ok(Err(_)) => context.failed(path, &"not UTF-8"),
         Err(e) => context.failed(path, &e),
     };

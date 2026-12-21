@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::args::{Arg, Args, Kind};
 use super::json::Json;
 use super::schema::{Field, Shape};
-use super::{Answer, Command, Context, Diagnostic, Effect, Exit, Run, Source, input};
+use super::{Answer, Command, Context, Effect, Exit, Run, Source, input, shown};
 use crate::{files, fmt};
 
 pub(super) static COMMAND: Command = Command {
@@ -16,11 +16,15 @@ pub(super) static COMMAND: Command = Command {
     details: "Exits 0 when every file is formatted, 1 when `--check` found one that isn't, 3 when a file has \
               syntax errors (it is left as it is) and 4 when there is no input or a file can't be read or \
               written. With several, the highest.",
-    args: &[Arg { name: "check", help: "Change nothing: list the files that are not formatted", kind: Kind::Flag }, input::PATHS],
+    args: &[
+        Arg { name: "check", help: "Change nothing: list the files that are not formatted", kind: Kind::Flag },
+        input::ALL,
+        input::PATHS,
+    ],
     run: Run::Tool {
         run,
         output: &[
-            Field::new("files", Shape::Integer, "How many files it looked at."),
+            input::FILE_COUNT,
             Field::new("changed", Shape::Array(&Shape::String), "The files it rewrote. Always empty with `check`."),
             Field::new(
                 "unformatted",
@@ -34,6 +38,7 @@ pub(super) static COMMAND: Command = Command {
 
 fn run(args: &Args, context: &mut Context) -> Answer {
     let check = args.flag("check");
+    context.all = args.flag("all-errors");
     let (files, mut exit) = input::find(args.paths("paths"), context);
     // Where a file was written: only there is a directory read again, once.
     let mut written = BTreeSet::new();
@@ -48,7 +53,8 @@ fn run(args: &Args, context: &mut Context) -> Answer {
         files::remove_leftovers(dir);
     }
     let (changed, unformatted) = if check { (Vec::new(), listed) } else { (listed, Vec::new()) };
-    let fields = vec![("files", files.len().into()), ("changed", Json::strings(changed)), ("unformatted", Json::strings(unformatted))];
+    let fields =
+        vec![("file_count", context.read.into()), ("changed", Json::strings(changed)), ("unformatted", Json::strings(unformatted))];
     Answer { exit, fields }
 }
 
@@ -61,12 +67,15 @@ fn one(path: &Path, check: bool, written: &mut BTreeSet<PathBuf>, listed: &mut V
         Err(fmt::Error::Syntax(errors)) => {
             let mut source = Source::new(path, &text);
             let mut message = String::new();
-            for e in &errors {
-                let place = source.place(e.span);
-                let _ = writeln!(message, "{place}: {}", e.message);
-                context.diagnostics.push(Diagnostic::error(Some(place), e.message));
+            for e in &errors[..context.room(errors.len())] {
+                let diagnostic = source.error(e.span, e.message);
+                if let Some(place) = &diagnostic.place {
+                    let _ = writeln!(message, "{place}: {}", e.message);
+                }
+                context.diagnostics.push(diagnostic);
             }
-            context.complain(&format!("{message}rok fmt: {}: not formatted: it has syntax errors", path.display()));
+            let name = shown(&path.display().to_string()).into_owned();
+            context.complain(&format!("{message}rok fmt: {name}: not formatted: it has syntax errors"));
             return Exit::Source;
         }
         Err(e @ fmt::Error::TooLarge) => return context.failed(path, &e),
@@ -81,7 +90,7 @@ fn one(path: &Path, check: bool, written: &mut BTreeSet<PathBuf>, listed: &mut V
         }
     }
     let name = path.display().to_string();
-    let printed = context.print(&name);
+    let printed = context.print_name(&name);
     listed.push(name);
     match (printed, check) {
         (false, _) => Exit::Input,

@@ -43,12 +43,15 @@ enum Value {
 /// The arguments a command was called with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Args {
-    values: Vec<(&'static str, Value)>,
+    /// Each argument the command has, and what it was given.
+    values: Vec<(&'static str, Option<Value>)>,
 }
 
 impl Args {
     fn get(&self, name: &str) -> Option<&Value> {
-        self.values.iter().find(|(n, _)| *n == name).map(|(_, value)| value)
+        let declared = self.values.iter().find(|(n, _)| *n == name);
+        debug_assert!(declared.is_some(), "the command declares no argument `{name}`");
+        declared?.1.as_ref()
     }
 
     pub(super) fn flag(&self, name: &str) -> bool {
@@ -78,7 +81,7 @@ impl Args {
 
     /// Every path among them, whatever it is for.
     pub(super) fn all_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.values.iter().flat_map(|(_, value)| match value {
+        self.values.iter().filter_map(|(_, value)| value.as_ref()).flat_map(|value| match value {
             Value::Path(path) => std::slice::from_ref(path),
             Value::Paths(paths) => paths,
             _ => &[],
@@ -87,14 +90,14 @@ impl Args {
 
     /// From a command line that `clap_arg`s of the same `args` read.
     pub(super) fn from_matches(args: &[Arg], matches: &mut clap::ArgMatches) -> Args {
-        let value = |arg: &Arg| match arg.kind {
+        let mut value = |arg: &Arg| match arg.kind {
             Kind::Flag => Some(Value::Flag(matches.get_flag(arg.name))),
             Kind::Path { .. } => matches.remove_one(arg.name).map(Value::Path),
             Kind::Paths => matches.remove_many(arg.name).map(|paths| Value::Paths(paths.collect())),
             Kind::Word => matches.remove_one(arg.name).map(Value::Word),
             Kind::Rest => matches.remove_many(arg.name).map(|words| Value::Rest(words.collect())),
         };
-        Args { values: collect(args, value) }
+        Args { values: args.iter().map(|arg| (arg.name, value(arg))).collect() }
     }
 
     /// From a tool call's `arguments`. The error says what is wrong with them.
@@ -112,32 +115,40 @@ impl Args {
             };
             let value = match (arg.kind, json.get(arg.name)) {
                 (Kind::Paths, None) => return Err(format!("`{}` is missing", arg.name)),
-                (_, None) => continue,
+                (Kind::Flag, None) => Value::Flag(false),
+                (_, None) => {
+                    values.push((arg.name, None));
+                    continue;
+                }
                 (Kind::Flag, Some(json)) => match json {
                     Json::Bool(b) => Value::Flag(*b),
                     _ => return Err(wrong("true or false")),
                 },
                 (Kind::Path { .. }, Some(json)) => {
-                    Value::Path(json.as_str().filter(|s| !s.is_empty()).ok_or_else(|| wrong("a path"))?.into())
+                    Value::Path(json.as_str().filter(|s| is_path(s)).ok_or_else(|| wrong(&format!("a path {PATH}")))?.into())
                 }
                 (Kind::Paths, Some(json)) => {
                     let paths = strings("an array of paths", json)?;
-                    if paths.is_empty() || paths.iter().any(String::is_empty) {
-                        return Err(wrong("one or more paths, none of them empty"));
+                    if paths.is_empty() || !paths.iter().all(|path| is_path(path)) {
+                        return Err(wrong(&format!("one or more paths, each {PATH}")));
                     }
                     Value::Paths(paths.into_iter().map(Into::into).collect())
                 }
                 (Kind::Word, Some(json)) => Value::Word(json.as_str().ok_or_else(|| wrong("a string"))?.into()),
                 (Kind::Rest, Some(json)) => Value::Rest(strings("an array of strings", json)?.into_iter().map(Into::into).collect()),
             };
-            values.push((arg.name, value));
+            values.push((arg.name, Some(value)));
         }
         Ok(Args { values })
     }
 }
 
-fn collect(args: &[Arg], mut value: impl FnMut(&Arg) -> Option<Value>) -> Vec<(&'static str, Value)> {
-    args.iter().filter_map(|arg| value(arg).map(|v| (arg.name, v))).collect()
+/// The longest path a tool call may name, in characters. No system rok runs on opens a longer one.
+const LONGEST_PATH: usize = 4096;
+const PATH: &str = "of 1 to 4096 characters";
+
+fn is_path(path: &str) -> bool {
+    !path.is_empty() && path.chars().count() <= LONGEST_PATH
 }
 
 impl Arg {
@@ -155,13 +166,15 @@ impl Arg {
 
     fn schema(&self) -> Json {
         let of = |name: &str| ("type", Json::from(name));
-        let strings = ("items", Json::object([of("string")]));
+        let path = [of("string"), ("minLength", 1.into()), ("maxLength", LONGEST_PATH.into())];
+        let strings = |item: &[(&'static str, Json)]| ("items", Json::object(item.iter().cloned()));
         let help = ("description", Json::from(self.help));
         match self.kind {
             Kind::Flag => Json::object([of("boolean"), help]),
-            Kind::Path { .. } | Kind::Word => Json::object([of("string"), help]),
-            Kind::Paths => Json::object([of("array"), strings, ("minItems", 1.into()), help]),
-            Kind::Rest => Json::object([of("array"), strings, help]),
+            Kind::Path { .. } => Json::object(path.into_iter().chain([help])),
+            Kind::Word => Json::object([of("string"), help]),
+            Kind::Paths => Json::object([of("array"), strings(&path), ("minItems", 1.into()), help]),
+            Kind::Rest => Json::object([of("array"), strings(&[of("string")]), help]),
         }
     }
 }

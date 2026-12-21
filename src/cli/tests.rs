@@ -126,12 +126,14 @@ fn wrong_arguments_are_a_result_that_says_so() {
     for (tool, arguments, says) in [
         ("fmt", "{}", "`paths` is missing"),
         ("fmt", r#"{"paths":[]}"#, "one or more paths"),
-        ("fmt", r#"{"paths":[""]}"#, "none of them empty"),
+        ("fmt", r#"{"paths":[""]}"#, "each of 1 to 4096 characters"),
         ("fmt", r#"{"paths":"a"}"#, "an array of paths"),
         ("fmt", r#"{"paths":["a",1]}"#, "an array of paths"),
         ("fmt", r#"{"paths":["a"],"check":1}"#, "true or false"),
         ("fmt", r#"{"paths":["a"],"json":true}"#, "no argument `json`"),
         ("build", r#"{"paths":["a"],"output":"../x"}"#, "outside"),
+        ("build", r#"{"paths":["a"],"output":""}"#, "of 1 to 4096 characters"),
+        ("check", &format!(r#"{{"paths":["{}"]}}"#, "a/".repeat(480_000)), "each of 1 to 4096 characters"),
     ] {
         let answer = &session(call(1, tool, arguments))[0];
         let result = answer.get("result").unwrap();
@@ -188,6 +190,25 @@ fn a_cancelled_request_is_not_answered() {
     mcp::serve(Told(BufReader::new(Cursor::new(input.into_bytes())), told), &mut output, Path::new("/")).unwrap();
     let ids: Vec<_> = str::from_utf8(&output.0).unwrap().lines().map(|line| parse(line).unwrap().get("id").unwrap().to_string()).collect();
     assert_eq!(ids, ["1", "3"]);
+}
+
+/// Every file with errors is named, and what is left out is counted.
+#[test]
+fn the_errors_of_an_answer_are_limited() {
+    let cancelled = AtomicBool::new(false);
+    let mut context = Context::new("check", false, &cancelled);
+    let rooms: Vec<usize> = [1, 100, 101, 1_000_000].into_iter().chain([PER_FILE; 9]).map(|errors| context.room(errors)).collect();
+    assert_eq!(rooms, [1, 100, 100, 100, 100, 100, 100, 100, 100, 100, 99, 1, 1]);
+    assert_eq!((context.reported, context.omitted), (1002, 1 + 999_900 + 1 + 99 + 99));
+    context.all = true;
+    assert_eq!(context.room(5000), 5000);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "declares no argument `nope`")]
+fn a_misspelled_argument_is_found_in_tests() {
+    Args::from_json(fmt::COMMAND.args, &parse(r#"{"paths":["a"]}"#).unwrap()).unwrap().flag("nope");
 }
 
 #[test]
