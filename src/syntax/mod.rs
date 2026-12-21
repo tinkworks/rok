@@ -684,4 +684,96 @@ mod props {
             round_trip(&text);
         }
     }
+
+    /// Every engine (the scalar one and each vector one this CPU has) gives the tokens, spans and
+    /// errors that `scan` gives byte by byte. Returns how many texts it checked.
+    fn same_tokens(text: &str) -> usize {
+        let want = lexer::reference(text);
+        for engine in lexer::Engine::all() {
+            let got = lexer::lex_with(text, engine).unwrap();
+            assert!(got == want, "{engine:?} differs from scan on {text:?}");
+        }
+        1
+    }
+
+    /// `n` cases, or about a thousandth of them under Miri, which is slow.
+    fn cases(n: usize) -> usize {
+        if cfg!(miri) { (n / 1000).saturating_add(1) } else { n }
+    }
+
+    /// Characters of one to four bytes, for text that is valid UTF-8 but not ASCII.
+    const WIDE: &[&str] = &["é", "ß", "€", "中", "😀", "\u{FEFF}", "\u{2028}", "\u{0301}"];
+
+    #[test]
+    fn every_engine_lexes_generated_programs_and_their_prefixes_as_scan_does() {
+        let mut n = 0;
+        for seed in 0..u64::try_from(cases(1000)).unwrap() {
+            let text = program(seed);
+            n += same_tokens(&text);
+            // Cut at every length around the edges of 16, 32 and 64 bytes that the program reaches.
+            for edge in (16..text.len().min(cases(1024).max(130))).step_by(16) {
+                for len in edge.saturating_sub(2)..=edge.saturating_add(2) {
+                    if let Some(prefix) = text.get(..len) {
+                        n += same_tokens(prefix);
+                    }
+                }
+            }
+        }
+        assert!(n >= cases(30_000), "{n} texts");
+    }
+
+    #[test]
+    fn every_engine_lexes_random_pieces_and_bytes_as_scan_does() {
+        let mut rng = Rng(0x00D1_FFE5);
+        let mut n = 0;
+        for _ in 0..cases(30_000) {
+            let mut text = String::new();
+            for _ in 0..rng.below(60) {
+                text.push_str(if rng.chance(10) { rng.pick(WIDE) } else { rng.pick(PIECES) });
+                if rng.chance(20) {
+                    text.push(' ');
+                }
+            }
+            n += same_tokens(&text);
+        }
+        for _ in 0..cases(20_000) {
+            let bytes: Vec<u8> = (0..rng.below(200)).map(|_| u8::try_from(rng.next() & 0xFF).unwrap()).collect();
+            n += same_tokens(&String::from_utf8_lossy(&bytes));
+            let ascii: Vec<u8> = bytes.iter().map(|b| b & 0x7F).collect();
+            n += same_tokens(std::str::from_utf8(&ascii).unwrap());
+        }
+        assert!(n >= cases(70_000), "{n} texts");
+    }
+
+    /// Each piece, and each pair of pieces, at every offset around the first edges of a block, after
+    /// fillers that leave the bytes before it a word, whitespace, punctuation or a comment.
+    #[test]
+    fn every_engine_lexes_pieces_at_every_block_edge_as_scan_does() {
+        let mut n = 0;
+        let fillers = ["a", " ", "(", "=", "é", "// c\n"];
+        // Under Miri, which is slow: two fillers, every seventh piece, and only the bytes at the edge.
+        let step = if cfg!(miri) { 7 } else { 1 };
+        let near_edge = |at: &usize| !cfg!(miri) || matches!(at, 63 | 64);
+        for filler in fillers.into_iter().take(if cfg!(miri) { 2 } else { fillers.len() }) {
+            for at in (0..=136).filter(near_edge) {
+                let mut head = filler.repeat(at);
+                while head.len() > at {
+                    head.pop();
+                }
+                for piece in PIECES.iter().chain(WIDE).step_by(step) {
+                    n += same_tokens(&format!("{head}{piece}"));
+                    n += same_tokens(&format!("{head}{piece}x y"));
+                }
+            }
+        }
+        for first in PIECES.iter().step_by(step) {
+            for second in PIECES.iter().chain(WIDE).step_by(step) {
+                for at in (60usize..=66).filter(near_edge) {
+                    let head = "a".repeat(at.saturating_sub(first.len()));
+                    n += same_tokens(&format!("{head}{first}{second}"));
+                }
+            }
+        }
+        assert!(n >= cases(100_000), "{n} texts");
+    }
 }

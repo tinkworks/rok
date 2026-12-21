@@ -17,7 +17,8 @@ harness = false
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`: the lexer's vector module allows it, and no other (AGENTS.md, "Unsafe boundaries").
+unsafe_code = "deny"
 unused_must_use = "deny"
 unreachable_pub = "warn"
 
@@ -30,6 +31,7 @@ todo = "warn"
 unwrap_used = "warn"
 allow_attributes_without_reason = "deny"
 allow_attributes = "warn"
+undocumented_unsafe_blocks = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"

@@ -30,12 +30,15 @@ punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / %
 Operators are read greedily: `a<<=b` is `a`, `<<=`, `b`. Any other character, a non-ASCII one
 included, is an error token of one character.
 
-How the lexer is fast, in [bench](../bench/README.md): it first marks, 64 bytes at a time, which bytes
-can be in a word and which are whitespace, in a loop the compiler vectorizes; from those it makes a bit
-for every byte a token starts at. It then takes the tokens bit by bit, so that no token waits on the
-one before it and whitespace costs nothing. Each token's kind and length come from its first eight bytes
-without a branch: a table of the first two bytes for punctuation, the word mask for a word's length and
-a perfect hash for keywords. Comments, floats, shifts and errors are rare and read byte by byte.
+How the lexer is fast, in [bench](../bench/README.md): it first classifies 64 bytes at a time with the
+CPU's vector instructions (NEON, AVX2 or SSE2, in `lexer/simd.rs`; a scalar loop elsewhere): which bytes
+are in a word, whitespace, punctuation that is always one byte, or newlines. A token starts at the first
+byte of a word and at every other byte that is not whitespace, and ends at the word's last byte or that
+byte, so a mask of starts and one of ends give every span, taken bit by bit, so that no token waits on
+the one before it and whitespace costs nothing. The few other bytes of a block are looked at one by one,
+to join two-byte punctuation such as `==` and drop line comments. Each token's kind then comes from its
+first eight bytes without a branch: a table of the first two bytes for punctuation and a perfect hash
+for keywords. A block with a block comment, a shift, a float or an error is read byte by byte instead.
 
 ## Grammar
 
