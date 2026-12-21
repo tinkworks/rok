@@ -86,14 +86,19 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
             // Comments, strings, floats, shifts and errors: rare, read byte by byte. Bytes inside them may
             // be marked as first bytes, so go on from the end.
             let known = errors.len();
-            let (kind, end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
+            let (kind, mut end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
             match (spans.last_mut(), kinds.last_mut()) {
                 _ if kind.is_trivia() => {}
                 // A name touching the quote is a prefix, part of the string's token: every one is reserved.
-                (Some(name), Some(last)) if kind == Kind::Str && *last == Kind::Ident && name.end == start => {
-                    string::reserve_prefix(*name, known, &mut errors);
+                (Some(name), Some(last))
+                    if matches!(kind, Kind::Str | Kind::ErrorToken)
+                        && *last == Kind::Ident
+                        && name.end == start
+                        && let Some(after) = string::prefixed(b, *name, end, known, &mut errors) =>
+                {
+                    end = after;
                     name.end = offset(end);
-                    *last = kind;
+                    *last = Kind::Str;
                 }
                 _ => {
                     kinds.push(kind);
@@ -141,14 +146,16 @@ pub(super) fn reference(text: &str) -> Tokens {
     let mut i = 0;
     while let Some(&c) = b.get(i) {
         let known = t.errors.len();
-        let (kind, end) = scan(b, i, c, &mut t.errors);
+        let (kind, mut end) = scan(b, i, c, &mut t.errors);
         // A string takes the name right before it as its prefix.
-        let prefix = t.spans.last().copied().filter(|s| kind == Kind::Str && t.kinds.last() == Some(&Kind::Ident) && s.end == offset(i));
-        if let Some(prefix) = prefix {
-            string::reserve_prefix(prefix, known, &mut t.errors);
+        let prefix = t.spans.last().copied().filter(|s| t.kinds.last() == Some(&Kind::Ident) && s.end == offset(i));
+        if let Some(prefix) = prefix.filter(|_| matches!(c, b'"' | b'#'))
+            && let Some(after) = string::prefixed(b, prefix, end, known, &mut t.errors)
+        {
+            end = after;
             t.kinds.pop();
             t.spans.pop();
-            t.kinds.push(kind);
+            t.kinds.push(Kind::Str);
             t.spans.push(Span { start: prefix.start, end: offset(end) });
         } else if !kind.is_trivia() {
             t.kinds.push(kind);
@@ -678,6 +685,9 @@ mod tests {
             "\"a\\q\" ",
             "f\"",
             "f\"a\" ",
+            "r#",
+            "r#\"",
+            "r##\"#\"#",
             "\u{202E}",
             "// \u{202E}\n",
             "\"\u{202E}\" ",

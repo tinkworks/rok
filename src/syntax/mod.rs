@@ -238,7 +238,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     }
 
     #[test]
-    fn a_missing_quote_is_one_error() {
+    fn a_missing_closing_quote_is_usually_one_error() {
         // In each, the string swallows the rest of its line.
         for line in
             ["print(\"abc);", "print(a, g(\"abc));", "let s = \"abc;", "let s = [a, \"abc];", "x = S { a: \"abc };", "return (\"abc);"]
@@ -258,6 +258,12 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
                 }
             }
         }
+        // As the last statement of its block too: the string's statement takes no bracket of another line.
+        for line in ["print(\"abc);", "let s = [a, \"abc];", "x = S { a: \"abc };", "g([S { a: (\"abc) }]);", "x[\"abc];"] {
+            assert_eq!(messages(&format!("fn f() {{\n    {line}\n}}\nfn g() {{}}")), ["unterminated string"], "{line}");
+        }
+        // Without the opening quote, the name before the closing one is no prefix.
+        assert_eq!(messages("fn f() {\n    print(abc\");\n}").first(), Some(&"unterminated string"));
         // A list that goes on after the line keeps its elements.
         assert_eq!(messages("fn f() { g(\"a,\n  b,\n  c); }"), ["unterminated string"]);
     }
@@ -267,6 +273,8 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
         let first = "unterminated string";
         for (rest, others) in [
             ("] g(); }", vec!["expected a statement"]),
+            (");\n g(); }", vec!["expected a statement"]),
+            (", 1; }", vec!["expected a statement"]),
             ("let = 1; }", vec!["expected a name"]),
             ("g(1 2); }", vec!["expected `,`"]),
             ("g() h(); }", vec!["expected `;`"]),
@@ -278,6 +286,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
             expected.extend(others);
             assert_eq!(messages(&format!("fn f() {{\n    print(\"abc);\n{rest}")), expected, "{rest}");
         }
+        assert_eq!(messages("fn f() {\n    let a = [\"abc];\n];\n}"), [first, "expected a statement"]);
         // Without a missing quote nothing is dropped.
         assert_eq!(messages("fn f() { print(\"abc\"\n let y = \"a\"\n g(); }").len(), 4);
     }
@@ -285,9 +294,15 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     #[test]
     fn a_reserved_prefix_is_one_error_and_the_rest_parses() {
         let reserved = ["reserved string prefix"];
-        for s in
-            ["let s = f\"a {b}\";", "print(f\"a\", r\"\\d\", 1);", "if foo\"a\" == x { }", "let a = [b\"a\", c];", "x.f\"a\";", "f\"a\";"]
-        {
+        for s in [
+            "let s = f\"a {b}\";",
+            "print(f\"a\", r\"\\d\", 1);",
+            "if foo\"a\" == x { }",
+            "let a = [b\"a\", c];",
+            "x.f\"a\";",
+            "f\"a\";",
+            "g(r#\"a\"#, 1);",
+        ] {
             let n = s.matches('"').count() / 2;
             assert_eq!(messages(&format!("fn f() {{ {s} g(); }}\nfn h() {{}}")), reserved.repeat(n), "{s}");
         }
@@ -468,13 +483,19 @@ mod props {
         for seed in 0..CASES.saturating_mul(4) {
             let text = damaged(seed, &mut rng);
             let t = round_trip(&text);
-            // Every string with a prefix has its error, over the prefix, and nothing else has one.
+            // Every string with a prefix has its error, over the prefix, unless it is unfinished with no `#`, and
+            // nothing else has one.
             let mut reserved = t.diagnostics().iter().filter(|d| d.message == "reserved string prefix").map(|d| d.span);
             for i in 0..t.tokens().len() {
                 let s = t.token_text(&text, i);
                 if t.tokens().kind(i) == Kind::Str && !s.starts_with('"') {
                     let start = t.tokens().span(i).start;
-                    let end = start.saturating_add(u32::try_from(s.find('"').unwrap()).unwrap());
+                    let quote = s.find(['"', '#']).unwrap();
+                    let end = start.saturating_add(u32::try_from(quote).unwrap());
+                    let rest = Span { start: end, end: t.tokens().span(i).end };
+                    if s[quote..].starts_with('"') && t.diagnostics().contains(&Diagnostic { span: rest, message: "unterminated string" }) {
+                        continue;
+                    }
                     assert_eq!(reserved.next(), Some(Span { start, end }), "{text:?}");
                     prefixes = prefixes.saturating_add(1);
                 }

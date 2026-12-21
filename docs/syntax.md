@@ -57,6 +57,8 @@ Choices, close to Rust's, that the owner can still change:
 - So every name directly before a quote (`f"…"`, `r"…"`, `foo"…"`) is reserved, as in Rust's 2021 edition:
   one error, "reserved string prefix", over the name. The name and the string are one `Str` token, and the
   escapes in it are not judged. With a space or a comment between them they are a name and a string.
+  `r#"…"#`, with any number of `#`, is reserved in the same way, on one line. An unfinished string after a
+  name is only that, "unterminated string": in `print(abc");` it is the opening quote that is missing.
 - A keyword is no prefix, unlike in Rust: `return"a"` is `return "a"`, and `rok fmt` puts the space in. No
   keyword can become a prefix, so there is nothing to reserve.
 - The invisible characters that change the direction of text, U+202A to U+202E and U+2066 to U+2069, are
@@ -134,9 +136,11 @@ The parser never stops. At an error it records a diagnostic and goes on:
   `Str` tokens, so the parser sees a literal.
 - Right after an unfinished string, a missing `,`, `;`, `)`, `]`, `{` or `}` of the same statement is no
   error: the string may have swallowed it. If the string's line ends in `;`, so does the statement, and
-  the next line starts a new one, unless it starts with an operator, `(` or `[`, which can still go on
-  with a call or a list around the string. A block's missing `}` is still an error.
-- The parser records no error at a string with a reserved prefix: it has its own.
+  the statement takes no `,`, `)`, `]` or `}` of the next line, which starts a new one, unless it starts
+  with an operator, `(` or `[`: those can still go on with a call or a list around the string. A block's
+  missing `}` is still an error. So a missing closing quote is usually one error, but not always: a
+  swallowed `{`, as in `if g("abc) {`, or a line without its `;` can give more.
+- The parser records no error at a string with a name before its quote: it has its own.
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
   to the next `fn` or `struct` is one `Error` node.
 - A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.

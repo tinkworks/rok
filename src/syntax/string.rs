@@ -49,12 +49,52 @@ pub(super) fn scan(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
     end
 }
 
-/// Makes the errors of a string, those from `first` on, the errors of one whose prefix `prefix` is
-/// reserved. What an escape means would depend on the prefix, so the errors about escapes go.
-pub(super) fn reserve_prefix(prefix: Span, first: usize, errors: &mut Vec<Diagnostic>) {
-    let own = errors.split_off(first.min(errors.len()));
-    errors.push(Diagnostic { span: prefix, message: RESERVED_PREFIX });
-    errors.extend(own.into_iter().filter(|d| matches!(d.message, UNTERMINATED | DIRECTION)));
+/// The end of the string whose prefix, a name, is `prefix`, if there is one: right after the name is a
+/// token that ends at `end`, its opening quote or a `#` that is followed by one, as in `r#"a"#`. Makes the
+/// token's errors, those from `first` on, the string's.
+///
+/// What an escape means would depend on the prefix, so the errors about escapes go. The prefix has no
+/// error if the string is unfinished: after `print(abc");` it is the opening quote that is missing. With a
+/// `#` it is a prefix all the same.
+pub(super) fn prefixed(b: &[u8], prefix: Span, end: usize, first: usize, errors: &mut Vec<Diagnostic>) -> Option<usize> {
+    let reserved = Diagnostic { span: prefix, message: RESERVED_PREFIX };
+    let i = prefix.end as usize;
+    if at(b, i) == b'"' {
+        let own = errors.split_off(first.min(errors.len()));
+        if own.last().is_none_or(|d| d.message != UNTERMINATED) {
+            errors.push(reserved);
+        }
+        errors.extend(own.into_iter().filter(|d| matches!(d.message, UNTERMINATED | DIRECTION)));
+        return Some(end);
+    }
+    let rest = b.get(i..).unwrap_or_default();
+    let hashes = rest.iter().take_while(|&&c| c == b'#').count();
+    if hashes == 0 || rest.get(hashes) != Some(&b'"') {
+        return None;
+    }
+    // Up to a quote and as many `#`, or, as any string, the end of the line. Reads nothing past its end but
+    // for the `#`.
+    let mut end = hashes.saturating_add(1);
+    let mut closed = false;
+    while !closed {
+        let body = rest.get(end..).unwrap_or_default();
+        end = end.saturating_add(body.iter().position(|c| matches!(c, b'"' | b'\n' | b'\r')).unwrap_or(body.len()));
+        if rest.get(end) != Some(&b'"') {
+            break;
+        }
+        end = end.saturating_add(1);
+        let after = rest.get(end..).unwrap_or_default().iter().take(hashes).take_while(|&&c| c == b'#').count();
+        end = end.saturating_add(after);
+        closed = after == hashes;
+    }
+    let end = i.saturating_add(end);
+    errors.truncate(first);
+    errors.push(reserved);
+    directions(b, i, end, DIRECTION, errors);
+    if !closed {
+        errors.push(Diagnostic { span: span(i, end), message: UNTERMINATED });
+    }
+    Some(end)
 }
 
 /// Records an error for each text-direction character of the comment `i..end`.
@@ -275,7 +315,17 @@ mod tests {
                 assert_eq!(unescape(&s), unescape(body), "{s}");
             }
         }
-        assert_eq!(read("f\"a").1, [("f", RESERVED_PREFIX), ("\"a", UNTERMINATED)]);
+        // Unfinished, the opening quote is likelier to be missing.
+        assert_eq!(read("abc\");"), (vec![(Kind::Str, "abc\");")], vec![("\");", UNTERMINATED)]));
+        // With `#`, up to the same number of them, on the line.
+        for s in ["r#\"a\"#", "r##\"a\"# \\q\"##", "foo#\"\"#", "r#\"\"a\"#"] {
+            let prefix = &s[..s.find('#').unwrap()];
+            assert_eq!(read(&format!("{s}+")), (vec![(Kind::Str, s), (Kind::Plus, "+")], vec![(prefix, RESERVED_PREFIX)]));
+        }
+        assert_eq!(read("r#\"a\"\n+").1, [("r", RESERVED_PREFIX), ("#\"a\"", UNTERMINATED)]);
+        for text in ["r#a", "r# \"a\"", "r #\"a\"", "return#\"a\"", "r##"] {
+            assert!(read(text).1.iter().all(|e| *e == ("#", "unexpected character")), "{text}");
+        }
         assert_eq!(read("1.f\"\"").1, [("f", RESERVED_PREFIX)]);
         // Not a name, or not touching.
         for text in ["f \"a\"", "f/**/\"a\"", "return\"a\"", "1\"a\"", "0f\"a\"", "1.5f\"a\"", "\"a\"\"b\"", "\"f\""] {

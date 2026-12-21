@@ -17,6 +17,8 @@ pub(super) struct Parser<'t> {
     tokens: &'t Tokens,
     /// The text the tokens' spans are in, a piece's own if it is one, read only where a string has an error.
     text: &'t [u8],
+    /// How many of the tokens' errors end before the last string looked at.
+    passed: usize,
     /// The current token, at most `eof`. Everything before it is consumed.
     pos: usize,
     /// The last token: `Eof`, or the `fn` or `struct` that starts the next piece, seen but not taken.
@@ -118,6 +120,7 @@ impl<'t> Parser<'t> {
             kinds: &tokens.kinds,
             tokens,
             text: text.as_bytes(),
+            passed: 0,
             pos: 0,
             eof,
             depth: 0,
@@ -180,9 +183,17 @@ impl<'t> Parser<'t> {
     }
 
     fn expect(&mut self, kind: Kind, message: &'static str) {
-        if !self.eat(kind) {
+        if !self.at(kind) {
             self.missing(message);
+        } else if !matches!(kind, Kind::RParen | Kind::RBracket | Kind::RBrace) || !self.statement_swallowed() {
+            self.bump();
         }
+    }
+
+    /// The `,` before another element, unless the statement has ended.
+    #[inline]
+    fn eat_comma(&mut self) -> bool {
+        self.at(Kind::Comma) && !self.statement_swallowed() && self.eat(Kind::Comma)
     }
 
     // Nodes.
@@ -230,22 +241,32 @@ impl<'t> Parser<'t> {
     }
 
     /// The text of the token before the current one if it is a string without its closing quote.
-    fn unfinished_string(&self) -> Option<&'t [u8]> {
+    #[inline]
+    fn unfinished_string(&mut self) -> Option<&'t [u8]> {
+        if self.tokens.errors.is_empty() { None } else { self.find_unfinished_string() }
+    }
+
+    #[inline(never)]
+    fn find_unfinished_string(&mut self) -> Option<&'t [u8]> {
         let errors = &self.tokens.errors;
-        let last = self.pos.checked_sub(1).filter(|_| !errors.is_empty())?;
+        let last = self.pos.checked_sub(1)?;
         if self.tokens.kind(last) != Kind::Str {
             return None;
         }
-        // The lexer's errors are in the order of their ends, and an unfinished string's ends with it.
+        // The lexer's errors are in the order of their ends, and an unfinished string's ends with it. The
+        // parser only goes forward, so it passes each error once.
         let span = self.tokens.span(last);
-        let from = errors.partition_point(|d| d.span.end < span.end);
-        let mut here = errors.get(from..)?.iter().take_while(|d| d.span.end == span.end);
+        while errors.get(self.passed).is_some_and(|d| d.span.end < span.end) {
+            self.passed = self.passed.saturating_add(1);
+        }
+        let mut here = errors.get(self.passed..)?.iter().take_while(|d| d.span.end == span.end);
         here.find(|d| d.message == string::UNTERMINATED)?;
         self.text.get(span.start as usize..span.end as usize)
     }
 
     /// Whether an unfinished string that was just read ends in `;`: its statement ended on that line.
-    fn statement_swallowed(&self) -> bool {
+    #[inline]
+    fn statement_swallowed(&mut self) -> bool {
         self.unfinished_string().is_some_and(|s| s.trim_ascii_end().ends_with(b";"))
     }
 
@@ -304,7 +325,7 @@ impl<'t> Parser<'t> {
             if self.at(close) {
                 break;
             }
-            if !self.eat(Kind::Comma) {
+            if !self.eat_comma() {
                 self.missing("expected `,`");
                 if self.statement_swallowed() || !starts(self.current()) {
                     break;
@@ -678,7 +699,7 @@ impl<'t> Parser<'t> {
             self.finish(m, Kind::ArrayRepeatExpr);
             return;
         }
-        while self.eat(Kind::Comma) {
+        while self.eat_comma() {
             if self.at(Kind::RBracket) {
                 break;
             }
