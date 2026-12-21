@@ -643,6 +643,22 @@ mod table {
                 assert!(text.contains("a symlink that leads nowhere"), "{output}: {text}");
             }
         }
+        // A path too long to look up whole: opened from the folder, it is the short one behind the link.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("..", d.join("in/s")).unwrap();
+            let long = format!("{}s/out/b.rok", "s/in/".repeat(1100 / 5));
+            let answers = mcp(&d.join("in"), &[], &[call(1, "fmt", &format!(r#"{{"paths":["{long}"]}}"#))]);
+            assert_eq!(at(&answers[0], "result.isError"), &Json::Bool(true), "{}", answers[0]);
+            // The reviewer's way there: the link's own name behind many `s/../`.
+            for steps in [100, 150, 180, 190, 195, 200, 210, 250] {
+                let path = format!("{}link/b.rok", "a.d/../".repeat(steps));
+                std::fs::create_dir_all(d.join("in/a.d")).unwrap();
+                let answers = mcp(&d.join("in"), &[], &[call(1, "fmt", &format!(r#"{{"paths":["{path}"]}}"#))]);
+                assert_eq!(at(&answers[0], "result.isError"), &Json::Bool(true), "{steps}: {}", answers[0]);
+            }
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), UNFORMATTED);
+        }
         // What doesn't exist yet, in the folder, is fine.
         for output in ["new", "new/deep/er", "./new/"] {
             let answers = mcp(&d.join("in"), &[], &[call(1, "build", &format!(r#"{{"paths":["a.rok"],"output":"{output}"}}"#))]);

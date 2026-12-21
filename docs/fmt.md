@@ -15,7 +15,7 @@ Exit codes: 0 all formatted; 1 `--check` found a file that isn't; 2 usage; 3 a f
 With several, the highest: after an error the other files are still formatted. A directory is searched for
 `.rok` files; hidden directories and symlinks in it are skipped, so a file behind a symlink is formatted only
 where it is, or by naming the link. A file named on the command line is formatted whatever its extension.
-A file named twice is formatted once. Of many syntax errors only the first are shown, unless `--all` is given
+A file named twice is formatted once. Of many syntax errors only the first are shown, unless `--all-errors` is given
 ([cli.md](cli.md), Limits).
 
 ## Writing a file

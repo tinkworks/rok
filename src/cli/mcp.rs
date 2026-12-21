@@ -362,9 +362,18 @@ impl Server<'_> {
         // long path takes a few steps, not one for each part.
         let parts: Vec<&Path> = full.ancestors().collect();
         let missing = parts.partition_point(|part| part.canonicalize().is_err());
-        // There, but it leads nowhere: writing to it would create a file wherever it points.
-        if missing.checked_sub(1).is_some_and(|i| parts[i].symlink_metadata().is_ok()) {
-            return Err(format!("{} goes through a symlink that leads nowhere", path.display()));
+        if let Some(part) = missing.checked_sub(1).map(|i| parts[i]) {
+            // There, but it leads nowhere: writing to it would create a file wherever it points.
+            if part.symlink_metadata().is_ok() {
+                return Err(format!("{} goes through a symlink that leads nowhere", path.display()));
+            }
+            // Only "not found" means that it isn't there yet. After any other error nobody knows: a name too long
+            // to look up from the root of the disk can still be opened from the folder rok runs in.
+            if let Err(e) = part.canonicalize()
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("{} can't be checked: {e}", path.display()));
+            }
         }
         let there = parts.get(missing).and_then(|part| Some((part.canonicalize().ok()?, full.strip_prefix(part).ok()?)));
         // After a part that doesn't exist, nobody can say yet where a `..` leads.

@@ -30,7 +30,7 @@ pub fn program(folder: &Path, paths: &[PathBuf], output: Option<&Path>) -> io::R
             OpenOptions::new().write(true).create_new(true).open(build.join(IGNORE))?.write_all(b"*\n")?;
             return Ok(build.join(name));
         }
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(io::Error::new(e.kind(), format!("{}: {e}", build.display()))),
         Err(_) => {}
     }
     // About the name itself, not what a symlink points to.
@@ -51,7 +51,7 @@ fn name(folder: &Path, paths: &[PathBuf]) -> io::Result<PathBuf> {
     // `.` and `..` have no name of their own.
     let first = if first.file_name().is_none() || first.ends_with(".") { first.canonicalize()? } else { first };
     let name = if first.is_dir() { first.file_name() } else { first.file_stem() };
-    // On a disk that ignores case, `.GitIgnore` is the same file.
-    let name = name.filter(|name| !name.eq_ignore_ascii_case(OsStr::new(IGNORE))).ok_or_else(unnamed)?;
+    // On a disk that ignores case, `.GitIgnore` is the same file. `..rok` without its extension is a folder's name.
+    let name = name.filter(|name| ![IGNORE, ".", ".."].iter().any(|no| name.eq_ignore_ascii_case(OsStr::new(no)))).ok_or_else(unnamed)?;
     Ok(name.into())
 }
