@@ -395,6 +395,153 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     }
 }
 
+/// The syntax of `requires` and `ensures`: docs/contracts.md.
+#[cfg(test)]
+mod contracts {
+    use super::*;
+
+    /// The messages of the errors and the kinds of the first item's children.
+    fn parsed(text: &str) -> (Vec<&'static str>, Vec<Kind>) {
+        let t = parse(text).unwrap();
+        t.check().unwrap();
+        assert_eq!(t.print(text), text);
+        let kinds = t.children(t.items()[0]).into_iter().map(|n| t.kind(n)).collect();
+        (t.diagnostics().iter().map(|d| d.message).collect(), kinds)
+    }
+
+    #[test]
+    fn a_clause_is_a_node_between_the_signature_and_the_body() {
+        let text = "fn f(a: i64) -> i64 requires a > 0 ensures result { a }";
+        let t = parse(text).unwrap();
+        assert_eq!(t.diagnostics(), []);
+        let expected = "    Requires
+      Ident \"requires\"
+      BinExpr
+        NameExpr
+          Ident \"a\"
+        Gt \">\"
+        Literal
+          Int \"0\"
+    Ensures
+      Ident \"ensures\"
+      NameExpr
+        Ident \"result\"
+    Block
+";
+        assert!(t.dump(text).contains(expected), "{}", t.dump(text));
+    }
+
+    #[test]
+    fn the_words_are_names_wherever_no_clause_can_start() {
+        use Kind::{Block, Ensures, ParamList, Requires, RetType};
+        let text = "fn requires(requires: requires, ensures: i64) -> requires requires requires requires requires ensures ensures ensures ensures {
+            let requires = ensures(requires); ensures = 1; requires.ensures; requires
+        }
+        struct ensures { requires: ensures }";
+        assert_eq!(parsed(text), (vec![], vec![ParamList, RetType, Requires, Requires, Ensures, Ensures, Block]));
+    }
+
+    #[test]
+    fn a_brace_opens_the_body_and_parentheses_hold_a_struct_literal() {
+        use Kind::{Block, Ensures, ParamList, Requires};
+        for cond in ["a == b", "(a == P { x: 1 })", "({ a })", "g(P { x: 1 })", "-old(*a)", "[a][0]", "if a { b } else { c }"] {
+            let text = format!("fn f() requires {cond} ensures {cond} {{ x }}");
+            assert_eq!(parsed(&text), (vec![], vec![ParamList, Requires, Ensures, Block]), "{text}");
+        }
+        assert_eq!(parsed("fn f() requires { x }"), (vec!["expected a condition"], vec![ParamList, Requires, Block]));
+    }
+
+    #[test]
+    fn a_mistake_in_a_contract_is_one_error() {
+        let order = "`requires` goes before `ensures`";
+        let own = "each condition needs its own `requires` or `ensures`";
+        let arrow = "the return type goes before `requires` and `ensures`";
+        let other = "expected `requires`, `ensures` or the function's body";
+        for (contract, message) in [
+            ("ensures a requires b", order),
+            ("requires a, b", own),
+            ("requires a, ensures b,", own),
+            ("requires a -> i64", arrow),
+            ("requires a -> i64 ensures b", arrow),
+            ("requires a; ensures b;", other),
+            ("requires a b", other),
+            ("requires", "expected a condition"),
+            ("requires ) a", "expected a condition"),
+        ] {
+            let text = format!("fn f() {contract} {{ x }}\nfn g() {{}}");
+            let (messages, kinds) = parsed(&text);
+            assert_eq!(messages, [message], "{text}");
+            assert_eq!(kinds.last(), Some(&Kind::Block), "{text}");
+            assert_eq!(parse(&text).unwrap().items().len(), 2, "{text}");
+        }
+        for end in ["", "\nfn g() {}", "\nstruct S {}"] {
+            assert_eq!(parsed(&format!("fn f() requires a{end}")).0, ["expected a function body"], "{end}");
+            assert_eq!(parsed(&format!("fn f() requires a,{end}")).0, [own, "expected a function body"], "{end}");
+        }
+    }
+
+    #[test]
+    fn a_clause_in_the_wrong_place_is_one_error_that_says_where_it_goes() {
+        let message = "`requires` and `ensures` go between a function's signature and its body";
+        for text in [
+            "fn f() { requires a > 0; b }",
+            "fn f() { g(); ensures a }",
+            "fn f() {} requires a > 0\nfn g() {}",
+            "struct S { a: i64 } ensures a > 0",
+        ] {
+            assert_eq!(parsed(text).0, [message], "{text}");
+        }
+        // Without a clause's word it is what it was.
+        assert_eq!(parsed("fn f() { require a > 0; }").0, ["expected `;`"]);
+        assert_eq!(parsed("fn f() { a + requires b; }").0, ["expected `;`"]);
+    }
+
+    #[test]
+    fn a_missing_quote_in_a_contract_adds_no_error_about_the_contract() {
+        assert_eq!(parsed("fn f() requires a == \"b\n{ x }").0, ["unterminated string"]);
+        assert_eq!(parsed("fn f() requires a == \"b {\nfn g() {}").0, ["unterminated string"]);
+    }
+
+    /// The deepest condition takes the next item's keyword as an error, and long ones are loops.
+    #[test]
+    fn conditions_cut_and_nest_as_other_expressions_do() {
+        for depth in 250..260 {
+            let text = format!("fn a() requires {}\nfn b() ensures x {{}}\nstruct S {{}}", "(".repeat(depth));
+            let one = parse(&text).unwrap();
+            for (cut, _) in text.match_indices('\n') {
+                assert!(pieces::parse_cut(&text, &[cut.saturating_add(1)], &mut 0).unwrap() == one, "{depth}");
+            }
+        }
+        let long = format!("fn f() {}{{}}", "requires a ".repeat(100_000));
+        assert_eq!(parse(&long).unwrap().diagnostics(), []);
+    }
+
+    /// So the properties of `props`, cuts anywhere included, are about contracts too.
+    #[test]
+    fn generated_programs_have_contracts() {
+        let mut found = [0usize; 2];
+        for seed in 0..1000 {
+            let t = parse(&crate::testgen::program(seed, false)).unwrap();
+            for item in t.items() {
+                for (n, kind) in found.iter_mut().zip([Kind::Requires, Kind::Ensures]) {
+                    *n = n.saturating_add(t.children_rev(item).filter(|&c| t.kind(c) == kind).count());
+                }
+            }
+        }
+        assert!(found.iter().all(|&n| n > 200), "{found:?}");
+    }
+
+    #[test]
+    fn the_examples_in_the_document_parse() {
+        let doc = include_str!("../../docs/contracts.md");
+        let examples: Vec<&str> = doc.split("```rok\n").skip(1).filter_map(|rest| rest.split("```").next()).collect();
+        assert_eq!(examples.len(), 1);
+        for text in examples {
+            assert_eq!(parse(text).unwrap().diagnostics(), [], "{text}");
+        }
+    }
+}
+
 /// Property tests on a fixed-seed generator: printing gives back every byte, random input never panics
 /// and keeps the tree's shape, and a generated program in the subset parses without an error.
 #[cfg(test)]
