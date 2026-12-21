@@ -232,9 +232,90 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
             let at = u32::try_from(text.find('"').unwrap()).unwrap();
             let first = Diagnostic { span: Span { start: at, end: at.saturating_add(3) }, message: "unterminated string" };
             assert_eq!(t.diagnostics().first(), Some(&first));
-            assert_eq!(messages(&text), ["unterminated string", "expected `;`"]);
+            assert_eq!(messages(&text), ["unterminated string"]);
             assert_eq!(t.dump(&text).matches("LetStmt").count(), 2);
         }
+    }
+
+    #[test]
+    fn a_missing_closing_quote_is_usually_one_error() {
+        // In each, the string swallows the rest of its line.
+        for line in
+            ["print(\"abc);", "print(a, g(\"abc));", "let s = \"abc;", "let s = [a, \"abc];", "x = S { a: \"abc };", "return (\"abc);"]
+        {
+            for next in ["let y = 1;", "g(y);", "return;", "(y);", "*y = 1;"] {
+                // `(` and `*` go on with the call the string is in: in a list, that is one more error.
+                if next.starts_with(['(', '*']) && line.contains("g(") {
+                    continue;
+                }
+                let text = format!("fn f() {{\n    {line}\n    {next}\n}}\n");
+                assert_eq!(messages(&text), ["unterminated string"], "{text}");
+                // The next line is a statement of its own, unless it could go on with a call or a list before it.
+                if !next.starts_with(['(', '*']) {
+                    let t = tree(&text);
+                    let block = t.children(t.items()[0]).into_iter().find(|&n| t.kind(n) == Kind::Block).unwrap();
+                    assert_eq!(t.children(block).len(), 2, "{text}");
+                }
+            }
+        }
+        // As the last statement of its block too: the string's statement takes no bracket of another line.
+        for line in ["print(\"abc);", "let s = [a, \"abc];", "x = S { a: \"abc };", "g([S { a: (\"abc) }]);", "x[\"abc];"] {
+            assert_eq!(messages(&format!("fn f() {{\n    {line}\n}}\nfn g() {{}}")), ["unterminated string"], "{line}");
+        }
+        // Without the opening quote, the name before the closing one is no prefix.
+        assert_eq!(messages("fn f() {\n    print(abc\");\n}").first(), Some(&"unterminated string"));
+        // A list that goes on after the line keeps its elements.
+        assert_eq!(messages("fn f() { g(\"a,\n  b,\n  c); }"), ["unterminated string"]);
+    }
+
+    #[test]
+    fn a_missing_quote_hides_no_error_of_another_line() {
+        let first = "unterminated string";
+        for (rest, others) in [
+            ("] g(); }", vec!["expected a statement"]),
+            (");\n g(); }", vec!["expected a statement"]),
+            (", 1; }", vec!["expected a statement"]),
+            ("let = 1; }", vec!["expected a name"]),
+            ("g(1 2); }", vec!["expected `,`"]),
+            ("g() h(); }", vec!["expected `;`"]),
+            ("", vec!["expected `}`"]),
+            ("fn g() {}", vec!["expected `}`"]),
+            ("let t = \"x; }", vec![first, "expected `}`"]),
+        ] {
+            let mut expected = vec![first];
+            expected.extend(others);
+            assert_eq!(messages(&format!("fn f() {{\n    print(\"abc);\n{rest}")), expected, "{rest}");
+        }
+        assert_eq!(messages("fn f() {\n    let a = [\"abc];\n];\n}"), [first, "expected a statement"]);
+        // Without a missing quote nothing is dropped.
+        assert_eq!(messages("fn f() { print(\"abc\"\n let y = \"a\"\n g(); }").len(), 4);
+    }
+
+    #[test]
+    fn a_reserved_prefix_is_one_error_and_the_rest_parses() {
+        let reserved = ["reserved string prefix"];
+        for s in [
+            "let s = f\"a {b}\";",
+            "print(f\"a\", r\"\\d\", 1);",
+            "if foo\"a\" == x { }",
+            "let a = [b\"a\", c];",
+            "x.f\"a\";",
+            "f\"a\";",
+            "g(r#\"a\"#, 1);",
+        ] {
+            let n = s.matches('"').count() / 2;
+            assert_eq!(messages(&format!("fn f() {{ {s} g(); }}\nfn h() {{}}")), reserved.repeat(n), "{s}");
+        }
+        assert_eq!(messages("fn f\"a\"() {}\nfn g() {}"), reserved);
+        assert_eq!(messages("fn f() { let f\"a\" = 1; }"), reserved);
+        let text = "fn f() { print(f\"a\", 1); }";
+        let t = tree(text);
+        assert_eq!(t.diagnostics(), [Diagnostic { span: Span { start: 15, end: 16 }, message: reserved[0] }]);
+        assert!(t.dump(text).contains("Str \"f\\\"a\\\"\"\n"), "{}", t.dump(text));
+        // With a space it is what it was: a name, then a string.
+        assert_eq!(messages("fn f() { print(f \"a\"); }"), ["expected `,`"]);
+        // A keyword is no prefix.
+        clean("fn f() { return\"a\"; }");
     }
 
     #[test]
@@ -398,9 +479,37 @@ mod props {
     #[test]
     fn a_damaged_program_prints_back_and_keeps_the_shape() {
         let mut rng = Rng(0x00DA_3A6E);
-        for seed in 0..CASES {
-            round_trip(&damaged(seed, &mut rng));
+        let (mut prefixes, mut turns) = (0usize, 0usize);
+        for seed in 0..CASES.saturating_mul(4) {
+            let text = damaged(seed, &mut rng);
+            let t = round_trip(&text);
+            // Every string with a prefix has its error, over the prefix, unless it is unfinished with no `#`, and
+            // nothing else has one.
+            let mut reserved = t.diagnostics().iter().filter(|d| d.message == "reserved string prefix").map(|d| d.span);
+            for i in 0..t.tokens().len() {
+                let s = t.token_text(&text, i);
+                if t.tokens().kind(i) == Kind::Str && !s.starts_with('"') {
+                    let start = t.tokens().span(i).start;
+                    let quote = s.find(['"', '#']).unwrap();
+                    let end = start.saturating_add(u32::try_from(quote).unwrap());
+                    let rest = Span { start: end, end: t.tokens().span(i).end };
+                    if s[quote..].starts_with('"') && t.diagnostics().contains(&Diagnostic { span: rest, message: "unterminated string" }) {
+                        continue;
+                    }
+                    assert_eq!(reserved.next(), Some(Span { start, end }), "{text:?}");
+                    prefixes = prefixes.saturating_add(1);
+                }
+            }
+            assert_eq!(reserved.next(), None, "{text:?}");
+            // Every text-direction character has an error of its own, wherever it is.
+            for (at, _) in text.match_indices(['\u{202E}', '\u{2066}']) {
+                let start = u32::try_from(at).unwrap();
+                let span = Span { start, end: start.saturating_add(3) };
+                assert!(t.diagnostics().iter().any(|d| d.span == span), "{at} in {text:?}");
+                turns = turns.saturating_add(1);
+            }
         }
+        assert!(prefixes > 50 && turns > 50, "only {prefixes} prefixes and {turns} text-direction characters generated");
     }
 
     /// `lex` gives the tokens, spans and errors that `scan` gives byte by byte. Returns how many texts it
@@ -435,6 +544,7 @@ mod props {
     fn lexes_random_pieces_and_bytes_as_scan_does() {
         let mut rng = Rng(0x00D1_FFE5);
         let mut n = 0;
+        let mut errors: Vec<&str> = Vec::new();
         for _ in 0..30_000 {
             let mut text = String::new();
             for _ in 0..rng.below(60) {
@@ -444,7 +554,13 @@ mod props {
                 }
             }
             n += same_tokens(&text);
+            errors.extend(lex(&text).unwrap().errors.iter().map(|d| d.message));
         }
+        let seen = |message: &str| errors.iter().filter(|m| **m == message).count();
+        for message in ["reserved string prefix", "unterminated string", "unterminated block comment"] {
+            assert!(seen(message) >= 1000, "{message}: {}", seen(message));
+        }
+        assert!(seen("invisible text-direction character") >= 300, "{}", seen("invisible text-direction character"));
         for _ in 0..20_000 {
             let bytes: Vec<u8> = (0..rng.below(200)).map(|_| u8::try_from(rng.next() & 0xFF).unwrap()).collect();
             n += same_tokens(&String::from_utf8_lossy(&bytes));
@@ -485,7 +601,7 @@ mod props {
 
     /// What makes cuts go wrong: comments and nesting left open, and items that start in them.
     fn trouble(rng: &mut Rng) -> String {
-        match rng.below(10) {
+        match rng.below(14) {
             0 => "/*\n".into(),
             1 => "\n*/".into(),
             2 => "\n/* a\nfn b() {}\n*/\n".into(),
@@ -497,6 +613,11 @@ mod props {
             // Quotes, closed on their line or not: a string may hold a brace, a keyword or `/*`.
             7 => "\"fn f() { /* \"".into(),
             8 => "\"struct } */\nfn ".into(),
+            // A cut just after an unfinished string, in a call or not, and one with a prefix.
+            9 => rng.pick(&["g(", "g(1, ", "[", "S { a: ", "let s = ", "f"]).repeat(rng.below(4)) + "\"abc);\nfn b() {}\n",
+            10 => "g(g(\"abc\nstruct S { a: b }\n".into(),
+            11 => " f\"a \\q\u{202E}\nfn ".into(),
+            12 => "/* \u{2066}\n".into(),
             _ => rng.pick(PIECES).into(),
         }
     }
