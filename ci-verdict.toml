@@ -1,0 +1,36 @@
+# Which changes run the job `macos` of .github/workflows/ci.yml. Its job `changes` asks ci-verdict
+# (https://github.com/tinkworks/ci-verdict). In a glob, `*` stops at `/` and `**` doesn't. A renamed file
+# counts at both its paths, and a change to this file runs the job.
+
+# Any other file doesn't need it. A path in `paths` counts even though it is here too.
+nothing = ["**"]
+
+# `changes` decides for another job, so an edit anywhere in ci.yml counts, not only one to its own lines.
+workflow_readers = ["changes"]
+
+# What can change an executable or how it is tested on a Mac. tests/macos_paths.rs fails when the linker uses
+# a file that isn't here. It knows exact paths and `folder/**`.
+[check.macos]
+# A test that needs a Mac, in whichever file.
+contains = ["_on_macos("]
+paths = [
+    ".cargo/**",
+    ".config/nextest.toml",
+    ".github/workflows/ci.yml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "rust-toolchain.toml",
+    "src/artifact.rs",
+    "src/codegen.rs",
+    "src/codegen/**",
+    "src/lib.rs",
+    "src/link/**",
+    "src/query/hash.rs",
+    "src/runtime.rs",
+    "src/runtime/**",
+    "src/target.rs",
+    "tests/emulator/**",
+    "tests/link.rs",
+    "tests/program/**",
+]
