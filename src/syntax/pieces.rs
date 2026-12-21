@@ -4,10 +4,11 @@
 //! inside a block comment, or the parser was already as deep as it goes and takes the keyword as an
 //! error. Nothing else may run past the end of its line: a token that could, such as a string with a
 //! raw line break, would need a check like the comment's. An item's keyword elsewhere in a line, which a
-//! string or a line comment can hold, is never a cut. Neither of the two can be seen from the cut, but the piece before it can tell when it gets there: it
-//! ends in an open comment ([`Piece::open`]) or took the keyword ([`Piece::overran`]). So every piece is
-//! parsed as if its cut were good, and the pieces are joined in order: one that came out wrong is parsed
-//! again, together with those its text runs into. See docs/syntax.md, "In pieces".
+//! string or a line comment can hold, is never a cut. Neither of the two can be seen from the cut, but the
+//! piece before it can tell when it gets there: it ends in an open comment ([`Piece::open`]) or took the
+//! keyword ([`Piece::overran`]). So every piece is parsed as if its cut were good, and the pieces are joined
+//! in order: one that came out wrong is parsed again, together with those its text runs into. See
+//! docs/syntax.md, "In pieces".
 
 use std::num::NonZeroUsize;
 use std::thread::{self, ScopedJoinHandle};
@@ -309,8 +310,8 @@ mod tests {
         }
     }
 
-    /// Whatever the text, a byte is read at most four times (its piece, the end of a comment, the pieces
-    /// parsed again, the rest of the text parsed again), and the search for cuts is bounded.
+    /// Whatever the text, a byte is lexed at most four times (its piece, the end of a comment, the pieces
+    /// parsed again, the rest of the text parsed again), and once more by the search for cuts, which is bounded.
     #[test]
     fn the_work_grows_with_the_text() {
         let n = 20 * MIN_PIECE;

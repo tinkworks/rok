@@ -138,9 +138,11 @@ impl<'t> Parser<'t> {
         self.current() == kind
     }
 
-    /// The `n`th token after the current one.
+    /// The `n`th token after the current one. It may not be past the last token: in a piece of a text that is
+    /// the next piece's keyword, and what one thread would see after it isn't known here (`pieces.rs`).
     #[inline]
     fn nth(&self, n: usize) -> Kind {
+        debug_assert!(self.pos.saturating_add(n) <= self.eof, "looks past the end of a piece");
         self.kinds.get(self.pos.saturating_add(n).min(self.eof)).copied().unwrap_or(Kind::Eof)
     }
 
