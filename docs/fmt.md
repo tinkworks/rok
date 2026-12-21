@@ -24,9 +24,14 @@ fails leaves the file as it was.
 - A symlink stays, and the file it points to is formatted. A hard link is broken: the file's other names
   keep the old text.
 - The permissions are kept; a read-only file is an error and stays as it is.
-- The temporary file never replaces or follows anything that has its name already.
+- Extended attributes, such as a Finder tag on macOS, are lost: std can't read them, and what else could
+  takes `unsafe` or another dependency.
+- The temporary file, `.rok-fmt-<process>-<n>.tmp`, never replaces or follows anything that has its name
+  already. A run that is killed can leave its own. A later run that writes a file in that directory removes
+  it, if it is a regular file with such a name, last written over an hour ago.
 - A file edited between reading and replacing it is an error, and the edit stays. The check is just before
-  the rename: an edit in the instant between the two would still be lost.
+  the rename: an edit in the instant between the two would still be lost. If the file holds the formatted
+  text by then, another run was first, and that is no error.
 
 ## Layout
 
@@ -58,8 +63,11 @@ from the outside in, and where the author broke it doesn't matter. The rules are
   level deeper, with a trailing comma, and the closing bracket a line of its own. A list on one line has
   no trailing comma. A list with a block that takes lines in it, or a comment that ends a line, is always broken.
 - **Lists of short values** are filled: as many on each line as fit. An array or a call's arguments, if
-  every element is a literal or a name, perhaps after prefix operators, of at most 10 columns (rustfmt's
-  limit) and there is no comment in the list. An array of arrays isn't, so a matrix keeps a row a line:
+  every element is a literal of at most 26 columns or a name of at most 10 (rustfmt's limit for both),
+  perhaps after prefix operators, which count, and has no comment inside it. 26 fits any 64-bit integer
+  with its `_`: one of those shouldn't put each of the others on its own line. A comment that ends
+  a line ends it here too, so the rows of a table stay as they were marked, and an element with a label
+  ([below](#comments)) starts one. An array of arrays isn't filled, so a matrix keeps a row a line:
 
   ```rok
   fn f() {
@@ -71,6 +79,10 @@ from the outside in, and where the author broke it doesn't matter. The rules are
           [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
           [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
           [0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+      ];
+      let limits = [
+          1_000_000, 10_000_000, 100_000_000, // small
+          0xffff_ffff, 18446744073709551615, // large
       ];
   }
   ```
@@ -124,10 +136,31 @@ Every comment is kept, in order and byte for byte, but for two things:
 
 Where they go:
 
-- A comment on a line of its own stays on its own line, indented as the code after it (inside a block,
-  as the block's contents), with a blank line before it kept.
-- A comment after code on the same line stays after it, one space apart. A line comment ends the line,
-  and what it is in is broken there.
+- **A label**, a block comment with code after it on its line, goes with that code if that starts a
+  statement, an item, a field or a list's element: in front of it, on the same line. Wherever a line is
+  broken, it is before the label, never between the two. `/* why */ let x = 1;` stays one line, and so
+  `let a = 1; /* why */ let b = 2;` puts the comment in front of `let b`: one rule for statements and
+  arguments, and a comment never moves from what it was written next to. A block comment of several lines
+  goes on lines of its own above that code.
+
+  ```rok
+  fn f() {
+      /* why */ let x = 1;
+      draw_text(
+          /* title */ first_argument_value_here,
+          /* bold */ true,
+          /* italic */ false, // for now
+          /* size */ twelve_points_or_the_size_the_user_has_set,
+      );
+  }
+  ```
+
+- Any other comment on a line of its own stays on its own line, indented as the code after it (inside a
+  block, as the block's contents), with a blank line before it kept.
+- Any other comment after code on the same line stays after it, one space apart, or none after a `(` or
+  `[` if it is a block comment. So a comment with nothing after it on its line stays with what comes before,
+  even in a list: `a, /* c */` and then `b` on the next line. A line comment ends the line, and what it is
+  in is broken there; a block comment that ends one breaks only a list, between two elements or before the first.
 - Before a `,` or `;` a block comment stays, on that line: `g(a /* c */, b)`. A line comment has to go after
   it, since it would comment the `,` out: `a // c` with the `,` on the next line becomes `a, // c`.
 - When a line comment ends a line in the middle of an expression or a type, the rest goes on one level deeper:
@@ -149,16 +182,18 @@ it parses.
 ## What formatting keeps
 
 Tested in `src/fmt.rs` (`props`) over the generated programs of `src/testgen.rs`, with short names, with
-names long enough to break lines and comments of every kind, and damaged, and over lists of 1 to 300 short
-elements (`ROK_FMT_CASES=200000 cargo test --release --lib fmt` for a long run):
+names long enough to break lines and comments of every kind, and damaged, and over lists of 1 to 300
+elements: short ones, tables with comments and long numbers, and arguments with labels (`ROK_FMT_CASES=200000 cargo test --release --lib fmt` for a long run):
 
 - `fmt(fmt(x)) == fmt(x)`;
 - the tokens are the same, but for a list's trailing comma; so a definition's hash (#4) must leave out
   trivia and a trailing comma, and then formatting never changes it;
 - the comments are the same, in the same order, but for the two changes above;
 - without comments, the result is the same whatever spaces and line breaks were between the tokens;
+- a label is on the line of its element, and a comment that ended a line on that of what was before it;
+- a line of a filled list has no room for the next element, unless a comment ends it or a label starts the next;
 - no line over the width has a place left where it could break;
 - the result parses without an error, and a file with errors is refused, not changed.
 
-Speed: formatting the parsed tree of [bench](../bench/README.md#format)'s 100,000-line program takes 1.3 to 1.4
-times as long as parsing it, and both together about 2.4 times. The goal (#26) is 1.5 for both: not met.
+Speed: formatting the parsed tree of [bench](../bench/README.md#format)'s 100,000-line program takes about 1.3
+times as long as parsing it, and both together about 2.3 times. The goal (#26) is 1.5 for both: not met.

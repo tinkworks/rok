@@ -46,17 +46,20 @@ program, which comes out as 136,843 lines, and on the tree of what it printed: a
 as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
 parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-21, 21:59 to 22:01 UTC, the same Apple M3 Max, macOS, 1-minute load 2.3 at the start and 26 at the
-end (other builds started during the second run), rustc 1.100.1, `cargo bench --bench parse`, three runs:
+2026-12-21, 22:39 to 22:41 UTC, the same Apple M3 Max, macOS, 1-minute load 5, rustc 1.100.1, `cargo bench --bench parse`, three runs:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.17 to 4.18 ms | 4.23 to 4.39 ms | |
-| Format the tree | 5.58 to 5.71 ms | 5.74 to 5.83 ms | 1.31 to 1.38 |
-| Lex, parse and format | 9.86 to 10.38 ms | 10.00 to 12.42 ms | 2.37 to 2.83 |
-| Format the tree of the formatted text | 5.36 to 5.48 ms | 5.52 to 5.68 ms | 1.20 to 1.31 |
+| Lex and parse | 4.11 to 4.15 ms | 4.37 to 4.43 ms | |
+| Format the tree | 5.20 to 5.34 ms | 5.62 to 5.68 ms | 1.27 to 1.30 |
+| The same with `// é` as a first line | 5.27 to 5.49 ms | 5.56 to 5.64 ms | |
+| Lex, parse and format | 9.58 to 9.89 ms | 9.98 to 10.04 ms | 2.26 to 2.30 |
+| Format the tree of the formatted text | 5.00 to 5.06 ms | 5.32 to 5.34 ms | 1.20 to 1.21 |
 
-**The goal is not met**: together they take about 2.4 times the parse (2.83 is the run with the other builds).
+One character that isn't ASCII used to make the whole format a quarter slower (median 7.15 to 7.30 ms against
+5.64 to 5.69 ms, three runs the same day at 22:31 UTC, load 16 to 21): every token's characters were counted.
+
+**The goal is not met**: together they take about 2.3 times the parse.
 Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
 
 No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
