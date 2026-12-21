@@ -76,7 +76,7 @@ crosses files, changes from run to run and forms cycles.
 
 ### The definition's hash, and places
 
-**The hash is of the form**: the kind and text of each token in order. It leaves out what `rok fmt` may change
+**The hash is of the form**: the text of each token in order, and where each ends. A token's kind follows from its text. It leaves out what `rok fmt` may change
 (#26, docs/fmt.md): whitespace, comments, and the comma after a list's last element. The
 tree's shape follows from the tokens, so it isn't hashed. In a definition with a syntax error every comma
 counts, since `f(,)` is not `f()`, and `rok fmt` leaves such a file alone. If rok gets tuples, the comma in
@@ -126,7 +126,8 @@ sync. Another thread that needs a claimed query sleeps until it is done; only th
 **A cycle is a value, never a deadlock or a panic.** A thread waits for one query at a time, so before it
 sleeps it follows who waits for whom. If that leads back to itself, the queries on the way are a cycle, on one
 thread or across several. Each of them gets `Err(Cycle)` as its result, with the members in the order they read
-each other from the least name, and reads nothing more. A query outside that reads a member gets the same
+each other from the least name, and reads nothing more. The thread that finds it tells its own queries; a
+thread that waited for one of them wakes to a result that names its queries, and so on round. A query outside that reads a member gets the same
 error from `Cx::get`: it can report it and go on, or pass it up with `?`.
 
 **The results are the same for any number of threads and any order of asking**: values, names, dependency
@@ -156,7 +157,8 @@ runs the query itself.
   that other workspaces filled. Every result, name and dependency list equals a cold build's on one thread.
 - `src/query/model.rs`: every order of the steps of claiming, waiting and waking, for up to three threads and four
   queries, in a model of the protocol: each query runs once, nobody is left asleep, and the results are
-  the same. The checker also has to find each of five mistakes put into the model. It takes the place of TLA+ or loom:
+  the same. Any one query may also panic at any point. The checker
+  also has to find each of six mistakes put into the model. It takes the place of TLA+ or loom:
   it needs no tool or dependency and runs with the other tests. It assumes that atomics are sequentially
   consistent, so it says nothing about the choice of `Acquire` and `Release`, which only pair the memo's
   publication with its state.

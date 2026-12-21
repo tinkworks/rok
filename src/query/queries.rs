@@ -8,7 +8,7 @@ use super::hash::{ContentHash, StableHasher};
 use super::store::{self, Codec, Persist};
 use super::text::Text;
 use crate::check::{self, Ast, Checked, Env, Resolved, Sig};
-use crate::syntax::{Kind, NodeId, Tree, parse};
+use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
 /// A file's text and its syntax tree; no tree for a file of 4 GiB or more.
 #[derive(Clone, Debug)]
@@ -94,32 +94,53 @@ impl Form {
 }
 
 impl DefSyntaxData {
-    fn form_tokens(&self, start: usize, end: usize) -> impl Iterator<Item = (Kind, &str)> {
+    /// Which of these tokens the form has.
+    fn form_indices(&self, start: usize, end: usize) -> impl Iterator<Item = usize> {
         let tokens = self.tree.tokens();
         // In a definition without errors a comma before a closing bracket is a list's trailing one. With
         // errors it may be what is wrong, as in `f(,)`, and `rok fmt` leaves such a file alone.
         let clean = self.tree.diagnostics().is_empty();
         let closes = |k: Kind| matches!(k, Kind::RParen | Kind::RBracket | Kind::RBrace);
-        (start..end).filter_map(move |t| {
-            let kind = tokens.kind(t);
-            let left_out = kind == Kind::Eof || (clean && kind == Kind::Comma && closes(tokens.kind(t.saturating_add(1))));
-            (!left_out).then(|| (kind, self.tree.token_text(&self.text, t)))
+        (start..end).filter(move |&t| match tokens.kind(t) {
+            Kind::Eof => false,
+            Kind::Comma => !clean || !closes(tokens.kind(t.saturating_add(1))),
+            _ => true,
         })
+    }
+
+    fn form_tokens(&self, start: usize, end: usize) -> impl Iterator<Item = (Kind, &str)> {
+        self.form_indices(start, end).map(|t| (self.tree.tokens().kind(t), self.tree.token_text(&self.text, t)))
+    }
+
+    fn hash_form(&self, domain: &'static str, start: usize, end: usize) -> ContentHash {
+        hash_tokens(domain, &self.text, self.form_indices(start, end).map(|t| self.tree.tokens().span(t)))
     }
 }
 
-/// Hashes tokens: each one's kind, then its text if the kind doesn't give it, ending in a space, which no
-/// token holds.
-fn hash_tokens<'a>(domain: &'static str, tokens: impl Iterator<Item = (Kind, &'a str)>) -> ContentHash {
-    let mut bytes = Vec::with_capacity(1024);
-    for (kind, text) in tokens {
-        bytes.push(kind as u8);
-        if matches!(kind, Kind::Ident | Kind::Int | Kind::Float | Kind::ErrorToken) {
-            bytes.extend_from_slice(text.as_bytes());
-            bytes.push(b' ');
+/// Hashes the tokens of `text` at these places, none of them empty: all their bytes, and a bit for each
+/// byte that says whether a token ends there. A token's kind follows from its text, so this doesn't depend on
+/// which kinds there are: a new one can't be forgotten here.
+fn hash_tokens(domain: &'static str, text: &str, spans: impl Iterator<Item = Span>) -> ContentHash {
+    /// Copied at once, whatever a token's length: nearly all are shorter, and it is one load and one store.
+    const CHUNK: usize = 16;
+    let text = text.as_bytes();
+    let mut bytes = vec![0; text.len().saturating_add(CHUNK)];
+    let mut ends = vec![0u8; text.len().div_ceil(8)];
+    let mut n = 0usize;
+    for span in spans {
+        let (start, end) = (span.start as usize, span.end as usize);
+        let len = end.saturating_sub(start);
+        let next = n.saturating_add(len);
+        match text.get(start..start.saturating_add(CHUNK)) {
+            // What is copied past the token's end is written over by the next, or cut off below.
+            Some(chunk) if len <= CHUNK => bytes[n..n.saturating_add(CHUNK)].copy_from_slice(chunk),
+            _ => bytes[n..next].copy_from_slice(&text[start..end]),
         }
+        n = next;
+        let last = n.saturating_sub(1);
+        ends[last / 8] |= 1 << (last % 8);
     }
-    StableHasher::new(domain).write_bytes(&bytes).finish()
+    StableHasher::new(domain).write_bytes(&bytes[..n]).write_bytes(&ends[..n.div_ceil(8)]).finish()
 }
 
 impl Value for Form {
@@ -129,7 +150,7 @@ impl Value for Form {
     }
 
     fn fingerprint(&self, _: &Db) -> ContentHash {
-        self.0.as_ref().map_or_else(absent, |d| *d.form_hash.get_or_init(|| hash_tokens("form", self.all_tokens())))
+        self.0.as_ref().map_or_else(absent, |d| *d.form_hash.get_or_init(|| d.hash_form("form", 0, d.tree.tokens().len())))
     }
 }
 
@@ -321,17 +342,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kind_is_not_taken_for_part_of_the_word_before_it() {
-        // `Kind`s whose byte is a letter or a digit: "a" and one of them, and the one word of both.
-        let tokens = crate::syntax::lex("+ - * / % ( ) [ ] { } < > ! & | ^ . , : ; = -> == != <= >= << >>").unwrap();
-        let kinds = (0..tokens.len()).map(|i| tokens.kind(i)).filter(|&k| (k as u8).is_ascii_alphanumeric());
-        let mut tried = 0;
-        for kind in kinds {
-            let word = format!("a{}", char::from(kind as u8));
-            let two = hash_tokens("test", [(Kind::Ident, "a"), (kind, "?")].into_iter());
-            assert_ne!(two, hash_tokens("test", [(Kind::Ident, &*word)].into_iter()));
-            tried += 1;
+    fn tokens_are_hashed_by_all_their_text_and_where_each_ends() {
+        // Tokens with a gap between them, whose bytes are not hashed.
+        let hash = |gap: &str, tokens: &[&str]| {
+            let (mut text, mut spans) = (gap.to_string(), Vec::new());
+            for token in tokens {
+                let start = u32::try_from(text.len()).unwrap();
+                text = text + token + gap;
+                spans.push(Span { start, end: start + u32::try_from(token.len()).unwrap() });
+            }
+            hash_tokens("test", &text, spans.into_iter())
+        };
+        let long = "0123456789abcdefghijklmnopqrstuvwxyz";
+        let lists: [&[&str]; 16] = [
+            &[],
+            &["a"],
+            &["ab"],
+            &["a", "b"],
+            &["a", "b", "c"],
+            &["ab", "c"],
+            &["a", "bc"],
+            &["\0"],
+            &["\0", "\0"],
+            &[&long[..15]],
+            &[&long[..16]],
+            &[&long[..17]],
+            &[long],
+            &[&long[..16], &long[16..]],
+            &[&long[..17], &long[17..]],
+            &[&long[..17], &long[17..], "a"],
+        ];
+        let hashes: std::collections::HashSet<_> = lists.iter().map(|l| hash("", l)).collect();
+        assert_eq!(hashes.len(), lists.len());
+        for l in lists {
+            assert_eq!(hash(" ", l), hash("", l));
+            assert_eq!(hash("/* a longer gap */", l), hash("", l));
         }
-        assert!(tried > 0);
     }
 }

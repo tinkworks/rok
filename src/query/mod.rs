@@ -821,6 +821,73 @@ fn {b}() -> i64 {{ 1 }}
         assert_eq!(&*view.def_syntax(defs[1]).unwrap().0.as_ref().unwrap().text, "fn b() { 1 }");
     }
 
+    #[test]
+    fn regression_a_panic_leaves_no_other_waiter_asleep() {
+        let (mut db, defs) = one_file("fn a() {}\n");
+        let (a, runs) = (defs[0], std::sync::atomic::AtomicUsize::new(0));
+        db.on_uses = Some(Arc::new(move |db, _| {
+            if runs.fetch_add(1, Ordering::Relaxed) == 0 {
+                until_waiting(db, 2);
+                panic!("a bug in a query");
+            }
+            // One of the two has claimed it now. The other has to say again that it waits.
+            while !db.memos.is_waited::<Uses>(a) {
+                std::thread::yield_now();
+            }
+        }));
+        let view = db.sync();
+        let answers = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..3).map(|_| scope.spawn(move || view.uses(a))).collect();
+            threads.into_iter().filter_map(|t| t.join().ok()).collect::<Vec<_>>()
+        });
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    #[test]
+    fn a_member_of_a_cycle_run_again_after_a_panic_is_still_one() {
+        let (mut db, defs) = one_file("fn f1() { f2(); }\nfn f2() { f1(); }\n");
+        let want = one_file("fn f1() { f2(); }\nfn f2() { f1(); }\n").0.sync().uses(defs[0]);
+        db.sync().uses(defs[1]).unwrap_err();
+        // As a panic would leave it: `f2` has the cycle for its result, and `f1` has none.
+        db.memos.forget(defs[0]);
+        assert_eq!(db.sync().uses(defs[0]), want);
+    }
+
+    #[test]
+    fn regression_the_text_of_a_string_is_in_its_definitions_hash() {
+        // The same but for spaces, comment markers, and where one ends and the next begins.
+        let strings = [
+            r#""Hello""#,
+            r#""Bye""#,
+            r#""a b""#,
+            r#""a  b""#,
+            r#"" a b""#,
+            r#""ab""#,
+            r#""a // b""#,
+            r#""a /* */ b""#,
+            r#""a", "b""#,
+            r#""a, b""#,
+            r#""a,", "b""#,
+            r#""a", ",b""#,
+            r#""a\", \"b""#,
+            r#""a" "b""#,
+            r#""a""b", """#,
+            r#""a", """#,
+        ];
+        let long = [format!("\"{}\"", "x".repeat(300)), format!("\"{} \"", "x".repeat(299))];
+        let names: std::collections::HashSet<_> = strings
+            .iter()
+            .map(|s| (*s).to_string())
+            .chain(long)
+            .map(|s| {
+                let (mut db, defs) = one_file(&format!("fn f() {{ print({s}); }}\n"));
+                db.sync().content_key(&ResultKey::TypeCheck(defs[0])).unwrap()
+            })
+            .collect();
+        assert_eq!(names.len(), strings.len() + 2);
+    }
+
     /// Asks for `uses` of each definition on a thread of its own, all claimed before any reads another.
     fn at_once(db: &mut Db, defs: &[DefId]) -> Vec<Result<Stage, Cycle>> {
         let claimed = Barrier::new(defs.len());

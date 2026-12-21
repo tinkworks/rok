@@ -14,6 +14,11 @@ path = "bench/check.rs"
 harness = false
 
 [[bench]]
+name = "link"
+path = "bench/link.rs"
+harness = false
+
+[[bench]]
 name = "parse"
 path = "bench/parse.rs"
 harness = false
@@ -27,6 +32,8 @@ harness = false
 # Names and compares query results (docs/query.md). `pure`: Rust only, so no C compiler is needed.
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+# Page hashes in the code signature that arm64 macOS asks of every executable (docs/link.md).
+sha2 = { version = "0.11", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -57,6 +64,10 @@ debug = false
 
 # Tests hash their own executable, megabytes of it, and unoptimised BLAKE3 is slow.
 [profile.dev.package.blake3]
+opt-level = 3
+
+# Every linked test program is hashed page by page.
+[profile.dev.package.sha2]
 opt-level = 3
 
 [profile.ci]

@@ -55,6 +55,7 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
     let mut spans = Vec::with_capacity(guess);
     let mut errors = Vec::new();
     let (ident, first) = masks(b);
+    work(b.len());
     let mut block = 0usize;
     let mut bits = first.first().copied().unwrap_or(0);
     loop {
@@ -89,6 +90,7 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
                 kinds.push(kind);
                 spans.push(Span { start, end: offset(end) });
             }
+            work(end.wrapping_sub(i));
             block = end.wrapping_shr(6);
             bits = first.get(block).copied().unwrap_or(0) & u64::MAX.wrapping_shl(bit_u32(end & 63));
         } else {
@@ -107,6 +109,37 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
     kinds.push(Kind::Eof);
     spans.push(Span { start: len, end: len });
     Ok(Tokens { kinds, spans, errors })
+}
+
+/// Counts bytes looked at, for `the_work_grows_with_the_text`. Nothing outside tests.
+#[cfg(not(test))]
+fn work(_: usize) {}
+
+#[cfg(test)]
+thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(test)]
+fn work(n: usize) {
+    WORK.set(WORK.get().saturating_add(n));
+}
+
+/// The tokens of `text` from `scan` alone, byte by byte: what `lex` is tested against.
+#[cfg(test)]
+pub(super) fn reference(text: &str) -> Tokens {
+    let b = text.as_bytes();
+    let mut t = Tokens::default();
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let (kind, end) = scan(b, i, c, &mut t.errors);
+        if !kind.is_trivia() {
+            t.kinds.push(kind);
+            t.spans.push(span(i, end));
+        }
+        i = end;
+    }
+    t.kinds.push(Kind::Eof);
+    t.spans.push(span(i, i));
+    t
 }
 
 /// The pieces of trivia in `span`, usually a gap between two tokens (`Tokens::trivia_before`):
@@ -196,6 +229,7 @@ fn ident_end(ident: &[u64], i: usize) -> usize {
         // Shifted in from the top are zeros, which end the run at the block's end: look at the next one.
         let run = (!ident.get(block).copied().unwrap_or(0).wrapping_shr(bit_u32(bit))).trailing_zeros() as usize;
         end = end.wrapping_add(run);
+        work(1);
         if run.wrapping_add(bit) < 64 {
             return end;
         }
@@ -259,7 +293,7 @@ pub(super) fn at(b: &[u8], i: usize) -> u8 {
 
 /// What a byte can be, looked up in one load instead of a chain of comparisons.
 const WS: u8 = 1;
-const IDENT: u8 = 2;
+pub(super) const IDENT: u8 = 2;
 const DIGIT: u8 = 4;
 
 static CLASS: [u8; 256] = {
@@ -282,7 +316,7 @@ static CLASS: [u8; 256] = {
     t
 };
 
-fn class(c: u8) -> u8 {
+pub(super) fn class(c: u8) -> u8 {
     CLASS[c as usize]
 }
 
@@ -315,7 +349,7 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
         b'/' if next == b'*' => {
             let (end, closed) = block_comment(b, two);
             if !closed {
-                errors.push(Diagnostic { span: span(i, end), message: "unterminated block comment" });
+                errors.push(Diagnostic { span: span(i, end), message: UNTERMINATED });
             }
             (Kind::BlockComment, end)
         }
@@ -479,6 +513,14 @@ fn number(b: &[u8], i: usize) -> (Kind, usize) {
     (kind, skip(b, end, IDENT))
 }
 
+/// The error for a block comment that runs to the end of the text.
+pub(super) const UNTERMINATED: &str = "unterminated block comment";
+
+/// Where the block comment that starts at `i` ends.
+pub(super) fn comment_end(b: &[u8], i: usize) -> usize {
+    block_comment(b, i.saturating_add(2)).0
+}
+
 /// A block comment that nests, as in Rust, and whether it was closed. Unterminated, it runs to the end
 /// of the text.
 fn block_comment(b: &[u8], mut i: usize) -> (usize, bool) {
@@ -575,5 +617,39 @@ mod tests {
         assert_eq!(t.kinds, [Kind::Ident, Kind::Eof]);
         let pieces: Vec<(Kind, Span)> = trivia(text, t.trivia_before(1)).collect();
         assert_eq!(pieces, [(Kind::Whitespace, Span { start: 1, end: 2 }), (Kind::LineComment, Span { start: 2, end: 9 })]);
+    }
+
+    #[test]
+    fn the_work_grows_with_the_text() {
+        let units = [
+            "/* c */\n",
+            "/* let x = a + b; */\n",
+            "// c\n",
+            "/*",
+            "/* /* */ ",
+            "1.5 ",
+            "1.",
+            "1",
+            "1_",
+            "a",
+            "a << 1; ",
+            ">>=",
+            "==",
+            ".",
+            "é",
+            "\u{1}",
+            "\n",
+            "x /* c */ 2.5 // d\n",
+        ];
+        for unit in units {
+            for head in ["", "a ", "1", "/* ", "// "] {
+                let text = format!("{head}{}", unit.repeat(65_536 / unit.len()));
+                WORK.set(0);
+                lex(&text).unwrap();
+                let work = WORK.get();
+                // At most each byte classified, looked up in the word mask and read by `scan`.
+                assert!(work <= text.len() * 3, "{work} for {} bytes of {head:?} and {unit:?}", text.len());
+            }
+        }
     }
 }

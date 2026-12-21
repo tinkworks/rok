@@ -15,7 +15,7 @@ runs of each phase after 10 to warm up.
 | Lex: 2,178,202 bytes to 735,548 tokens | 2.31 to 2.37 ms | 2.32 to 2.38 ms |
 | Lex and parse: the tree of 556,600 nodes | 4.11 to 4.18 ms | 4.18 to 4.21 ms |
 
-**The 2 ms goal is not met**: 4.2 ms, about 42 ns a line or 520 MB/s, from 7.2 ms. Each step, on the
+**On one thread the 2 ms goal is not met**: 4.2 ms, about 42 ns a line or 520 MB/s, from 7.2 ms. Each step, on the
 same machine the same day, `cargo bench --bench parse`, median of lex and parse (of lex alone):
 
 | Change | Median | Load |
@@ -36,8 +36,51 @@ waited on the loads of the one before; a table for binary operators changed noth
 What is left: building the masks takes 0.25 ms; the lexer spends about 2.1 ms, some 50 instructions a
 token, and the parser about 1.8 ms, mostly on branches it can't predict. Without `unsafe` (AGENTS.md)
 there are no SIMD loads, and `std::simd` is nightly only; the masks are already vectorized by the
-compiler. Under 2 ms would need about 6 cycles a token for both, so it takes either items parsed in
-parallel (recovery ends any open block at `fn` or `struct`, docs/syntax.md) or SIMD in the lexer.
+compiler. Under 2 ms on one thread would need about 6 cycles a token for both.
+
+### On several threads
+
+`parse_on` parses the same program in pieces ([../docs/syntax.md](../docs/syntax.md), "In pieces") and joins
+them into the tree that one thread gives, which the benchmark checks for each count. 2026-12-21, 22:35 UTC, on an
+Apple M3 Max (12 performance and 4 efficiency cores, 128 GiB), macOS, 12 cores granted by the build queue,
+1-minute load 5.8 to 6.1, rustc 1.100.1, `cargo bench --bench parse`, three runs, 200 parses each:
+
+| Threads | Min | Median |
+|---|---|---|
+| 1, before this change | 4.14 to 4.18 ms | 4.38 to 4.43 ms |
+| 1 | 4.11 to 4.13 ms | 4.34 to 4.41 ms |
+| 2 | 2.52 to 2.53 ms | 2.62 to 2.64 ms |
+| 3 | 1.81 to 1.82 ms | 1.91 to 1.92 ms |
+| 4 | 1.49 to 1.50 ms | 1.56 to 1.57 ms |
+| 6 | 1.18 to 1.19 ms | 1.22 to 1.24 ms |
+| 8 | 1.01 to 1.03 ms | 1.06 to 1.08 ms |
+| 12 | 0.89 to 0.91 ms | 0.96 to 1.35 ms |
+| 16 | 0.85 to 0.86 ms | 0.89 to 0.92 ms |
+
+**The 2 ms goal is met with 3 threads or more, when that many cores are free, and not with one or two.** From 8
+threads on little is gained: joining takes about 0.45 ms on the caller's thread and starting 15 threads 0.13 ms.
+When the cores are busy a thread waits for one: at a load near 28 the median on 2 threads was 6.3 ms in one run,
+worse than on one, though the minimum was 2.7 ms.
+
+Each piece is at least 32 KiB, so a second thread starts at 64 KiB. Medians around that size, for the program cut
+at an item's end just below it:
+
+| Text | One thread | Up to 2 | Up to 16 |
+|---|---|---|---|
+| 32 KiB | 66 to 67 µs | 66 to 67 µs | 66 to 67 µs |
+| 64 KiB | 132 to 132 µs | 130 to 133 µs | 128 to 132 µs |
+| 96 KiB | 195 to 198 µs | 135 to 173 µs | 133 to 140 µs |
+| 128 KiB | 261 to 263 µs | 172 to 175 µs | 137 to 214 µs |
+| 256 KiB | 523 to 536 µs | 332 to 341 µs | 195 to 357 µs |
+| 512 KiB | 1060 to 1064 µs | 648 to 662 µs | 320 to 412 µs |
+
+With pieces of 4 KiB allowed, a 16 KiB text took 48 µs on two threads instead of 34, a 32 KiB one 74 instead of 69,
+and a 48 KiB one 86 instead of 103 (one run): that is why the least is 32 KiB. On one thread the parser is as fast
+as before: texts of 1, 8, 32 and 60 KiB and the whole program, timed in turn with the version before, differ by
+under 1% at the median.
+
+Tried and dropped: joining on every thread instead of the caller's, which took 0.24 to 0.29 ms instead of 0.43 to
+0.50 for arrays of this size, but needs memory filled with zeros first, and so nodes and spans stored as bare numbers.
 
 ## Format
 
@@ -46,17 +89,20 @@ program, which comes out as 136,843 lines, and on the tree of what it printed: a
 as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
 parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-21, 21:59 to 22:01 UTC, the same Apple M3 Max, macOS, 1-minute load 2.3 at the start and 26 at the
-end (other builds started during the second run), rustc 1.100.1, `cargo bench --bench parse`, three runs:
+2026-12-21, 22:39 to 22:41 UTC, the same Apple M3 Max, macOS, 1-minute load 5, rustc 1.100.1, `cargo bench --bench parse`, three runs:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.17 to 4.18 ms | 4.23 to 4.39 ms | |
-| Format the tree | 5.58 to 5.71 ms | 5.74 to 5.83 ms | 1.31 to 1.38 |
-| Lex, parse and format | 9.86 to 10.38 ms | 10.00 to 12.42 ms | 2.37 to 2.83 |
-| Format the tree of the formatted text | 5.36 to 5.48 ms | 5.52 to 5.68 ms | 1.20 to 1.31 |
+| Lex and parse | 4.11 to 4.15 ms | 4.37 to 4.43 ms | |
+| Format the tree | 5.20 to 5.34 ms | 5.62 to 5.68 ms | 1.27 to 1.30 |
+| The same with `// é` as a first line | 5.27 to 5.49 ms | 5.56 to 5.64 ms | |
+| Lex, parse and format | 9.58 to 9.89 ms | 9.98 to 10.04 ms | 2.26 to 2.30 |
+| Format the tree of the formatted text | 5.00 to 5.06 ms | 5.32 to 5.34 ms | 1.20 to 1.21 |
 
-**The goal is not met**: together they take about 2.4 times the parse (2.83 is the run with the other builds).
+One character that isn't ASCII used to make the whole format a quarter slower (median 7.15 to 7.30 ms against
+5.64 to 5.69 ms, three runs the same day at 22:31 UTC, load 16 to 21): every token's characters were counted.
+
+**The goal is not met**: together they take about 2.3 times the parse.
 Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
 
 No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
