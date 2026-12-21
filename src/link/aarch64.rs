@@ -144,7 +144,7 @@ mod tests {
         assert!(call(0x9400_0000, 0, 6).is_err(), "between two instructions");
         assert!(page_offset(0xf940_0020, 0x5123).is_err(), "an 8-byte load from an odd address");
 
-        let mut symbols = crate::artifact::Symbols::new();
+        let mut symbols = crate::artifact::Artifacts::new(crate::target::Target::AARCH64_MACOS);
         let target = symbols.intern("f", crate::artifact::Origin::Rok).unwrap();
         let r = Reloc { offset: 0, kind: RelocKind::Call, target, addend: 0 };
         let relocated = |r: Reloc, at, data, to| relocate(&mut 0x9400_0000u32.to_le_bytes(), at, &[r], data, |_| to);

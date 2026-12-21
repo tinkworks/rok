@@ -1,9 +1,7 @@
 //! Hand-assembled aarch64 programs for the linker's tests and benchmark, until there is a back end (#6), and
 //! what each one prints. A program is a list of functions from `u64` to `u64`, each a list of steps.
 
-use rok::artifact::{
-    Artifact, ArtifactId, ArtifactKind, Artifacts, Epilogue, Origin, Prologue, Reloc, RelocKind, SourceMark, SymbolId, Symbols,
-};
+use rok::artifact::{Artifact, ArtifactId, ArtifactKind, Artifacts, Epilogue, Origin, Prologue, Reloc, RelocKind, SourceMark, SymbolId};
 use rok::target::Target;
 
 /// `SplitMix64`: enough randomness for test input, and no dependency.
@@ -139,8 +137,8 @@ pub(crate) fn data_name(i: usize) -> String {
     format!("rok.program.data{i}")
 }
 
-fn rok(symbols: &mut Symbols, name: &str) -> SymbolId {
-    symbols.intern(name, Origin::Rok).unwrap()
+fn rok(store: &mut Artifacts, name: &str) -> SymbolId {
+    store.intern(name, Origin::Rok).unwrap()
 }
 
 impl Program {
@@ -174,7 +172,7 @@ impl Program {
     }
 
     /// Adds function `i` to `to`.
-    pub(crate) fn function(&self, symbols: &mut Symbols, to: &mut Artifacts, i: usize) -> ArtifactId {
+    pub(crate) fn function(&self, to: &mut Artifacts, i: usize) -> ArtifactId {
         let mut c = Code::new();
         c.word(0xaa00_03f3); // mov x19, x0
         for step in &self.functions[i] {
@@ -183,35 +181,36 @@ impl Program {
                 Step::Xor(n) => c.words(&[movz(9, n), 0xca09_0273]), // eor x19, x19, x9
                 Step::Mul(n) => c.words(&[movz(9, n), 0x9b09_7e73]), // mul x19, x19, x9
                 Step::Load(k) => {
-                    let data = rok(symbols, &data_name(k));
+                    let data = rok(to, &data_name(k));
                     c.reloc(0x9000_0009, RelocKind::Page, data); // adrp x9
                     c.reloc(0xf940_0129, RelocKind::PageOffset, data); // ldr x9, [x9]
                     c.word(0x8b09_0273);
                 }
                 Step::Call(j) => {
                     c.word(0xaa13_03e0); // mov x0, x19
-                    c.call(rok(symbols, &function_name(j)));
+                    c.call(rok(to, &function_name(j)));
                     c.word(0xaa00_03f3);
                 }
                 Step::Check => {
                     c.word(0x3600_005f); // tbz wzr, #0, .+8
-                    c.call(rok(symbols, PANIC));
+                    c.call(rok(to, PANIC));
                 }
             }
         }
         c.word(0xaa13_03e0); // mov x0, x19
         c.epilogue();
-        c.push(to, rok(symbols, &function_name(i)))
+        let symbol = rok(to, &function_name(i));
+        c.push(to, symbol)
     }
 
     /// Adds constant `i` to `to`.
-    pub(crate) fn constant(&self, symbols: &mut Symbols, to: &mut Artifacts, i: usize) -> ArtifactId {
-        Self::bytes(symbols, to, &data_name(i), &self.data[i].to_le_bytes())
+    pub(crate) fn constant(&self, to: &mut Artifacts, i: usize) -> ArtifactId {
+        Self::bytes(to, &data_name(i), &self.data[i].to_le_bytes())
     }
 
-    pub(crate) fn bytes(symbols: &mut Symbols, to: &mut Artifacts, name: &str, bytes: &[u8]) -> ArtifactId {
+    pub(crate) fn bytes(to: &mut Artifacts, name: &str, bytes: &[u8]) -> ArtifactId {
         let data = Artifact {
-            symbol: rok(symbols, name),
+            symbol: rok(to, name),
             kind: ArtifactKind::ReadOnlyData,
             align: 8,
             bytes,
@@ -228,17 +227,27 @@ impl Program {
 
     /// Every function and constant, and a `main` that prints what the last function returns for 1, in 8 bytes,
     /// then the message, and exits with the low byte.
-    pub(crate) fn build(&self) -> (Symbols, Artifacts, SymbolId) {
-        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
-        let main = rok(&mut symbols, MAIN);
-        let write = symbols.intern("_write", Origin::System).unwrap();
-        let exit = symbols.intern("_exit", Origin::System).unwrap();
-        let message = rok(&mut symbols, "rok.message");
+    pub(crate) fn build(&self) -> (Artifacts, SymbolId) {
+        let mut all = Artifacts::new(Target::AARCH64_MACOS);
+        let main = self.start(&mut all);
+        for i in 0..self.functions.len() {
+            self.function(&mut all, i);
+        }
+        self.constants(&mut all);
+        (all, main)
+    }
+
+    /// Adds `main` and the panic function.
+    pub(crate) fn start(&self, to: &mut Artifacts) -> SymbolId {
+        let main = rok(to, MAIN);
+        let write = to.intern("_write", Origin::System).unwrap();
+        let exit = to.intern("_exit", Origin::System).unwrap();
+        let message = rok(to, "rok.message");
 
         let mut c = Code::new();
         c.local();
         c.word(movz(0, 1));
-        c.call(rok(&mut symbols, &function_name(self.functions.len() - 1)));
+        c.call(rok(to, &function_name(self.functions.len() - 1)));
         // mov x19, x0; str x0, [sp]; mov x1, sp
         c.words(&[0xaa00_03f3, 0xf900_03e0, movz(0, 1), 0x9100_03e1, movz(2, 8)]);
         c.call(write);
@@ -249,38 +258,39 @@ impl Program {
         c.call(write);
         c.word(0x9240_1e60); // and x0, x19, #0xff
         c.call(exit);
-        c.push(&mut all, main);
+        c.push(to, main);
 
         let mut c = Code::new();
         c.word(movz(0, 101));
         c.call(exit);
-        c.push(&mut all, rok(&mut symbols, PANIC));
+        let panic = rok(to, PANIC);
+        c.push(to, panic);
+        main
+    }
 
-        for i in 0..self.functions.len() {
-            self.function(&mut symbols, &mut all, i);
-        }
-        Self::bytes(&mut symbols, &mut all, "rok.message", self.message.as_bytes());
+    /// Adds the message and the constants.
+    pub(crate) fn constants(&self, to: &mut Artifacts) {
+        Self::bytes(to, "rok.message", self.message.as_bytes());
         for i in 0..self.data.len() {
-            self.constant(&mut symbols, &mut all, i);
+            self.constant(to, i);
         }
-        (symbols, all, main)
     }
 
     /// A program that only prints: `_write(1, text, its length)`, with the text in read-only data, and exit code 0.
-    pub(crate) fn print(text: &str) -> (Symbols, Artifacts, SymbolId) {
-        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
-        let (main, string) = (rok(&mut symbols, MAIN), rok(&mut symbols, "rok.string0"));
+    pub(crate) fn print(text: &str) -> (Artifacts, SymbolId) {
+        let mut all = Artifacts::new(Target::AARCH64_MACOS);
+        let (string, _) = all.constant(text.as_bytes(), 1).unwrap();
+        let main = rok(&mut all, MAIN);
         let mut c = Code::new();
         c.word(movz(0, 1));
         c.reloc(0x9000_0001, RelocKind::Page, string); // adrp x1
         c.reloc(0x9100_0021, RelocKind::PageOffset, string); // add x1, x1
         c.word(movz(2, u16::try_from(text.len()).unwrap()));
-        c.call(symbols.intern("_write", Origin::System).unwrap());
+        c.call(all.intern("_write", Origin::System).unwrap());
         c.word(movz(0, 0));
-        c.call(symbols.intern("_exit", Origin::System).unwrap());
+        c.call(all.intern("_exit", Origin::System).unwrap());
         c.push(&mut all, main);
-        Self::bytes(&mut symbols, &mut all, "rok.string0", text.as_bytes());
-        (symbols, all, main)
+        (all, main)
     }
 
     fn value(&self, i: usize, mut x: u64) -> u64 {

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 mod program;
 
 use program::{Program, Rng, Step};
-use rok::artifact::{ArtifactId, Artifacts, Symbols};
+use rok::artifact::{ArtifactId, Artifacts, SymbolId};
 use rok::link::{DEFAULT_SPARE, Image, Options, Times, write};
 use rok::target::Target;
 
@@ -61,32 +61,28 @@ fn run(path: &Path, p: &Program) -> Duration {
 }
 
 /// Function `i` with these steps, alone.
-fn one(p: &Program, i: usize, steps: Vec<Step>) -> (Program, Symbols, Artifacts, ArtifactId) {
+fn one(p: &Program, i: usize, steps: Vec<Step>) -> (Program, Artifacts, ArtifactId) {
     let mut p = p.clone();
     p.functions[i] = steps;
-    let (mut symbols, mut artifacts) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
-    let id = p.function(&mut symbols, &mut artifacts, i);
-    (p, symbols, artifacts, id)
+    let mut store = Artifacts::new(Target::AARCH64_MACOS);
+    let id = p.function(&mut store, i);
+    (p, store, id)
 }
 
-/// The functions made by `parts` threads, joined into one store.
-fn join(p: &Program, parts: usize) {
-    let part = |part: usize| {
-        let (mut symbols, mut artifacts) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
-        for i in p.functions.len() * part / parts..p.functions.len() * (part + 1) / parts {
-            p.function(&mut symbols, &mut artifacts, i);
-        }
-        (symbols, artifacts)
-    };
-    let made: Vec<_> = (0..parts).map(part).collect();
-    let join = || {
-        let (mut symbols, mut all) = (Symbols::new(), Artifacts::new(Target::AARCH64_MACOS));
-        for (theirs, part) in &made {
-            all.append(&mut symbols, part, theirs).expect("they join");
-        }
-        (symbols, all)
-    };
-    print(&format!("joining the stores of {parts} threads"), sample(|| time(join).0));
+/// The program as `parts` back-end threads would leave it: the functions in as many stores, the rest in the
+/// first, and the ids in the definitions' order.
+fn made_apart(p: &Program, parts: usize) -> (Vec<Artifacts>, Vec<ArtifactId>, SymbolId) {
+    let count = p.functions.len();
+    let mut stores: Vec<Artifacts> = (0..parts).map(|_| Artifacts::new(Target::AARCH64_MACOS)).collect();
+    let entry = p.start(&mut stores[0]);
+    let mut ids: Vec<ArtifactId> = stores[0].ids().collect();
+    for i in 0..count {
+        ids.push(p.function(&mut stores[i * parts / count], i));
+    }
+    let before = stores[0].len();
+    p.constants(&mut stores[0]);
+    ids.extend(stores[0].ids().skip(before));
+    (stores, ids, entry)
 }
 
 fn main() {
@@ -96,10 +92,14 @@ fn main() {
     let path = folder.join("program");
 
     let p = large();
-    let (symbols, artifacts, entry) = p.build();
+    let (artifacts, entry) = p.build();
     let ids: Vec<ArtifactId> = artifacts.ids().collect();
+    let (apart, apart_ids, apart_entry) = made_apart(&p, 8);
+    let apart: Vec<&Artifacts> = apart.iter().collect();
     let options = |threads| Options { entry, identifier: "large", spare: DEFAULT_SPARE, threads };
-    let link = |threads| Image::link(&symbols, &artifacts, &ids, &options(threads)).expect("it links");
+    let link = |threads| Image::link(&[&artifacts], &ids, &options(threads)).expect("it links");
+    let link_apart = |threads| Image::link(&apart, &apart_ids, &Options { entry: apart_entry, ..options(threads) }).expect("it links");
+    assert!(link(1).0.bytes() == link_apart(1).0.bytes(), "one store or eight, the same bytes");
     let (image, _) = link(1);
     let code: usize = artifacts.iter().map(|a| a.bytes.len()).sum();
     let relocs: usize = artifacts.iter().map(|a| a.relocs.len()).sum();
@@ -109,16 +109,16 @@ fn main() {
     if runs_here {
         println!("  first run of a new file {:.1?}, second {:.1?}", run(&path, &p), run(&path, &p));
     }
-    join(&p, 8);
 
-    for threads in [1, 2, 4, 8] {
-        println!("full link, {threads} threads:");
+    for (threads, stores) in [(1, 1), (2, 1), (4, 1), (4, 8), (8, 1), (8, 8)] {
+        println!("full link, {threads} threads, {stores} stores:");
         let parts = sample(|| {
-            let (link, (image, times)) = time(|| link(threads));
+            let (link, (image, times)) = time(|| if stores == 1 { link(threads) } else { link_apart(threads) });
             let (file, ()) = time(|| write(&path, &image).expect("it is written"));
             (times, link, file)
         });
         let part = |what, f: fn(&Times) -> Duration| print(what, parts.iter().map(|(t, ..)| f(t)).collect());
+        part("names of the stores", |t| t.names);
         part("layout", |t| t.layout);
         part("contents: headers, code, symbols", |t| t.contents);
         part("relocations", |t| t.relocations);
@@ -142,9 +142,9 @@ fn main() {
         let (mut image, _) = link(1);
         let mut i = 0;
         let mut edit = || {
-            let (program, symbols, artifacts, id) = &bodies[i % 2];
+            let (program, store, id) = &bodies[i % 2];
             i += 1;
-            let (memory, change) = time(|| image.patch(symbols, artifacts, &[*id]).expect("it can be patched"));
+            let (memory, change) = time(|| image.patch(&[store], &[*id]).expect("it can be patched"));
             let (file, ()) = time(|| write(&path, &image).expect("it is written"));
             let (first, second) = if runs_here { (run(&path, program), run(&path, program)) } else { Default::default() };
             (memory, file, first, second, change)
@@ -163,6 +163,14 @@ fn main() {
         image.verify().expect("the signature is right");
         assert!(fs::read(&path).expect("it is there") == image.bytes());
     }
+    let crowded = folder.join("crowded");
+    fs::create_dir_all(&crowded).expect("the folder can be made");
+    for i in 0..10_000 {
+        fs::write(crowded.join(format!("file{i}")), "").expect("it is written");
+    }
+    println!("writing into a folder of 10,000 files:");
+    let output = crowded.join("program");
+    print("file write and rename", sample(|| time(|| write(&output, &image).expect("it is written")).0));
     println!("reading a file to patch it:");
     let read = || Image::parse(&Target::AARCH64_MACOS, fs::read(&path).expect("it is there")).expect("it is rok's");
     print("read and parse", sample(|| time(read).0));

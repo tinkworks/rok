@@ -203,6 +203,19 @@ pub(crate) fn watch(file: &[u8], mut see: impl FnMut(u64, &Machine)) -> (Vec<u8>
                 let sp = cpu.x[31];
                 (cpu.x[20], cpu.x[19], cpu.x[31]) = (cpu.load(sp), cpu.load(sp + 8), sp + 32);
             }
+            // stp x29, x30, [sp, #-16]!
+            0xa9bf_7bfd => {
+                let sp = cpu.x[31] - 16;
+                cpu.x[31] = sp;
+                cpu.store(sp, cpu.x[29]);
+                cpu.store(sp + 8, cpu.x[30]);
+            }
+            // ldp x29, x30, [sp], #16
+            0xa8c1_7bfd => {
+                let sp = cpu.x[31];
+                (cpu.x[29], cpu.x[30], cpu.x[31]) = (cpu.load(sp), cpu.load(sp + 8), sp + 16);
+            }
+            0xd503_201f => {}
             // sub sp, sp, #16
             0xd100_43ff => cpu.x[31] -= 16,
             0xd65f_03c0 => next = cpu.x[30],

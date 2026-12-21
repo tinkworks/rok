@@ -2,7 +2,7 @@
 //! growth and its home becomes a branch to it. Every reference keeps using the home, so no caller changes.
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -10,7 +10,7 @@ use super::aarch64::{Failed, Refused, branch, relocate};
 use super::bytes::{round_up, slice_mut};
 use super::macho::{Entry, PLACE, explain};
 use super::{Image, LinkError, Malformed, sign};
-use crate::artifact::{Artifact, ArtifactId, ArtifactKind, Artifacts, SymbolId, Symbols, hash_name};
+use crate::artifact::{Artifact, ArtifactId, ArtifactKind, Artifacts, SymbolId, hash_name};
 
 /// What a patch did to an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,12 +114,12 @@ impl Changes {
     fn add(
         &mut self,
         image: &Image,
-        symbols: &Symbols,
+        store: &Artifacts,
         a: &Artifact<'_>,
         index: u32,
         find: impl Fn(SymbolId) -> Option<u32>,
     ) -> Result<(), PatchError> {
-        let name = |id| symbols.name(id).to_string();
+        let name = |id| store.name(id).to_string();
         if a.align > image.target.page_size {
             return Err(PatchError::Link(LinkError::Alignment(name(a.symbol))));
         }
@@ -130,7 +130,7 @@ impl Changes {
         let failed = |e| match e {
             Failed::Undefined(id) => PatchError::Relink(Relink::NewSymbol(name(id))),
             Failed::At(_, Refused::Far(_)) => PatchError::Relink(Relink::TooFar(name(a.symbol))),
-            Failed::At(..) => PatchError::Link(explain(e, symbols, a.symbol)),
+            Failed::At(..) => PatchError::Link(explain(e, store, name(a.symbol))),
         };
 
         // The whole place: what is left of an older, longer function becomes zeros, which trap.
@@ -155,28 +155,35 @@ impl Changes {
     }
 }
 
-pub(super) fn patch(image: &mut Image, symbols: &Symbols, artifacts: &Artifacts, ids: &[ArtifactId]) -> Result<Patch, PatchError> {
-    if *artifacts.target() != image.target {
+pub(super) fn patch(image: &mut Image, stores: &[&Artifacts], ids: &[ArtifactId]) -> Result<Patch, PatchError> {
+    if stores.iter().any(|store| *store.target() != image.target) {
         return Err(PatchError::Relink(Relink::OtherTarget));
     }
     if image.names.is_none() {
         image.names = Some(image.map.names(&image.bytes).map_err(PatchError::Malformed)?);
     }
-    let find = |id: SymbolId| {
-        let name = symbols.name(id).as_bytes();
+    let find = |store: &Artifacts, id: SymbolId| {
+        let name = store.name(id).as_bytes();
         let i = image.names.as_ref()?.find(hash_name(name), |i| image.map.name(&image.bytes, i) == Some(name))?;
-        (symbols.origin(id) == Some(image.map.origin(i))).then_some(i)
+        (store.symbols().origin(u32::try_from(id.index()).ok()?) == Some(image.map.origin(i))).then_some(i)
     };
     let mut changes = Changes { writes: Vec::new(), free: image.map.free, moved: 0 };
-    let mut seen = HashSet::new();
+    let mut seen: HashMap<u32, Artifact<'_>> = HashMap::new();
     for id in ids {
-        let a = artifacts.get(*id).ok_or(PatchError::Link(LinkError::NoArtifact))?;
-        let name = || symbols.name(a.symbol).to_string();
-        if !seen.insert(a.symbol) {
+        let store = stores.iter().find(|store| store.number() == id.store());
+        let found = store.and_then(|store| Some((*store, store.get(*id)?)));
+        let (store, a) = found.ok_or(PatchError::Link(LinkError::NoArtifact))?;
+        let name = || store.name(a.symbol).to_string();
+        let index = find(store, a.symbol).ok_or_else(|| PatchError::Relink(Relink::NewSymbol(name())))?;
+        if let Some(before) = seen.insert(index, a) {
+            // A constant may come up twice, as in a link.
+            let data = a.kind == ArtifactKind::ReadOnlyData && before.kind == a.kind;
+            if data && (a.bytes, a.align) == (before.bytes, before.align) {
+                continue;
+            }
             return Err(PatchError::Link(LinkError::Duplicate(name())));
         }
-        let index = find(a.symbol).ok_or_else(|| PatchError::Relink(Relink::NewSymbol(name())))?;
-        changes.add(image, symbols, &a, index, find)?;
+        changes.add(image, store, &a, index, |id| find(store, id))?;
     }
     changes.writes.push((image.map.free_at().ok_or(BROKEN)?, changes.free.to_le_bytes().to_vec()));
     apply(image, &changes).ok_or(BROKEN)

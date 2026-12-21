@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use super::aarch64::{self, Failed, INSTRUCTION, Refused, STUB};
 use super::bytes::{array, le32, le64, put, round_up, slice, slice_mut, within};
+use super::stores::Stores;
 use super::{LinkError, Malformed, Options, Times, sign};
-use crate::artifact::{ArtifactId, ArtifactKind, Artifacts, NameIndex, Origin, SymbolId, Symbols, hash_name};
+use crate::artifact::{ArtifactId, ArtifactKind, Artifacts, NameIndex, Origin, SymbolId, hash_name};
 use crate::target::{Arch, Environment, ObjectFormat, Os, Target, Version};
 
 /// Where the image is loaded, before the system slides it.
@@ -245,7 +246,7 @@ fn header(target: &Target, p: &Plan) -> Option<(Vec<u8>, u32)> {
 }
 
 /// The chained fixups: the names to bind, and where each page's chain of pointers starts.
-fn fixups(p: &Plan, symbols: &Symbols, imported: &[SymbolId]) -> Option<Vec<u8>> {
+fn fixups(p: &Plan, imported: &[&[u8]]) -> Option<Vec<u8>> {
     // Offsets of the parts: starts per image, starts of the one segment that has any, imports, names.
     const IMAGE: u32 = 32;
     const SEGMENT: u32 = 24;
@@ -271,11 +272,11 @@ fn fixups(p: &Plan, symbols: &Symbols, imported: &[SymbolId]) -> Option<Vec<u8>>
     c.bytes.resize(imports as usize, 0);
 
     let mut text = vec![0u8];
-    for id in imported {
+    for name in imported {
         let at = u32::try_from(text.len()).ok().filter(|at| *at < 1 << 23)?;
         // From the first library, not weak.
         c.words(&[1 | (at << 9)]);
-        text.extend_from_slice(symbols.name(*id).as_bytes());
+        text.extend_from_slice(name);
         text.push(0);
     }
     c.bytes.extend_from_slice(&text);
@@ -298,41 +299,74 @@ fn check(target: &Target) -> Result<(), &'static str> {
 const LARGE: LinkError = LinkError::TooLarge;
 
 /// One artifact to link.
-struct Part {
+struct Part<'a> {
     id: ArtifactId,
-    symbol: SymbolId,
+    store: &'a Artifacts,
+    /// Where its store's symbols start among all.
+    symbols: usize,
+    /// As `Stores` numbers it.
+    symbol: u32,
     kind: ArtifactKind,
     align: u32,
     size: u32,
     place: Range<u32>,
 }
 
+impl Part<'_> {
+    /// The same constant, made in another store or twice.
+    fn equals(&self, other: &Self) -> bool {
+        let data = self.kind == ArtifactKind::ReadOnlyData && other.kind == self.kind && self.align == other.align;
+        data && self.store.bytes(self.id) == other.store.bytes(other.id)
+    }
+}
+
 /// Every symbol's address and every artifact's place.
 struct Placed<'a> {
     plan: Plan,
-    symbols: &'a Symbols,
-    /// By `SymbolId`.
+    stores: Stores<'a>,
+    /// By the symbol's number in `stores`.
     addresses: Vec<Option<u32>>,
     /// The artifacts, in the order given.
-    parts: Vec<Part>,
+    parts: Vec<Part<'a>>,
     /// What the system defines and the artifacts use, in the order they first use it.
-    imported: Vec<SymbolId>,
-    /// The names the file shows: the artifacts', then the imports'. No other name in `symbols`, and nothing of
+    imported: Vec<u32>,
+    /// The names the file shows: the artifacts', then the imports'. No other name in the stores, and nothing of
     /// the order they were interned in, reaches the file, so a compiler that stays running and a new one
     /// write the same bytes.
     names: Vec<u8>,
 }
 
-impl Placed<'_> {
-    fn name(&self, id: SymbolId) -> String {
-        self.symbols.name(id).to_string()
+impl<'a> Placed<'a> {
+    fn define(&mut self, symbol: u32, at: u32) -> Result<(), LinkError> {
+        match self.addresses.get_mut(symbol as usize) {
+            Some(address @ None) => *address = Some(at),
+            _ => return Err(LinkError::Duplicate(self.stores.text(symbol))),
+        }
+        Ok(())
     }
 
-    fn define(&mut self, id: SymbolId, at: u32) -> Result<(), LinkError> {
-        let Some(address) = self.addresses.get_mut(id.index()) else { return Err(LinkError::Undefined(self.name(id))) };
-        if address.replace(at).is_some() {
-            return Err(LinkError::Duplicate(self.name(id)));
+    /// Leaves out every constant that an earlier one equals, so it is in the file once.
+    fn share_constants(&mut self) -> Result<(), LinkError> {
+        let mut first: Vec<Option<usize>> = vec![None; self.stores.len()];
+        let mut repeated = Vec::new();
+        for (i, part) in self.parts.iter().enumerate() {
+            let Some(first) = first.get_mut(part.symbol as usize) else { continue };
+            match first.and_then(|first| self.parts.get(first)) {
+                None => *first = Some(i),
+                Some(before) if part.equals(before) => repeated.push(i),
+                Some(_) => return Err(LinkError::Duplicate(self.stores.text(part.symbol))),
+            }
         }
+        if !repeated.is_empty() {
+            let mut repeated = repeated.into_iter().peekable();
+            let mut i = 0usize;
+            self.parts.retain(|_| {
+                let keep = repeated.next_if_eq(&i).is_none();
+                i = i.saturating_add(1);
+                keep
+            });
+        }
+        self.plan.defined = u32::try_from(self.parts.len()).map_err(|_| LARGE)?;
         Ok(())
     }
 
@@ -341,10 +375,10 @@ impl Placed<'_> {
         let mut parts = std::mem::take(&mut self.parts);
         for part in parts.iter_mut().filter(|part| part.kind == kind) {
             if part.align > self.plan.page {
-                return Err(LinkError::Alignment(self.name(part.symbol)));
+                return Err(LinkError::Alignment(self.stores.text(part.symbol)));
             }
-            if self.symbols.origin(part.symbol) == Some(Origin::System) {
-                return Err(LinkError::Duplicate(self.name(part.symbol)));
+            if self.stores.origin(part.symbol) == Some(Origin::System) {
+                return Err(LinkError::Duplicate(self.stores.text(part.symbol)));
             }
             part.place = round_up(part.size, PLACE).and_then(|size| cursor.take(size, part.align.max(PLACE))).ok_or(LARGE)?;
             self.define(part.symbol, part.place.start)?;
@@ -354,40 +388,51 @@ impl Placed<'_> {
     }
 
     /// Gives each import that is used its stub.
-    fn import(&mut self, artifacts: &Artifacts, cursor: &mut Cursor) -> Result<(), LinkError> {
+    fn import(&mut self, cursor: &mut Cursor) -> Result<(), LinkError> {
         let start = cursor.take(0, INSTRUCTION).ok_or(LARGE)?.start;
-        // By symbol: the system's, and not seen yet. One byte each, as every relocation looks here.
-        let mut new: Vec<bool> = self.symbols.origins().map(|origin| origin == Origin::System).collect();
+        // Of each store's symbols: the system's, and not seen yet. One byte each, as every relocation looks here.
+        let global = self.stores.global();
+        let mut new: Vec<bool> = global.iter().map(|i| self.stores.origin(*i) == Some(Origin::System)).collect();
+        let mut listed = vec![false; self.stores.len()];
         for part in &self.parts {
-            for r in artifacts.relocs(part.id) {
-                if let Some(new) = new.get_mut(r.target.index()).filter(|new| **new) {
-                    *new = false;
-                    self.imported.push(r.target);
+            let new = new.get_mut(part.symbols..).unwrap_or(&mut []);
+            for r in part.store.relocs(part.id) {
+                let Some(new) = new.get_mut(r.target.index()).filter(|new| **new) else { continue };
+                *new = false;
+                let symbol = part.symbols.checked_add(r.target.index()).and_then(|i| global.get(i)).copied().ok_or(LARGE)?;
+                // Another store may have used it before.
+                if let Some(listed) = listed.get_mut(symbol as usize).filter(|listed| !**listed) {
+                    *listed = true;
+                    self.imported.push(symbol);
                 }
             }
         }
-        for id in self.imported.clone() {
-            self.define(id, cursor.take(STUB, INSTRUCTION).ok_or(LARGE)?.start)?;
+        for symbol in self.imported.clone() {
+            self.define(symbol, cursor.take(STUB, INSTRUCTION).ok_or(LARGE)?.start)?;
         }
         self.plan.stubs = start..cursor.0;
         self.plan.imports = u32::try_from(self.imported.len()).map_err(|_| LARGE)?;
         Ok(())
     }
 
+    fn imported_names(&self) -> Option<Vec<&'a [u8]>> {
+        self.imported.iter().map(|symbol| self.stores.name(*symbol)).collect()
+    }
+
     /// The parts after the constants.
     fn rest(&mut self, cursor: &mut Cursor, identifier: &str) -> Option<()> {
-        let symbols = self.symbols;
         // The empty name first.
         self.names.push(0);
-        for id in self.parts.iter().map(|part| part.symbol).chain(self.imported.iter().copied()) {
-            self.names.extend_from_slice(symbols.name_bytes(id)?);
+        for symbol in self.parts.iter().map(|part| part.symbol).chain(self.imported.iter().copied()) {
+            self.names.extend_from_slice(self.stores.name(symbol)?);
             self.names.push(0);
         }
+        let imported = self.imported_names()?;
         let p = &mut self.plan;
         p.table = cursor.take(p.defined.checked_mul(ENTRY)?.checked_add(TABLE_HEADER)?, 4)?;
         p.got = cursor.take(p.imports.max(1).checked_mul(POINTER)?, p.page)?;
         p.fixups = cursor.take(0, p.page)?;
-        p.fixups = cursor.take(u32::try_from(fixups(p, symbols, &self.imported)?.len()).ok()?, p.page)?;
+        p.fixups = cursor.take(u32::try_from(fixups(p, &imported)?.len()).ok()?, p.page)?;
         p.symtab = cursor.take(p.defined.checked_add(p.imports)?.checked_mul(NLIST)?, 8)?;
         p.indirect = cursor.take(p.imports.checked_mul(8)?, 4)?;
         p.strtab = cursor.take(u32::try_from(self.names.len()).ok()?, 1)?;
@@ -397,53 +442,57 @@ impl Placed<'_> {
     }
 }
 
-fn place<'a>(symbols: &'a Symbols, artifacts: &Artifacts, ids: &[ArtifactId], options: &Options<'_>) -> Result<Placed<'a>, LinkError> {
-    let target = artifacts.target();
-    let defined = u32::try_from(ids.len()).map_err(|_| LARGE)?;
-    let plan = Plan { page: target.page_size, defined, ..Plan::default() };
+fn place<'a>(stores: Stores<'a>, target: &Target, ids: &[ArtifactId], options: &Options<'_>) -> Result<Placed<'a>, LinkError> {
+    let plan = Plan { page: target.page_size, ..Plan::default() };
     let (head, _) = header(target, &plan).ok_or(LARGE)?;
     let mut cursor = Cursor(u32::try_from(head.len()).map_err(|_| LARGE)?);
     let part = |id: &ArtifactId| {
-        let (symbol, kind, align, size) = artifacts.outline(*id)?;
-        Some(Part { id: *id, symbol, kind, align, size, place: 0..0 })
+        let (store, symbols) = stores.store(*id)?;
+        let (symbol, kind, align, size) = store.outline(*id)?;
+        let symbol = *stores.global().get(symbols.checked_add(symbol.index())?)?;
+        Some(Part { id: *id, store, symbols, symbol, kind, align, size, place: 0..0 })
     };
     let parts = ids.iter().map(part).collect::<Option<_>>().ok_or(LinkError::NoArtifact)?;
-    let mut all = Placed { plan, symbols, addresses: vec![None; symbols.len()], parts, imported: Vec::new(), names: Vec::new() };
+    let addresses = vec![None; stores.len()];
+    let mut all = Placed { plan, stores, addresses, parts, imported: Vec::new(), names: Vec::new() };
+    all.share_constants()?;
 
     let start = cursor.take(0, PLACE).ok_or(LARGE)?.start;
     all.add(ArtifactKind::Code, &mut cursor)?;
-    let entry = all.addresses.get(options.entry.index()).copied().flatten();
-    all.plan.entry = entry.ok_or_else(|| LinkError::NoEntry(all.name(options.entry)))?;
+    let entry = all.stores.number(options.entry);
+    let at = entry.and_then(|entry| all.addresses.get(entry as usize)).copied().flatten();
+    all.plan.entry = at.ok_or_else(|| LinkError::NoEntry(entry.map_or("?".to_string(), |entry| all.stores.text(entry))))?;
     let spare = round_up(options.spare, PLACE).and_then(|size| cursor.take(size, PLACE)).ok_or(LARGE)?;
     (all.plan.text, all.plan.spare) = (start..spare.end, spare.start);
-    all.import(artifacts, &mut cursor)?;
+    all.import(&mut cursor)?;
 
     let start = cursor.take(0, PLACE).ok_or(LARGE)?.start;
     all.add(ArtifactKind::ReadOnlyData, &mut cursor)?;
     all.plan.constants = start..cursor.0;
+    let placed = |symbol: &u32| all.addresses.get(*symbol as usize).is_some_and(Option::is_some);
+    if let Some([symbol, _]) = all.stores.both().iter().find(|both| both.iter().all(placed)) {
+        return Err(LinkError::Duplicate(all.stores.text(*symbol)));
+    }
     all.rest(&mut cursor, options.identifier).ok_or(LARGE)?;
     Ok(all)
 }
 
-pub(super) fn build(
-    symbols: &Symbols,
-    artifacts: &Artifacts,
-    ids: &[ArtifactId],
-    options: &Options<'_>,
-) -> Result<(Vec<u8>, Times), LinkError> {
-    let target = artifacts.target();
-    check(target).map_err(LinkError::Target)?;
-    if options.identifier.is_empty() || options.identifier.len() > 255 || options.identifier.contains('\0') {
-        return Err(LinkError::BadIdentifier);
-    }
+pub(super) fn build(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Result<(Vec<u8>, Times), LinkError> {
     let mut times = Times::default();
     let mut clock = Instant::now();
     let mut lap = |to: &mut std::time::Duration| {
         *to = clock.elapsed();
         clock = Instant::now();
     };
+    let stores = Stores::new(all)?;
+    let target = stores.target()?;
+    check(target).map_err(LinkError::Target)?;
+    if options.identifier.is_empty() || options.identifier.len() > 255 || options.identifier.contains('\0') {
+        return Err(LinkError::BadIdentifier);
+    }
+    lap(&mut times.names);
 
-    let placed = place(symbols, artifacts, ids, options)?;
+    let placed = place(stores, target, ids, options)?;
     lap(&mut times.layout);
 
     let p = &placed.plan;
@@ -451,16 +500,20 @@ pub(super) fn build(
     let (head, uuid) = header(target, p).ok_or(LARGE)?;
     put(&mut out, 0, &head).ok_or(LARGE)?;
     for part in &placed.parts {
-        put(&mut out, part.place.start, artifacts.bytes(part.id)).ok_or(LARGE)?;
+        put(&mut out, part.place.start, part.store.bytes(part.id)).ok_or(LARGE)?;
     }
     tables(&mut out, &placed).ok_or(LARGE)?;
     lap(&mut times.contents);
 
-    let address = |id: SymbolId| placed.addresses.get(id.index()).copied().flatten();
-    for Part { id, symbol, place, .. } in &placed.parts {
+    // Each store's symbols in turn, so that a relocation looks in one place.
+    let addresses = placed.stores.global().iter().map(|i| placed.addresses.get(*i as usize).copied().flatten());
+    let addresses: Vec<Option<u32>> = addresses.collect();
+    for Part { id, store, symbols, symbol, place, .. } in &placed.parts {
         let code = slice_mut(&mut out, place.start, len(place)).ok_or(LARGE)?;
-        aarch64::relocate(code, place.start, artifacts.relocs(*id), p.constants.start, address)
-            .map_err(|e| explain(e, symbols, *symbol))?;
+        let own = addresses.get(*symbols..).unwrap_or(&[]);
+        let address = |id: SymbolId| own.get(id.index()).copied().flatten();
+        aarch64::relocate(code, place.start, store.relocs(*id), p.constants.start, address)
+            .map_err(|e| explain(e, store, placed.stores.text(*symbol)))?;
     }
     lap(&mut times.relocations);
 
@@ -469,19 +522,18 @@ pub(super) fn build(
     Ok((out, times))
 }
 
-pub(super) fn explain(e: Failed, symbols: &Symbols, of: SymbolId) -> LinkError {
+/// `of` is the artifact's name, and `store` its store.
+pub(super) fn explain(e: Failed, store: &Artifacts, of: String) -> LinkError {
     match e {
-        Failed::Undefined(id) => LinkError::Undefined(symbols.name(id).to_string()),
-        Failed::At(offset, Refused::Far(why) | Refused::Wrong(why)) => {
-            LinkError::Relocation { of: symbols.name(of).to_string(), offset, why }
-        }
+        Failed::Undefined(id) => LinkError::Undefined(store.name(id).to_string()),
+        Failed::At(offset, Refused::Far(why) | Refused::Wrong(why)) => LinkError::Relocation { of, offset, why },
     }
 }
 
 /// Everything between the code and the signature: stubs and their pointers, `__rok_link`, the fixups and
 /// the symbols.
 fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
-    let (p, symbols) = (&placed.plan, placed.symbols);
+    let (p, stores) = (&placed.plan, &placed.stores);
     let mut stubs = Vec::with_capacity(len(&p.stubs) as usize);
     let mut pointers = Vec::with_capacity(len(&p.got) as usize);
     let per_page = p.page / POINTER;
@@ -512,7 +564,7 @@ fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
     let mut name = 1u32;
     let mut next = |id| {
         let at = name;
-        name = at.checked_add(u32::try_from(symbols.name_bytes(id)?.len()).ok()?)?.checked_add(1)?;
+        name = at.checked_add(u32::try_from(stores.name(id)?.len()).ok()?)?.checked_add(1)?;
         Some(at)
     };
     for Part { symbol: id, kind, place, .. } in &placed.parts {
@@ -528,7 +580,7 @@ fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
     }
     put(out, p.table.start, &table)?;
     put(out, p.symtab.start, &nlist)?;
-    put(out, p.fixups.start, &fixups(p, symbols, &placed.imported)?)?;
+    put(out, p.fixups.start, &fixups(p, &placed.imported_names()?)?)?;
     // The stubs' symbols, then the pointers'.
     let numbers: Vec<u8> = (0..p.imports).filter_map(|i| i.checked_add(p.defined)).flat_map(u32::to_le_bytes).collect();
     put(out, p.indirect.start, &numbers)?;

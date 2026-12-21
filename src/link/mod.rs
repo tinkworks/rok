@@ -8,11 +8,12 @@ mod file;
 mod macho;
 mod patch;
 mod sign;
+mod stores;
 
 use std::fmt;
 use std::time::Duration;
 
-use crate::artifact::{ArtifactId, Artifacts, SymbolId, Symbols};
+use crate::artifact::{ArtifactId, Artifacts, SymbolId};
 use crate::target::Target;
 
 pub use file::write;
@@ -23,7 +24,8 @@ pub const DEFAULT_SPARE: u32 = 128 << 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
-    /// The function the program starts in: C's `main`, with its arguments. Returning exits.
+    /// The function the program starts in: C's `main`, with its arguments. Returning exits. Any store's id of it
+    /// does.
     pub entry: SymbolId,
     /// The name in the code signature, such as the program's. No path: it goes into the output.
     pub identifier: &'a str,
@@ -36,6 +38,8 @@ pub struct Options<'a> {
 /// How long each part of a link took.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Times {
+    /// Finding which names of several stores are the same.
+    pub names: Duration,
     /// Giving every artifact and import its place.
     pub layout: Duration,
     /// Copying code and data, and writing the headers and tables.
@@ -57,13 +61,15 @@ pub struct Image {
 }
 
 impl Image {
-    /// Links the artifacts in `ids`, in that order. The bytes depend only on those, their order, their target and the
-    /// options: not on ids, on other artifacts and names, or on the order things were made in. So a caller
-    /// gives the definitions' order, whatever order they were compiled in.
-    pub fn link(symbols: &Symbols, artifacts: &Artifacts, ids: &[ArtifactId], options: &Options<'_>) -> Result<(Self, Times), LinkError> {
-        let (bytes, mut times) = macho::build(symbols, artifacts, ids, options)?;
+    /// Links the artifacts in `ids`, in that order, out of one store or several, such as one of each back-end thread.
+    /// The bytes depend only on those artifacts, their order, their target and the options: not on which store
+    /// holds what, on other artifacts and names, or on the order things were made in. So a caller gives the
+    /// definitions' order, whatever order they were compiled in. A constant that comes up again is left out.
+    pub fn link(stores: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Result<(Self, Times), LinkError> {
+        let (bytes, mut times) = macho::build(stores, ids, options)?;
         let start = std::time::Instant::now();
-        let image = Self::parse(artifacts.target(), bytes).map_err(LinkError::Broken)?;
+        let target = stores.first().ok_or(LinkError::NoArtifact)?.target();
+        let image = Self::parse(target, bytes).map_err(LinkError::Broken)?;
         times.reading = start.elapsed();
         Ok((image, times))
     }
@@ -83,8 +89,8 @@ impl Image {
     /// Replaces the functions and data named by the artifacts in `ids`, all of them or none, and signs the pages that
     /// changed. An error changes nothing. After `PatchError::Relink`, link everything instead; an edit that adds
     /// a function always needs that today. `write` puts the result on disk.
-    pub fn patch(&mut self, symbols: &Symbols, artifacts: &Artifacts, ids: &[ArtifactId]) -> Result<Patch, PatchError> {
-        patch::patch(self, symbols, artifacts, ids)
+    pub fn patch(&mut self, stores: &[&Artifacts], ids: &[ArtifactId]) -> Result<Patch, PatchError> {
+        patch::patch(self, stores, ids)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -114,7 +120,7 @@ pub enum LinkError {
     /// No writer for this target.
     Target(&'static str),
     BadIdentifier,
-    /// An id isn't from these artifacts.
+    /// An id isn't from these stores, or there is no store.
     NoArtifact,
     /// The entry symbol isn't a function in the artifacts.
     NoEntry(String),
@@ -139,7 +145,7 @@ impl fmt::Display for LinkError {
         match self {
             Self::Target(why) => write!(f, "can't link for this target: {why}"),
             Self::BadIdentifier => f.write_str("the signature's identifier is empty, longer than 255 bytes or holds a NUL"),
-            Self::NoArtifact => f.write_str("an artifact is not from this store"),
+            Self::NoArtifact => f.write_str("an artifact is not from these stores"),
             Self::NoEntry(name) => write!(f, "the entry `{name}` is not a function"),
             Self::Undefined(name) => write!(f, "`{name}` is not defined"),
             Self::Duplicate(name) => write!(f, "`{name}` is defined twice"),

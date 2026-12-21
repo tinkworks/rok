@@ -151,40 +151,42 @@ and one constant loaded. That is 9,219 artifacts of 2,585,770 bytes with 55,272 
 bytes. It takes 200 links and 200 edits of each kind, after 10 to warm up. Each edit patches one function, writes
 the file and runs it twice; a run calls every function.
 
-2026-12-21, 22:26 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 7.5 to 9.4 (other builds
+2026-12-21, 22:48 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 6.1 to 6.8 (other builds
 running), rustc 1.100.1, `cargo bench --bench link` (the release profile), three runs, medians:
 
-| Full link | 1 thread | 2 | 4 | 8 |
-|---|---|---|---|---|
-| Layout, with the names and imports in use | 0.12 ms | 0.12 ms | 0.12 ms | 0.12 ms |
-| Headers, code and symbols | 0.16 ms | 0.16 ms | 0.16 ms | 0.16 ms |
-| Relocations | 0.15 ms | 0.15 ms | 0.15 ms | 0.15 ms |
-| Signing | 1.3 ms | 0.71 ms | 0.39 ms | 0.30 to 0.31 ms |
-| Reading the tables back | 0.04 ms | 0.04 ms | 0.04 ms | 0.04 ms |
-| **All, in memory** | 1.8 ms | 1.2 ms | 0.86 to 0.87 ms | 0.78 to 0.79 ms |
-| File write and rename | 0.44 to 0.75 ms | 0.42 to 0.53 ms | 0.41 to 0.44 ms | 0.41 to 0.42 ms |
-| **With the file** | 2.2 to 2.5 ms | 1.6 to 1.7 ms | 1.3 ms | 1.2 ms |
+| Full link, threads and stores | 1 and 1 | 2 and 1 | 4 and 1 | 8 and 1 | 8 and 8 |
+|---|---|---|---|---|---|
+| Names the stores share | 4 µs | 4 µs | 4 µs | 4 µs | 56 to 57 µs |
+| Layout, with the imports in use | 0.15 ms | 0.15 ms | 0.15 ms | 0.15 ms | 0.16 to 0.17 ms |
+| Headers, code and symbols | 0.14 to 0.15 ms | 0.14 ms | 0.14 to 0.15 ms | 0.15 to 0.16 ms | 0.15 to 0.16 ms |
+| Relocations | 0.18 ms | 0.18 ms | 0.18 ms | 0.18 ms | 0.18 ms |
+| Signing | 1.3 ms | 0.70 ms | 0.38 to 0.39 ms | 0.27 to 0.30 ms | 0.29 to 0.31 ms |
+| Reading the tables back | 0.04 ms | 0.04 ms | 0.04 ms | 0.04 ms | 0.04 to 0.05 ms |
+| **All, in memory** | 1.8 ms | 1.2 ms | 0.91 to 0.92 ms | 0.82 to 0.84 ms | 0.90 to 0.91 ms |
+| File write and rename | 0.45 to 0.49 ms | 0.44 to 0.61 ms | 0.44 to 0.49 ms | 0.43 to 0.51 ms | 0.45 to 0.48 ms |
+| **With the file** | 2.3 ms | 1.7 to 1.8 ms | 1.4 ms | 1.3 ms | 1.4 ms |
 
 | Edit of one function | It fits its place | It lives in the spare room |
 |---|---|---|
-| Patch in memory, signing included | 23 to 24 µs | 23 to 24 µs |
-| File write and rename | 0.68 to 0.71 ms | 0.62 to 0.71 ms |
-| First run, to its end | 3.6 to 3.7 ms | 3.5 to 3.7 ms |
-| **Edit to output**, all three | 4.3 to 4.4 ms | 4.2 to 4.4 ms |
-| A second run | 2.5 to 2.7 ms | 2.3 to 2.6 ms |
+| Patch in memory, signing included | 21 µs | 21 to 25 µs |
+| File write and rename | 0.62 to 0.67 ms | 0.60 to 0.77 ms |
+| First run, to its end | 3.5 to 3.6 ms | 3.5 to 3.9 ms |
+| **Edit to output**, all three | 4.1 to 4.3 ms | 4.1 to 4.7 ms |
+| A second run | 2.1 ms | 2.1 to 2.7 ms |
 
-**The 1 ms goal is met in memory from 4 threads on, and missed with the file:** 1.2 ms on 8. An earlier version
-took 1.0 ms with the file at a load of 4. Writing only the names in use, so that an edit and a first build give the
-same bytes, added about 0.08 ms to the layout; the busier machine probably accounts for much of the rest, as parts that
-didn't change got slower too.
-Hashing 3.2 MB on one core takes longer than the goal alone, at about 2.5 GB/s with the processor's SHA-256
-instructions. Only the signing uses the threads. Relocations cost 2.7 ns each: the price of position-independent
+**The 1 ms goal is met in memory from 4 threads on, and missed with the file:** 1.3 ms on 8 threads, 1.4 ms out of 8
+stores. Hashing 3.2 MB on one core takes longer than the goal alone, at about 2.5 GB/s with the processor's SHA-256
+instructions. Only the signing uses the threads. Relocations cost 3.3 ns each: the price of position-independent
 code, kept. Next, if it matters: copying and relocating on the threads too, or comparing each page with the last
 link's and hashing only those that changed.
 
-Joining the stores of 8 back-end threads takes another 1.1 ms on one thread, mostly for names and copying. The first
-patch of an image takes 0.45 to 0.48 ms in memory, because it indexes the names. A process that starts from the
-file reads and parses it first, in 0.13 to 0.14 ms.
+**Linking straight from the 8 stores** of 8 back-end threads takes 0.07 to 0.09 ms more than from one. Joining them into
+one first, as an earlier version did, took 1.0 to 1.1 ms (22:26 UTC, load 7.5 to 9.4). The ids that make this safe name
+their store, which made relocations 4 bytes larger: a link from one store took 0.78 to 0.79 ms in memory before.
+
+The first patch of an image takes 0.41 to 0.43 ms in memory, because it indexes the names. A process that starts from the
+file reads and parses it first, in 0.13 to 0.14 ms. In a folder that holds 10,000 other files, writing the output takes
+0.44 to 0.47 ms, as in an empty one.
 
 **Why a patch writes the whole file.** macOS checks a new file when it first runs. A file cloned from the old one with
 only the changes written was slower to start than one written whole. The same edit both ways, in turn, 100 times
