@@ -1,0 +1,182 @@
+# rok: design
+
+rok is a new Rust-like language. Its compiler aims to be faster than rustc and at least as fast as
+Blood, both to compile and to run. This page says what we build first and why. Written 2026-12-21;
+the tags in brackets, such as [R2], point to [inspiration.md](inspiration.md). A number a project
+publishes about itself is marked **claim**; a number we took ourselves is marked **measured**.
+
+## Goals
+
+The owner's goals, in the owner's words:
+
+> Rust 1.100, then self host forever. One of the goals should be that we can rewrite all tinkworks tools
+> in rok and make them compiler tools or part of stdlib, or way easier to write and maintain
+
+So rok is written in Rust 1.100 until it can compile itself, and from then on in rok. The test of the
+language is whether the tinkworks tools get simpler to write and maintain in it, or become part of the
+compiler or its standard library.
+
+### First milestone: a tiny subset end to end
+
+The subset, on aarch64-darwin, from source to a running executable:
+
+- **Cold compile under 8 ms** for `fib` (rustc `-O0`: 85.1 ms, **measured**, [bench](../bench/README.md)).
+- **A one-function edit to a running binary under 20 ms** on a 100k-line program.
+- **Run time within 2x of rustc `-O0`** (`fib 35`: 58.3 ms, **measured**). The same for `sieve`.
+
+What the subset holds: `i64`, `u64` and `bool`; `let` and `let mut`; functions and recursion; `if`,
+`while` and `loop`; structs passed by value; fixed arrays and slices with bounds checks; `&` and `&mut`
+parameters; a built-in `print_i64`; and one `alloc_array` intrinsic as the only heap. No generics,
+traits or other heap yet. `f64` comes in if it fits, for `nbody`.
+
+The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
+aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write` and `exit`
+stubs. Queries, the definition store and in-place patching are there from the start, however simple.
+
+Programs: `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
+functions for throughput. The milestone is met when, on the same machine and harness as the baseline:
+
+- the three numbers above hold, and a cold compile of the 100k-line program takes under 500 ms;
+- two compiles of the same program give the same bytes;
+- every number is recorded with its date, machine and command.
+
+When anomalyco publishes Blood's compiler, the same programs are written in Blood and timed with
+`blood build`, cold and with `--dev`. Until then the report's Blood column says "not released".
+
+### Later goals
+
+1. Cold debug builds 10x faster than rustc's, and an edit to a running binary under 50 ms on 100k lines.
+2. Run time within 10% of rustc `-O3` with the optimizing back end, and within 3x with the quick one.
+   Blood's published tool numbers are the bar for the ported tools.
+3. Memory safety without a garbage collector and without `unsafe` in user code: unsafe stays in a small,
+   audited runtime.
+4. A Rust programmer reads it at once: structs, enums, `match`, traits, modules.
+5. Typed capabilities, so tests and sandboxes swap IO at compile time.
+
+### Not now
+
+- Verifying the compiler, and dependent types.
+- Resumable effect handlers, async and green threads.
+- Procedural and token-stream macros. Built-in derives only, perhaps typed compile-time functions later.
+- Lifetime parameters in signatures, specialization, negative impls, auto traits leaking out.
+- Source compatibility with Rust, or a Rust FFI. A C ABI is enough.
+- A package registry: a workspace is a store.
+
+## Why rustc is slow
+
+rustc runs each phase (parse, expand macros, resolve, type check, borrow check, lower to MIR,
+monomorphize, generate code) as a memoized query, and revalidates them red-green between builds
+[R10, R11]. Where its time goes [R2, R4]:
+
+- **Checking and libraries:** the front end dominates, and it ran on one thread until recently. The
+  parallel front end is nightly only; its **claim** is up to half the wall time on real code, for more
+  memory [R1].
+- **Clean debug builds of binaries:** mostly LLVM, which is parallel across codegen units.
+- **Monomorphization:** libraries defer it, so the final binary pays for every generic its
+  dependencies use.
+- **Incremental rebuilds:** linking, the one step that isn't incremental. LLD by default on x86_64
+  Linux cut a ripgrep incremental debug rebuild by 40% (**claim**, [R3]).
+- **What users say:** in Rust's 2025 survey, incremental rebuilds were the top complaint, and 55% wait
+  over 10 s for one. It names rebuilt workspace crates, linking from scratch and derive macros expanded
+  again every build [R4].
+
+The Cranelift back end makes debug builds faster where much code is generated: tinkworks/brrrlift
+**measured** a clean build 26.5% faster on a 52-crate workspace, and an incremental rebuild no faster
+[R6, R7]. rustc-perf shows steady gains of about 3% a period, not steps [R5, R8]. The 2026 roadmap aims
+at a TPDE back end, relinking instead of rebuilding, and incremental linking with Wild [R9].
+
+The language features that cost the most compile time are the ones rok leaves out or limits:
+procedural macros run on every build, monomorphization of every generic, a trait solver with
+projections and blanket impls, whole-body lifetime inference, crates as the unit of compilation,
+build scripts, full debuginfo, and an external linker.
+
+## What rok does about it
+
+### Memory
+
+- **Values with second-class borrows.** Values are owned and moved. `&` and `&mut` are parameters that
+  can't be stored in a struct or returned, except as a projection of a parameter, so no lifetime appears
+  in a signature. Borrow checking is local to each function and needs no region inference across items:
+  cheap, and easy to make incremental (Hylo, Blood) [O6, B1].
+- **Owned heap types** (`Box`, `Vec`, `String`, `Map`) live in the standard library on a small trusted
+  runtime. Sharing goes through `Rc`, `Arc` and arena indices. An `Arena` capability gives bump
+  allocation with a lexical lifetime [B5].
+- **Bounds** are checked, and a check goes away when the type checker can prove the range. No SMT solver.
+- **Drop** happens at the end of scope. A panic aborts, with no unwinding tables [A3].
+- Generational references stay a possible escape hatch for graph-shaped data, not the default: they
+  cost a check on every dereference [B8, O6].
+
+### Types and generics
+
+- Traits with at most one level of associated-type projection, no blanket impls over foreign traits,
+  and an orphan rule, so resolving an impl is a table lookup on (trait, type), not a search.
+- **Generics compiled once with witness tables in debug builds, and specialized in release builds**,
+  as in Swift and Rattle [A3, A4, O7]. Monomorphization leaves the edit loop.
+- **Capabilities:** `fn save(n: Note) needs Fs, Clock fails IoError`. They are passed as hidden
+  parameters in registers: no cost at run time and no continuations [B1, B2].
+
+### Compiling
+
+- **The unit is the definition, not the crate.** A store holds each definition under a hash of its
+  resolved, normalized form; files are views of it (Blood) [B1].
+- **Queries with red-green revalidation**, our own implementation of Salsa's design [O1]. A definition's
+  signature and its body are separate queries, so editing a body invalidates only that body and its code.
+- **Flat, data-oriented IR:** arrays, typed `u32` indices and interned types, parallel across
+  definitions (Zig, Rattle) [A4, O5].
+- **Three back ends behind one MIR:**
+  1. `quick`, a single-pass emitter from MIR to machine code for aarch64-darwin and x86_64-linux with
+     linear-scan register allocation: the default in the edit loop [A4, O3].
+  2. `cranelift`, through the Cranelift crates, for optimized builds that are still fast, and wasm [O2].
+  3. LLVM, later and only if Cranelift's run time misses the goal.
+- **Our own linker**, which writes code per function and patches the previous executable in place
+  (Rattle, Zig, Wild) [A3, O4, O5]. The system linker only links a release.
+- **Deterministic output:** the same store gives the same bytes, so mek can reuse a result by its inputs.
+
+## Benchmarks
+
+**Compile time:**
+
+1. Hello world, `fib` and `sieve`: cold, unoptimized and optimized, against [the rustc baseline](../bench/README.md).
+2. Generated programs of 10k, 100k and 1M lines, with many small functions and deep call graphs, and
+   generic instances once generics land: lines a second and peak memory.
+3. Incremental: edit a body, edit a signature, add a function. Time to a running binary at each size,
+   against rustc incremental with LLD, rustc with Cranelift, and Blood `--dev`.
+4. rok compiling itself, cold and incremental, once it can.
+
+**Run time**, against rustc `-O3`, `clang -O3` and Blood:
+
+5. The Benchmarks Game set: n-body, spectral-norm, fannkuch-redux, mandelbrot, binary-trees, fasta,
+   k-nucleotide, and regex-redux later.
+6. Blood's own workloads (a grep, a find, a jq and an awk) on its published inputs and method:
+   hyperfine with 3 warm-ups and 9 runs, the median, outputs hash-checked [B2, B3]. This is the direct
+   test of "at least as fast as Blood".
+7. For each: wall time, peak memory, stripped binary size, and the start-up time of an empty `main`.
+
+**The compiler itself:** IR bytes per source line, the query hit rate after an edit, and time per phase,
+from the first day.
+
+## Blood's numbers so far
+
+Every one is a **claim**: Blood's compiler was not public on 2026-12-21, so we could time nothing
+[B1]. On an Apple M5 Max, with hyperfine as above [B2, B3]:
+
+| Tool | Against | Claim |
+|---|---|---|
+| bgrep 0.1.5 | ripgrep 16.0.0 | 1.15x on a literal search, up to 3.26x on compressed files; a binary half the size |
+| bjq 0.1.0 | jq 1.8.2 | 13.3x to 30.0x on 22.7 MB of NDJSON; 12.6x to 17.4x against jaq 3.2.0 |
+| bfd | fd | 1.88x faster, 3.58x less memory |
+| bdu | dua, dust | 1.12x faster than dua, 12.6x less memory than dust |
+| bawk | gawk, mawk | 3.04x faster than the faster of the two |
+
+These measure each tool's algorithms and libraries, not code generation, and Blood publishes no
+compile times. Its build commands show it can emit LLVM IR that `clang` links [B5, B6]. On Hacker News,
+commenters doubted the numbers until the source ships [B4].
+
+## Open questions for the owner
+
+- Do we accept second-class borrows? They rule out some Rust idioms, such as an iterator that holds a
+  `&Vec`, in exchange for compile speed and no lifetimes in signatures.
+- Do we write the `quick` back end for the first milestone, or start on Cranelift and add `quick` after?
+  Cranelift is quicker to reach, but caps how fast a cold compile can get.
+- Do we wait for Blood's compiler before fixing the final targets? Its tool numbers don't compare
+  compilers.

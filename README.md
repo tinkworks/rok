@@ -1,0 +1,5 @@
+# rok
+
+A new Rust-like language and its compiler, built for compile and run speed: query-based and incremental, with its own back end and linker.
+
+Design: [docs/design.md](docs/design.md). Inspiration and sources: [docs/inspiration.md](docs/inspiration.md). The rustc baseline: [bench/](bench/README.md).
