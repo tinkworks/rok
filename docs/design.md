@@ -27,15 +27,15 @@ The subset, on aarch64-darwin, from source to a running executable:
 
 What the subset holds: `i64`, `u64` and `bool`; `let` and `let mut`; functions and recursion; `if`,
 `while` and `loop`; structs passed by value; fixed arrays and slices with bounds checks; `&` and `&mut`
-parameters; a built-in `print_i64`; and one `alloc_array` intrinsic as the only heap. No generics,
-traits or other heap yet. `f64` comes in if it fits, for `nbody`.
+parameters; built-in `print_i64` and, for string literals only, `print` (#76); and one `alloc_array` intrinsic
+as the only heap. No generics, traits, `String` or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
 aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write` and `exit`
 stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the
 definition store and in-place patching are there from the start, however simple.
 
-Programs: `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
+Programs: hello world, `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
 functions for throughput. The milestone is met when, on the same machine and harness as the baseline:
 
 - the three numbers above hold, and a cold compile of the 100k-line program takes under 500 ms;
@@ -388,7 +388,8 @@ build scripts, full debuginfo, and an external linker.
 6. Blood's own workloads (a grep, a find, a jq and an awk) on its published inputs and method:
    hyperfine with 3 warm-ups and 9 runs, the median, outputs hash-checked [B2, B3]. This is the direct
    test of "at least as fast as Blood".
-7. For each: wall time, peak memory, stripped binary size, and the start-up time of an empty `main`.
+7. Levenshtein distance over many word pairs, in plain, bit-parallel, SIMD and Metal rows that are never mixed (#77).
+8. For each: wall time, peak memory, stripped binary size, and the start-up time of an empty `main`.
 
 **The compiler itself:** IR bytes per source line, the query hit rate after an edit, and time per phase,
 from the first day.
@@ -431,7 +432,8 @@ The owner, 2026-12-21:
   goals. They add shapes to milestones 1 and 2, not features.
 - **`unsafe` in two modules only,** each listed in AGENTS.md's unsafe boundaries when its code lands, with its
   own tests:
-  - the task runtime's, which switches stacks and calls the system's fast network interfaces (goal 15);
+  - the runtime's, which holds the memory under `Box`, `Vec` and the rest of the heap, switches task stacks and calls
+    the system's fast network interfaces (goal 15);
   - `debug/os`, the debugger's Mach, ptrace and Windows debug calls (#14).
 
   The lexer has none: the owner chose the safe version.

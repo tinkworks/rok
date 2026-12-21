@@ -75,6 +75,7 @@ fn starts_expr(kind: Kind) -> bool {
         kind,
         Kind::Int
             | Kind::Float
+            | Kind::Str
             | Kind::TrueKw
             | Kind::FalseKw
             | Kind::Ident
@@ -518,7 +519,7 @@ impl<'t> Parser<'t> {
     fn atom(&mut self, structs: Structs) -> bool {
         let m = self.start();
         match self.current() {
-            Kind::Int | Kind::Float | Kind::TrueKw | Kind::FalseKw => {
+            Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw => {
                 self.bump();
                 self.finish(m, Kind::Literal);
             }

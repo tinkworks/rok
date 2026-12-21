@@ -14,6 +14,8 @@ pub enum Kind {
     Ident,
     Int,
     Float,
+    /// A string literal with its quotes; unfinished, up to the end of its line.
+    Str,
 
     // Keywords.
     BreakKw,

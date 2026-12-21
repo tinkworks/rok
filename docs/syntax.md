@@ -4,7 +4,8 @@ The lexer and parser in `src/syntax/` read the subset that [design.md](design.md
 milestone: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion, `if`, `while` and
 `loop`, structs passed by value, fixed arrays and slices, `&` and `&mut` parameters. `print_i64` and
 `alloc_array` are ordinary calls to names the resolver knows, and `f64` literals lex already, for
-`nbody`. Types such as `i64` are names too: the parser doesn't tell them from a struct's name.
+`nbody`. String literals parse too, for hello world (#76); they have no type yet. Types such as `i64` are
+names too: the parser doesn't tell them from a struct's name.
 
 ## Tokens
 
@@ -22,6 +23,8 @@ ident         = (letter | '_') (letter | digit | '_')*    unless it is a keyword
 int           = digit (digit | '_')* suffix?  |  '0' ('x' | 'o' | 'b') (letter | digit | '_')*
 float         = digit (digit | '_')* '.' digit (digit | '_')* suffix?
 suffix        = (letter | digit | '_')+                  such as `i64`, judged by the type checker
+string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
+escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'
 keyword       = break continue else false fn if let loop mut return struct true while
 punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
                 & && &= | || |= ^ ^= !
@@ -35,7 +38,23 @@ can be in a word and which are whitespace, in a loop the compiler vectorizes; fr
 for every byte a token starts at. It then takes the tokens bit by bit, so that no token waits on the
 one before it and whitespace costs nothing. Each token's kind and length come from its first eight bytes
 without a branch: a table of the first two bytes for punctuation, the word mask for a word's length and
-a perfect hash for keywords. Comments, floats, shifts and errors are rare and read byte by byte.
+a perfect hash for keywords. Comments, strings, floats, shifts and errors are rare and read byte by byte.
+
+### Strings
+
+Choices, close to Rust's, that the owner can still change:
+
+- A string is UTF-8 text in double quotes. `//` and `/*` in one are text, and a quote in a comment starts
+  no string.
+- The escapes are `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\x` with two hex digits up to `7F`, so that a string
+  is always UTF-8, and `\u{…}` with one to six hex digits, for any character: not a surrogate and not
+  above `10FFFF`. Unlike in Rust, `\'` is not one and `\u{…}` takes no `_`.
+- A string ends on its line. There is no raw line break in one, and no `\` at the end of a line to go
+  on with the next. An unfinished string is one token up to the line's end (`\n` or `\r`), so a missing
+  quote can't swallow the rest of the file, and a file can be split at a line without cutting a string.
+
+The token keeps the literal's source text. `unescape` gives what it stands for, borrowed if there is no
+escape. It has an answer for a literal with errors too: a bad escape stands for U+FFFD.
 
 ## Grammar
 
@@ -77,7 +96,7 @@ prefix     = ('-' | '!' | '*') prefix
            | ('&' | '&&') 'mut'? prefix
            | postfix
 postfix    = atom ('(' (expr (',' expr)* ','?)? ')' | '[' expr ']' | '.' (ident | int))*
-atom       = int | float | 'true' | 'false'
+atom       = int | float | string | 'true' | 'false'
            | ident
            | ident '{' (ident (':' expr)? (',' ident (':' expr)?)* ','?)? '}'    struct literal
            | '(' expr ')'
@@ -100,6 +119,8 @@ past that the next token is an error, not a crash.
 The parser never stops. At an error it records a diagnostic and goes on:
 
 - A missing token (`;`, `)`, a name) is reported and not invented: the tree has no node for it.
+- An unfinished string is an error over the whole token, and a bad escape one over the escape; both stay
+  `Str` tokens, so the parser sees a literal.
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
   to the next `fn` or `struct` is one `Error` node.
 - A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.
@@ -167,6 +188,8 @@ the item is lexed and parsed.
 
 - `src/syntax/mod.rs` `tests`: precedence, associativity, struct literals in conditions, `else if`,
   recovery, spans, nesting of 100,000 levels and chains of 100,000 links.
+- `src/syntax/string.rs` `tests`: each rule and error of strings with its span, and every short literal,
+  damaged ones included, against a second reading of the rules that shares no code.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset
   parse without an error and print back byte for byte; random pieces of the language, random bytes
   (decoded as UTF-8 first, invalid sequences replaced) and damaged programs print back byte for byte, keep the tree's shape and never panic.

@@ -8,6 +8,7 @@ mod kind;
 mod lexer;
 mod parser;
 mod pieces;
+mod string;
 mod tree;
 
 use std::fmt;
@@ -15,6 +16,7 @@ use std::fmt;
 pub use kind::Kind;
 pub use lexer::{Tokens, lex, trivia};
 pub use pieces::parse_on;
+pub use string::unescape;
 pub use tree::{Event, NodeId, Tree};
 
 /// A byte range in the text, `start..end`.
@@ -203,6 +205,44 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     }
 
     #[test]
+    fn hello_world_parses_clean() {
+        let text = include_str!("../../tests/fixtures/hello.rok");
+        let dump = dump(text);
+        let expected = "ArgList
+            LParen \"(\"
+            Literal
+              Str \"\\\"Hello, world!\\\"\"
+            RParen \")\"
+";
+        assert!(dump.contains(expected), "{dump}");
+    }
+
+    #[test]
+    fn a_string_is_a_literal_wherever_an_expression_is() {
+        let dump = dump(r#"fn f() { let a = "x"; "y"; if a == "{" { return "}"; } g("a", ["b"], S { c: "c" }); "z" }"#);
+        assert_eq!(dump.matches("Literal\n").count(), 8, "{dump}");
+    }
+
+    #[test]
+    fn an_unfinished_string_leaves_the_next_line_and_item_alone() {
+        for end in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{end}    let s = \"x;{end}    let t = 1;{end}}}{end}fn b() {{}}{end}");
+            let t = tree(&text);
+            assert_eq!(t.items().iter().map(|&n| t.kind(n)).collect::<Vec<_>>(), [Kind::Fn, Kind::Fn]);
+            let at = u32::try_from(text.find('"').unwrap()).unwrap();
+            let first = Diagnostic { span: Span { start: at, end: at.saturating_add(3) }, message: "unterminated string" };
+            assert_eq!(t.diagnostics().first(), Some(&first));
+            assert_eq!(messages(&text), ["unterminated string", "expected `;`"]);
+            assert_eq!(t.dump(&text).matches("LetStmt").count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_bad_escape_is_the_only_error() {
+        assert_eq!(messages(r#"fn f() { print("a\qb"); g(); }"#), ["unknown escape"]);
+    }
+
+    #[test]
     fn else_if_nests_each_if_in_the_one_before() {
         let dump = dump("fn f() -> i64 { if a { 1 } else if b { 2 } else { 3 } }");
         assert_eq!(dump.matches("IfExpr").count(), 2);
@@ -279,31 +319,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
 #[cfg(test)]
 mod props {
     use super::*;
-
-    /// `SplitMix64`: enough randomness for test input, and no dependency.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            usize::try_from(self.next().checked_rem(u64::try_from(n.max(1)).unwrap()).unwrap()).unwrap()
-        }
-
-        fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
-            xs[self.below(xs.len())]
-        }
-
-        fn chance(&mut self, percent: usize) -> bool {
-            self.below(100) < percent
-        }
-    }
+    use crate::testgen::{PIECES, Rng, damaged, program, program_and_strings};
 
     const CASES: u64 = 1000;
 
@@ -340,295 +356,20 @@ mod props {
         }
     }
 
-    /// Programs in the subset, with trivia between every two tokens so that no two of them glue into
-    /// another (`/ *` is not `/*`).
-    struct Gen {
-        rng: Rng,
-        out: String,
-    }
-
-    impl Gen {
-        fn tok(&mut self, s: &str) {
-            self.out.push_str(s);
-            let gap = self.rng.pick(&[" ", " ", " ", "\n", "  ", "\n    ", "\t", " /* c */ ", " // c\n", "\r\n"]);
-            self.out.push_str(gap);
-        }
-
-        fn name(&mut self) {
-            let n = self.rng.pick(&["a", "b", "x", "foo", "n_1", "_t", "fnord", "S", "letter", "i64"]);
-            self.tok(n);
-        }
-
-        fn file(&mut self) {
-            for _ in 0..self.rng.below(4) {
-                if self.rng.chance(30) { self.struct_item() } else { self.fn_item() }
-            }
-        }
-
-        fn struct_item(&mut self) {
-            self.tok("struct");
-            self.name();
-            self.tok("{");
-            self.commas(3, |g| {
-                g.name();
-                g.tok(":");
-                g.ty(2);
-            });
-            self.tok("}");
-        }
-
-        fn fn_item(&mut self) {
-            self.tok("fn");
-            self.name();
-            self.tok("(");
-            self.commas(3, |g| {
-                if g.rng.chance(20) {
-                    g.tok("mut");
-                }
-                g.name();
-                g.tok(":");
-                g.ty(2);
-            });
-            self.tok(")");
-            if self.rng.chance(50) {
-                self.tok("->");
-                self.ty(2);
-            }
-            self.block(3);
-        }
-
-        /// Up to `max` elements, comma-separated, with an optional trailing comma.
-        fn commas(&mut self, max: usize, mut elem: impl FnMut(&mut Self)) {
-            let n = self.rng.below(max.saturating_add(1));
-            for i in 0..n {
-                elem(self);
-                if i.saturating_add(1) < n || self.rng.chance(30) {
-                    self.tok(",");
-                }
-            }
-        }
-
-        fn ty(&mut self, depth: usize) {
-            match if depth == 0 { 0 } else { self.rng.below(4) } {
-                0 => self.name(),
-                1 => {
-                    self.tok("[");
-                    self.ty(depth.saturating_sub(1));
-                    self.tok(";");
-                    self.expr(0, false);
-                    self.tok("]");
-                }
-                2 => {
-                    self.tok("[");
-                    self.ty(depth.saturating_sub(1));
-                    self.tok("]");
-                }
-                _ => {
-                    self.tok("&");
-                    if self.rng.chance(50) {
-                        self.tok("mut");
-                    }
-                    self.ty(depth.saturating_sub(1));
-                }
-            }
-        }
-
-        fn block(&mut self, depth: usize) {
-            self.tok("{");
-            for _ in 0..self.rng.below(4) {
-                self.stmt(depth);
-            }
-            if self.rng.chance(40) {
-                self.value(depth);
-            }
-            self.tok("}");
-        }
-
-        /// An expression where a statement starts: one that begins with `if`, `while`, `loop` or `{`
-        /// would end there, so it goes in parentheses.
-        fn value(&mut self, depth: usize) {
-            let at = self.out.len();
-            self.expr(depth, true);
-            if ["if", "while", "loop", "{"].iter().any(|k| self.out[at..].starts_with(k)) {
-                self.out.insert_str(at, "( ");
-                self.tok(")");
-            }
-        }
-
-        fn stmt(&mut self, depth: usize) {
-            match self.rng.below(5) {
-                0 => {
-                    self.tok("let");
-                    if self.rng.chance(50) {
-                        self.tok("mut");
-                    }
-                    self.name();
-                    if self.rng.chance(40) {
-                        self.tok(":");
-                        self.ty(2);
-                    }
-                    if self.rng.chance(80) {
-                        self.tok("=");
-                        self.expr(depth, true);
-                    }
-                    self.tok(";");
-                }
-                1 => self.tok(";"),
-                2 if depth > 0 => {
-                    // A block-like statement needs no `;`.
-                    self.block_like(depth.saturating_sub(1));
-                    if self.rng.chance(30) {
-                        self.tok(";");
-                    }
-                }
-                _ => {
-                    self.value(depth);
-                    if self.rng.chance(50) {
-                        self.tok("=");
-                        self.expr(depth, true);
-                    }
-                    self.tok(";");
-                }
-            }
-        }
-
-        fn block_like(&mut self, depth: usize) {
-            match self.rng.below(4) {
-                0 => {
-                    self.tok("if");
-                    self.expr(depth, false);
-                    self.block(depth);
-                    while self.rng.chance(30) {
-                        self.tok("else");
-                        self.tok("if");
-                        self.expr(depth, false);
-                        self.block(depth);
-                    }
-                    if self.rng.chance(50) {
-                        self.tok("else");
-                        self.block(depth);
-                    }
-                }
-                1 => {
-                    self.tok("while");
-                    self.expr(depth, false);
-                    self.block(depth);
-                }
-                2 => {
-                    self.tok("loop");
-                    self.block(depth);
-                }
-                _ => self.block(depth),
-            }
-        }
-
-        /// An expression; `structs` false in a condition, where a struct literal needs parentheses.
-        fn expr(&mut self, depth: usize, structs: bool) {
-            let choice = if depth == 0 { self.rng.below(2) } else { self.rng.below(14) };
-            let d = depth.saturating_sub(1);
-            match choice {
-                0 => {
-                    let lit = self.rng.pick(&["0", "1_000", "0xff", "2.5", "true", "false", "7i64"]);
-                    self.tok(lit);
-                }
-                2 | 3 => {
-                    self.expr(d, structs);
-                    let op = self.rng.pick(&[
-                        "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "<<", ">>", "=", "+=", "<<=",
-                    ]);
-                    self.tok(op);
-                    self.expr(d, structs);
-                }
-                4 => {
-                    let op = self.rng.pick(&["-", "!", "*", "&", "&mut"]);
-                    self.tok(op);
-                    self.expr(d, structs);
-                }
-                5 => {
-                    // `break (a, b)` would be `break` with a value, not a call.
-                    let at = self.out.len();
-                    self.expr(d, structs);
-                    if self.out[at..].contains("break") || self.out[at..].contains("return") {
-                        self.out.insert_str(at, "( ");
-                        self.tok(")");
-                    }
-                    self.tok("(");
-                    self.commas(3, |g| g.expr(d, true));
-                    self.tok(")");
-                }
-                6 => {
-                    self.expr(d, structs);
-                    self.tok("[");
-                    self.expr(d, true);
-                    self.tok("]");
-                }
-                7 => {
-                    self.expr(d, structs);
-                    self.tok(".");
-                    self.name();
-                }
-                8 => {
-                    self.tok("(");
-                    self.expr(d, true);
-                    self.tok(")");
-                }
-                9 => {
-                    self.tok("[");
-                    if self.rng.chance(30) {
-                        self.expr(d, true);
-                        self.tok(";");
-                        self.expr(d, true);
-                    } else {
-                        self.commas(3, |g| g.expr(d, true));
-                    }
-                    self.tok("]");
-                }
-                10 if structs => {
-                    self.name();
-                    self.tok("{");
-                    self.commas(3, |g| {
-                        g.name();
-                        if g.rng.chance(70) {
-                            g.tok(":");
-                            g.expr(d, true);
-                        }
-                    });
-                    self.tok("}");
-                }
-                11 => self.block_like(d),
-                12 => {
-                    let kw = self.rng.pick(&["break", "return", "continue"]);
-                    self.tok(kw);
-                    if kw != "continue" && self.rng.chance(50) {
-                        self.expr(d, structs);
-                    }
-                }
-                _ => self.name(),
-            }
-        }
-    }
-
-    fn program(seed: u64) -> String {
-        let mut g = Gen { rng: Rng(seed), out: String::new() };
-        g.file();
-        g.out
-    }
-
     #[test]
     fn a_generated_program_parses_clean_and_prints_back() {
+        let mut strings = 0usize;
         for seed in 0..CASES {
-            let text = program(seed);
+            let (text, written) = program_and_strings(seed, false);
             let t = round_trip(&text);
             assert_eq!(t.diagnostics(), [], "seed {seed}:\n{text}");
+            let read: Vec<&str> =
+                (0..t.tokens().len()).filter(|&i| t.tokens().kind(i) == Kind::Str).map(|i| t.token_text(&text, i)).collect();
+            assert_eq!(read, written, "seed {seed}:\n{text}");
+            strings = strings.saturating_add(read.len());
         }
+        assert!(strings > 1000, "only {strings} strings generated");
     }
-
-    /// Bits of the language and of what isn't, glued with or without trivia.
-    const PIECES: &[&str] = &[
-        "fn", "struct", "let", "mut", "if", "else", "while", "loop", "break", "continue", "return", "true", "false", "x", "S", "0", "0x",
-        "1.5", "1.", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "->", "=", "==", "!", "<", ">", "<<=", "+", "-", "*", "/", "%", "&",
-        "&&", "|", "||", "^", "/*", "*/", "//", "\n", " ", "\t", "\r", "é", "€", "😀", "\"", "'", "#", "@", "\\", "\0", "~", "?", "$", "`",
-    ];
 
     #[test]
     fn random_pieces_print_back_and_keep_the_shape() {
@@ -658,22 +399,7 @@ mod props {
     fn a_damaged_program_prints_back_and_keeps_the_shape() {
         let mut rng = Rng(0x00DA_3A6E);
         for seed in 0..CASES {
-            let mut text = program(seed);
-            for _ in 0..=rng.below(4) {
-                let at = rng.below(text.len().saturating_add(1));
-                let at = (0..=at).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-                match rng.below(3) {
-                    0 => text.insert_str(at, rng.pick(PIECES)),
-                    1 => {
-                        let end = (at..=text.len())
-                            .find(|&i| i >= at.saturating_add(rng.below(8)) && text.is_char_boundary(i))
-                            .unwrap_or(text.len());
-                        text.replace_range(at..end, "");
-                    }
-                    _ => text.truncate(at),
-                }
-            }
-            round_trip(&text);
+            round_trip(&damaged(seed, &mut rng));
         }
     }
 
@@ -691,7 +417,7 @@ mod props {
     fn lexes_generated_programs_and_their_prefixes_as_scan_does() {
         let mut n = 0;
         for seed in 0..1000 {
-            let text = program(seed);
+            let text = program(seed, false);
             n += same_tokens(&text);
             // Cut at every length around the edges of 16, 32 and 64 bytes that the program reaches.
             for edge in (16..text.len().min(1024)).step_by(16) {
@@ -797,7 +523,7 @@ mod props {
         let mut rng = Rng(seed);
         let mut text = String::new();
         for _ in 0..=rng.below(3) {
-            text.push_str(&program(rng.next()));
+            text.push_str(&program(rng.next(), false));
         }
         let damaged = with_cuts(&mut rng, &text);
         let mut pieces = String::new();
@@ -871,7 +597,7 @@ mod props {
         let mut seed = 0;
         while clean.len() < 600 * 1024 {
             clean.push('\n');
-            clean.push_str(&program(seed));
+            clean.push_str(&program(seed, false));
             seed += 1;
         }
         let damaged = with_cuts(&mut rng, &clean);

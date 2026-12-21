@@ -1,7 +1,7 @@
 //! Text to tokens. Trivia (whitespace and comments) is not a token: it is the gap between one token's
 //! end and the next one's start, so the tokens and their gaps give back every byte of the text.
 
-use super::{Diagnostic, Kind, Span, TooLarge};
+use super::{Diagnostic, Kind, Span, TooLarge, string};
 
 /// The tokens of one text: a kind and a span per token.
 ///
@@ -83,8 +83,8 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
         let (base, len) = PAIRS[(w & 0xFFFF) as usize];
         let (start, stop) = (offset(i), offset(after.wrapping_add(usize::from(len))));
         if len == SPECIAL || (base == Kind::Int && at(b, after) == b'.') {
-            // Comments, floats, shifts and errors: rare, read byte by byte. Bytes inside them may be
-            // marked as first bytes, so go on from the end.
+            // Comments, strings, floats, shifts and errors: rare, read byte by byte. Bytes inside them may
+            // be marked as first bytes, so go on from the end.
             let (kind, end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
             if !kind.is_trivia() {
                 kinds.push(kind);
@@ -238,7 +238,7 @@ fn ident_end(ident: &[u64], i: usize) -> usize {
     }
 }
 
-/// A token that `scan` reads: comments, shifts, which may take a third byte, and errors.
+/// A token that `scan` reads: comments, strings, shifts, which may take a third byte, and errors.
 const SPECIAL: u8 = u8::MAX;
 
 /// For the first two bytes of a token, as a little-endian `u16`, its kind and length: a length of 0 is
@@ -283,11 +283,11 @@ fn offset(i: usize) -> u32 {
     u32::try_from(i).unwrap_or(u32::MAX)
 }
 
-fn span(start: usize, end: usize) -> Span {
+pub(super) fn span(start: usize, end: usize) -> Span {
     Span { start: offset(start), end: offset(end) }
 }
 
-fn at(b: &[u8], i: usize) -> u8 {
+pub(super) fn at(b: &[u8], i: usize) -> u8 {
     b.get(i).copied().unwrap_or(0)
 }
 
@@ -341,6 +341,7 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             (keyword(b, i, end), end)
         }
         b'0'..=b'9' => number(b, i),
+        b'"' => (Kind::Str, string::scan(b, i, errors)),
         b'/' if next == b'/' => {
             let end = b.get(two..).and_then(|rest| rest.iter().position(|&c| c == b'\n')).map_or(b.len(), |n| two.saturating_add(n));
             (Kind::LineComment, end)
@@ -402,7 +403,7 @@ fn shift(b: &[u8], i: usize, bare: Kind, with_eq: Kind) -> (Kind, usize) {
 }
 
 /// The byte length of the UTF-8 character whose first byte is `c`, so that tokens end on a character.
-fn utf8_len(c: u8) -> usize {
+pub(super) fn utf8_len(c: u8) -> usize {
     match c {
         0xF0..=0xFF => 4,
         0xE0..=0xEF => 3,
