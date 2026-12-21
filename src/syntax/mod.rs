@@ -7,12 +7,14 @@
 mod kind;
 mod lexer;
 mod parser;
+mod string;
 mod tree;
 
 use std::fmt;
 
 pub use kind::Kind;
 pub use lexer::{Tokens, lex, trivia};
+pub use string::unescape;
 pub use tree::{Event, NodeId, Tree};
 
 /// A byte range in the text, `start..end`.
@@ -211,6 +213,44 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     }
 
     #[test]
+    fn hello_world_parses_clean() {
+        let text = include_str!("../../tests/fixtures/hello.rok");
+        let dump = dump(text);
+        let expected = "ArgList
+            LParen \"(\"
+            Literal
+              Str \"\\\"Hello, world!\\\"\"
+            RParen \")\"
+";
+        assert!(dump.contains(expected), "{dump}");
+    }
+
+    #[test]
+    fn a_string_is_a_literal_wherever_an_expression_is() {
+        let dump = dump(r#"fn f() { let a = "x"; "y"; if a == "{" { return "}"; } g("a", ["b"], S { c: "c" }); "z" }"#);
+        assert_eq!(dump.matches("Literal\n").count(), 8, "{dump}");
+    }
+
+    #[test]
+    fn an_unfinished_string_leaves_the_next_line_and_item_alone() {
+        for end in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{end}    let s = \"x;{end}    let t = 1;{end}}}{end}fn b() {{}}{end}");
+            let t = tree(&text);
+            assert_eq!(t.items().iter().map(|&n| t.kind(n)).collect::<Vec<_>>(), [Kind::Fn, Kind::Fn]);
+            let at = u32::try_from(text.find('"').unwrap()).unwrap();
+            let first = Diagnostic { span: Span { start: at, end: at.saturating_add(3) }, message: "unterminated string" };
+            assert_eq!(t.diagnostics().first(), Some(&first));
+            assert_eq!(messages(&text), ["unterminated string", "expected `;`"]);
+            assert_eq!(t.dump(&text).matches("LetStmt").count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_bad_escape_is_the_only_error() {
+        assert_eq!(messages(r#"fn f() { print("a\qb"); g(); }"#), ["unknown escape"]);
+    }
+
+    #[test]
     fn else_if_nests_each_if_in_the_one_before() {
         let dump = dump("fn f() -> i64 { if a { 1 } else if b { 2 } else { 3 } }");
         assert_eq!(dump.matches("IfExpr").count(), 2);
@@ -353,6 +393,8 @@ mod props {
     struct Gen {
         rng: Rng,
         out: String,
+        /// The string literals in `out`, in order.
+        strings: Vec<String>,
     }
 
     impl Gen {
@@ -360,6 +402,43 @@ mod props {
             self.out.push_str(s);
             let gap = self.rng.pick(&[" ", " ", " ", "\n", "  ", "\n    ", "\t", " /* c */ ", " // c\n", "\r\n"]);
             self.out.push_str(gap);
+        }
+
+        /// A string literal, of pieces that would be other tokens, or trivia, outside one.
+        fn string(&mut self) {
+            let mut s = String::from("\"");
+            for _ in 0..self.rng.below(5) {
+                s.push_str(self.rng.pick(&[
+                    "Hello, world!",
+                    "fn",
+                    " fn f() { ",
+                    "struct S {",
+                    "{",
+                    "}",
+                    ")",
+                    ";",
+                    ",",
+                    "//",
+                    "/*",
+                    "*/",
+                    "  ",
+                    "\t",
+                    "'",
+                    "é€😀",
+                    "1.5",
+                    r"\n",
+                    r"\r",
+                    r"\t",
+                    r"\0",
+                    r"\\",
+                    r#"\""#,
+                    r"\x7F",
+                    r"\u{1F600}",
+                ]));
+            }
+            s.push('"');
+            self.tok(&s);
+            self.strings.push(s);
         }
 
         fn name(&mut self) {
@@ -536,6 +615,9 @@ mod props {
             let d = depth.saturating_sub(1);
             match choice {
                 0 => {
+                    if self.rng.chance(30) {
+                        return self.string();
+                    }
                     let lit = self.rng.pick(&["0", "1_000", "0xff", "2.5", "true", "false", "7i64"]);
                     self.tok(lit);
                 }
@@ -616,19 +698,29 @@ mod props {
         }
     }
 
-    fn program(seed: u64) -> String {
-        let mut g = Gen { rng: Rng(seed), out: String::new() };
+    fn generate(seed: u64) -> Gen {
+        let mut g = Gen { rng: Rng(seed), out: String::new(), strings: Vec::new() };
         g.file();
-        g.out
+        g
+    }
+
+    fn program(seed: u64) -> String {
+        generate(seed).out
     }
 
     #[test]
     fn a_generated_program_parses_clean_and_prints_back() {
+        let mut strings = 0usize;
         for seed in 0..CASES {
-            let text = program(seed);
+            let Gen { out: text, strings: written, .. } = generate(seed);
             let t = round_trip(&text);
             assert_eq!(t.diagnostics(), [], "seed {seed}:\n{text}");
+            let read: Vec<&str> =
+                (0..t.tokens().len()).filter(|&i| t.tokens().kind(i) == Kind::Str).map(|i| t.token_text(&text, i)).collect();
+            assert_eq!(read, written, "seed {seed}:\n{text}");
+            strings = strings.saturating_add(read.len());
         }
+        assert!(strings > 1000, "only {strings} strings generated");
     }
 
     /// Bits of the language and of what isn't, glued with or without trivia.
@@ -636,6 +728,7 @@ mod props {
         "fn", "struct", "let", "mut", "if", "else", "while", "loop", "break", "continue", "return", "true", "false", "x", "S", "0", "0x",
         "1.5", "1.", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "->", "=", "==", "!", "<", ">", "<<=", "+", "-", "*", "/", "%", "&",
         "&&", "|", "||", "^", "/*", "*/", "//", "\n", " ", "\t", "\r", "é", "€", "😀", "\"", "'", "#", "@", "\\", "\0", "~", "?", "$", "`",
+        "\"a\"", "\\\"", "\\n", "\\x", "\\u{", "\\u{41}",
     ];
 
     #[test]
