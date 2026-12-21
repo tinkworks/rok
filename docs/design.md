@@ -187,8 +187,9 @@ For GPUs, numeric work and games:
    text above it changes nothing. Machine code for this executable is one kind.
 6. **An artifact's cache key names what made it** (#4, #13): beside the compiler version, options and plugin
    hashes, it has the back end, the `Target`, the instance's arguments and the artifact kind. A front-end result
-   is keyed only by what its query read, so parsing and checking are reused across targets and back ends, and
-   between `rok build` and `rok lsp`.
+   is keyed by the compiler version and by what its query read, options and plugin hashes included, so parsing and
+   checking are reused across targets and back ends, and between `rok build` and `rok lsp`. What the interpreter
+   computes is the exception: it uses the target's memory layout, so its results name the `Target` too.
 
 For mobile, and for rok inside other programs:
 
@@ -203,8 +204,9 @@ For mobile, and for rok inside other programs:
    library, so two rok libraries fit in one app.
 10. **Panics abort, and leave enough for crash tables** (#6), as described under Memory.
 11. **The debugger's controller is separate from the process it controls** (#14). It talks to a small interface:
-    memory, registers, breakpoints, write code. `debug/os` implements it for local processes. From iOS 26
-    an app on a device can't make code it wrote itself executable [T6], so a remote implementation comes later, and so can a GPU one.
+    memory, registers, breakpoints, write code. `debug/os` implements it for local processes. From iOS 26 an
+    app on a device can't make code it wrote itself executable [T6], so a remote implementation comes later, and so
+    can a GPU one.
 12. **Interpreted and compiled code can share values** (#16). The interpreter keeps values in the target's memory
     layout, as typed buffers: pointers in them are symbolic (a buffer and an offset) and padding is zeroed, so
     results stay deterministic. A call doesn't assume how its callee runs. For now everything inside the compiler
@@ -217,7 +219,11 @@ lowering part of a program to a chosen target ahead of time [T4].
 A GPU kernel is a `kernel fn`: ordinary rok that also runs on the CPU, and that can't allocate, open files or
 print.
 
-Not decided yet: which GPU back ends rok gets and in what order, what rok takes from MLIR, what an out-of-bounds access does on a GPU, inline assembly, and the shape of the mobile packages.
+GPU back ends come in this order: Metal, Vulkan, then CUDA. The compiler, the GPU layer and the maths are all rok,
+and only the vendors' drivers are outside it; a vendor's maths library can be plugged in, to compare speed.
+
+Not decided yet: what rok takes from MLIR, what an out-of-bounds access does on a GPU, inline assembly, how a guest
+is sampled without signals on Linux and Android, and the shape of the mobile packages.
 
 ### Not now
 
