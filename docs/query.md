@@ -4,54 +4,155 @@ The compiler is a set of memoised queries over one workspace (`src/query/`, #4).
 what read something that changed, and stops where a result comes out the same. Salsa's red-green
 design [O1], our own implementation.
 
-## Keys
+## Edits, then queries
 
-- **Inputs:** a file's text, set by `Db::set_source` with a path relative to the workspace, separated by `/`
-  on every host. `./a.rok` and `a.rok` are one file; an absolute path, a `..`, a `\` or a drive is an error.
-  Case, Unicode form and symbolic links are not resolved: the caller passes the name the directory lists.
-  Setting the same text again is no edit.
-- **Definitions** are the keys of per-definition queries: each top-level `fn` or `struct`, named by its
-  file, namespace (value or type), name and `nth`, how many items of that name and namespace came
-  before it in the file. `DefId` and `FileId` are indices into one `Db`; nothing outside it stores
-  them. A definition removed and put back gets its old `DefId`.
-- **The definition table** is written by the `items` query: one row per definition, with its text.
-  A row is an input of its own: an edit in one body changes one row, and moving an item changes none.
+Work alternates between two phases, and the borrow checker keeps them apart:
+
+1. **`Db::sync`** (`&mut Db`) takes the edits since the last one. It parses the changed files, on several
+   threads if there are several, and updates the inputs below. If anything changed there is a new
+   revision.
+2. **`View`** (shared, `Copy`) is what it returns. Queries are asked of it, from any number of threads. No
+   input and no key changes while one exists, so a query reads inputs and finds memos without a lock.
+
+So **every key is made in a sync**. What makes keys as it runs is a phase of its own: a plugin or macro that
+generates definitions runs as queries, a sync adds their rows, and the queries after it see them; the
+instances of generic functions are collected after type checking the same way. That costs a barrier per
+phase, and gives indices and results that don't depend on which thread came first.
+
+## Inputs
+
+| Input | Key | Changes when |
+|---|---|---|
+| `files` | the workspace | a file is added or removed; the list is ordered by path |
+| `parse_file` | file | its text does |
+| `items` | file | the list of its definitions' keys does |
+| `def_entry` | definition | its own text does |
+
+- **A file** is set by `Db::set_source` with a path relative to the workspace, separated by `/` on every
+  host, and removed by `Db::remove_source`. `./a.rok` and `a.rok` are one file; an absolute path, a `..`, a
+  `\` or a drive is an error. Case, Unicode form and symbolic links are not resolved: the caller passes the
+  name the directory lists. Setting the same text again is no edit, nor is one undone before the next sync.
+- **A definition** is a top-level `fn` or `struct`, named by its file, namespace (value or type), name and
+  `nth`, how many items of that name and namespace came before it in the file.
+- An edit in one body changes one `def_entry`, and moving an item changes none.
+- **A name looked for in every file and not found** depends on `files` and on each file's `items`, so
+  adding a file runs the query again.
+- **Indices.** `DefId` and `FileId` are indices into one `Db`; nothing outside it stores them. **One is never
+  given to another definition or path**, because memos hold them and `Items` compares them: a list whose
+  index had changed its meaning would pass for unchanged. A definition put back gets its old `DefId`.
+- **What goes away.** When a definition or file is gone, the next sync drops its text and its memos. A query
+  without a memo counts as changed, so whatever read it runs again. Its row (its name and empty memos)
+  stays for as long as the `Db` does, one for each name ever seen; a long-lived process that wants that
+  back starts a new `Db`, with the store below to fill it.
 
 ## Queries
 
 | Query | Key | Reads | Result, and what a reader sees change |
 |---|---|---|---|
-| `parse_file` | file | the text | the tree; the text |
-| `items` | file | `parse_file`, the text | the definitions in order; their keys only |
-| `def_parse` | definition | its row | its text and the tree of that text alone (offsets from the item's start); the text |
-| `resolve`, `type_check`, `codegen` | definition | the stage before | placeholders: a hash of the input, until #4's later steps replace them |
+| `def_form` | definition | its row | the tree of its text alone; its tokens |
+| `def_parse` | definition | its row, `def_form` | the same tree with text and offsets (from the item's start); the text |
+| `signature` | definition | `def_form` | what its users see; the tokens before a function's body, all of a struct's |
+| `resolve` | definition | `def_form` | placeholder: a hash of its input |
+| `type_check` | definition | `signature`, `resolve` | placeholder |
+| `codegen` | definition | `type_check` | placeholder |
 
-The placeholders read only their own definition. Name resolution will read the names in scope and
-type checking the signatures it calls; once iteration is fused, codegen reads the bodies of the
-callees it pulls in (docs/design.md). Dependencies are whatever a query reads through `Db`, so each of
-these is one more `get`, and editing a callee's body then runs its fused callers' codegen.
+**A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
+again (`an_edit_in_a_body_does_not_check_its_callers_again`). Type checking a body may read any
+definition's `signature` and never another's `type_check`. When types exist (#5) the signature's result
+becomes the types it names, and an error in a body can't change it. Once iteration is fused, codegen reads
+the bodies of the callees it pulls in (docs/design.md), and editing one runs its fused callers' codegen.
+
+Dependencies are whatever a query reads through its `Cx`. The placeholders read only their own definition,
+so tests ask two more queries (`src/query/probe.rs`): the names of a file, and what a definition uses, which
+crosses files, changes from run to run and forms cycles.
+
+### The definition's hash, and places
+
+**The hash is of the form**: the kind and text of each token in order. It leaves out what `rok fmt` may change
+(#26, docs/fmt.md): whitespace, comments, and the comma after a list's last element. The
+tree's shape follows from the tokens, so it isn't hashed. In a definition with a syntax error every comma
+counts, since `f(,)` is not `f()`, and `rok fmt` leaves such a file alone. If rok gets tuples, the comma in
+`(x,)` has a meaning and must count.
+
+| Reads the form | Reads the exact text (`def_parse`) |
+|---|---|
+| `signature`, `resolve`, `type_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
+
+**A result made from the form holds no byte offset.** `Form` doesn't offer one: the query wouldn't run
+again when it moved. A diagnostic points at a `NodeId` of the definition's own tree. Formatting leaves the
+nodes and their order as they are, so after a comment or a blank line the diagnostic is still right without
+having been made again, and `View::node_span` finds its place in the file as it is now
+(`formatting_runs_nothing_after_the_form_and_changes_no_name`). Syntax errors come with the file's parse, and
+have exact spans. Debug line tables hold places, so they are an artifact apart from the code (#35).
 
 ## Invalidation
 
-Every input change makes a new revision. A memo keeps its result, what it read in order, the
-revision it was last checked in and the revision its result last changed in.
-Asked again in a new revision, a memo checks each dependency, bringing it up to date first, and runs
-again only if one changed since it was last checked. A run whose result equals the old one keeps
-the old change revision, so what reads it doesn't run (early cutoff). A cycle is a compiler bug and
-panics with the query's name.
+A memo keeps its result, what it read in order, the revision it was last checked in and the revision its
+result last changed in. Asked again in a new revision, a memo checks each dependency, in the order read,
+bringing it up to date first, and runs again only if one changed since it was last checked. A run whose
+result equals the old one keeps the old change revision, so what reads it doesn't run (early cutoff).
 
-Inside one process, results and texts are compared as values. A text is hashed at most once, and only
-when something asks for its name, so an edit hashes only the definition it changed. (Today the placeholder
-stages ask for every definition's, on a cold build; real stages will compare their results.)
+The order matters. What a query reads next follows from what it was told so far, so checking in order and
+stopping at the first change never brings up to date something that the query would not have asked for.
 
-So an edit inside one body runs `parse_file` and `items` for the file (the list is unchanged: cut off)
-and that definition's queries, and checks every other definition's memos without running them
-(`an_edit_in_one_body_runs_only_that_definitions_queries`). The whole file is parsed again, most of
-an edit's time (bench/README.md); reparsing one item alone is the next step if profiles
-call for it. `model_random_edits_give_what_a_cold_build_gives` checks, after random edits that break
-and repair the syntax, that every result and its name equal a fresh database's. No real query reads
-another definition yet, so it also asks a test-only one (`src/query/probe.rs`) that reads the definitions
-its words name, in any file: its dependencies cross files and change from run to run.
+Inside one process, results and texts are compared as values. A text or form is hashed at most once, and only
+when something asks for its name. (Today the placeholder stages ask for every definition's, on a cold
+build; real stages will compare their results.)
+
+So an edit inside one body parses its file, runs that definition's queries, and checks every other
+definition's memos without running them (`an_edit_in_one_body_runs_only_that_definitions_queries`). The
+whole file is parsed again, most of an edit's time (bench/README.md); reparsing one item alone is the next
+step if profiles call for it.
+
+## Threads
+
+`View::check` spreads definitions over `Db::set_threads` threads (every core unless told otherwise), 32 at a
+time. The first thread starts the others once it has spent 100 µs on queries that ran: an edit in one body
+leaves less than that, so it starts none and costs the same on any number of cores. They are
+`std::thread::scope` threads; no dependency was added.
+
+**A query runs once a revision.** The thread that brings one up to date claims it with one
+compare-and-swap on the memo's state, which holds the revision it was last checked in or the thread that has it.
+A result is published in a `OnceLock`, read without a lock, and put in place of the old memo at the next
+sync. Another thread that needs a claimed query sleeps until it is done; only then is a lock taken.
+
+**A cycle is a value, never a deadlock or a panic.** A thread waits for one query at a time, so before it
+sleeps it follows who waits for whom. If that leads back to itself, the queries on the way are a cycle, on one
+thread or across several. Each of them gets `Err(Cycle)` as its result, with the members in the order they read
+each other from the least name, and reads nothing more. A query outside that reads a member gets the same
+error from `Cx::get`: it can report it and go on, or pass it up with `?`.
+
+**The results are the same for any number of threads and any order of asking**: values, names, dependency
+lists and cycles. Queries are pure, and each reads one thing at a time. So at the point where nothing can go
+on, every stuck query waits for exactly one other, whichever ran first, and each ring among them is a cycle
+that any schedule finds. Its members stop there for good, and the rest go on with the answer. Counts of runs, checks
+and cut-offs are the same too; which runs were timed, and the number of a new `Cx`, are not.
+
+A query that panics (a bug in the compiler) lets go of its claims as it unwinds, and a thread that waited
+runs the query itself.
+
+**Not chosen:**
+
+- **Running the stages as levels**, all signatures, then all bodies: no claims at all, but a query could read only
+  earlier levels, and compile-time functions, fused callees and plugins read definitions of their own level.
+- **Letting two threads compute the same result** and keeping the first: no waiting, and every cycle is seen by one
+  thread alone. But a parse or a compile-time function that every thread wants first would run on every core.
+- **A lock per memo:** every read would take it, and a wait inside one hides the cycle.
+- **rayon or salsa:** a thread that waits in rayon takes other work, on top of the stack of the query that waits,
+  which can then wait for itself. Salsa is the design here, with an API and dependencies far larger
+  than this.
+
+**Checked by:**
+
+- `model_random_edits_give_what_a_cold_build_gives_on_any_number_of_threads`: random edits that break and repair the
+  syntax, with files added and removed, on 1, 2 and 8 threads that all ask for everything at once, and with a store
+  that other workspaces filled. Every result, name and dependency list equals a cold build's on one thread.
+- `src/query/model.rs`: every order of the steps of claiming, waiting and waking, for up to three threads and four
+  queries, in a model of the protocol: each query runs once, nobody is left asleep, and the results are
+  the same. The checker also has to find each of five mistakes put into the model. It takes the place of TLA+ or loom:
+  it needs no tool or dependency and runs with the other tests. It assumes that atomics are sequentially
+  consistent, so it says nothing about the choice of `Acquire` and `Release`, which only pair the memo's
+  publication with its state.
 
 ## The shared cache (#13)
 
@@ -62,14 +163,40 @@ the other. The hash first written here was one, and two such definitions took un
 (`regression_an_edit_between_two_texts_that_once_collided_is_seen`). Each write is framed by its type and
 length, and each use has its own domain. The crate's `pure` feature needs no C compiler.
 
-**A result's name** is `Db::content_key`: the compiler's build, the query kind, the definition's key (its
-path, namespace, name and `nth`) and the fingerprint of everything the query read, in order. No index,
-pointer or absolute path goes in, so two worktrees with the same sources name their results alike (tested).
+**A result's name** is a chain:
 
+```text
+name 0     = hash(compiler's build, query kind, the key: path, namespace, name, nth)
+name i + 1 = hash(name i, what was read: kind and key, the fingerprint of what it said)
+```
+
+The name after the last read is the result's (`View::content_key`). No index, pointer or absolute path
+goes in, so two worktrees with the same sources name their results alike (tested).
+
+**Looking a result up before running its query.** Because what is read next follows from the answers so far, a
+name decides the read after it. An entry is stored under the name at which its lookup found nothing, and
+holds the rest of the reads, each with what it said, and the result. To look a query up:
+
+1. Get the entry under name 0. None: run the query.
+2. Bring what it read up to date, in order, making the next name from each answer.
+3. All say what they said then: the entry's result is the query's, and its reads are the dependencies.
+4. One says something else: get the entry under the name made with the new answer, and go on from there.
+
+So a lookup takes one entry if nothing changed and one more for each answer that differs, however many variants
+of a definition are stored, and an entry under a name is right whoever wrote it, so writers need no lock.
+After an edit a memo is checked first, and the store is asked only if that fails. A list of whole traces under
+name 0 was the alternative: it grows with every variant, and two writers must merge it.
+
+- **`Store`** is the trait #13 implements: `get` and `put` of bytes by name. Only tests have one now, in memory.
+- **Entries** end with a hash of their name, kind and bytes: one that was cut short, added to, damaged, of
+  another kind or put under another name is a miss, and the run after it writes it again.
+- **What is stored:** queries with a `Codec`, today `resolve` and `type_check`. A definition's form isn't: parsing
+  costs less than reading it. A member of a cycle isn't either.
+- A result that holds a `DefId` must write the key's name, so `Persist` gets the `Db`.
 - **The compiler's build** is a hash of its own executable, because the version is the same for every
   development build. The file is opened when the first `Db` is made and read when a name is first asked for,
   so the edit loop doesn't pay for it. If it can't be read, `content_key` is an error and nothing is shared.
-- **A front-end result** (parse, resolve, type check) is named only by what it reads, so all targets share
+- **A front-end result** (resolve, type check) is named only by what it reads, so all targets share
   it. One that does read something of the target has that as a dependency, like a file's text.
 - **An artifact** (machine code, GPU code, debug data) will also be named by what it is made for. This is the
   owner's choice in #35, not merged yet; none of it is built:
@@ -83,12 +210,7 @@ pointer or absolute path goes in, so two worktrees with the same sources name th
   These belong to the query's own key, not to an input of the whole `Db`: one build holds several targets at
   once, and switching between them must not run everything again. `content_key` takes a `ResultKey`, an enum
   that may grow, so an artifact is a new variant that can't be made without these fields. Until then
-  `codegen`, a placeholder, can't be named at all.
-
-**Entries.** Results to store implement `Persist` (bytes out, the same value back). An entry ends with a
-hash of its kind and bytes, so a truncated, extended, damaged or mistaken one is refused. A definition's
-syntax is stored as its text, since parsing it again costs less than reading a tree; a file's parse and
-items are not stored at all.
+  `codegen`, a placeholder, can't be named or stored at all.
 
 Options and plugin hashes join the name as inputs, like a file's text. Plugins and compile-time functions
 run in an interpreter of rok's MIR inside the compiler (docs/design.md): such a query reads the MIR of the
@@ -97,19 +219,15 @@ function and its arguments, and the plugin's hash, so its result is named by the
 ## Monitoring (#15)
 
 Each query kind has counters, always on: hits (already checked this revision), checked (verified
-without running), runs and cut-offs. One run in `DEFAULT_SAMPLE_EVERY` (64) of each kind is timed with
-`Instant`, inclusive of the queries it calls, and `QueryStats::estimated_time` scales it up.
-`Db::stats` is what `rok build` will print per phase. The cost is measured in bench/README.md.
+without running), loaded (found in the store), runs and cut-offs. A thread counts its own and adds them up
+when it is done. One run in `DEFAULT_SAMPLE_EVERY` (64) of each kind on each thread is timed with
+`Instant`, inclusive of the queries it calls and of waiting for other threads, and
+`QueryStats::estimated_time` scales it up. `Db::stats` is what `rok build` will print per phase. The cost is
+measured in bench/README.md.
 
 ## Open
 
-Left for the next change, before real queries are built on this:
-
-- **Parallel queries across definitions** (docs/design.md). `Query::execute` takes `&mut Db`, so one query
-  runs at a time.
-- **Looking a result up before running its query.** `content_key` brings the result up to date first, so it
-  names what to write and saves no work. A lookup needs a name made without a run (the build, the kind and
-  the definition's key) that leads to the list of what an earlier run read, checked in order.
-- **Removing a file**, and a dependency on the set of files: a query that looks for a name in every file and
-  finds none must run again when a file is added.
-- **Freeing definitions.** A renamed definition's row and memos stay for as long as the `Db` does.
+- **Depth.** A query that reads another runs it on the same stack, 8 MiB on every thread the engine starts. A chain
+  of fused callees thousands deep would overflow it; a limit belongs in the query that follows such a chain.
+- **An executable overwritten in place** while it runs changes the compiler's build. Before #13, compare the
+  file's length and time after reading it.

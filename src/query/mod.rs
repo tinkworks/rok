@@ -5,28 +5,39 @@
 
 mod build_id;
 mod db;
+mod engine;
 mod hash;
+#[cfg(test)]
+mod model;
 #[cfg(test)]
 mod probe;
 mod queries;
 mod stats;
+mod store;
 mod text;
+mod threads;
 
 pub use build_id::NoBuildId;
-pub use db::{BadPath, Db, DefId, DefKey, FileId, Namespace, QueryKind, ResultKey, Revision};
+pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, QueryKind, ResultKey, Revision, View};
+pub use engine::Cycle;
 pub use hash::{ContentHash, StableHasher, hash_str};
-pub use queries::{DefSyntax, DefSyntaxData, Items, Parsed, Persist, Stage};
+pub use queries::{DefSyntax, DefSyntaxData, Form, Parsed, Sig, Stage};
 pub use stats::{DEFAULT_SAMPLE_EVERY, QueryStats, Stats};
+pub use store::Store;
 pub use text::Text;
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
 
     use super::build_id::BuildId;
-    use super::db::Value as _;
     use super::probe::Uses;
+    use super::store::tests::MemStore;
     use super::*;
+    use crate::syntax::{Event, Kind, NodeId, Tree, lex, parse};
 
     /// `SplitMix64`: enough randomness for test input, and no dependency.
     struct Rng(u64);
@@ -80,9 +91,9 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 out.push_str(&format!("struct {name} {{ x: i64, y: [u64; 2] }}\n"));
             } else {
                 let n = rng.below(100);
-                let callee = rng.pick(&["a", "b", "f1", "f2", "f7"]);
+                let [callee, then] = [(); 2].map(|()| rng.pick(&["a", "b", "f1", "f2", "f7"]));
                 out.push_str(&format!(
-                    "fn {name}(n: i64) -> i64 {{\n    let x = n + {n};\n    if x > 9 {{ {callee}(x) }} else {{ {n} }}\n}}\n"
+                    "fn {name}(n: i64) -> i64 {{\n    let x = n + {n};\n    if x > 9 {{ {callee}(x) }} else {{ {then}({n}) }}\n}}\n"
                 ));
             }
             if rng.below(3) == 0 {
@@ -147,123 +158,602 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         t
     }
 
-    type DefRow = (Namespace, String, u32, Option<String>, [ContentHash; 8]);
+    /// One definition: its key, its text, and what the queries say of it and read, by name.
+    type DefRow = (String, Option<String>, Vec<String>);
+    type Snapshot = BTreeMap<String, (Option<Tree>, Vec<DefRow>)>;
 
-    /// Everything the queries say about the workspace, by key rather than by index, so that two
-    /// databases can be compared.
-    fn snapshot(db: &mut Db) -> BTreeMap<String, (Option<crate::syntax::Tree>, Vec<DefRow>)> {
+    const PER_DEF: [QueryKind; 7] = [
+        QueryKind::DefForm,
+        QueryKind::DefParse,
+        QueryKind::Signature,
+        QueryKind::Resolve,
+        QueryKind::TypeCheck,
+        QueryKind::Codegen,
+        QueryKind::Uses,
+    ];
+
+    fn show<T: std::fmt::Debug>(view: View<'_>, result: Result<T, Cycle>) -> String {
+        match result {
+            Ok(value) => format!("{value:?}"),
+            Err(cycle) => format!("cycle {:?}", cycle.queries(view)),
+        }
+    }
+
+    /// Everything the queries say about the workspace, with every result's name and dependency list, by key
+    /// rather than by index, so that two databases can be compared.
+    fn snapshot(view: View<'_>) -> Snapshot {
         let mut out = BTreeMap::new();
-        for file in db.files().collect::<Vec<_>>() {
-            let tree = db.parse_file(file).tree.map(|t| (*t).clone());
+        for &file in view.files() {
+            let tree = view.parse_file(file).unwrap().tree.as_ref().map(|t| (**t).clone());
             let mut rows = Vec::new();
-            for &def in db.items(file).defs.iter() {
-                let syntax = db.def_syntax(def);
-                let k = db.def_key(def);
-                let (ns, name, nth) = (k.ns, k.name.to_string(), k.nth);
-                rows.push((
-                    ns,
-                    name,
-                    nth,
-                    syntax.0.as_ref().map(|d| d.text.to_string()),
-                    [
-                        // First, so that what it reads is brought up to date through it.
-                        db.uses(def).0,
-                        db.def_result_key::<Uses>(def).unwrap(),
-                        syntax.fingerprint(db),
-                        db.resolve(def).0,
-                        db.type_check(def).0,
-                        db.codegen(def).0,
-                        db.content_key(&ResultKey::DefSyntax(def)).unwrap(),
-                        db.content_key(&ResultKey::TypeCheck(def)).unwrap(),
-                    ],
-                ));
+            let names = view.names(file).unwrap();
+            rows.push((format!("{names:?}"), None, view.deps(QueryKind::Names, file.0)));
+            for &def in view.items(file).defs.iter() {
+                let mut said = vec![
+                    // First, so that what it reads is brought up to date through it.
+                    show(view, view.uses(def)),
+                    show(view, view.codegen(def)),
+                    show(view, view.type_check(def)),
+                    show(view, view.resolve(def)),
+                    view.result_name::<Uses>(def).unwrap().to_string(),
+                    view.content_key(&ResultKey::Resolve(def)).unwrap().to_string(),
+                    view.content_key(&ResultKey::TypeCheck(def)).unwrap().to_string(),
+                ];
+                view.signature(def).unwrap();
+                let syntax = view.def_syntax(def).unwrap();
+                for kind in PER_DEF {
+                    said.push(format!("{}: {:?}", kind.name(), view.deps(kind, def.0)));
+                }
+                rows.push((format!("{:?}", view.def_key(def)), syntax.0.as_ref().map(|d| d.text.to_string()), said));
             }
-            out.insert(db.path(file).to_string(), (tree, rows));
+            out.insert(view.path(file).to_string(), (tree, rows));
         }
         out
     }
 
-    fn cold(files: &[(String, String)]) -> Db {
+    /// Every thread asks for everything, each in an order of its own, all at once.
+    fn ask_all(view: View<'_>, threads: usize, rng: &mut Rng) {
+        let start = Barrier::new(threads);
+        let seeds: Vec<u64> = (0..threads).map(|_| rng.next()).collect();
+        std::thread::scope(|scope| {
+            for seed in seeds {
+                let start = &start;
+                scope.spawn(move || {
+                    let mut rng = Rng(seed);
+                    let mut defs: Vec<DefId> = view.files().iter().flat_map(|&f| view.items(f).defs.iter().copied()).collect();
+                    for i in (1..defs.len()).rev() {
+                        defs.swap(i, rng.below(i + 1));
+                    }
+                    start.wait();
+                    for def in defs {
+                        // Ends in a cycle for some.
+                        let _ = view.uses(def);
+                        view.codegen(def).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    fn cold(files: &BTreeMap<String, String>) -> Db {
         let mut db = Db::new();
+        db.set_threads(1);
         for (path, text) in files {
             db.set_source(path, text.clone()).unwrap();
         }
         db
     }
 
+    /// A database with one file, `a.rok`, and its definitions.
+    fn one_file(text: &str) -> (Db, Vec<DefId>) {
+        let mut db = Db::new();
+        db.set_source("a.rok", text.to_string()).unwrap();
+        let defs = db.sync().items(FileId(0)).defs.to_vec();
+        (db, defs)
+    }
+
+    /// Sets the file of [`one_file`] and checks everything.
+    fn check(db: &mut Db, text: &str) {
+        db.set_source("a.rok", text.to_string()).unwrap();
+        db.sync().check();
+    }
+
     fn delta(db: &Db, before: &Stats, kind: QueryKind) -> QueryStats {
         db.stats().get(kind) - before.get(kind)
     }
 
+    /// The kinds of work that can't depend on the number of threads. What was timed can.
+    fn work(db: &Db) -> Vec<(&'static str, [u64; 5])> {
+        db.stats().iter().map(|(k, s)| (k.name(), [s.hits, s.verified, s.loaded, s.executed, s.cut_off])).collect()
+    }
+
+    /// Random edits, with files added and removed, on 1, 2 and 8 threads and with a store that other
+    /// workspaces filled: every result, name and dependency list is a cold build's on one thread.
     #[test]
-    fn model_random_edits_give_what_a_cold_build_gives() {
-        for seed in 0..200 {
+    fn model_random_edits_give_what_a_cold_build_gives_on_any_number_of_threads() {
+        let store = Arc::new(MemStore::default());
+        let (mut cycles, mut loaded) = (0usize, 0);
+        for seed in 0..40 {
             let mut rng = Rng(seed);
-            let mut files: Vec<(String, String)> =
-                (0..=rng.below(3)).map(|i| (format!("src/m{i}.rok"), random_program(&mut rng))).collect();
-            let mut db = cold(&files);
+            let mut files = BTreeMap::new();
+            let mut dbs = [1, 2, 8, 8].map(|threads| {
+                let mut db = Db::new();
+                db.set_threads(threads);
+                db.patience = Duration::ZERO;
+                (threads, db)
+            });
+            dbs[3].1.set_store(store.clone());
             for step in 0..30 {
-                let f = rng.below(files.len());
-                files[f].1 = edit(&mut rng, &files[f].1);
-                db.set_source(&files[f].0, files[f].1.clone()).unwrap();
+                let path = format!("src/m{}.rok", rng.below(4));
+                match files.get(&path) {
+                    Some(_) if rng.below(6) == 0 => {
+                        files.remove(&path);
+                        for (_, db) in &mut dbs {
+                            assert!(db.remove_source(&path).unwrap());
+                        }
+                    }
+                    old => {
+                        let text = old.map_or_else(String::new, |t: &String| edit(&mut rng, t));
+                        let text = if old.is_none() { random_program(&mut rng) } else { text };
+                        for (_, db) in &mut dbs {
+                            db.set_source(&path, text.clone()).unwrap();
+                        }
+                        files.insert(path, text);
+                    }
+                }
                 // Not every revision is looked at, so memos are checked across several edits too.
-                if rng.below(3) != 0 || step == 29 {
-                    let incremental = snapshot(&mut db);
-                    let fresh = snapshot(&mut cold(&files));
-                    assert!(incremental == fresh, "seed {seed} step {step}: {files:?}");
+                if rng.below(3) == 0 && step != 29 {
+                    continue;
+                }
+                let want = snapshot(cold(&files).sync());
+                cycles += want.values().flat_map(|f| &f.1).filter(|r| r.2[0].starts_with("cycle")).count();
+                for (threads, db) in &mut dbs {
+                    let view = db.sync();
+                    if rng.below(2) == 0 {
+                        view.check();
+                    }
+                    ask_all(view, *threads, &mut rng);
+                    assert!(snapshot(view) == want, "seed {seed} step {step} threads {threads}: {files:?}");
                 }
             }
+            loaded += dbs[3].1.stats().get(QueryKind::Uses).loaded;
+        }
+        // The programs reach what this is about.
+        assert!(cycles > 100, "{cycles} definitions in cycles");
+        assert!(loaded > 100, "{loaded} results found in the store");
+    }
+
+    /// Each query runs once a revision however many threads want it, and what runs, is checked and is cut off
+    /// is the same.
+    #[test]
+    fn the_work_done_is_the_same_on_any_number_of_threads() {
+        for seed in 0..20 {
+            let done = [1, 2, 8].map(|threads| {
+                let mut rng = Rng(seed);
+                let mut db = Db::new();
+                db.set_threads(threads);
+                db.patience = Duration::ZERO;
+                let mut text = random_program(&mut rng) + &program(20);
+                for _ in 0..20 {
+                    db.set_source("a.rok", text.clone()).unwrap();
+                    db.sync().check();
+                    text = edit(&mut rng, &text);
+                }
+                work(&db)
+            });
+            assert_eq!(done[0], done[1], "seed {seed}");
+            assert_eq!(done[0], done[2], "seed {seed}");
         }
     }
 
     #[test]
     fn an_edit_in_one_body_runs_only_that_definitions_queries() {
-        let mut text = program(100);
-        let mut db = Db::new();
-        db.set_source("src/main.rok", text.clone()).unwrap();
-        let n = db.check();
-        assert_eq!(n, 100);
-        let before = db.stats().clone();
+        for threads in [1, 8] {
+            let text = program(100);
+            let (mut db, defs) = one_file(&text);
+            db.set_threads(threads);
+            db.patience = Duration::ZERO;
+            assert_eq!(db.sync().check(), 100);
+            let before = db.stats();
 
-        text = text.replacen("let mut x = a * 3 + 50;", "let mut x = a * 3 + 5000;", 1);
-        db.set_source("src/main.rok", text).unwrap();
-        db.check();
+            check(&mut db, &text.replacen("let mut x = a * 3 + 50;", "let mut x = a * 3 + 5000;", 1));
 
-        for (kind, ran) in [
-            (QueryKind::ParseFile, 1),
-            (QueryKind::Items, 1),
-            (QueryKind::DefParse, 1),
-            (QueryKind::Resolve, 1),
-            (QueryKind::TypeCheck, 1),
-            (QueryKind::Codegen, 1),
-        ] {
-            assert_eq!(delta(&db, &before, kind).executed, ran, "{}", kind.name());
+            for (kind, ran) in [
+                (QueryKind::ParseFile, 1),
+                (QueryKind::Items, 1),
+                (QueryKind::DefForm, 1),
+                (QueryKind::Signature, 1),
+                (QueryKind::Resolve, 1),
+                (QueryKind::TypeCheck, 1),
+                (QueryKind::Codegen, 1),
+            ] {
+                assert_eq!(delta(&db, &before, kind).executed, ran, "{}", kind.name());
+            }
+            // The items didn't change, so nothing that reads the list runs; nor did the signature.
+            assert_eq!(delta(&db, &before, QueryKind::Items).cut_off, 1);
+            assert_eq!(delta(&db, &before, QueryKind::Signature).cut_off, 1);
+            // Every other definition was checked, and not run.
+            assert_eq!(delta(&db, &before, QueryKind::Codegen).verified, 99);
+            assert_eq!(delta(&db, &before, QueryKind::DefForm).verified, 99);
+            let view = db.sync();
+            assert_eq!(view.def_key(defs[50]).name, "f50");
+            assert!(view.def_syntax(defs[50]).unwrap().0.as_ref().unwrap().text.contains("+ 5000;"));
         }
-        // The file's parse changed; its items didn't, so nothing that reads the list runs.
-        assert_eq!(delta(&db, &before, QueryKind::ParseFile).cut_off, 0);
-        assert_eq!(delta(&db, &before, QueryKind::Items).cut_off, 1);
-        // Every other definition was checked, and not run.
-        assert_eq!(delta(&db, &before, QueryKind::Codegen).verified, 99);
-        assert_eq!(delta(&db, &before, QueryKind::DefParse).verified, 99);
-        let edited = db.items(FileId(0)).defs[50];
-        assert_eq!(db.def_key(edited).name, "f50");
-        assert!(db.def_syntax(edited).0.unwrap().text.contains("+ 5000;"));
+    }
+
+    /// Every caller reads the signature of what it calls: a query of its own, which an edit in the body leaves
+    /// as it is.
+    #[test]
+    fn an_edit_in_a_body_does_not_check_its_callers_again() {
+        let callers = (0..20).map(|i| format!("fn c{i}() {{ a({i}); }}\n")).collect::<Vec<_>>().concat();
+        let with = |a: &str| format!("{a}\n{callers}");
+        let (mut db, defs) = one_file(&with("fn a(x: i64) -> i64 { x }"));
+        let ask = |db: &mut Db, text: &str| {
+            db.set_source("a.rok", text.to_string()).unwrap();
+            let before = db.stats();
+            let view = db.sync();
+            for &d in &defs {
+                view.uses(d).unwrap();
+            }
+            delta(db, &before, QueryKind::Uses).executed
+        };
+        assert_eq!(ask(&mut db, &with("fn a(x: i64) -> i64 { x }")), 21);
+        assert_eq!(ask(&mut db, &with("fn a(x: i64) -> i64 { x + 1 }")), 1, "only `a` itself");
+        assert_eq!(ask(&mut db, &with("fn a(x: i64) -> i64 { /* { */ if x > 1 { 2 } else { x } }")), 1);
+        assert_eq!(ask(&mut db, &with("fn a(x: u64) -> i64 { /* { */ if x > 1 { 2 } else { x } }")), 21, "and its callers");
+        // A struct's fields are all signature.
+        let (mut db, defs) = one_file("struct S { x: i64 }\nfn g() { S { x: 1 }; }\n");
+        db.sync().uses(defs[1]).unwrap();
+        let before = db.stats();
+        db.set_source("a.rok", "struct S { y: i64 }\nfn g() { S { x: 1 }; }\n".to_string()).unwrap();
+        db.sync().uses(defs[1]).unwrap();
+        assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 1);
     }
 
     #[test]
     fn moving_items_or_editing_between_them_runs_no_definition() {
         let text = program(40);
-        let mut db = Db::new();
-        db.set_source("src/main.rok", text.clone()).unwrap();
-        db.check();
-        let before = db.stats().clone();
+        let (mut db, _) = one_file(&text);
+        db.sync().check();
+        let before = db.stats();
         // Every item moves down; none changes.
-        db.set_source("src/main.rok", format!("// a new first line\n\n{text}")).unwrap();
-        db.check();
+        check(&mut db, &format!("// a new first line\n\n{text}"));
         assert_eq!(delta(&db, &before, QueryKind::ParseFile).executed, 1);
         assert_eq!(delta(&db, &before, QueryKind::Items).cut_off, 1);
-        assert_eq!(delta(&db, &before, QueryKind::DefParse).executed, 0);
+        assert_eq!(delta(&db, &before, QueryKind::DefForm).executed, 0);
         assert_eq!(delta(&db, &before, QueryKind::Codegen).executed, 0);
+    }
+
+    /// The text again with other whitespace and comments between its tokens and with trailing commas put in
+    /// and taken out: more than `rok fmt` does (#26). Items without errors only.
+    fn reformat(rng: &mut Rng, text: &str) -> String {
+        let tree = parse(text).unwrap();
+        assert_eq!(tree.diagnostics(), [], "{text}");
+        let tokens = tree.tokens();
+        // The closing brackets of lists that hold something.
+        let mut closing = std::collections::HashSet::new();
+        tree.walk(|e| {
+            if let Event::Enter(n) = e
+                && matches!(tree.kind(n), Kind::ParamList | Kind::FieldList | Kind::ArgList | Kind::ArrayExpr | Kind::StructExpr)
+                && !tree.children(n).is_empty()
+            {
+                closing.insert(tree.token_range(n).1 - 1);
+            }
+        });
+        let mut out = String::new();
+        for t in 0..tokens.len() {
+            let trailing = tokens.kind(t) == Kind::Comma && closing.contains(&(t + 1));
+            if trailing && rng.below(2) == 0 {
+                out.push(' ');
+                continue;
+            }
+            if closing.contains(&t) && tokens.kind(t - 1) != Kind::Comma && rng.below(2) == 0 {
+                out.push(',');
+            }
+            let gap = tokens.trivia_before(t);
+            if gap.start != gap.end || rng.below(4) == 0 {
+                out.push_str(rng.pick(&[" ", "\n", "\n\n\t", " // c, )\n", "/* } */", "  /* a /* b */ */ "]));
+            }
+            out.push_str(tree.token_text(text, t));
+        }
+        out
+    }
+
+    #[test]
+    fn formatting_runs_nothing_after_the_form_and_changes_no_name() {
+        for seed in 0..100 {
+            let mut rng = Rng(seed);
+            let text = random_program(&mut rng)
+                + "struct Q { x: i64, y: [u64; 4], }\nfn q(a: i64, b: &mut [i64],) { q([1, 2,][0], Q { x: 1, y }); [3]; f(); [a, b] }\n";
+            let (mut db, defs) = one_file(&text);
+            let ask = |db: &mut Db, text: &str| {
+                db.set_source("a.rok", text.to_string()).unwrap();
+                let view = db.sync();
+                view.check();
+                assert_eq!(*view.items(FileId(0)).defs, *defs);
+                let names = |&d: &DefId| [ResultKey::Resolve(d), ResultKey::TypeCheck(d)].map(|k| view.content_key(&k).unwrap());
+                let uses = |&d: &DefId| (show(view, view.uses(d)), view.result_name::<Uses>(d).unwrap());
+                defs.iter().map(|d| (names(d), uses(d))).collect::<Vec<_>>()
+            };
+            let names = ask(&mut db, &text);
+            let trees: Vec<Tree> = defs.iter().map(|&d| db.sync().def_syntax(d).unwrap().0.as_ref().unwrap().tree.clone()).collect();
+            let before = db.stats();
+            let other = reformat(&mut rng, &text);
+            assert_eq!(ask(&mut db, &other), names, "{text}\n---\n{other}");
+            for kind in [QueryKind::Signature, QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Codegen, QueryKind::Uses] {
+                assert_eq!(delta(&db, &before, kind).executed, 0, "{}", kind.name());
+            }
+            // A place kept as a node is still the same piece of the program, wherever it is now.
+            let view = db.sync();
+            let words = |text: &str| {
+                let t = lex(text).unwrap();
+                let word = |i: usize| text[t.span(i).start as usize..t.span(i).end as usize].to_string();
+                (0..t.len()).map(word).filter(|w| w != ",").collect::<Vec<_>>()
+            };
+            for (&def, tree) in defs.iter().zip(&trees) {
+                let new = view.def_syntax(def).unwrap().0.as_ref().unwrap();
+                let old_start = text.find(&*db_text(&text, view, def, tree)).unwrap();
+                assert_eq!(new.tree.len(), tree.len());
+                for n in 0..u32::try_from(tree.len()).unwrap() - 1 {
+                    let (file, now) = view.node_span(def, NodeId(n)).unwrap();
+                    assert_eq!(file, FileId(0));
+                    let then = tree.span(NodeId(n));
+                    let then = &text[old_start + then.start as usize..old_start + then.end as usize];
+                    assert_eq!(words(&other[now.start as usize..now.end as usize]), words(then));
+                    assert_eq!(new.tree.kind(NodeId(n)), tree.kind(NodeId(n)));
+                }
+            }
+        }
+    }
+
+    /// The text that `tree`, an earlier one of `def`, was parsed from: the item of `text` with its key.
+    fn db_text(text: &str, view: View<'_>, def: DefId, tree: &Tree) -> String {
+        let (key, file) = (view.def_key(def), parse(text).unwrap());
+        let mut same = file.items().into_iter().filter(|&i| {
+            let (first, _) = file.token_range(i);
+            let ns = if file.kind(i) == Kind::Fn { Namespace::Value } else { Namespace::Type };
+            ns == key.ns && file.token_text(text, first + 1) == key.name
+        });
+        let span = file.span(same.nth(key.nth as usize).unwrap());
+        assert_eq!(span.end - span.start, tree.span(tree.root()).end);
+        text[span.start as usize..span.end as usize].to_string()
+    }
+
+    #[test]
+    fn a_form_changes_with_any_token() {
+        let form = |text: &str| {
+            let (mut db, defs) = one_file(text);
+            db.sync().content_key(&ResultKey::Resolve(defs[0])).unwrap()
+        };
+        let texts = [
+            "fn f(a: i64) { a - 1 }",
+            "fn f(a: i64) { a -1; }",
+            "fn f(a: i64) { a + 1 }",
+            "fn f(a: i64) { a - 2 }",
+            "fn f(a: u64) { a - 1 }",
+            "fn f(a: i64) { a; - 1 }",
+            "fn f(a: i64) { a1 }",
+            "fn f(a: i64) { a 1 }",
+            // Errors, where a comma may be what is wrong.
+            "fn f() { g() }",
+            "fn f() { g(,) }",
+            "fn f() { g(a,) }",
+            "fn f() { g(a,,) }",
+            "fn f() { g(a }",
+            "fn f() { g(a, }",
+            "fn f() { \u{a0} }",
+            "fn f() { \u{a1} }",
+        ];
+        let forms: std::collections::HashSet<_> = texts.iter().map(|t| form(t)).collect();
+        assert_eq!(forms.len(), texts.len());
+        assert_eq!(form("fn f() { g(a,) }"), form("fn f() { g(a) }"));
+        assert_eq!(form("fn f() { a - 1 } // c"), form("fn f() {a-1}"));
+    }
+
+    #[test]
+    fn a_file_added_or_removed_is_seen_by_who_looked_for_a_name() {
+        let mut db = Db::new();
+        let caller = db.set_source("m.rok", "fn g() { a(1); }\n".to_string()).unwrap();
+        let g = db.sync().items(caller).defs[0];
+        let unknown = db.sync().uses(g).unwrap();
+        db.set_source("z.rok", "fn a(z: i64) {}\n".to_string()).unwrap();
+        let z = db.sync().uses(g).unwrap();
+        assert_ne!(z, unknown);
+        // Files are looked through by path, not in the order they came.
+        db.set_source("b.rok", "fn a(b: i64) {}\n".to_string()).unwrap();
+        let view = db.sync();
+        assert_eq!(view.files().iter().map(|&f| view.path(f)).collect::<Vec<_>>(), ["b.rok", "m.rok", "z.rok"]);
+        assert_ne!(view.uses(g).unwrap(), z);
+        assert!(db.remove_source("./b.rok").unwrap());
+        assert!(!db.remove_source("b.rok").unwrap(), "it is gone");
+        assert!(!db.remove_source("c.rok").unwrap(), "it was never there");
+        let view = db.sync();
+        assert_eq!((view.file("b.rok"), view.uses(g).unwrap()), (None, z));
+        db.remove_source("z.rok").unwrap();
+        assert_eq!(db.sync().uses(g).unwrap(), unknown);
+        // The caller's own file.
+        db.remove_source("m.rok").unwrap();
+        let view = db.sync();
+        assert_eq!((view.files().len(), view.items(caller).defs.len(), view.check()), (0, 0, 0));
+        assert!(view.def_syntax(g).unwrap().0.is_none());
+        assert!(view.node_span(g, NodeId(0)).is_none());
+    }
+
+    /// An index means one definition for ever: a list or a memo that holds one from before would take another
+    /// definition for it.
+    #[test]
+    fn a_definition_that_went_away_leaves_no_memo_and_its_index_to_nobody() {
+        let (mut db, first) = one_file("fn a() {}\nfn b() { 1 }\n");
+        db.sync().check();
+        db.sync().names(FileId(0)).unwrap();
+        assert_eq!((db.memos.count(first[1]), db.memos.count(FileId(0))), (5, 1));
+        // Another name in the same place, with the same text otherwise.
+        check(&mut db, "fn a() {}\nfn c() { 1 }\n");
+        assert_eq!(db.memos.count(first[1]), 0);
+        let view = db.sync();
+        let now = view.items(FileId(0)).defs.clone();
+        assert_eq!(now[0], first[0]);
+        assert!(!first.contains(&now[1]));
+        assert!(view.def_syntax(first[1]).unwrap().0.is_none());
+        // With its file, too.
+        db.remove_source("a.rok").unwrap();
+        db.set_source("b.rok", "fn d() {}\nfn e() {}\n".to_string()).unwrap();
+        let view = db.sync();
+        let other = view.items(view.file("b.rok").unwrap()).defs.clone();
+        assert!(other.iter().all(|d| !now.contains(d) && !first.contains(d)));
+        assert!(now.iter().all(|&d| db.memos.count(d) == 0));
+        assert_eq!(db.memos.count(FileId(0)), 0);
+    }
+
+    #[test]
+    fn a_definition_removed_and_put_back_is_the_same_key() {
+        let one = "fn a() {}\nfn b() { 1 }\n";
+        let (mut db, defs) = one_file(one);
+        db.sync().check();
+        check(&mut db, "fn a() {}\n");
+        assert!(db.sync().def_syntax(defs[1]).unwrap().0.is_none());
+        assert_eq!(db.sync().items(FileId(0)).defs.len(), 1);
+        check(&mut db, one);
+        let view = db.sync();
+        assert_eq!(*view.items(FileId(0)).defs, *defs);
+        assert_eq!(&*view.def_syntax(defs[1]).unwrap().0.as_ref().unwrap().text, "fn b() { 1 }");
+    }
+
+    /// Asks for `uses` of each definition on a thread of its own, all claimed before any reads another.
+    fn at_once(db: &mut Db, defs: &[DefId]) -> Vec<Result<Stage, Cycle>> {
+        let claimed = Barrier::new(defs.len());
+        db.on_uses = Some(Arc::new(move |_, _| {
+            claimed.wait();
+        }));
+        let view = db.sync();
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = defs.iter().map(|&d| scope.spawn(move || view.uses(d))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        })
+    }
+
+    #[test]
+    fn a_cycle_across_threads_is_every_members_result() {
+        for n in [2, 3, 8] {
+            // f0 reads f1, …, and the last one f0.
+            let text = (0..n).map(|i| format!("fn f{i}() {{ f{}(); }}\n", (i + 1) % n)).collect::<Vec<_>>().concat();
+            let (mut db, defs) = one_file(&text);
+            let results = at_once(&mut db, &defs);
+            let cycle = results[0].clone().unwrap_err();
+            let view = db.sync();
+            let names: Vec<_> = cycle.queries(view).into_iter().map(|(kind, key)| (kind, format!("{key:?}"))).collect();
+            let want: Vec<_> = defs.iter().map(|&d| (QueryKind::Uses, format!("{:?}", KeyName::Def(view.def_key(d))))).collect();
+            assert_eq!(names, want, "in the order they read each other, from the least name");
+            assert!(results.iter().all(|r| *r == Err(cycle.clone())));
+            assert_eq!(db.stats().get(QueryKind::Uses).executed, n, "each once");
+        }
+    }
+
+    #[test]
+    fn who_reads_a_cycle_from_outside_can_report_it() {
+        // `g` isn't in the cycle; it calls something else after it.
+        let (mut db, defs) = one_file("fn f1() { f2(); }\nfn f2() { f1(); }\nfn g() { f1(); a(); }\nfn a() {}\n");
+        let [f1, f2, g] = [defs[0], defs[1], defs[2]];
+        let view = db.sync();
+        let report = view.uses(g).unwrap();
+        assert!(view.uses(f1).is_err() && view.uses(f1) == view.uses(f2));
+        assert!(view.deps(QueryKind::Uses, g.0).last().unwrap().contains("\"a\""), "it went on");
+        // A member's reads end with the one that led back to it.
+        for (of, next) in [(f1, "\"f2\""), (f2, "\"f1\"")] {
+            let last = view.deps(QueryKind::Uses, of.0).pop().unwrap();
+            assert!(last.starts_with("uses ") && last.contains(next), "{last}");
+        }
+        // Nothing changed for them: the cycle is found again by checking, and is the same.
+        let before = db.stats();
+        db.set_source("b.rok", "fn a() {}\n".to_string()).unwrap();
+        assert_eq!(db.sync().uses(g).unwrap(), report);
+        assert_eq!(delta(&db, &before, QueryKind::Uses).cut_off, delta(&db, &before, QueryKind::Uses).executed);
+        // An edit that breaks it.
+        check(&mut db, "fn f1() { f2(); }\nfn f2() { a(); }\nfn g() { f1(); a(); }\nfn a() {}\n");
+        let view = db.sync();
+        assert!(view.uses(f1).is_ok() && view.uses(f2).is_ok());
+        assert_ne!(view.uses(g).unwrap(), report);
+    }
+
+    /// A member of a new cycle that didn't change itself finds out while its memo is checked, or while
+    /// its stored result is looked up. It read nothing after that, as if it had run.
+    #[test]
+    fn a_memo_or_a_stored_result_that_meets_a_cycle_ends_where_a_run_would() {
+        let open = "fn f1() { f2(); a(); }\nfn f2() {}\nfn a() {}\nfn g() { f1(); }\n";
+        let ring = "fn f1() { f2(); a(); }\nfn f2() { f1(); }\nfn a() {}\nfn g() { f1(); }\n";
+        let ask = |db: &mut Db, text: &str| {
+            db.set_source("a.rok", text.to_string()).unwrap();
+            let view = db.sync();
+            let defs = view.items(FileId(0)).defs.iter();
+            defs.map(|&d| (show(view, view.uses(d)), view.deps(QueryKind::Uses, d.0))).collect::<Vec<_>>()
+        };
+        let want = ask(&mut Db::new(), ring);
+        assert!(want[0].0.starts_with("cycle") && want[0].1.last().unwrap().contains("\"f2\""), "{want:?}");
+        // Checked: `f1` has a memo from before.
+        let mut db = Db::new();
+        ask(&mut db, open);
+        assert_eq!(ask(&mut db, ring), want);
+        // Looked up: another workspace stored `f1`'s result.
+        let store = Arc::new(MemStore::default());
+        for text in [open, ring, ring] {
+            let mut db = Db::new();
+            db.set_store(store.clone());
+            assert_eq!(ask(&mut db, text) == want, text == ring);
+        }
+    }
+
+    #[test]
+    fn a_cycle_with_other_members_is_another_result() {
+        let with = |f2: &str| format!("fn f1() {{ f2(); }}\nfn f2() {{ {f2}(); }}\nfn f3() {{ f1(); }}\nfn g() {{ f1(); }}\n");
+        let (mut db, defs) = one_file(&with("f1"));
+        let short = db.sync().uses(defs[3]).unwrap();
+        check(&mut db, &with("f3"));
+        let long = db.sync().uses(defs[3]).unwrap();
+        assert_ne!(long, short, "`g` reports the cycle there is now");
+        let (mut cold, defs) = one_file(&with("f3"));
+        assert_eq!(long, cold.sync().uses(defs[3]).unwrap());
+    }
+
+    /// Yields until as many threads as that wait for another's query.
+    fn until_waiting(db: &Db, n: usize) {
+        while db.waits.count() < n {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn threads_that_need_a_result_being_made_wait_for_it() {
+        let (mut db, defs) = one_file("fn a() {}\n");
+        db.on_uses = Some(Arc::new(|db, _| until_waiting(db, 3)));
+        let view = db.sync();
+        std::thread::scope(|scope| {
+            (0..4).for_each(|_| drop(scope.spawn(|| view.uses(defs[0]).unwrap())));
+        });
+        let s = db.stats().get(QueryKind::Uses);
+        assert_eq!((s.executed, s.hits), (1, 3));
+        assert_eq!(db.waits.count(), 0);
+    }
+
+    #[test]
+    fn a_query_that_panics_lets_go_of_what_it_claimed() {
+        let (mut db, defs) = one_file("fn g() { f1(); }\nfn f1() {}\n");
+        let first = AtomicBool::new(true);
+        // The first thread panics two queries deep, while the other waits for one of them.
+        db.on_uses = Some(Arc::new(move |db, name| {
+            if name == "f1" && first.swap(false, Ordering::Relaxed) {
+                until_waiting(db, 1);
+                panic!("a bug in a query");
+            }
+        }));
+        let view = db.sync();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..2).map(|_| scope.spawn(|| view.uses(defs[0]))).collect();
+            threads.into_iter().map(std::thread::ScopedJoinHandle::join).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1, "the panic stays its thread's");
+        let answer = results.into_iter().find_map(Result::ok).unwrap();
+        let (mut cold, defs) = one_file("fn g() { f1(); }\nfn f1() {}\n");
+        assert_eq!(answer, cold.sync().uses(defs[0]));
     }
 
     /// Two definitions of one length that the first hash of this module (multiply and fold, not
@@ -279,60 +769,53 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert_eq!(one.len(), other.len());
         assert_ne!(hash_str(one), hash_str(other));
 
-        let mut db = Db::new();
-        db.set_source("a.rok", one.to_string()).unwrap();
-        db.check();
-        let def = db.items(FileId(0)).defs[0];
-        let key = db.content_key(&ResultKey::TypeCheck(def)).unwrap();
+        let (mut db, defs) = one_file(one);
+        db.sync().check();
+        let key = db.sync().content_key(&ResultKey::TypeCheck(defs[0])).unwrap();
         db.set_source("a.rok", other.to_string()).unwrap();
-        assert_eq!(&*db.def_syntax(def).0.unwrap().text, other);
-        assert_ne!(db.content_key(&ResultKey::TypeCheck(def)).unwrap(), key);
+        let view = db.sync();
+        assert_eq!(&*view.def_syntax(defs[0]).unwrap().0.as_ref().unwrap().text, other);
+        assert_ne!(view.content_key(&ResultKey::TypeCheck(defs[0])).unwrap(), key);
     }
 
     #[test]
     fn the_same_text_again_is_no_edit() {
-        let mut db = Db::new();
-        db.set_source("a.rok", program(3)).unwrap();
-        db.check();
+        let (mut db, _) = one_file(&program(3));
+        db.sync().check();
         let rev = db.revision();
-        let before = db.stats().clone();
-        db.set_source("a.rok", program(3)).unwrap();
-        db.check();
+        let before = db.stats();
+        check(&mut db, &program(3));
+        // Nor is an edit undone before anyone looked, or a file that came and went.
+        db.set_source("a.rok", program(4)).unwrap();
+        db.set_source("b.rok", program(1)).unwrap();
+        db.remove_source("b.rok").unwrap();
+        check(&mut db, &program(3));
         assert_eq!(db.revision(), rev);
         assert_eq!(delta(&db, &before, QueryKind::ParseFile).executed, 0);
-        assert_eq!(delta(&db, &before, QueryKind::Codegen).hits, 3);
-    }
-
-    #[test]
-    fn a_definition_removed_and_put_back_is_the_same_key() {
-        let mut db = Db::new();
-        let one = "fn a() {}\nfn b() { 1 }\n";
-        db.set_source("a.rok", one.to_string()).unwrap();
-        db.check();
-        let b = db.items(FileId(0)).defs[1];
-        db.set_source("a.rok", "fn a() {}\n".to_string()).unwrap();
-        assert!(db.def_syntax(b).0.is_none());
-        assert_eq!(db.items(FileId(0)).defs.len(), 1);
-        db.set_source("a.rok", one.to_string()).unwrap();
-        assert_eq!(db.items(FileId(0)).defs[1], b);
-        assert_eq!(&*db.def_syntax(b).0.unwrap().text, "fn b() { 1 }");
+        assert_eq!(delta(&db, &before, QueryKind::Codegen).hits, 6);
+        // Two edits before a look are one.
+        db.set_source("a.rok", program(4)).unwrap();
+        check(&mut db, &program(5));
+        assert_eq!(db.revision(), Revision(rev.0 + 1));
+        assert_eq!(delta(&db, &before, QueryKind::ParseFile).executed, 1);
     }
 
     #[test]
     fn names_repeat_by_namespace_and_order() {
-        let mut db = Db::new();
-        db.set_source("a.rok", "fn a() {}\nstruct a {}\nfn a() { 2 }\nfn () {}\n".to_string()).unwrap();
-        let defs = db.items(FileId(0)).defs;
-        let keys: Vec<_> = defs.iter().map(|&d| db.def_key(d)).map(|k| (k.ns, k.name.to_string(), k.nth)).collect();
-        assert_eq!(
-            keys,
-            [
-                (Namespace::Value, "a".to_string(), 0),
-                (Namespace::Type, "a".to_string(), 0),
-                (Namespace::Value, "a".to_string(), 1),
-                (Namespace::Value, String::new(), 0)
-            ]
-        );
+        let (mut db, defs) = one_file("fn a() {}\nstruct a {}\nfn a() { 2 }\nfn () {}\n");
+        let view = db.sync();
+        let keys: Vec<_> = defs.iter().map(|&d| view.def_key(d)).map(|k| (k.ns, k.name, k.nth)).collect();
+        assert_eq!(keys, [(Namespace::Value, "a", 0), (Namespace::Type, "a", 0), (Namespace::Value, "a", 1), (Namespace::Value, "", 0)]);
+    }
+
+    #[test]
+    fn a_list_of_items_is_named_by_every_part_of_their_keys() {
+        let lists = ["", "fn a() {}", "fn b() {}", "struct a {}", "fn a() {} fn a() {}", "fn a() {} fn b() {}", "fn b() {} fn a() {}"];
+        let names = lists.map(|text| {
+            let (db, _) = one_file(text);
+            db.file_items(FileId(0)).fingerprint(&db)
+        });
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
     }
 
     #[test]
@@ -341,16 +824,18 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         let lib = "fn helper() -> i64 { 1 }\n".to_string();
         let mut a = Db::new();
         a.set_source("src/main.rok", main.clone()).unwrap();
+        a.sync();
         a.set_source("src/lib.rok", lib.clone()).unwrap();
         // Another worktree: files added in another order, so every index differs.
         let mut b = Db::new();
         b.set_source("src/lib.rok", lib).unwrap();
+        b.sync();
         b.set_source("src/main.rok", main.clone()).unwrap();
         let keys = |db: &mut Db, path: &str| -> Vec<ContentHash> {
-            let file = db.file(path).unwrap();
-            let defs = db.items(file).defs;
-            let kinds = [ResultKey::DefSyntax, ResultKey::Resolve, ResultKey::TypeCheck];
-            defs.iter().flat_map(|&d| kinds.map(|k| db.content_key(&k(d)).unwrap())).collect()
+            let view = db.sync();
+            let defs = view.items(view.file(path).unwrap()).defs.iter();
+            let kinds = [ResultKey::Resolve, ResultKey::TypeCheck];
+            defs.flat_map(|&d| kinds.map(|k| view.content_key(&k(d)).unwrap())).collect()
         };
         let ka = keys(&mut a, "src/main.rok");
         assert_eq!(ka, keys(&mut b, "src/main.rok"));
@@ -358,8 +843,8 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
 
         b.set_source("src/main.rok", main.replacen("a * 3 + 6;", "a * 3 + 60;", 1)).unwrap();
         let kb = keys(&mut b, "src/main.rok");
-        let changed: Vec<usize> = (0..ka.len()).filter(|&i| ka[i] != kb[i]).map(|i| i / 3).collect();
-        assert_eq!(changed, [6, 6, 6], "only f6's results are named anew");
+        let changed: Vec<usize> = (0..ka.len()).filter(|&i| ka[i] != kb[i]).map(|i| i / 2).collect();
+        assert_eq!(changed, [6, 6], "only f6's results are named anew");
 
         // The same text under another path is another definition: a result may name its file.
         let mut c = Db::new();
@@ -371,11 +856,9 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     #[test]
     fn content_keys_name_the_compilers_build() {
         let key = |build| {
-            let mut db = Db::new();
+            let (mut db, defs) = one_file("fn a() {}\n");
             db.build = build;
-            db.set_source("a.rok", "fn a() {}\n".to_string()).unwrap();
-            let def = db.items(FileId(0)).defs[0];
-            db.content_key(&ResultKey::TypeCheck(def))
+            db.sync().content_key(&ResultKey::TypeCheck(defs[0]))
         };
         assert_eq!(key(BuildId::of(b"one")), key(BuildId::of(b"one")));
         assert_ne!(key(BuildId::of(b"one")), key(BuildId::of(b"two")));
@@ -383,89 +866,147 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert!(key(BuildId::unreadable()).is_err(), "no name, rather than one that another build shares");
     }
 
+    /// A workspace that uses `store`, with everything asked for: the results, and how many were run and loaded.
+    fn build(store: &Arc<MemStore>, build: &Arc<BuildId>, files: &[(&str, &str)]) -> (Vec<Stage>, u64, u64) {
+        let mut db = Db::new();
+        db.build = build.clone();
+        db.set_store(store.clone());
+        for (path, text) in files {
+            db.set_source(path, (*text).to_string()).unwrap();
+        }
+        let view = db.sync();
+        let defs = view.files().iter().flat_map(|&f| view.items(f).defs.iter().copied());
+        let results = defs.flat_map(|d| [view.type_check(d).copied().unwrap(), view.uses(d).unwrap()]).collect();
+        let sum = |f: fn(QueryStats) -> u64| {
+            [QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Uses].map(|k| f(db.stats().get(k))).iter().sum()
+        };
+        (results, sum(|s| s.executed), sum(|s| s.loaded))
+    }
+
+    #[test]
+    fn a_result_another_workspace_made_is_found_without_running_its_query() {
+        let store = Arc::new(MemStore::default());
+        let id = BuildId::of(b"one");
+        let [a, b] = [("a.rok", "fn g() { a(1); b(2); f1(); }\nfn f1() { b(3); }\n"), ("b.rok", "fn a() {}\nfn b() {}\n")];
+        let first = build(&store, &id, &[a, b]);
+        assert_eq!((first.1, first.2), (12, 0), "three queries for each of four definitions");
+        // Another worktree, whose indices differ.
+        assert_eq!(build(&store, &id, &[b, a]), (first.0.clone(), 0, 12));
+        // Formatting is no change.
+        let formatted = ("b.rok", "// moved\nfn a( ) { }\n\nfn b() {}\n");
+        assert_eq!(build(&store, &id, &[a, formatted]), (first.0.clone(), 0, 12));
+        // Another signature: `b` itself, and the two that read it.
+        let edited = ("b.rok", "fn a() {}\nfn b(x: i64) {}\n");
+        let second = build(&store, &id, &[a, edited]);
+        assert_eq!((second.1, second.2), (5, 7));
+        // Both variants are kept: each lookup finds the way that its answers lead.
+        assert_eq!(build(&store, &id, &[a, edited]), (second.0, 0, 12));
+        assert_eq!(build(&store, &id, &[a, b]), (first.0.clone(), 0, 12));
+        // Another compiler finds nothing, and one that can't name itself doesn't look.
+        assert_eq!(build(&store, &BuildId::of(b"two"), &[a, b]), first);
+        let gets = store.gets.load(Ordering::Relaxed);
+        assert_eq!(build(&store, &BuildId::unreadable(), &[a, b]), first);
+        assert_eq!(store.gets.load(Ordering::Relaxed), gets);
+    }
+
+    #[test]
+    fn a_lookup_takes_one_entry_and_one_more_for_each_answer_that_differs() {
+        let store = Arc::new(MemStore::default());
+        let id = BuildId::of(b"one");
+        let gets = |text: &str| {
+            let before = store.gets.load(Ordering::Relaxed);
+            let mut db = Db::new();
+            db.build = id.clone();
+            db.set_store(store.clone());
+            db.set_source("a.rok", text.to_string()).unwrap();
+            let view = db.sync();
+            view.uses(view.items(FileId(0)).defs[0]).unwrap();
+            (store.gets.load(Ordering::Relaxed) - before, db.stats().get(QueryKind::Uses).executed)
+        };
+        let with = |b: &str, c: &str| format!("fn g() {{ b(); c(); }}\nfn b({b}) {{}}\nfn c({c}) {{}}\n");
+        assert_eq!(gets(&with("", "")), (1, 1));
+        assert_eq!(gets(&with("", "")), (1, 0));
+        assert_eq!(gets(&with("", "x: i64")), (2, 1));
+        assert_eq!(gets(&with("", "x: i64")), (2, 0));
+        assert_eq!(gets(&with("x: i64", "x: i64")), (2, 1));
+        assert_eq!(gets(&with("x: i64", "")), (3, 1));
+        assert_eq!(gets(&with("x: i64", "")), (3, 0));
+    }
+
+    #[test]
+    fn a_bad_entry_is_a_miss_and_is_replaced() {
+        let store = Arc::new(MemStore::default());
+        let id = BuildId::of(b"one");
+        let files = [("a.rok", "fn g() { a(); }\nfn a() {}\n")];
+        let first = build(&store, &id, &files);
+        let good = store.entries.lock().unwrap().clone();
+        // Every entry under another's name.
+        let names: Vec<_> = good.keys().copied().collect();
+        let moved = names.iter().zip(good.values().cycle().skip(1)).map(|(&n, e)| (n, e.clone())).collect();
+        // Every entry damaged.
+        let mut damaged = good.clone();
+        for entry in damaged.values_mut() {
+            entry[0] ^= 1;
+        }
+        for bad in [moved, damaged] {
+            *store.entries.lock().unwrap() = bad;
+            assert_eq!(build(&store, &id, &files), first);
+            assert!(*store.entries.lock().unwrap() == good, "each was put back");
+        }
+    }
+
+    #[test]
+    fn a_member_of_a_cycle_is_never_stored() {
+        let store = Arc::new(MemStore::default());
+        let mut db = Db::new();
+        db.set_store(store.clone());
+        db.set_source("a.rok", "fn f1() { f2(); }\nfn f2() { f1(); }\nfn g() { f1(); }\n".to_string()).unwrap();
+        let view = db.sync();
+        for &def in view.items(FileId(0)).defs.iter() {
+            let _ = view.uses(def);
+        }
+        assert_eq!(store.entries.lock().unwrap().len(), 1, "only `g`'s, which reports it");
+    }
+
     #[test]
     fn a_definition_first_asked_for_after_an_edit_has_the_new_text() {
-        let mut db = Db::new();
-        db.set_source("a.rok", "fn a() { 1 }\n".to_string()).unwrap();
-        let a = db.items(FileId(0)).defs[0];
+        let (mut db, defs) = one_file("fn a() { 1 }\n");
         // `a` was never parsed, so there is no memo to check: only its row can say what it is now.
         db.set_source("a.rok", "fn a() { 2 }\n".to_string()).unwrap();
-        assert_eq!(&*db.def_syntax(a).0.unwrap().text, "fn a() { 2 }");
+        assert_eq!(&*db.sync().def_syntax(defs[0]).unwrap().0.as_ref().unwrap().text, "fn a() { 2 }");
     }
 
     #[test]
     fn a_change_in_the_last_of_several_dependencies_is_seen() {
-        let mut db = Db::new();
-        db.set_source("a.rok", "fn a() { b(1) + f1(2) }\n".to_string()).unwrap();
+        let (mut db, defs) = one_file("fn a() { b(1) + f1(2) }\n");
+        let a = defs[0];
         db.set_source("b.rok", "fn b() { 1 }\nfn f1() { 1 }\n".to_string()).unwrap();
-        let a = db.items(FileId(0)).defs[0];
-        let old = db.uses(a);
-        let before = db.stats().clone();
+        let old = db.sync().uses(a);
+        let before = db.stats();
         // `b` is read by its signature: an edit in its body stops there.
         db.set_source("b.rok", "fn b() { 2 }\nfn f1() { 1 }\n".to_string()).unwrap();
-        assert_eq!(db.uses(a), old);
+        assert_eq!(db.sync().uses(a), old);
         assert_eq!(delta(&db, &before, QueryKind::Signature).cut_off, 1);
         assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 0);
         // `f1` is read by its body, last.
         db.set_source("b.rok", "fn b() { 2 }\nfn f1() { 2 }\n".to_string()).unwrap();
-        assert_ne!(db.uses(a), old);
-        assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 1);
-    }
-
-    #[test]
-    fn results_round_trip_through_bytes() {
-        let mut db = Db::new();
-        db.set_source("a.rok", program(9)).unwrap();
-        for &def in db.items(FileId(0)).defs.iter() {
-            let s = db.def_syntax(def).0.unwrap();
-            let back = DefSyntax::decode(&DefSyntax(Some(s.clone())).encode()).unwrap().0.unwrap();
-            assert_eq!((&back.text, &back.tree), (&s.text, &s.tree));
-            let c = db.codegen(def);
-            assert_eq!(Stage::decode(&c.encode()), Some(c));
-        }
-        assert!(DefSyntax::decode(&DefSyntax(None).encode()).unwrap().0.is_none());
-    }
-
-    /// Every way to cut an entry short, one byte more, and every flipped bit.
-    fn damaged(entry: &[u8]) -> Vec<Vec<u8>> {
-        let cut = (0..entry.len()).map(|n| entry[..n].to_vec());
-        let longer = (0..=u8::MAX).map(|b| [entry, &[b]].concat());
-        let flipped = (0..entry.len() * 8).map(|bit| {
-            let mut e = entry.to_vec();
-            e[bit / 8] ^= 1 << (bit % 8);
-            e
-        });
-        cut.chain(longer).chain(flipped).collect()
-    }
-
-    #[test]
-    fn a_damaged_entry_is_refused() {
-        let mut db = Db::new();
-        db.set_source("a.rok", "fn a() -> i64 { 12 }\n".to_string()).unwrap();
-        let def = db.items(FileId(0)).defs[0];
-        for entry in [db.def_syntax(def).encode(), DefSyntax(None).encode()] {
-            assert!(damaged(&entry).iter().all(|e| DefSyntax::decode(e).is_none()));
-        }
-        // These bytes would be a definition's text too, but the entry says they are a stage's.
-        let stage = Stage(ContentHash([1; 32])).encode();
-        assert!(Stage::decode(&stage).is_some());
-        assert!(DefSyntax::decode(&stage).is_none(), "another kind's entry");
-        assert!(damaged(&db.codegen(def).encode()).iter().all(|e| Stage::decode(e).is_none()));
+        assert_ne!(db.sync().uses(a), old);
+        assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 2, "`f1` and `a`");
     }
 
     #[test]
     fn counters_count_and_sampling_times_one_run_in_n() {
         let mut db = Db::new();
+        db.set_threads(1);
         db.set_sample_every(4);
         db.set_source("a.rok", program(16)).unwrap();
-        db.check();
-        let s = db.stats().get(QueryKind::DefParse);
+        db.sync().check();
+        let s = db.stats().get(QueryKind::DefForm);
         assert_eq!(s.executed, 16);
         assert_eq!(s.timed, 4);
         db.set_sample_every(0);
-        db.set_source("a.rok", program(17)).unwrap();
-        db.check();
-        assert_eq!(db.stats().get(QueryKind::DefParse).timed, 4);
+        check(&mut db, &program(17));
+        assert_eq!(db.stats().get(QueryKind::DefForm).timed, 4);
         assert_eq!(db.stats().iter().count(), QueryKind::ALL.len());
     }
 }

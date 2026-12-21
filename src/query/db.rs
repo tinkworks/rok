@@ -1,35 +1,42 @@
-//! The engine: inputs, memos, dependencies, revisions and early cutoff. See docs/query.md.
+//! One workspace: its files and definitions (the inputs), and the memos of the queries over them. See
+//! docs/query.md.
 //!
-//! Each query's result is kept in a memo with the dependencies it read, the revision it was last
-//! checked in and the revision it last changed in. After an edit a memo is checked again by asking
-//! whether any dependency changed since; a query runs again only if one did, and a result equal to the
-//! old one keeps the old change revision, so what read it runs no more (early cutoff). Results are
-//! compared as values: a hash is made only to name one outside this process ([`Db::content_key`]).
+//! Edits and the definition table are written only with `&mut Db`, by [`Db::sync`]. The [`View`] it returns
+//! is shared: while one exists no input changes, so queries can run on any number of threads and read
+//! inputs without a lock.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::build_id::{BuildId, NoBuildId};
+use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
 #[cfg(test)]
-use super::probe::{Signature, Uses};
-use super::queries::{Codegen, DefParse, ItemsQuery, ParseFile, Resolve, TypeCheck};
-use super::stats::Stats;
+use super::probe::{Names, Uses};
+use super::queries::{Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Sig, Signature, Stage, TypeCheck};
+use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
+use super::store::{self, Store};
 use super::text::Text;
+use super::threads;
+use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
-/// Counts edits: every change to an input makes a new revision.
+/// Counts edits: a [`Db::sync`] that finds an input changed makes a new revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Revision(pub u64);
 
 /// A file, by its path relative to the workspace. An index into this database's files: never stored
-/// outside it, where the path names the file.
+/// outside it, where the path names the file, and never given to another path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u32);
 
 /// A definition: a top-level item, by its file, namespace, name and how many items of that name came
 /// before it there. An index into this database's definition table, like [`FileId`].
+///
+/// An index is never given to another definition, even when its own is gone: memos hold indices and
+/// compare them ([`Items`]), so one that changed its meaning would pass for unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DefId(pub u32);
 
@@ -37,56 +44,64 @@ pub struct DefId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum QueryKind {
-    /// Input: a file's text.
-    Source,
-    /// A file's syntax tree.
+    /// Input: which files there are.
+    Files,
+    /// Input made by [`Db::sync`]: a file's text and its tree.
     ParseFile,
-    /// A file's definitions, by key; it also fills the definition table.
+    /// Input made by [`Db::sync`]: a file's definitions, by key.
     Items,
-    /// Input made by `Items`: one definition's text.
+    /// Input made by [`Db::sync`]: one definition's text.
     DefEntry,
-    /// One definition's syntax tree, from its text alone.
+    /// One definition's syntax tree, from its text alone, without what formatting may change.
+    DefForm,
+    /// The same tree with the text and the places in it.
     DefParse,
+    /// What a definition's users see of it.
+    Signature,
     /// Placeholders until name resolution, type checking and code generation exist (#4).
     Resolve,
     TypeCheck,
     Codegen,
-    /// Test-only queries whose dependencies cross files and change between runs (probe.rs).
+    /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
     #[cfg(test)]
-    Signature,
+    Names,
     #[cfg(test)]
     Uses,
 }
 
 impl QueryKind {
     pub const ALL: &[QueryKind] = &[
-        QueryKind::Source,
+        QueryKind::Files,
         QueryKind::ParseFile,
         QueryKind::Items,
         QueryKind::DefEntry,
+        QueryKind::DefForm,
         QueryKind::DefParse,
+        QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
         QueryKind::Codegen,
         #[cfg(test)]
-        QueryKind::Signature,
+        QueryKind::Names,
         #[cfg(test)]
         QueryKind::Uses,
     ];
 
-    /// The kind's name, also in [`Db::content_key`]: unlike its number, another kind doesn't move it.
+    /// The kind's name, also in [`View::content_key`]: unlike its number, another kind doesn't move it.
     pub fn name(self) -> &'static str {
         match self {
-            QueryKind::Source => "source",
+            QueryKind::Files => "files",
             QueryKind::ParseFile => "parse_file",
             QueryKind::Items => "items",
             QueryKind::DefEntry => "def_entry",
+            QueryKind::DefForm => "def_form",
             QueryKind::DefParse => "def_parse",
+            QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
-            QueryKind::Signature => "signature",
+            QueryKind::Names => "names",
             #[cfg(test)]
             QueryKind::Uses => "uses",
         }
@@ -94,95 +109,10 @@ impl QueryKind {
 }
 
 /// What a query read: a kind and the index of its key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Dep {
     pub(super) kind: QueryKind,
     pub(super) index: u32,
-}
-
-/// A result, what was read to make it, and when.
-pub(super) struct Memo<V> {
-    pub(super) value: V,
-    pub(super) deps: Vec<Dep>,
-    /// The last revision in which it was known to be up to date.
-    verified_at: Revision,
-    /// The last revision in which its value changed.
-    changed_at: Revision,
-}
-
-pub(super) struct Slot<V> {
-    pub(super) memo: Option<Memo<V>>,
-    /// Being run or checked: met again on the way down, it is a cycle.
-    active: bool,
-}
-
-/// One kind's memos, indexed by key.
-pub(super) struct Table<V> {
-    slots: Vec<Slot<V>>,
-}
-
-impl<V> Default for Table<V> {
-    fn default() -> Self {
-        Table { slots: Vec::new() }
-    }
-}
-
-impl<V> Table<V> {
-    fn slot(&mut self, i: usize) -> &mut Slot<V> {
-        if i >= self.slots.len() {
-            self.slots.resize_with(i.saturating_add(1), || Slot { memo: None, active: false });
-        }
-        &mut self.slots[i]
-    }
-
-    pub(super) fn memo(&self, i: usize) -> Option<&Memo<V>> {
-        self.slots.get(i).and_then(|s| s.memo.as_ref())
-    }
-}
-
-/// A result a query can return: cheap to clone (shared parts behind `Arc`).
-pub(super) trait Value: Clone {
-    /// Whether a reader can't tell this result from the one before, by comparing them, not their hashes.
-    fn same(&self, old: &Self) -> bool;
-
-    /// A stable hash of everything a reader can see: equal exactly when [`Value::same`] says so. Asked
-    /// for only to name a result outside this process.
-    fn fingerprint(&self, db: &Db) -> ContentHash;
-}
-
-/// A key: a dense index.
-pub(super) trait Key: Copy {
-    fn index(self) -> u32;
-}
-
-impl Key for FileId {
-    fn index(self) -> u32 {
-        self.0
-    }
-}
-
-impl Key for DefId {
-    fn index(self) -> u32 {
-        self.0
-    }
-}
-
-/// One kind of query: where its memos are and how to compute it.
-pub(super) trait Query {
-    type Key: Key;
-    type Value: Value;
-    const KIND: QueryKind;
-    fn table(db: &mut Db) -> &mut Table<Self::Value>;
-    fn execute(db: &mut Db, key: Self::Key) -> Self::Value;
-}
-
-pub(super) struct File {
-    pub(super) path: Box<str>,
-    pub(super) text: Text,
-    changed_at: Revision,
-    /// Every definition ever found in the file, by name, in the order they were made.
-    pub(super) by_name: HashMap<Box<str>, Vec<DefId>>,
-    pub(super) defs: Vec<DefId>,
 }
 
 /// Whether a name is a value's (a function) or a type's (a struct): one of each may share a name.
@@ -202,20 +132,6 @@ impl Namespace {
     }
 }
 
-/// One row of the definition table: an input that `Items` writes.
-pub(super) struct DefEntry {
-    pub(super) file: FileId,
-    pub(super) ns: Namespace,
-    pub(super) name: Box<str>,
-    pub(super) nth: u32,
-    /// The item's text; `None` when it is gone. Not where it is: moving an item changes nothing that
-    /// reads the row.
-    pub(super) text: Option<Text>,
-    pub(super) changed_at: Revision,
-    /// The last run of `Items` that found it.
-    pub(super) pass: u64,
-}
-
 /// A definition's key, to show or compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefKey<'a> {
@@ -225,18 +141,82 @@ pub struct DefKey<'a> {
     pub nth: u32,
 }
 
+/// Any key, by name rather than by index, so that it means the same in every database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum KeyName<'a> {
+    Workspace,
+    File(&'a str),
+    Def(DefKey<'a>),
+}
+
+/// A file's definitions in source order. A reader sees their keys only, so an edit inside a body, or
+/// one that only moves items, leaves it unchanged.
+#[derive(Clone, Debug)]
+pub struct Items {
+    /// Compared as indices: right only because an index names one definition for ever ([`DefId`]).
+    pub defs: Arc<[DefId]>,
+    /// The keys' hash, once asked for.
+    keys_hash: OnceLock<ContentHash>,
+}
+
+impl Items {
+    fn new(defs: Vec<DefId>) -> Self {
+        Items { defs: defs.into(), keys_hash: OnceLock::new() }
+    }
+
+    pub(super) fn fingerprint(&self, db: &Db) -> ContentHash {
+        *self.keys_hash.get_or_init(|| {
+            let mut h = StableHasher::new("items");
+            for &def in self.defs.iter() {
+                let k = db.def_key(def);
+                h.write_str(k.ns.name()).write_str(k.name).write_u64(u64::from(k.nth));
+            }
+            h.finish()
+        })
+    }
+}
+
+struct File {
+    path: Box<str>,
+    /// What the caller last set; `None` when the file isn't there.
+    text: Option<Text>,
+    /// What the last sync saw, and everything below was made from.
+    parsed: Option<Parsed>,
+    parsed_at: Revision,
+    items: Items,
+    items_at: Revision,
+    /// Every definition ever found in the file, by name, in the order they were made.
+    by_name: HashMap<Box<str>, Vec<DefId>>,
+    defs: Vec<DefId>,
+}
+
+/// One row of the definition table.
+struct DefEntry {
+    file: FileId,
+    ns: Namespace,
+    name: Box<str>,
+    nth: u32,
+    /// The item's text; `None` when it is gone.
+    text: Option<Text>,
+    changed_at: Revision,
+    /// Where the item starts in its file. No query can read it, so moving an item changes none:
+    /// only [`View::node_span`] does, to show a place.
+    start: u32,
+    /// The last sync of its file that found it.
+    pass: u64,
+}
+
 /// The hash of a definition's text, or of its absence.
-pub(super) fn text_hash(text: Option<&Text>) -> ContentHash {
+fn text_hash(text: Option<&Text>) -> ContentHash {
     text.map_or_else(|| StableHasher::new("absent").finish(), Text::hash)
 }
 
-/// A result to name with [`Db::content_key`]. These are the front end's: named by what they read and
+/// A result to name with [`View::content_key`]. These are the front end's: named by what they read and
 /// nothing else, so every target shares them. An artifact will be a variant of its own that can't be
 /// made without its back end, instance and target (docs/query.md); until then `codegen` has no name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKey {
-    DefSyntax(DefId),
     Resolve(DefId),
     TypeCheck(DefId),
 }
@@ -256,36 +236,51 @@ impl std::error::Error for BadPath {}
 /// One spelling for each file, since the path is part of a result's name: `./src//a.rok` is `src/a.rok`.
 fn normal_path(path: &str) -> Result<String, BadPath> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    let drive = parts.first().is_some_and(|p| p.ends_with(':'));
+    // `C:/a.rok`, and `C:a.rok`, which is relative to that drive's own folder.
+    let drive = parts.first().is_some_and(|p| p.as_bytes().get(1) == Some(&b':'));
     if path.starts_with('/') || path.contains('\\') || drive || parts.is_empty() || parts.contains(&"..") {
         return Err(BadPath(path.into()));
     }
     Ok(parts.join("/"))
 }
 
-/// The compiler's queries and their memos, for one workspace.
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What queries that ran left to do, from every thread that ran some.
+#[derive(Default)]
+pub(super) struct Done {
+    pub(super) stats: Stats,
+    /// The memos made in this revision, to put in place of the old ones at the next sync.
+    pub(super) ran: Vec<Dep>,
+}
+
+/// The compiler's inputs, queries and memos, for one workspace.
 pub struct Db {
-    revision: Revision,
+    pub(super) revision: Revision,
     files: Vec<File>,
     paths: HashMap<Box<str>, FileId>,
+    /// The files that are there, by path, so that their order is the same in every database.
+    present: Vec<FileId>,
+    present_at: Revision,
+    /// Files set or removed since the last sync.
+    dirty: Vec<FileId>,
     defs: Vec<DefEntry>,
     pass: u64,
-    pub(super) parse_file: Table<<ParseFile as Query>::Value>,
-    pub(super) items: Table<<ItemsQuery as Query>::Value>,
-    pub(super) def_parse: Table<<DefParse as Query>::Value>,
-    pub(super) resolve: Table<<Resolve as Query>::Value>,
-    pub(super) type_check: Table<<TypeCheck as Query>::Value>,
-    pub(super) codegen: Table<<Codegen as Query>::Value>,
-    #[cfg(test)]
-    pub(super) signature: Table<<Signature as Query>::Value>,
-    #[cfg(test)]
-    pub(super) uses: Table<<Uses as Query>::Value>,
+    pub(super) memos: Memos,
+    pub(super) waits: Waits,
+    /// Names the next thread's claims.
+    pub(super) next_worker: AtomicU64,
+    pub(super) done: Mutex<Done>,
     pub(super) build: Arc<BuildId>,
-    /// The dependencies of each query running, innermost last.
-    stack: Vec<Vec<Dep>>,
-    /// Dependency lists of replaced memos, to reuse.
-    spare: Vec<Vec<Dep>>,
-    stats: Stats,
+    pub(super) store: Option<Arc<dyn Store>>,
+    pub(super) sample_every: u64,
+    threads: usize,
+    /// How long the first thread runs queries alone before others start.
+    pub(super) patience: Duration,
+    #[cfg(test)]
+    pub(super) on_uses: Option<super::probe::Hook>,
 }
 
 impl Default for Db {
@@ -295,27 +290,28 @@ impl Default for Db {
 }
 
 impl Db {
+    /// Uses every core; see [`Db::set_threads`].
     pub fn new() -> Self {
         Db {
             revision: Revision(0),
             files: Vec::new(),
             paths: HashMap::new(),
+            present: Vec::new(),
+            present_at: Revision(0),
+            dirty: Vec::new(),
             defs: Vec::new(),
             pass: 0,
-            parse_file: Table::default(),
-            items: Table::default(),
-            def_parse: Table::default(),
-            resolve: Table::default(),
-            type_check: Table::default(),
-            codegen: Table::default(),
-            #[cfg(test)]
-            signature: Table::default(),
-            #[cfg(test)]
-            uses: Table::default(),
+            memos: Memos::default(),
+            waits: Waits::default(),
+            next_worker: AtomicU64::new(1),
+            done: Mutex::default(),
             build: BuildId::running(),
-            stack: Vec::new(),
-            spare: Vec::new(),
-            stats: Stats::default(),
+            store: None,
+            sample_every: DEFAULT_SAMPLE_EVERY,
+            threads: std::thread::available_parallelism().map_or(1, usize::from),
+            patience: threads::PATIENCE,
+            #[cfg(test)]
+            on_uses: None,
         }
     }
 
@@ -323,190 +319,197 @@ impl Db {
         self.revision
     }
 
-    pub fn stats(&self) -> &Stats {
-        &self.stats
+    pub fn stats(&self) -> Stats {
+        lock(&self.done).stats.clone()
     }
 
-    /// Times one run in `n` of each kind of query; 0 times none. The counters are always on.
+    /// Times one run in `n` of each kind of query on each thread; 0 times none. The counters are always on.
     pub fn set_sample_every(&mut self, n: u64) {
-        self.stats.sample_every = n;
+        self.sample_every = n;
     }
 
-    /// Sets a file's text. `path` is relative to the workspace and separated by `/` on every host, so
-    /// that results made from it can be shared with another worktree (#13); `.` and empty parts are
-    /// dropped. Case, Unicode form and symbolic links are the caller's: pass the name the directory
-    /// lists. The same text again is no edit: the revision stays.
+    /// How many threads [`View::check`] may use, at least 1. The results are the same for any number.
+    pub fn set_threads(&mut self, n: usize) {
+        self.threads = n.max(1);
+    }
+
+    /// Where results made elsewhere are looked up before their queries run, and new ones are put (#13).
+    pub fn set_store(&mut self, store: Arc<dyn Store>) {
+        self.store = Some(store);
+    }
+
+    /// Sets a file's text, adding the file if it is new. `path` is relative to the workspace and
+    /// separated by `/` on every host, so that results made from it can be shared with another worktree
+    /// (#13); `.` and empty parts are dropped. Case, Unicode form and symbolic links are the caller's: pass
+    /// the name the directory lists. Queries see it after the next [`Db::sync`].
     pub fn set_source(&mut self, path: &str, text: String) -> Result<FileId, BadPath> {
         let path = normal_path(path)?;
-        if let Some(&id) = self.paths.get(&*path) {
-            if *self.files[id.0 as usize].text == *text {
-                return Ok(id);
-            }
-            self.revision = Revision(self.revision.0.saturating_add(1));
-            let file = &mut self.files[id.0 as usize];
-            file.text = Text::new(text);
-            file.changed_at = self.revision;
-            return Ok(id);
+        let id = if let Some(&id) = self.paths.get(&*path) {
+            id
+        } else {
+            let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
+            self.files.push(File {
+                path: path.as_str().into(),
+                text: None,
+                parsed: None,
+                parsed_at: Revision(0),
+                items: Items::new(Vec::new()),
+                items_at: Revision(0),
+                by_name: HashMap::new(),
+                defs: Vec::new(),
+            });
+            self.paths.insert(path.into(), id);
+            id
+        };
+        let file = &mut self.files[id.0 as usize];
+        if file.text.as_deref() != Some(&*text) {
+            file.text = Some(Text::new(text));
+            self.dirty.push(id);
         }
-        self.revision = Revision(self.revision.0.saturating_add(1));
-        let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
-        self.files.push(File {
-            path: path.as_str().into(),
-            text: Text::new(text),
-            changed_at: self.revision,
-            by_name: HashMap::new(),
-            defs: Vec::new(),
-        });
-        self.paths.insert(path.into(), id);
         Ok(id)
     }
 
-    pub fn file(&self, path: &str) -> Option<FileId> {
-        self.paths.get(&*normal_path(path).ok()?).copied()
-    }
-
-    pub fn files(&self) -> impl Iterator<Item = FileId> + use<> {
-        (0..u32::try_from(self.files.len()).unwrap_or(u32::MAX)).map(FileId)
-    }
-
-    pub fn path(&self, file: FileId) -> &str {
-        &self.files[file.0 as usize].path
-    }
-
-    pub fn def_key(&self, def: DefId) -> DefKey<'_> {
-        let e = &self.defs[def.0 as usize];
-        DefKey { file: &self.files[e.file.0 as usize].path, ns: e.ns, name: &e.name, nth: e.nth }
-    }
-
-    // The engine.
-
-    /// A query's result, recorded as a dependency of the query running.
-    pub(super) fn get<Q: Query>(&mut self, key: Q::Key) -> Q::Value {
-        self.fresh::<Q>(key);
-        self.record(Dep { kind: Q::KIND, index: key.index() });
-        Q::table(self).memo(key.index() as usize).expect("a fresh query has a memo").value.clone()
-    }
-
-    fn record(&mut self, dep: Dep) {
-        if let Some(frame) = self.stack.last_mut() {
-            frame.push(dep);
+    /// Removes a file and with it its definitions, from the next [`Db::sync`] on. Whether it was there.
+    pub fn remove_source(&mut self, path: &str) -> Result<bool, BadPath> {
+        let Some(&id) = self.paths.get(&*normal_path(path)?) else { return Ok(false) };
+        let was = self.files[id.0 as usize].text.take().is_some();
+        if was {
+            self.dirty.push(id);
         }
+        Ok(was)
     }
 
-    /// Brings a query's memo up to date, running it if what it read changed, and returns the revision
-    /// its result last changed in.
-    pub(super) fn fresh<Q: Query>(&mut self, key: Q::Key) -> Revision {
-        let i = key.index() as usize;
-        let now = self.revision;
-        let slot = Q::table(self).slot(i);
-        assert!(!slot.active, "query cycle through {} {i}", Q::KIND.name());
-        if let Some(memo) = &mut slot.memo {
-            if memo.verified_at == now {
-                let changed_at = memo.changed_at;
-                self.stats.kind(Q::KIND).hits += 1;
-                return changed_at;
+    /// Brings the inputs up to date with the edits since the last call: parses each changed file, on
+    /// several threads if there are several, and then updates the definition table file by file. A
+    /// new revision only if a text or the set of files changed.
+    pub fn sync(&mut self) -> View<'_> {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        dirty.retain(|f| {
+            let file = &self.files[f.0 as usize];
+            file.text.as_ref() != file.parsed.as_ref().map(|p| &p.text)
+        });
+        // By path, so that definitions are numbered alike whatever order the files were set in.
+        dirty.sort_by_key(|f| &self.files[f.0 as usize].path);
+        dirty.dedup();
+        if !dirty.is_empty() {
+            self.settle();
+            self.revision = Revision(self.revision.0.saturating_add(1));
+            let parsed = self.parse(&dirty);
+            for (&file, parsed) in dirty.iter().zip(parsed) {
+                self.update_file(file, parsed);
             }
-            let since = memo.verified_at;
-            let deps = std::mem::take(&mut memo.deps);
-            slot.active = true;
-            let changed = deps.iter().any(|&d| self.changed_after(d, since));
-            let slot = Q::table(self).slot(i);
-            slot.active = false;
-            if let Some(memo) = &mut slot.memo {
-                memo.deps = deps;
-                if !changed {
-                    memo.verified_at = now;
-                    let changed_at = memo.changed_at;
-                    self.stats.kind(Q::KIND).verified += 1;
-                    return changed_at;
-                }
+            if self.present_at == self.revision {
+                self.present.sort_by_key(|f| &self.files[f.0 as usize].path);
             }
+            self.memos.grow(self.files.len(), self.defs.len());
         }
-        self.execute::<Q>(key)
+        View(self)
     }
 
-    fn execute<Q: Query>(&mut self, key: Q::Key) -> Revision {
-        let i = key.index() as usize;
-        Q::table(self).slot(i).active = true;
-        let frame = self.spare.pop().unwrap_or_default();
-        self.stack.push(frame);
-        let start = self.stats.should_time(Q::KIND).then(Instant::now);
-        let value = Q::execute(self, key);
-        let nanos = start.map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        let deps = self.stack.pop().unwrap_or_default();
+    /// Puts each memo made in the last revision in place of the one before it.
+    fn settle(&mut self) {
+        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for dep in done.ran.drain(..) {
+            self.memos.settle(dep);
+        }
+    }
+
+    fn parse(&mut self, files: &[FileId]) -> Vec<Option<Parsed>> {
+        let parsed: Vec<OnceLock<Parsed>> = files.iter().map(|_| OnceLock::new()).collect();
+        let timed = AtomicU64::new(0);
+        threads::each(
+            self.threads,
+            files.len(),
+            1,
+            self.patience,
+            || (),
+            |(), i| {
+                let Some(text) = &self.files[files[i].0 as usize].text else { return false };
+                let start = Instant::now();
+                let tree = parse(text).ok().map(Arc::new);
+                let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                timed.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+                // Each index is given out once.
+                let _ = parsed[i].set(Parsed { tree, text: text.clone() });
+                true
+            },
+        );
+        let parsed: Vec<_> = parsed.into_iter().map(OnceLock::into_inner).collect();
+        let n = u64::try_from(parsed.iter().flatten().count()).unwrap_or(u64::MAX);
+        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let s = done.stats.kind(QueryKind::ParseFile);
+        s.executed += n;
+        s.timed += n;
+        s.timed_nanos = s.timed_nanos.saturating_add(timed.into_inner());
+        parsed
+    }
+
+    /// Cuts each `fn` and `struct` out of the file's tree by its span and updates its row. Error nodes
+    /// between items define nothing. `None` is a file that is gone.
+    fn update_file(&mut self, id: FileId, parsed: Option<Parsed>) {
+        let start = Instant::now();
         let now = self.revision;
-        let slot = Q::table(self).slot(i);
-        slot.active = false;
-        let (changed_at, cut_off) = match &slot.memo {
-            Some(old) if value.same(&old.value) => (old.changed_at, true),
-            _ => (now, false),
-        };
-        let old = slot.memo.replace(Memo { value, deps, verified_at: now, changed_at });
-        if let Some(mut old) = old {
-            old.deps.clear();
-            self.spare.push(old.deps);
-        }
-        let s = self.stats.kind(Q::KIND);
-        s.executed += 1;
-        s.cut_off += u64::from(cut_off);
-        if let Some(n) = nanos {
-            s.timed += 1;
-            s.timed_nanos = s.timed_nanos.saturating_add(n);
-        }
-        changed_at
-    }
-
-    /// Whether what `dep` names changed after `since`, bringing it up to date first.
-    fn changed_after(&mut self, dep: Dep, since: Revision) -> bool {
-        let changed_at = match dep.kind {
-            QueryKind::Source => self.files[dep.index as usize].changed_at,
-            QueryKind::DefEntry => self.def_entry_fresh(DefId(dep.index)),
-            QueryKind::ParseFile => self.fresh::<ParseFile>(FileId(dep.index)),
-            QueryKind::Items => self.fresh::<ItemsQuery>(FileId(dep.index)),
-            QueryKind::DefParse => self.fresh::<DefParse>(DefId(dep.index)),
-            QueryKind::Resolve => self.fresh::<Resolve>(DefId(dep.index)),
-            QueryKind::TypeCheck => self.fresh::<TypeCheck>(DefId(dep.index)),
-            QueryKind::Codegen => self.fresh::<Codegen>(DefId(dep.index)),
-            #[cfg(test)]
-            QueryKind::Signature => self.fresh::<Signature>(DefId(dep.index)),
-            #[cfg(test)]
-            QueryKind::Uses => self.fresh::<Uses>(DefId(dep.index)),
-        };
-        changed_at > since
-    }
-
-    // Inputs, read from inside queries.
-
-    /// A file's text, recorded as a dependency.
-    pub(super) fn source(&mut self, file: FileId) -> Text {
-        self.record(Dep { kind: QueryKind::Source, index: file.0 });
-        self.files[file.0 as usize].text.clone()
-    }
-
-    /// Brings a definition's row up to date, by checking its file's `Items`, which writes it.
-    fn def_entry_fresh(&mut self, def: DefId) -> Revision {
-        let file = self.defs[def.0 as usize].file;
-        self.fresh::<ItemsQuery>(file);
-        self.defs[def.0 as usize].changed_at
-    }
-
-    /// A definition's text, recorded as a dependency on the definition's row alone: an edit elsewhere
-    /// in the file leaves the row, and so this read, unchanged. `None` when the definition is gone.
-    pub(super) fn def_source(&mut self, def: DefId) -> Option<Text> {
-        self.def_entry_fresh(def);
-        self.record(Dep { kind: QueryKind::DefEntry, index: def.0 });
-        self.defs[def.0 as usize].text.clone()
-    }
-
-    /// Starts a run of `Items` over a file: definitions not found again before [`Db::end_items`] are gone.
-    pub(super) fn begin_items(&mut self) -> u64 {
         self.pass = self.pass.saturating_add(1);
-        self.pass
+        let pass = self.pass;
+        let old = self.files[id.0 as usize].items.defs.clone();
+        let mut defs = Vec::with_capacity(old.len());
+        // Whether every item so far is the one that was in its place before, as after an edit in a body:
+        // then the next one probably is too, and needs no lookup by name.
+        let mut in_step = true;
+        if let Some(Parsed { tree: Some(tree), text }) = &parsed {
+            for item in tree.items() {
+                let ns = match tree.kind(item) {
+                    Kind::Fn => Namespace::Value,
+                    Kind::Struct => Namespace::Type,
+                    _ => continue,
+                };
+                let name = item_name(tree, item, text);
+                let same = old.get(defs.len()).copied().filter(|d| {
+                    let e = &self.defs[d.0 as usize];
+                    in_step && e.ns == ns && *e.name == *name
+                });
+                in_step = same.is_some();
+                let def = same.unwrap_or_else(|| self.find_or_add(id, ns, name, pass));
+                self.update_row(def, text, tree.span(item), pass);
+                defs.push(def);
+            }
+        }
+        let file = &mut self.files[id.0 as usize];
+        for &def in &file.defs {
+            let e = &mut self.defs[def.0 as usize];
+            if e.pass != pass && e.text.is_some() {
+                e.text = None;
+                e.changed_at = now;
+                // Whatever read them runs again: a query without a memo is one that changed.
+                self.memos.forget(def);
+            }
+        }
+        if file.parsed.is_some() != parsed.is_some() {
+            self.present_at = now;
+            if parsed.is_some() {
+                self.present.push(id);
+            } else {
+                self.present.retain(|&f| f != id);
+                self.memos.forget(id);
+            }
+        }
+        file.parsed = parsed;
+        file.parsed_at = now;
+        let same = *file.items.defs == *defs;
+        if !same {
+            file.items = Items::new(defs);
+            file.items_at = now;
+        }
+        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let s = done.stats.kind(QueryKind::Items);
+        s.executed += 1;
+        s.cut_off += u64::from(same);
+        s.timed += 1;
+        s.timed_nanos = s.timed_nanos.saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
 
-    /// Records an item found by `Items`: finds or makes its row and updates it.
-    pub(super) fn found_item(&mut self, file: FileId, ns: Namespace, name: &str, text: &str, pass: u64) -> DefId {
-        let now = self.revision;
+    /// The row of the next item of this name: the first that this pass hasn't found, or a new one.
+    fn find_or_add(&mut self, file: FileId, ns: Namespace, name: &str, pass: u64) -> DefId {
         let f = &mut self.files[file.0 as usize];
         let defs = &mut self.defs;
         let ids = f.by_name.get(name).map_or_default(Vec::as_slice);
@@ -514,88 +517,248 @@ impl Db {
             let e = &defs[d.0 as usize];
             e.ns == ns && e.pass != pass
         });
-        let def = if let Some(def) = found {
-            def
-        } else {
-            let nth = u32::try_from(ids.iter().filter(|d| defs[d.0 as usize].ns == ns).count()).unwrap_or(u32::MAX);
-            let def = DefId(u32::try_from(defs.len()).expect("fewer than 2^32 definitions"));
-            defs.push(DefEntry { file, ns, name: name.into(), nth, text: None, changed_at: now, pass });
-            f.by_name.entry(name.into()).or_default().push(def);
-            f.defs.push(def);
-            def
-        };
-        let e = &mut defs[def.0 as usize];
-        e.pass = pass;
-        if e.text.as_deref() != Some(text) {
-            e.text = Some(Text::new(text));
-            e.changed_at = now;
+        if let Some(def) = found {
+            return def;
         }
+        let nth = u32::try_from(ids.iter().filter(|d| defs[d.0 as usize].ns == ns).count()).unwrap_or(u32::MAX);
+        let def = DefId(u32::try_from(defs.len()).expect("fewer than 2^32 definitions"));
+        defs.push(DefEntry { file, ns, name: name.into(), nth, text: None, changed_at: self.revision, start: 0, pass });
+        f.by_name.entry(name.into()).or_default().push(def);
+        f.defs.push(def);
         def
     }
 
-    /// Ends a run of `Items`: what it didn't find is gone.
-    pub(super) fn end_items(&mut self, file: FileId, pass: u64) {
-        let now = self.revision;
-        for &def in &self.files[file.0 as usize].defs {
-            let e = &mut self.defs[def.0 as usize];
-            if e.pass != pass && e.text.is_some() {
-                e.text = None;
-                e.changed_at = now;
-            }
+    fn update_row(&mut self, def: DefId, text: &str, span: Span, pass: u64) {
+        let text = text.get(span.start as usize..span.end as usize).unwrap_or_default();
+        let e = &mut self.defs[def.0 as usize];
+        e.pass = pass;
+        e.start = span.start;
+        if e.text.as_deref() != Some(text) {
+            e.text = Some(Text::new(text));
+            e.changed_at = self.revision;
         }
     }
 
-    /// The fingerprint of what `dep` names, which must be up to date.
-    fn dep_fingerprint(&self, dep: Dep) -> ContentHash {
-        fn memo<V: Value>(db: &Db, table: &Table<V>, i: usize) -> ContentHash {
-            table.memo(i).expect("what a fresh query read has a memo").value.fingerprint(db)
-        }
+    // Read by queries, through `Cx`, which records them.
+
+    pub(super) fn present(&self) -> &[FileId] {
+        &self.present
+    }
+
+    pub(super) fn file_items(&self, file: FileId) -> &Items {
+        &self.files[file.0 as usize].items
+    }
+
+    pub(super) fn def_text(&self, def: DefId) -> Option<&Text> {
+        self.defs[def.0 as usize].text.as_ref()
+    }
+
+    pub(super) fn def_key(&self, def: DefId) -> DefKey<'_> {
+        let e = &self.defs[def.0 as usize];
+        DefKey { file: &self.files[e.file.0 as usize].path, ns: e.ns, name: &e.name, nth: e.nth }
+    }
+
+    /// The revision an input last changed in; `None` for a query.
+    pub(super) fn input_changed_at(&self, dep: Dep) -> Option<Revision> {
         let i = dep.index as usize;
         match dep.kind {
-            QueryKind::Source => self.files[i].text.hash(),
-            QueryKind::DefEntry => text_hash(self.defs[i].text.as_ref()),
-            QueryKind::ParseFile => memo(self, &self.parse_file, i),
-            QueryKind::Items => memo(self, &self.items, i),
-            QueryKind::DefParse => memo(self, &self.def_parse, i),
-            QueryKind::Resolve => memo(self, &self.resolve, i),
-            QueryKind::TypeCheck => memo(self, &self.type_check, i),
-            QueryKind::Codegen => memo(self, &self.codegen, i),
-            #[cfg(test)]
-            QueryKind::Signature => memo(self, &self.signature, i),
-            #[cfg(test)]
-            QueryKind::Uses => memo(self, &self.uses, i),
+            QueryKind::Files => Some(self.present_at),
+            QueryKind::ParseFile => Some(self.files[i].parsed_at),
+            QueryKind::Items => Some(self.files[i].items_at),
+            QueryKind::DefEntry => Some(self.defs[i].changed_at),
+            _ => None,
         }
+    }
+
+    /// The hash of what `dep` names, which must be up to date.
+    pub(super) fn fingerprint(&self, dep: Dep) -> ContentHash {
+        let i = dep.index as usize;
+        with_query!(dep.kind, Q => self.memos.current::<Q>(dep.index).fingerprint(self);
+            QueryKind::Files => {
+                let mut h = StableHasher::new("files");
+                for f in &self.present {
+                    h.write_str(&self.files[f.0 as usize].path);
+                }
+                h.finish()
+            },
+            QueryKind::ParseFile => text_hash(self.files[i].parsed.as_ref().map(|p| &p.text)),
+            QueryKind::Items => self.files[i].items.fingerprint(self),
+            QueryKind::DefEntry => text_hash(self.defs[i].text.as_ref()),
+        )
+    }
+
+    pub(super) fn key_name(&self, dep: Dep) -> KeyName<'_> {
+        fn name<K: Key>(db: &Db, index: u32) -> KeyName<'_> {
+            if K::IS_FILE { KeyName::File(&db.files[index as usize].path) } else { KeyName::Def(db.def_key(DefId(index))) }
+        }
+        with_query!(dep.kind, Q => name::<<Q as Query>::Key>(self, dep.index);
+            QueryKind::Files => KeyName::Workspace,
+            QueryKind::ParseFile | QueryKind::Items => name::<FileId>(self, dep.index),
+            QueryKind::DefEntry => name::<DefId>(self, dep.index),
+        )
+    }
+
+    /// The index of a key named elsewhere; `None` if this database never saw it.
+    pub(super) fn find_key(&self, name: KeyName<'_>) -> Option<u32> {
+        match name {
+            KeyName::Workspace => Some(0),
+            KeyName::File(path) => self.paths.get(path).map(|f| f.0),
+            KeyName::Def(k) => {
+                let ids = self.files[self.paths.get(k.file)?.0 as usize].by_name.get(k.name)?;
+                ids.iter().map(|d| d.0).find(|&d| self.def_key(DefId(d)) == k)
+            }
+        }
+    }
+}
+
+fn item_name<'a>(tree: &Tree, item: NodeId, text: &'a str) -> &'a str {
+    let (first, _) = tree.token_range(item);
+    let name = first.saturating_add(1);
+    if tree.tokens().kind(name) == Kind::Ident { tree.token_text(text, name) } else { "" }
+}
+
+/// The workspace as of one [`Db::sync`], to ask queries of. Shared: any number of threads may use one at
+/// once, and a query two of them ask for runs once.
+///
+/// A query's result is an error when it is part of a cycle: it can't have a result without itself.
+#[derive(Clone, Copy)]
+pub struct View<'db>(pub(super) &'db Db);
+
+impl<'db> View<'db> {
+    /// The files that are there, by path.
+    pub fn files(self) -> &'db [FileId] {
+        self.0.present()
+    }
+
+    pub fn file(self, path: &str) -> Option<FileId> {
+        let id = *self.0.paths.get(&*normal_path(path).ok()?)?;
+        self.0.files[id.0 as usize].parsed.is_some().then_some(id)
+    }
+
+    pub fn path(self, file: FileId) -> &'db str {
+        &self.0.files[file.0 as usize].path
+    }
+
+    pub fn def_key(self, def: DefId) -> DefKey<'db> {
+        self.0.def_key(def)
+    }
+
+    /// A file's text and tree; `None` when it is gone.
+    pub fn parse_file(self, file: FileId) -> Option<&'db Parsed> {
+        self.0.files[file.0 as usize].parsed.as_ref()
+    }
+
+    pub fn items(self, file: FileId) -> &'db Items {
+        self.0.file_items(file)
+    }
+
+    pub fn stats(self) -> Stats {
+        self.0.stats()
+    }
+
+    pub(super) fn get<Q: Query>(self, key: Q::Key) -> Result<&'db Q::Value, Cycle> {
+        Cx::new(self.0).get::<Q>(key)
+    }
+
+    pub fn def_syntax(self, def: DefId) -> Result<&'db DefSyntax, Cycle> {
+        self.get::<DefParse>(def)
+    }
+
+    pub fn def_form(self, def: DefId) -> Result<&'db Form, Cycle> {
+        self.get::<DefForm>(def)
+    }
+
+    pub fn signature(self, def: DefId) -> Result<&'db Sig, Cycle> {
+        self.get::<Signature>(def)
+    }
+
+    pub fn resolve(self, def: DefId) -> Result<&'db Stage, Cycle> {
+        self.get::<Resolve>(def)
+    }
+
+    pub fn type_check(self, def: DefId) -> Result<&'db Stage, Cycle> {
+        self.get::<TypeCheck>(def)
+    }
+
+    pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
+        self.get::<Codegen>(def)
+    }
+
+    /// Where a node of a definition's tree is in its file now. A result made from the definition's
+    /// [`Form`] names places by node, and this finds them after formatting or an edit above moved them.
+    /// `None` when the definition is gone.
+    pub fn node_span(self, def: DefId, node: NodeId) -> Option<(FileId, Span)> {
+        let row = &self.0.defs[def.0 as usize];
+        let span = self.def_syntax(def).ok()?.0.as_ref()?.tree.span(node);
+        let at = |x: u32| row.start.saturating_add(x);
+        Some((row.file, Span { start: at(span.start), end: at(span.end) }))
+    }
+
+    /// Every stage that exists for every definition of every file, as a build would ask for them, on
+    /// [`Db::set_threads`] threads. Returns how many definitions there are.
+    pub fn check(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            // A cycle is each definition's own to report.
+            let _ = cx.get::<Codegen>(def);
+        });
+        defs.len()
+    }
+
+    fn each(self, defs: &[DefId], work: impl Fn(&mut Cx<'db>, DefId) + Sync) {
+        let db = self.0;
+        let state = || Cx::new(db);
+        threads::each(db.threads, defs.len(), threads::GRAIN, db.patience, state, |cx, i| {
+            let before = cx.runs();
+            work(cx, defs[i]);
+            cx.runs() != before
+        });
     }
 
     /// The name of a result in a store shared between worktrees (#13): the compiler's build, the kind,
     /// the definition's key (its path, namespace, name and `nth`) and the fingerprint of everything the
     /// query read, in order. No index or pointer goes in, so two databases with the same sources at the
     /// same relative paths give the same names. An error when the compiler can't tell which build it is.
-    pub fn content_key(&mut self, result: &ResultKey) -> Result<ContentHash, NoBuildId> {
+    pub fn content_key(self, result: &ResultKey) -> Result<ContentHash, NoBuildId> {
         match *result {
-            ResultKey::DefSyntax(def) => self.def_result_key::<DefParse>(def),
-            ResultKey::Resolve(def) => self.def_result_key::<Resolve>(def),
-            ResultKey::TypeCheck(def) => self.def_result_key::<TypeCheck>(def),
+            ResultKey::Resolve(def) => self.result_name::<Resolve>(def),
+            ResultKey::TypeCheck(def) => self.result_name::<TypeCheck>(def),
         }
     }
 
-    pub(super) fn def_result_key<Q: Query<Key = DefId>>(&mut self, def: DefId) -> Result<ContentHash, NoBuildId> {
-        let build = self.build.get()?;
-        self.fresh::<Q>(def);
-        let deps = Q::table(self).memo(def.0 as usize).expect("a fresh query has a memo").deps.clone();
-        let read: Vec<_> = deps.iter().map(|&d| (d.kind, self.dep_fingerprint(d))).collect();
-        Ok(result_name(build, Q::KIND, self.def_key(def), &read))
+    pub(super) fn result_name<Q: Query>(self, key: Q::Key) -> Result<ContentHash, NoBuildId> {
+        let build = self.0.build.get()?;
+        // Up to date now; an error is a result too.
+        let _ = self.get::<Q>(key);
+        let query = Dep { kind: Q::KIND, index: key.index() };
+        let start = store::first_name(self.0, build, query);
+        Ok(self
+            .0
+            .memos
+            .current::<Q>(key.index())
+            .deps
+            .iter()
+            .fold(start, |name, &d| store::next_name(self.0, name, d, self.0.fingerprint(d))))
     }
 }
 
-fn result_name(build: ContentHash, kind: QueryKind, key: DefKey<'_>, read: &[(QueryKind, ContentHash)]) -> ContentHash {
-    let mut h = StableHasher::new("result");
-    h.write_hash(build).write_str(kind.name());
-    h.write_str(key.file).write_str(key.ns.name()).write_str(key.name).write_u64(u64::from(key.nth));
-    for &(kind, fingerprint) in read {
-        h.write_str(kind.name()).write_hash(fingerprint);
+#[cfg(test)]
+impl View<'_> {
+    pub(super) fn names(self, file: FileId) -> Result<Vec<String>, Cycle> {
+        self.get::<Names>(file).map(|n| n.0.iter().map(|(name, _)| name.to_string()).collect())
     }
-    h.finish()
+
+    pub(super) fn uses(self, def: DefId) -> Result<Stage, Cycle> {
+        self.get::<Uses>(def).copied()
+    }
+
+    /// What a query that is up to date read, by name.
+    pub(super) fn deps(self, kind: QueryKind, index: u32) -> Vec<String> {
+        let show = |d: &Dep| format!("{} {:?}", d.kind.name(), self.0.key_name(*d));
+        with_query!(kind, Q => self.0.memos.current::<Q>(index).deps.iter().map(show).collect();
+            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => Vec::new(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -603,33 +766,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_part_of_a_results_name_counts() {
-        use QueryKind::{DefParse, Resolve, TypeCheck};
-        let [x, y] = [1, 2].map(|b| ContentHash([b; 32]));
-        let key = DefKey { file: "a.rok", ns: Namespace::Value, name: "f", nth: 0 };
-        let read = [(DefParse, x), (Resolve, x)];
-        let names = [
-            result_name(x, TypeCheck, key, &read),
-            result_name(y, TypeCheck, key, &read),
-            result_name(x, Resolve, key, &read),
-            result_name(x, TypeCheck, DefKey { file: "b.rok", ..key }, &read),
-            result_name(x, TypeCheck, DefKey { ns: Namespace::Type, ..key }, &read),
-            result_name(x, TypeCheck, DefKey { name: "g", ..key }, &read),
-            result_name(x, TypeCheck, DefKey { nth: 1, ..key }, &read),
-            result_name(x, TypeCheck, key, &read[..1]),
-            result_name(x, TypeCheck, key, &[(DefParse, x), (Resolve, y)]),
-            result_name(x, TypeCheck, key, &[(DefParse, x), (TypeCheck, x)]),
-        ];
-        let distinct: std::collections::HashSet<_> = names.iter().collect();
-        assert_eq!(distinct.len(), names.len(), "{names:?}");
-    }
-
-    #[test]
     fn a_path_has_one_spelling_and_stays_in_the_workspace() {
         for same in ["src/a.rok", "./src/a.rok", "src//a.rok", "src/./a.rok"] {
             assert_eq!(normal_path(same).unwrap(), "src/a.rok");
         }
-        for bad in ["", ".", "/src/a.rok", "../a.rok", "src/../a.rok", "src\\a.rok", "C:/a.rok"] {
+        for bad in ["", ".", "/src/a.rok", "../a.rok", "src/../a.rok", "src\\a.rok", "C:/a.rok", "C:a.rok"] {
             assert!(normal_path(bad).is_err(), "{bad}");
         }
     }
