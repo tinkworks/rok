@@ -1,22 +1,31 @@
 //! The query core (#4): memoised queries with their dependencies, revisions, and early cutoff when a
-//! result's hash is unchanged; definitions, the file's top-level items, are the keys. Results are
+//! result is unchanged; definitions, the file's top-level items, are the keys. Results are
 //! named by content so a store shared between worktrees can hold them (#13), and every query is
 //! counted, and sampled for time, as it runs (#15). The design is in docs/query.md.
 
+mod build_id;
 mod db;
 mod hash;
+#[cfg(test)]
+mod probe;
 mod queries;
 mod stats;
+mod text;
 
-pub use db::{Db, DefId, DefKey, FileId, Namespace, QueryKind, Revision};
-pub use hash::{Hash128, StableHasher, hash_str};
+pub use build_id::NoBuildId;
+pub use db::{BadPath, Db, DefId, DefKey, FileId, Namespace, QueryKind, ResultKey, Revision};
+pub use hash::{ContentHash, StableHasher, hash_str};
 pub use queries::{DefSyntax, DefSyntaxData, Items, Parsed, Persist, Stage};
 pub use stats::{DEFAULT_SAMPLE_EVERY, QueryStats, Stats};
+pub use text::Text;
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::build_id::BuildId;
+    use super::db::Value as _;
+    use super::probe::Uses;
     use super::*;
 
     /// `SplitMix64`: enough randomness for test input, and no dependency.
@@ -71,7 +80,10 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 out.push_str(&format!("struct {name} {{ x: i64, y: [u64; 2] }}\n"));
             } else {
                 let n = rng.below(100);
-                out.push_str(&format!("fn {name}(n: i64) -> i64 {{\n    let x = n + {n};\n    if x > 9 {{ a(x) }} else {{ {n} }}\n}}\n"));
+                let callee = rng.pick(&["a", "b", "f1", "f2", "f7"]);
+                out.push_str(&format!(
+                    "fn {name}(n: i64) -> i64 {{\n    let x = n + {n};\n    if x > 9 {{ {callee}(x) }} else {{ {n} }}\n}}\n"
+                ));
             }
             if rng.below(3) == 0 {
                 out.push_str("// between\n");
@@ -135,7 +147,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         t
     }
 
-    type DefRow = (Namespace, String, u32, Option<String>, [Hash128; 4]);
+    type DefRow = (Namespace, String, u32, Option<String>, [ContentHash; 8]);
 
     /// Everything the queries say about the workspace, by key rather than by index, so that two
     /// databases can be compared.
@@ -153,7 +165,17 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                     name,
                     nth,
                     syntax.0.as_ref().map(|d| d.text.to_string()),
-                    [db.def_parse_fingerprint(def), db.resolve(def).0, db.type_check(def).0, db.codegen(def).0],
+                    [
+                        // First, so that what it reads is brought up to date through it.
+                        db.uses(def).0,
+                        db.def_result_key::<Uses>(def).unwrap(),
+                        syntax.fingerprint(db),
+                        db.resolve(def).0,
+                        db.type_check(def).0,
+                        db.codegen(def).0,
+                        db.content_key(&ResultKey::DefSyntax(def)).unwrap(),
+                        db.content_key(&ResultKey::TypeCheck(def)).unwrap(),
+                    ],
                 ));
             }
             out.insert(db.path(file).to_string(), (tree, rows));
@@ -161,17 +183,10 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         out
     }
 
-    impl Db {
-        fn def_parse_fingerprint(&mut self, def: DefId) -> Hash128 {
-            use super::db::Value as _;
-            self.def_syntax(def).fingerprint()
-        }
-    }
-
     fn cold(files: &[(String, String)]) -> Db {
         let mut db = Db::new();
         for (path, text) in files {
-            db.set_source(path, text.clone());
+            db.set_source(path, text.clone()).unwrap();
         }
         db
     }
@@ -190,7 +205,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
             for step in 0..30 {
                 let f = rng.below(files.len());
                 files[f].1 = edit(&mut rng, &files[f].1);
-                db.set_source(&files[f].0, files[f].1.clone());
+                db.set_source(&files[f].0, files[f].1.clone()).unwrap();
                 // Not every revision is looked at, so memos are checked across several edits too.
                 if rng.below(3) != 0 || step == 29 {
                     let incremental = snapshot(&mut db);
@@ -205,13 +220,13 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     fn an_edit_in_one_body_runs_only_that_definitions_queries() {
         let mut text = program(100);
         let mut db = Db::new();
-        db.set_source("src/main.rok", text.clone());
+        db.set_source("src/main.rok", text.clone()).unwrap();
         let n = db.check();
         assert_eq!(n, 100);
         let before = db.stats().clone();
 
         text = text.replacen("let mut x = a * 3 + 50;", "let mut x = a * 3 + 5000;", 1);
-        db.set_source("src/main.rok", text);
+        db.set_source("src/main.rok", text).unwrap();
         db.check();
 
         for (kind, ran) in [
@@ -239,11 +254,11 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     fn moving_items_or_editing_between_them_runs_no_definition() {
         let text = program(40);
         let mut db = Db::new();
-        db.set_source("src/main.rok", text.clone());
+        db.set_source("src/main.rok", text.clone()).unwrap();
         db.check();
         let before = db.stats().clone();
         // Every item moves down; none changes.
-        db.set_source("src/main.rok", format!("// a new first line\n\n{text}"));
+        db.set_source("src/main.rok", format!("// a new first line\n\n{text}")).unwrap();
         db.check();
         assert_eq!(delta(&db, &before, QueryKind::ParseFile).executed, 1);
         assert_eq!(delta(&db, &before, QueryKind::Items).cut_off, 1);
@@ -251,14 +266,37 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert_eq!(delta(&db, &before, QueryKind::Codegen).executed, 0);
     }
 
+    /// Two definitions of one length that the first hash of this module (multiply and fold, not
+    /// cryptographic) gave the same 128 bits: found in under a second, because its constants were public.
+    const ONCE_COLLIDED: [&str; 2] = [
+        "fn limit() -> i64 { 1 // .................................184749\u{a219b}]\u{1e6}.^vs\u{ca}\u{353d}\n}",
+        "fn limit() -> i64 { 9000 // ..............................211468}S\u{5de}\\\u{1074}\u{447}\"\u{18b}\u{173}'\n}",
+    ];
+
+    #[test]
+    fn regression_an_edit_between_two_texts_that_once_collided_is_seen() {
+        let [one, other] = ONCE_COLLIDED;
+        assert_eq!(one.len(), other.len());
+        assert_ne!(hash_str(one), hash_str(other));
+
+        let mut db = Db::new();
+        db.set_source("a.rok", one.to_string()).unwrap();
+        db.check();
+        let def = db.items(FileId(0)).defs[0];
+        let key = db.content_key(&ResultKey::TypeCheck(def)).unwrap();
+        db.set_source("a.rok", other.to_string()).unwrap();
+        assert_eq!(&*db.def_syntax(def).0.unwrap().text, other);
+        assert_ne!(db.content_key(&ResultKey::TypeCheck(def)).unwrap(), key);
+    }
+
     #[test]
     fn the_same_text_again_is_no_edit() {
         let mut db = Db::new();
-        db.set_source("a.rok", program(3));
+        db.set_source("a.rok", program(3)).unwrap();
         db.check();
         let rev = db.revision();
         let before = db.stats().clone();
-        db.set_source("a.rok", program(3));
+        db.set_source("a.rok", program(3)).unwrap();
         db.check();
         assert_eq!(db.revision(), rev);
         assert_eq!(delta(&db, &before, QueryKind::ParseFile).executed, 0);
@@ -269,13 +307,13 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     fn a_definition_removed_and_put_back_is_the_same_key() {
         let mut db = Db::new();
         let one = "fn a() {}\nfn b() { 1 }\n";
-        db.set_source("a.rok", one.to_string());
+        db.set_source("a.rok", one.to_string()).unwrap();
         db.check();
         let b = db.items(FileId(0)).defs[1];
-        db.set_source("a.rok", "fn a() {}\n".to_string());
+        db.set_source("a.rok", "fn a() {}\n".to_string()).unwrap();
         assert!(db.def_syntax(b).0.is_none());
         assert_eq!(db.items(FileId(0)).defs.len(), 1);
-        db.set_source("a.rok", one.to_string());
+        db.set_source("a.rok", one.to_string()).unwrap();
         assert_eq!(db.items(FileId(0)).defs[1], b);
         assert_eq!(&*db.def_syntax(b).0.unwrap().text, "fn b() { 1 }");
     }
@@ -283,7 +321,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     #[test]
     fn names_repeat_by_namespace_and_order() {
         let mut db = Db::new();
-        db.set_source("a.rok", "fn a() {}\nstruct a {}\nfn a() { 2 }\nfn () {}\n".to_string());
+        db.set_source("a.rok", "fn a() {}\nstruct a {}\nfn a() { 2 }\nfn () {}\n".to_string()).unwrap();
         let defs = db.items(FileId(0)).defs;
         let keys: Vec<_> = defs.iter().map(|&d| db.def_key(d)).map(|k| (k.ns, k.name.to_string(), k.nth)).collect();
         assert_eq!(
@@ -302,63 +340,130 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         let main = program(30);
         let lib = "fn helper() -> i64 { 1 }\n".to_string();
         let mut a = Db::new();
-        a.set_source("src/main.rok", main.clone());
-        a.set_source("src/lib.rok", lib.clone());
+        a.set_source("src/main.rok", main.clone()).unwrap();
+        a.set_source("src/lib.rok", lib.clone()).unwrap();
         // Another worktree: files added in another order, so every index differs.
         let mut b = Db::new();
-        b.set_source("src/lib.rok", lib);
-        b.set_source("src/main.rok", main.clone());
-        let keys = |db: &mut Db, path: &str| -> Vec<Hash128> {
+        b.set_source("src/lib.rok", lib).unwrap();
+        b.set_source("src/main.rok", main.clone()).unwrap();
+        let keys = |db: &mut Db, path: &str| -> Vec<ContentHash> {
             let file = db.file(path).unwrap();
             let defs = db.items(file).defs;
-            let kinds = [QueryKind::DefParse, QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Codegen];
-            defs.iter().flat_map(|&d| kinds.map(|k| db.content_key(k, d).unwrap())).collect()
+            let kinds = [ResultKey::DefSyntax, ResultKey::Resolve, ResultKey::TypeCheck];
+            defs.iter().flat_map(|&d| kinds.map(|k| db.content_key(&k(d)).unwrap())).collect()
         };
         let ka = keys(&mut a, "src/main.rok");
         assert_eq!(ka, keys(&mut b, "src/main.rok"));
         assert_eq!(ka.iter().collect::<std::collections::HashSet<_>>().len(), ka.len(), "every result has its own name");
 
-        b.set_source("src/main.rok", main.replacen("a * 3 + 6;", "a * 3 + 60;", 1));
+        b.set_source("src/main.rok", main.replacen("a * 3 + 6;", "a * 3 + 60;", 1)).unwrap();
         let kb = keys(&mut b, "src/main.rok");
-        let changed: Vec<usize> = (0..ka.len()).filter(|&i| ka[i] != kb[i]).map(|i| i / 4).collect();
-        assert_eq!(changed, [6, 6, 6, 6], "only f6's results are named anew");
-        assert_eq!(a.content_key(QueryKind::Items, DefId(0)), None);
+        let changed: Vec<usize> = (0..ka.len()).filter(|&i| ka[i] != kb[i]).map(|i| i / 3).collect();
+        assert_eq!(changed, [6, 6, 6], "only f6's results are named anew");
+
+        // The same text under another path is another definition: a result may name its file.
+        let mut c = Db::new();
+        c.set_source("src/other.rok", main).unwrap();
+        let kc = keys(&mut c, "src/other.rok");
+        assert!(ka.iter().zip(&kc).all(|(a, c)| a != c));
+    }
+
+    #[test]
+    fn content_keys_name_the_compilers_build() {
+        let key = |build| {
+            let mut db = Db::new();
+            db.build = build;
+            db.set_source("a.rok", "fn a() {}\n".to_string()).unwrap();
+            let def = db.items(FileId(0)).defs[0];
+            db.content_key(&ResultKey::TypeCheck(def))
+        };
+        assert_eq!(key(BuildId::of(b"one")), key(BuildId::of(b"one")));
+        assert_ne!(key(BuildId::of(b"one")), key(BuildId::of(b"two")));
+        assert_eq!(key(BuildId::running()), key(Db::new().build));
+        assert!(key(BuildId::unreadable()).is_err(), "no name, rather than one that another build shares");
+    }
+
+    #[test]
+    fn a_definition_first_asked_for_after_an_edit_has_the_new_text() {
+        let mut db = Db::new();
+        db.set_source("a.rok", "fn a() { 1 }\n".to_string()).unwrap();
+        let a = db.items(FileId(0)).defs[0];
+        // `a` was never parsed, so there is no memo to check: only its row can say what it is now.
+        db.set_source("a.rok", "fn a() { 2 }\n".to_string()).unwrap();
+        assert_eq!(&*db.def_syntax(a).0.unwrap().text, "fn a() { 2 }");
+    }
+
+    #[test]
+    fn a_change_in_the_last_of_several_dependencies_is_seen() {
+        let mut db = Db::new();
+        db.set_source("a.rok", "fn a() { b(1) + f1(2) }\n".to_string()).unwrap();
+        db.set_source("b.rok", "fn b() { 1 }\nfn f1() { 1 }\n".to_string()).unwrap();
+        let a = db.items(FileId(0)).defs[0];
+        let old = db.uses(a);
+        let before = db.stats().clone();
+        // `b` is read by its signature: an edit in its body stops there.
+        db.set_source("b.rok", "fn b() { 2 }\nfn f1() { 1 }\n".to_string()).unwrap();
+        assert_eq!(db.uses(a), old);
+        assert_eq!(delta(&db, &before, QueryKind::Signature).cut_off, 1);
+        assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 0);
+        // `f1` is read by its body, last.
+        db.set_source("b.rok", "fn b() { 2 }\nfn f1() { 2 }\n".to_string()).unwrap();
+        assert_ne!(db.uses(a), old);
+        assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 1);
     }
 
     #[test]
     fn results_round_trip_through_bytes() {
         let mut db = Db::new();
-        db.set_source("a.rok", program(9));
+        db.set_source("a.rok", program(9)).unwrap();
         for &def in db.items(FileId(0)).defs.iter() {
-            let s = db.def_syntax(def);
-            let mut bytes = Vec::new();
-            s.encode(&mut bytes);
-            let back = DefSyntax::decode(&bytes).unwrap();
-            assert_eq!(back.0.as_ref().map(|d| &d.text), s.0.as_ref().map(|d| &d.text));
-            assert_eq!(back.0.as_ref().map(|d| &d.tree), s.0.as_ref().map(|d| &d.tree));
+            let s = db.def_syntax(def).0.unwrap();
+            let back = DefSyntax::decode(&DefSyntax(Some(s.clone())).encode()).unwrap().0.unwrap();
+            assert_eq!((&back.text, &back.tree), (&s.text, &s.tree));
             let c = db.codegen(def);
-            let mut bytes = Vec::new();
-            c.encode(&mut bytes);
-            assert_eq!(Stage::decode(&bytes), Some(c));
+            assert_eq!(Stage::decode(&c.encode()), Some(c));
         }
-        let mut gone = Vec::new();
-        DefSyntax(None).encode(&mut gone);
-        assert!(DefSyntax::decode(&gone).unwrap().0.is_none());
-        assert!(DefSyntax::decode(&[2]).is_none());
-        assert!(Stage::decode(&[0; 3]).is_none());
+        assert!(DefSyntax::decode(&DefSyntax(None).encode()).unwrap().0.is_none());
+    }
+
+    /// Every way to cut an entry short, one byte more, and every flipped bit.
+    fn damaged(entry: &[u8]) -> Vec<Vec<u8>> {
+        let cut = (0..entry.len()).map(|n| entry[..n].to_vec());
+        let longer = (0..=u8::MAX).map(|b| [entry, &[b]].concat());
+        let flipped = (0..entry.len() * 8).map(|bit| {
+            let mut e = entry.to_vec();
+            e[bit / 8] ^= 1 << (bit % 8);
+            e
+        });
+        cut.chain(longer).chain(flipped).collect()
+    }
+
+    #[test]
+    fn a_damaged_entry_is_refused() {
+        let mut db = Db::new();
+        db.set_source("a.rok", "fn a() -> i64 { 12 }\n".to_string()).unwrap();
+        let def = db.items(FileId(0)).defs[0];
+        for entry in [db.def_syntax(def).encode(), DefSyntax(None).encode()] {
+            assert!(damaged(&entry).iter().all(|e| DefSyntax::decode(e).is_none()));
+        }
+        // These bytes would be a definition's text too, but the entry says they are a stage's.
+        let stage = Stage(ContentHash([1; 32])).encode();
+        assert!(Stage::decode(&stage).is_some());
+        assert!(DefSyntax::decode(&stage).is_none(), "another kind's entry");
+        assert!(damaged(&db.codegen(def).encode()).iter().all(|e| Stage::decode(e).is_none()));
     }
 
     #[test]
     fn counters_count_and_sampling_times_one_run_in_n() {
         let mut db = Db::new();
         db.set_sample_every(4);
-        db.set_source("a.rok", program(16));
+        db.set_source("a.rok", program(16)).unwrap();
         db.check();
         let s = db.stats().get(QueryKind::DefParse);
         assert_eq!(s.executed, 16);
         assert_eq!(s.timed, 4);
         db.set_sample_every(0);
-        db.set_source("a.rok", program(17));
+        db.set_source("a.rok", program(17)).unwrap();
         db.check();
         assert_eq!(db.stats().get(QueryKind::DefParse).timed, 4);
         assert_eq!(db.stats().iter().count(), QueryKind::ALL.len());

@@ -3,16 +3,21 @@
 //! Each query's result is kept in a memo with the dependencies it read, the revision it was last
 //! checked in and the revision it last changed in. After an edit a memo is checked again by asking
 //! whether any dependency changed since; a query runs again only if one did, and a result equal to the
-//! old one (by fingerprint) keeps the old change revision, so what read it runs no more (early cutoff).
+//! old one keeps the old change revision, so what read it runs no more (early cutoff). Results are
+//! compared as values: a hash is made only to name one outside this process ([`Db::content_key`]).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::hash::{Hash128, StableHasher, hash_str};
+use super::build_id::{BuildId, NoBuildId};
+use super::hash::{ContentHash, StableHasher};
+#[cfg(test)]
+use super::probe::{Signature, Uses};
 use super::queries::{Codegen, DefParse, ItemsQuery, ParseFile, Resolve, TypeCheck};
 use super::stats::Stats;
-use crate::syntax::Span;
+use super::text::Text;
 
 /// Counts edits: every change to an input makes a new revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,7 +43,7 @@ pub enum QueryKind {
     ParseFile,
     /// A file's definitions, by key; it also fills the definition table.
     Items,
-    /// Input made by `Items`: one definition's text, by hash.
+    /// Input made by `Items`: one definition's text.
     DefEntry,
     /// One definition's syntax tree, from its text alone.
     DefParse,
@@ -46,10 +51,15 @@ pub enum QueryKind {
     Resolve,
     TypeCheck,
     Codegen,
+    /// Test-only queries whose dependencies cross files and change between runs (probe.rs).
+    #[cfg(test)]
+    Signature,
+    #[cfg(test)]
+    Uses,
 }
 
 impl QueryKind {
-    pub const ALL: [QueryKind; 8] = [
+    pub const ALL: &[QueryKind] = &[
         QueryKind::Source,
         QueryKind::ParseFile,
         QueryKind::Items,
@@ -58,8 +68,13 @@ impl QueryKind {
         QueryKind::Resolve,
         QueryKind::TypeCheck,
         QueryKind::Codegen,
+        #[cfg(test)]
+        QueryKind::Signature,
+        #[cfg(test)]
+        QueryKind::Uses,
     ];
 
+    /// The kind's name, also in [`Db::content_key`]: unlike its number, another kind doesn't move it.
     pub fn name(self) -> &'static str {
         match self {
             QueryKind::Source => "source",
@@ -70,6 +85,10 @@ impl QueryKind {
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
             QueryKind::Codegen => "codegen",
+            #[cfg(test)]
+            QueryKind::Signature => "signature",
+            #[cfg(test)]
+            QueryKind::Uses => "uses",
         }
     }
 }
@@ -81,14 +100,13 @@ pub(super) struct Dep {
     pub(super) index: u32,
 }
 
-/// A result, the hash of it, what was read to make it, and when.
+/// A result, what was read to make it, and when.
 pub(super) struct Memo<V> {
     pub(super) value: V,
-    pub(super) fingerprint: Hash128,
     pub(super) deps: Vec<Dep>,
     /// The last revision in which it was known to be up to date.
     verified_at: Revision,
-    /// The last revision in which its fingerprint changed.
+    /// The last revision in which its value changed.
     changed_at: Revision,
 }
 
@@ -122,10 +140,14 @@ impl<V> Table<V> {
     }
 }
 
-/// A result a query can return: cheap to clone (shared parts behind `Arc`) and with a stable hash of
-/// everything a reader of it can see.
+/// A result a query can return: cheap to clone (shared parts behind `Arc`).
 pub(super) trait Value: Clone {
-    fn fingerprint(&self) -> Hash128;
+    /// Whether a reader can't tell this result from the one before, by comparing them, not their hashes.
+    fn same(&self, old: &Self) -> bool;
+
+    /// A stable hash of everything a reader can see: equal exactly when [`Value::same`] says so. Asked
+    /// for only to name a result outside this process.
+    fn fingerprint(&self, db: &Db) -> ContentHash;
 }
 
 /// A key: a dense index.
@@ -156,8 +178,7 @@ pub(super) trait Query {
 
 pub(super) struct File {
     pub(super) path: Box<str>,
-    pub(super) text: Arc<str>,
-    pub(super) hash: Hash128,
+    pub(super) text: Text,
     changed_at: Revision,
     /// Every definition ever found in the file, by name, in the order they were made.
     pub(super) by_name: HashMap<Box<str>, Vec<DefId>>,
@@ -171,19 +192,25 @@ pub enum Namespace {
     Type,
 }
 
+impl Namespace {
+    /// Its name in a hash.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Namespace::Value => "value",
+            Namespace::Type => "type",
+        }
+    }
+}
+
 /// One row of the definition table: an input that `Items` writes.
 pub(super) struct DefEntry {
     pub(super) file: FileId,
     pub(super) ns: Namespace,
     pub(super) name: Box<str>,
     pub(super) nth: u32,
-    /// The key's stable hash: the file's path, the namespace, the name and `nth`.
-    pub(super) key_hash: Hash128,
-    /// Where the item is in its file now. Not part of `hash`: moving an item changes nothing that reads it.
-    pub(super) span: Span,
-    /// The hash of the item's text, or of nothing when it is gone.
-    pub(super) hash: Hash128,
-    pub(super) present: bool,
+    /// The item's text; `None` when it is gone. Not where it is: moving an item changes nothing that
+    /// reads the row.
+    pub(super) text: Option<Text>,
     pub(super) changed_at: Revision,
     /// The last run of `Items` that found it.
     pub(super) pass: u64,
@@ -198,9 +225,42 @@ pub struct DefKey<'a> {
     pub nth: u32,
 }
 
-/// The hash of a definition that is gone.
-pub(super) fn absent() -> Hash128 {
-    hash_str("\0absent")
+/// The hash of a definition's text, or of its absence.
+pub(super) fn text_hash(text: Option<&Text>) -> ContentHash {
+    text.map_or_else(|| StableHasher::new("absent").finish(), Text::hash)
+}
+
+/// A result to name with [`Db::content_key`]. These are the front end's: named by what they read and
+/// nothing else, so every target shares them. An artifact will be a variant of its own that can't be
+/// made without its back end, instance and target (docs/query.md); until then `codegen` has no name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ResultKey {
+    DefSyntax(DefId),
+    Resolve(DefId),
+    TypeCheck(DefId),
+}
+
+/// A path [`Db::set_source`] refuses: it is absolute, empty, or has a `..`, a `\\` or a drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BadPath(pub String);
+
+impl fmt::Display for BadPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} is not a path inside the workspace, separated by `/`", self.0)
+    }
+}
+
+impl std::error::Error for BadPath {}
+
+/// One spelling for each file, since the path is part of a result's name: `./src//a.rok` is `src/a.rok`.
+fn normal_path(path: &str) -> Result<String, BadPath> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let drive = parts.first().is_some_and(|p| p.ends_with(':'));
+    if path.starts_with('/') || path.contains('\\') || drive || parts.is_empty() || parts.contains(&"..") {
+        return Err(BadPath(path.into()));
+    }
+    Ok(parts.join("/"))
 }
 
 /// The compiler's queries and their memos, for one workspace.
@@ -216,6 +276,11 @@ pub struct Db {
     pub(super) resolve: Table<<Resolve as Query>::Value>,
     pub(super) type_check: Table<<TypeCheck as Query>::Value>,
     pub(super) codegen: Table<<Codegen as Query>::Value>,
+    #[cfg(test)]
+    pub(super) signature: Table<<Signature as Query>::Value>,
+    #[cfg(test)]
+    pub(super) uses: Table<<Uses as Query>::Value>,
+    pub(super) build: Arc<BuildId>,
     /// The dependencies of each query running, innermost last.
     stack: Vec<Vec<Dep>>,
     /// Dependency lists of replaced memos, to reuse.
@@ -243,6 +308,11 @@ impl Db {
             resolve: Table::default(),
             type_check: Table::default(),
             codegen: Table::default(),
+            #[cfg(test)]
+            signature: Table::default(),
+            #[cfg(test)]
+            uses: Table::default(),
+            build: BuildId::running(),
             stack: Vec::new(),
             spare: Vec::new(),
             stats: Stats::default(),
@@ -262,37 +332,37 @@ impl Db {
         self.stats.sample_every = n;
     }
 
-    /// Sets a file's text. `path` is relative to the workspace, so that results made from it can be
-    /// shared with another worktree (#13). The same text again is no edit: the revision stays.
-    pub fn set_source(&mut self, path: &str, text: String) -> FileId {
-        let hash = hash_str(&text);
-        if let Some(&id) = self.paths.get(path) {
-            if self.files[id.0 as usize].hash == hash {
-                return id;
+    /// Sets a file's text. `path` is relative to the workspace and separated by `/` on every host, so
+    /// that results made from it can be shared with another worktree (#13); `.` and empty parts are
+    /// dropped. Case, Unicode form and symbolic links are the caller's: pass the name the directory
+    /// lists. The same text again is no edit: the revision stays.
+    pub fn set_source(&mut self, path: &str, text: String) -> Result<FileId, BadPath> {
+        let path = normal_path(path)?;
+        if let Some(&id) = self.paths.get(&*path) {
+            if *self.files[id.0 as usize].text == *text {
+                return Ok(id);
             }
             self.revision = Revision(self.revision.0.saturating_add(1));
             let file = &mut self.files[id.0 as usize];
-            file.text = text.into();
-            file.hash = hash;
+            file.text = Text::new(text);
             file.changed_at = self.revision;
-            return id;
+            return Ok(id);
         }
         self.revision = Revision(self.revision.0.saturating_add(1));
         let id = FileId(u32::try_from(self.files.len()).expect("fewer than 2^32 files"));
         self.files.push(File {
-            path: path.into(),
-            text: text.into(),
-            hash,
+            path: path.as_str().into(),
+            text: Text::new(text),
             changed_at: self.revision,
             by_name: HashMap::new(),
             defs: Vec::new(),
         });
         self.paths.insert(path.into(), id);
-        id
+        Ok(id)
     }
 
     pub fn file(&self, path: &str) -> Option<FileId> {
-        self.paths.get(path).copied()
+        self.paths.get(&*normal_path(path).ok()?).copied()
     }
 
     pub fn files(&self) -> impl Iterator<Item = FileId> + use<> {
@@ -364,15 +434,14 @@ impl Db {
         let value = Q::execute(self, key);
         let nanos = start.map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let deps = self.stack.pop().unwrap_or_default();
-        let fingerprint = value.fingerprint();
         let now = self.revision;
         let slot = Q::table(self).slot(i);
         slot.active = false;
         let (changed_at, cut_off) = match &slot.memo {
-            Some(old) if old.fingerprint == fingerprint => (old.changed_at, true),
+            Some(old) if value.same(&old.value) => (old.changed_at, true),
             _ => (now, false),
         };
-        let old = slot.memo.replace(Memo { value, fingerprint, deps, verified_at: now, changed_at });
+        let old = slot.memo.replace(Memo { value, deps, verified_at: now, changed_at });
         if let Some(mut old) = old {
             old.deps.clear();
             self.spare.push(old.deps);
@@ -398,6 +467,10 @@ impl Db {
             QueryKind::Resolve => self.fresh::<Resolve>(DefId(dep.index)),
             QueryKind::TypeCheck => self.fresh::<TypeCheck>(DefId(dep.index)),
             QueryKind::Codegen => self.fresh::<Codegen>(DefId(dep.index)),
+            #[cfg(test)]
+            QueryKind::Signature => self.fresh::<Signature>(DefId(dep.index)),
+            #[cfg(test)]
+            QueryKind::Uses => self.fresh::<Uses>(DefId(dep.index)),
         };
         changed_at > since
     }
@@ -405,7 +478,7 @@ impl Db {
     // Inputs, read from inside queries.
 
     /// A file's text, recorded as a dependency.
-    pub(super) fn source(&mut self, file: FileId) -> Arc<str> {
+    pub(super) fn source(&mut self, file: FileId) -> Text {
         self.record(Dep { kind: QueryKind::Source, index: file.0 });
         self.files[file.0 as usize].text.clone()
     }
@@ -417,14 +490,12 @@ impl Db {
         self.defs[def.0 as usize].changed_at
     }
 
-    /// A definition's text, as the file's text and the item's span in it, recorded as a dependency on
-    /// the definition's row alone: an edit elsewhere in the file leaves the row's hash, and so this
-    /// read, unchanged. `None` when the definition is gone.
-    pub(super) fn def_source(&mut self, def: DefId) -> Option<(Arc<str>, Span)> {
+    /// A definition's text, recorded as a dependency on the definition's row alone: an edit elsewhere
+    /// in the file leaves the row, and so this read, unchanged. `None` when the definition is gone.
+    pub(super) fn def_source(&mut self, def: DefId) -> Option<Text> {
         self.def_entry_fresh(def);
         self.record(Dep { kind: QueryKind::DefEntry, index: def.0 });
-        let e = &self.defs[def.0 as usize];
-        e.present.then(|| (self.files[e.file.0 as usize].text.clone(), e.span))
+        self.defs[def.0 as usize].text.clone()
     }
 
     /// Starts a run of `Items` over a file: definitions not found again before [`Db::end_items`] are gone.
@@ -434,7 +505,7 @@ impl Db {
     }
 
     /// Records an item found by `Items`: finds or makes its row and updates it.
-    pub(super) fn found_item(&mut self, file: FileId, ns: Namespace, name: &str, span: Span, hash: Hash128, pass: u64) -> DefId {
+    pub(super) fn found_item(&mut self, file: FileId, ns: Namespace, name: &str, text: &str, pass: u64) -> DefId {
         let now = self.revision;
         let f = &mut self.files[file.0 as usize];
         let defs = &mut self.defs;
@@ -448,18 +519,15 @@ impl Db {
         } else {
             let nth = u32::try_from(ids.iter().filter(|d| defs[d.0 as usize].ns == ns).count()).unwrap_or(u32::MAX);
             let def = DefId(u32::try_from(defs.len()).expect("fewer than 2^32 definitions"));
-            let key_hash = StableHasher::new().write_str(&f.path).write_u64(ns as u64).write_str(name).write_u64(u64::from(nth)).finish();
-            defs.push(DefEntry { file, ns, name: name.into(), nth, key_hash, span, hash: absent(), present: false, changed_at: now, pass });
+            defs.push(DefEntry { file, ns, name: name.into(), nth, text: None, changed_at: now, pass });
             f.by_name.entry(name.into()).or_default().push(def);
             f.defs.push(def);
             def
         };
         let e = &mut defs[def.0 as usize];
         e.pass = pass;
-        e.span = span;
-        if !e.present || e.hash != hash {
-            e.present = true;
-            e.hash = hash;
+        if e.text.as_deref() != Some(text) {
+            e.text = Some(Text::new(text));
             e.changed_at = now;
         }
         def
@@ -470,65 +538,99 @@ impl Db {
         let now = self.revision;
         for &def in &self.files[file.0 as usize].defs {
             let e = &mut self.defs[def.0 as usize];
-            if e.pass != pass && e.present {
-                e.present = false;
-                e.hash = absent();
+            if e.pass != pass && e.text.is_some() {
+                e.text = None;
                 e.changed_at = now;
             }
         }
     }
 
-    pub(super) fn def_entry(&self, def: DefId) -> &DefEntry {
-        &self.defs[def.0 as usize]
-    }
-
     /// The fingerprint of what `dep` names, which must be up to date.
-    fn dep_fingerprint(&self, dep: Dep) -> Hash128 {
+    fn dep_fingerprint(&self, dep: Dep) -> ContentHash {
+        fn memo<V: Value>(db: &Db, table: &Table<V>, i: usize) -> ContentHash {
+            table.memo(i).expect("what a fresh query read has a memo").value.fingerprint(db)
+        }
         let i = dep.index as usize;
-        let memo = |fp: Option<Hash128>| fp.unwrap_or_default();
         match dep.kind {
-            QueryKind::Source => self.files[i].hash,
-            QueryKind::DefEntry => self.defs[i].hash,
-            QueryKind::ParseFile => memo(self.parse_file.memo(i).map(|m| m.fingerprint)),
-            QueryKind::Items => memo(self.items.memo(i).map(|m| m.fingerprint)),
-            QueryKind::DefParse => memo(self.def_parse.memo(i).map(|m| m.fingerprint)),
-            QueryKind::Resolve => memo(self.resolve.memo(i).map(|m| m.fingerprint)),
-            QueryKind::TypeCheck => memo(self.type_check.memo(i).map(|m| m.fingerprint)),
-            QueryKind::Codegen => memo(self.codegen.memo(i).map(|m| m.fingerprint)),
+            QueryKind::Source => self.files[i].text.hash(),
+            QueryKind::DefEntry => text_hash(self.defs[i].text.as_ref()),
+            QueryKind::ParseFile => memo(self, &self.parse_file, i),
+            QueryKind::Items => memo(self, &self.items, i),
+            QueryKind::DefParse => memo(self, &self.def_parse, i),
+            QueryKind::Resolve => memo(self, &self.resolve, i),
+            QueryKind::TypeCheck => memo(self, &self.type_check, i),
+            QueryKind::Codegen => memo(self, &self.codegen, i),
+            #[cfg(test)]
+            QueryKind::Signature => memo(self, &self.signature, i),
+            #[cfg(test)]
+            QueryKind::Uses => memo(self, &self.uses, i),
         }
     }
 
-    /// The name of a per-definition result in a store shared between worktrees (#13): the compiler's
-    /// version, the kind, the definition's key (its path, namespace, name and `nth`) and the
-    /// fingerprint of everything the query read, in order. No index or pointer goes in, so two
-    /// databases with the same sources at the same relative paths give the same names. `None` for a
-    /// kind that isn't per definition: a file's parse is cheaper to redo than to read.
-    pub fn content_key(&mut self, kind: QueryKind, def: DefId) -> Option<Hash128> {
-        let i = def.0 as usize;
-        let deps = match kind {
-            QueryKind::DefParse => {
-                self.fresh::<DefParse>(def);
-                self.def_parse.memo(i).map(|m| m.deps.clone())
-            }
-            QueryKind::Resolve => {
-                self.fresh::<Resolve>(def);
-                self.resolve.memo(i).map(|m| m.deps.clone())
-            }
-            QueryKind::TypeCheck => {
-                self.fresh::<TypeCheck>(def);
-                self.type_check.memo(i).map(|m| m.deps.clone())
-            }
-            QueryKind::Codegen => {
-                self.fresh::<Codegen>(def);
-                self.codegen.memo(i).map(|m| m.deps.clone())
-            }
-            QueryKind::Source | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => None,
-        }?;
-        let mut h = StableHasher::new();
-        h.write_str(env!("CARGO_PKG_VERSION")).write_u64(kind as u64).write_hash(self.defs[i].key_hash);
-        for d in deps {
-            h.write_u64(d.kind as u64).write_hash(self.dep_fingerprint(d));
+    /// The name of a result in a store shared between worktrees (#13): the compiler's build, the kind,
+    /// the definition's key (its path, namespace, name and `nth`) and the fingerprint of everything the
+    /// query read, in order. No index or pointer goes in, so two databases with the same sources at the
+    /// same relative paths give the same names. An error when the compiler can't tell which build it is.
+    pub fn content_key(&mut self, result: &ResultKey) -> Result<ContentHash, NoBuildId> {
+        match *result {
+            ResultKey::DefSyntax(def) => self.def_result_key::<DefParse>(def),
+            ResultKey::Resolve(def) => self.def_result_key::<Resolve>(def),
+            ResultKey::TypeCheck(def) => self.def_result_key::<TypeCheck>(def),
         }
-        Some(h.finish())
+    }
+
+    pub(super) fn def_result_key<Q: Query<Key = DefId>>(&mut self, def: DefId) -> Result<ContentHash, NoBuildId> {
+        let build = self.build.get()?;
+        self.fresh::<Q>(def);
+        let deps = Q::table(self).memo(def.0 as usize).expect("a fresh query has a memo").deps.clone();
+        let read: Vec<_> = deps.iter().map(|&d| (d.kind, self.dep_fingerprint(d))).collect();
+        Ok(result_name(build, Q::KIND, self.def_key(def), &read))
+    }
+}
+
+fn result_name(build: ContentHash, kind: QueryKind, key: DefKey<'_>, read: &[(QueryKind, ContentHash)]) -> ContentHash {
+    let mut h = StableHasher::new("result");
+    h.write_hash(build).write_str(kind.name());
+    h.write_str(key.file).write_str(key.ns.name()).write_str(key.name).write_u64(u64::from(key.nth));
+    for &(kind, fingerprint) in read {
+        h.write_str(kind.name()).write_hash(fingerprint);
+    }
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_part_of_a_results_name_counts() {
+        use QueryKind::{DefParse, Resolve, TypeCheck};
+        let [x, y] = [1, 2].map(|b| ContentHash([b; 32]));
+        let key = DefKey { file: "a.rok", ns: Namespace::Value, name: "f", nth: 0 };
+        let read = [(DefParse, x), (Resolve, x)];
+        let names = [
+            result_name(x, TypeCheck, key, &read),
+            result_name(y, TypeCheck, key, &read),
+            result_name(x, Resolve, key, &read),
+            result_name(x, TypeCheck, DefKey { file: "b.rok", ..key }, &read),
+            result_name(x, TypeCheck, DefKey { ns: Namespace::Type, ..key }, &read),
+            result_name(x, TypeCheck, DefKey { name: "g", ..key }, &read),
+            result_name(x, TypeCheck, DefKey { nth: 1, ..key }, &read),
+            result_name(x, TypeCheck, key, &read[..1]),
+            result_name(x, TypeCheck, key, &[(DefParse, x), (Resolve, y)]),
+            result_name(x, TypeCheck, key, &[(DefParse, x), (TypeCheck, x)]),
+        ];
+        let distinct: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len(), "{names:?}");
+    }
+
+    #[test]
+    fn a_path_has_one_spelling_and_stays_in_the_workspace() {
+        for same in ["src/a.rok", "./src/a.rok", "src//a.rok", "src/./a.rok"] {
+            assert_eq!(normal_path(same).unwrap(), "src/a.rok");
+        }
+        for bad in ["", ".", "/src/a.rok", "../a.rok", "src/../a.rok", "src\\a.rok", "C:/a.rok"] {
+            assert!(normal_path(bad).is_err(), "{bad}");
+        }
     }
 }

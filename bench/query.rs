@@ -15,6 +15,7 @@ use rok::query::{DEFAULT_SAMPLE_EVERY, Db, QueryKind, Stats};
 
 const RUNS: usize = 200;
 const PATH: &str = "src/main.rok";
+const IN: &str = "the path is in the workspace";
 
 fn median(mut samples: Vec<Duration>) -> (Duration, Duration) {
     samples.sort();
@@ -28,7 +29,7 @@ fn edits(db: &mut Db, a: &str, b: &str, runs: usize) -> Vec<Duration> {
         .map(|i| {
             let text = if i % 2 == 0 { b } else { a }.to_string();
             let t = Instant::now();
-            db.set_source(PATH, black_box(text));
+            db.set_source(PATH, black_box(text)).expect(IN);
             black_box(db.check());
             t.elapsed()
         })
@@ -40,12 +41,13 @@ fn cold(text: &str, sample_every: u64) -> Duration {
     let t = Instant::now();
     let mut db = Db::new();
     db.set_sample_every(sample_every);
-    db.set_source(PATH, text);
+    db.set_source(PATH, text).expect(IN);
     black_box(db.check());
     t.elapsed()
 }
 
-fn print_delta(after: &Stats, before: &Stats) {
+/// What one edit of `runs` did, on average.
+fn print_delta(after: &Stats, before: &Stats, runs: u32) {
     for (kind, s) in after.iter() {
         if kind == QueryKind::Source || kind == QueryKind::DefEntry {
             continue;
@@ -54,11 +56,11 @@ fn print_delta(after: &Stats, before: &Stats) {
         println!(
             "  {:<11} ran {:>6}  cut off {:>3}  checked {:>6}  hits {:>6}  time {:>10.3?}",
             kind.name(),
-            d.executed,
-            d.cut_off,
-            d.verified,
-            d.hits,
-            d.estimated_time()
+            d.executed / u64::from(runs),
+            d.cut_off / u64::from(runs),
+            d.verified / u64::from(runs),
+            d.hits / u64::from(runs),
+            d.estimated_time() / runs
         );
     }
 }
@@ -71,18 +73,20 @@ fn main() {
     let b = a.replacen(&line, &format!("let mut x = a * 3 + {mid}0;"), 1);
 
     let mut db = Db::new();
-    db.set_source(PATH, a.clone());
+    db.set_source(PATH, a.clone()).expect(IN);
     let defs = db.check();
     println!("{} lines, {} bytes, {defs} definitions", a.lines().count(), a.len());
 
-    // What one edit runs, every run timed.
+    // What an edit runs, every run timed: the first alone, then the mean of many.
     db.set_sample_every(1);
-    let before = db.stats().clone();
-    edits(&mut db, &a, &b, 1);
-    println!("one edit, every run timed (times include the queries a query calls):");
-    print_delta(db.stats(), &before);
-    let ran = db.stats().get(QueryKind::DefParse).executed - before.get(QueryKind::DefParse).executed;
-    assert_eq!(ran, 1, "the edit parses one definition again");
+    for (runs, what, from, to) in [(1u32, "the first edit", &a, &b), (200, "an edit, the mean of 200", &b, &a)] {
+        let before = db.stats().clone();
+        edits(&mut db, from, to, runs as usize);
+        println!("{what}, every run timed (times include the queries a query calls):");
+        print_delta(db.stats(), &before, runs);
+        let ran = db.stats().get(QueryKind::DefParse).executed - before.get(QueryKind::DefParse).executed;
+        assert_eq!(ran, u64::from(runs), "an edit parses one definition again");
+    }
 
     for every in [DEFAULT_SAMPLE_EVERY, 0] {
         db.set_sample_every(every);
