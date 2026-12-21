@@ -151,11 +151,12 @@ panic. That covers the tables a patch uses, where no two places may overlap and 
 
 ## Tests
 
-CI has only Linux. There, `tests/emulator/` loads the linked file by its load commands and interprets it, so
+On Linux, `tests/emulator/` loads the linked file by its load commands and interprets it, so
 the output and exit code are checked for fresh programs and after each of 200 patches, against the source and
 against a full link. A pinned hash says the bytes are those of a program that ran on a Mac. The tests that run a
 file and ask `codesign --verify --strict` end in `_on_macos`; elsewhere they are ignored: CI's log lists
-them as `SKIP`, and `cargo test` prints why. They must pass on a Mac before the pinned hash changes.
+them as `SKIP`, and `cargo test` prints why. CI's `macos` job runs them on Apple silicon when a path in
+`ci-verdict.toml` changes, and fails if fewer ran than there are. They must pass on a Mac before the pinned hash changes.
 
 ## Not yet
 

@@ -14,13 +14,13 @@ on:
       job:
         description: Job to run
         type: choice
-        options: [all, rust, policy]
+        options: [all, rust, macos, policy]
         default: all
       ref:
         description: Full commit SHA
         type: string
       test:
-        description: "rust job only: run just the tests matching this nextest filter"
+        description: "rust and macos jobs only: run just the tests matching this nextest filter"
         type: string
 
 concurrency:
@@ -76,7 +76,7 @@ jobs:
 
   rust:
     needs: scope
-    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
+    if: ${{ !cancelled() && inputs.job != 'macos' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -115,10 +115,81 @@ jobs:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
 
+  # Whether the change needs `macos`: the paths are in ci-verdict.toml. In doubt, it does.
+  changes:
+    needs: scope
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.scope.outputs.only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.plan.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
+      - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+      # A push is compared with main before it. ci-verdict writes the output itself, and only once it has an answer.
+      - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=HEAD^1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base=$BEFORE
+            git fetch --quiet --depth=1 origin "$BEFORE" || true # without it, the plan fails
+          fi
+          if ! ci-verdict plan --base "$base" --check macos; then
+            echo "::warning::could not tell what changed, so the macos job runs"
+            echo "macos=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  # The tests that run a linked file and ask `codesign` (docs/link.md), on Apple silicon. Only a clear "not
+  # needed" from `changes` skips it: without an answer, as in a dispatch or when `changes` failed, it runs.
+  macos:
+    needs: [scope, changes]
+    if: ${{ !cancelled() && inputs.job != 'rust' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' && needs.changes.outputs.macos != 'false' }}
+    runs-on: macos-26 # arm64; the Intel images have other labels
+    timeout-minutes: 10
+    steps:
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+        id: setup
+        with:
+          sha: ${{ inputs.ref }}
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: cargo nextest run --locked --cargo-profile ci --profile macos -E "${TEST:-test(/_on_macos$/)}"
+        env:
+          TEST: ${{ inputs.test }}
+      # An ignored test passes without a word, so count: every `_on_macos` test in the source, and never fewer
+      # than MIN, which catches a lost name. Raise MIN with each new test.
+      - if: ${{ !inputs.test }}
+        run: |
+          ran=$(grep -c '<testcase ' target/nextest/macos/junit.xml || true)
+          want=$(grep -rhE '^ *fn [a-z0-9_]+_on_macos\(' src tests | wc -l | tr -d ' ')
+          if ((want < MIN)); then want=$MIN; fi
+          echo "$ran of at least $want _on_macos tests ran"
+          ((ran >= want))
+        env:
+          MIN: 4
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.toolchain-path }}
+          key: ${{ steps.setup.outputs.toolchain-key }}
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        run: rm -rf target/tmp
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
+
   # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
   policy:
     needs: scope
-    if: ${{ !cancelled() && inputs.job != 'rust' && needs.scope.outputs.only != 'true' }}
+    if: ${{ !cancelled() && inputs.job != 'macos' && inputs.job != 'rust' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -162,7 +233,7 @@ jobs:
   # The one check to require. On main it also lists the merges this run covers.
   ci:
     if: always()
-    needs: [scope, rust, policy]
+    needs: [scope, changes, rust, macos, policy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
