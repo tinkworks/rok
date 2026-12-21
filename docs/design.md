@@ -73,7 +73,8 @@ In the owner's words:
 
 1. **One cache per user, shared by every worktree.** `~/Library/Caches/rok` on macOS, `%LOCALAPPDATA%\rok`
    on Windows, `$XDG_CACHE_HOME/rok` on Linux (`~/.cache/rok` when it is unset); `ROK_CACHE` moves it. It is
-   content-addressed by definition hash, safe for parallel writers, and swept to a size cap. Compiled output holds no worktree path, so a
+   content-addressed by definition hash, safe for parallel writers, and swept to a size cap. Compiled
+   output holds no worktree path, so a
    result made in one worktree is reused in another; the debugger maps paths back.
 2. **Faster than Blood, like for like.** rok dev builds against `blood --dev` for compile time, rok release
    builds against Blood's release for run time. Each must at least match, and 2x is the target. Blood's
@@ -85,9 +86,10 @@ In the owner's words:
    time per phase and query hits on every build. Every rok program samples stacks and keeps coarse
    counters, readable live from the same machine without a rebuild. Exact counts and remote export are
    switched on per run; nothing listens on the network by default. The 1% is measured in CI.
-5. **Frame pointers in every build.** They cost one register. The cost is a target to measure, not a number
-   we hold: under 3% of run time against rustc without them, on x86_64-linux. On aarch64-darwin there is none
-   to measure, since Apple's arm64 ABI keeps frame pointers and so does rustc. They make the 1 ms step-out
+5. **Frame pointers in every build.** They cost one register. The run-time cost on x86_64-linux, against rustc
+   without them, is to be measured; the limit is set from that measurement. On aarch64-darwin there is
+   nothing to measure: Apple's arm64 ABI requires a frame record ("Writing ARM64 code for Apple
+   platforms"), so rustc keeps frame pointers there already. They make the 1 ms step-out
    and cheap stack sampling possible. The owner: "if we find later it's a
    bottleneck to performance goals we can revisit before 1.0".
 6. **Compiler plugins: checkers first, then generators.** Like Kotlin's FIR checkers [O9], a checker reads
