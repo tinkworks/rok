@@ -12,9 +12,9 @@ Work alternates between two phases, and the borrow checker keeps them apart:
    threads if there are several, and updates the inputs below. If anything changed there is a new
    revision.
 2. **`View`** (shared, `Copy`) is what it returns. Queries are asked of it, from any number of threads. No
-   input and no key changes while one exists, so a query reads inputs and finds memos without a lock.
+   input changes while one exists, so a query reads inputs and finds memos without a lock.
 
-So **every key is made in a sync**. What makes keys as it runs is a phase of its own: a plugin or macro that
+So **every key is made in a sync**, but for names nobody has defined (below). What makes keys as it runs is a phase of its own: a plugin or macro that
 generates definitions runs as queries, a sync adds their rows, and the queries after it see them; the
 instances of generic functions are collected after type checking the same way. That costs a barrier per
 phase, and gives indices and results that don't depend on which thread came first.
@@ -27,6 +27,7 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `parse_file` | file | its text does |
 | `items` | file | the list of its definitions' keys does |
 | `def_entry` | definition | its own text does |
+| `name` | a name | a definition of that name, in any file, comes or goes |
 
 - **A file** is set by `Db::set_source` with a path relative to the workspace, separated by `/` on every
   host, and removed by `Db::remove_source`. `./a.rok` and `a.rok` are one file; an absolute path, a `..`, a
@@ -35,15 +36,22 @@ phase, and gives indices and results that don't depend on which thread came firs
 - **A definition** is a top-level `fn` or `struct`, named by its file, namespace (value or type), name and
   `nth`, how many items of that name and namespace came before it in the file.
 - An edit in one body changes one `def_entry`, and moving an item changes none.
-- **A name looked for in every file and not found** depends on `files` and on each file's `items`, so
-  adding a file runs the query again.
+- **A name** has a row of its own (`src/query/names.rs`), which lists its definitions. So a query depends on the names
+  it looks for, found or not, and on no others: a function added in one file runs only the definitions that
+  use its name (`a_function_added_elsewhere_runs_only_what_uses_its_name`). A name means the first of its definitions by
+  path and then by order. The row keeps its last change when its last definition goes.
+- **A name nobody defined** gets its row when a query first looks for it, the one key that isn't made in a sync. Its
+  number depends on which thread was first, and stays inside the `Db`: a dependency is shown, hashed and stored
+  by the name itself with its definitions
+  (`names_nobody_defines_say_the_same_whichever_thread_was_first`). Only such a lookup takes a lock.
 - **Indices.** `DefId` and `FileId` are indices into one `Db`; nothing outside it stores them. **One is never
   given to another definition or path**, because memos hold them and `Items` compares them: a list whose
   index had changed its meaning would pass for unchanged. A definition put back gets its old `DefId`.
 - **What goes away.** When a definition or file is gone, the next sync drops its text and its memos. A query
   without a memo counts as changed, so whatever read it runs again. Its row (its name and empty memos)
   stays for as long as the `Db` does, one for each name ever seen; a long-lived process that wants that
-  back starts a new `Db`, with the store below to fill it.
+  back starts a new `Db`, with the store below to fill it. The rows of names stay too: one for each name ever
+  defined or looked for, so also for each that someone was in the middle of typing.
 
 ## Queries
 
@@ -51,19 +59,19 @@ phase, and gives indices and results that don't depend on which thread came firs
 |---|---|---|---|
 | `def_form` | definition | its row | the tree of its text alone; its tokens |
 | `def_parse` | definition | its row, `def_form` | the same tree with text and offsets (from the item's start); the text |
-| `signature` | definition | `def_form` | what its users see; the tokens before a function's body, all of a struct's |
-| `resolve` | definition | `def_form` | placeholder: a hash of its input |
-| `type_check` | definition | `signature`, `resolve` | placeholder |
+| `signature` | definition | `def_form`, the `name`s of types in it | the types its users see |
+| `resolve` | definition | `def_form`, its own `name` and those it uses | what each name means |
+| `type_check` | definition | `def_form`, `signature`, `resolve`, and the `signature` of what it uses | the typed body and what is wrong ([types.md](types.md)) |
 | `codegen` | definition | `type_check` | placeholder |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
 again (`an_edit_in_a_body_does_not_check_its_callers_again`). Type checking a body may read any
-definition's `signature` and never another's `type_check`. When types exist (#5) the signature's result
-becomes the types it names, and an error in a body can't change it. Once iteration is fused, codegen reads
+definition's `signature` and never another's `type_check`. A signature is types: renaming a parameter changes
+none, and an error in a body can't. Once iteration is fused, codegen reads
 the bodies of the callees it pulls in (docs/design.md), and editing one runs its fused callers' codegen.
 
-Dependencies are whatever a query reads through its `Cx`. The placeholders read only their own definition,
-so tests ask two more queries (`src/query/probe.rs`): the names of a file, and what a definition uses, which
+Dependencies are whatever a query reads through its `Cx`. None of these queries can lead back to itself, so
+tests ask two more (`src/query/probe.rs`): the names of a file, and what a definition uses, which
 crosses files, changes from run to run and forms cycles.
 
 ### The definition's hash, and places
@@ -81,7 +89,7 @@ counts, since `f(,)` is not `f()`, and `rok fmt` leaves such a file alone. If ro
 **A result made from the form holds no byte offset.** `Form` doesn't offer one: the query wouldn't run
 again when it moved. A diagnostic points at a `NodeId` of the definition's own tree. Formatting leaves the
 nodes and their order as they are, so after a comment or a blank line the diagnostic is still right without
-having been made again, and `View::node_span` finds its place in the file as it is now
+having been made again, and `View::place_span` finds its place in the file as it is now
 (`formatting_runs_nothing_after_the_form_and_changes_no_name`). Syntax errors come with the file's parse, and
 have exact spans. Debug line tables hold places, so they are an artifact apart from the code (#35).
 
@@ -96,8 +104,7 @@ The order matters. What a query reads next follows from what it was told so far,
 stopping at the first change never brings up to date something that the query would not have asked for.
 
 Inside one process, results and texts are compared as values. A text or form is hashed at most once, and only
-when something asks for its name. (Today the placeholder stages ask for every definition's, on a cold
-build; real stages will compare their results.)
+when something asks for its name.
 
 So an edit inside one body parses its file, runs that definition's queries, and checks every other
 definition's memos without running them (`an_edit_in_one_body_runs_only_that_definitions_queries`). The

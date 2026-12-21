@@ -4,7 +4,7 @@ The lexer and parser in `src/syntax/` read the subset that [design.md](design.md
 milestone: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion, `if`, `while` and
 `loop`, structs passed by value, fixed arrays and slices, `&` and `&mut` parameters. `print_i64` and
 `alloc_array` are ordinary calls to names the resolver knows, and `f64` literals lex already, for
-`nbody`. String literals parse too, for hello world (#76); they have no type yet. Types such as `i64` are
+`nbody`. String literals parse too, for hello world (#76). [types.md](types.md) says what all of it means. Types such as `i64` are
 names too: the parser doesn't tell them from a struct's name.
 
 ## Tokens
@@ -24,7 +24,7 @@ int           = digit (digit | '_')* suffix?  |  '0' ('x' | 'o' | 'b') (letter |
 float         = digit (digit | '_')* '.' digit (digit | '_')* suffix?
 suffix        = (letter | digit | '_')+                  such as `i64`, judged by the type checker
 string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
-escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'
+escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'     one to six hex digits
 keyword       = break continue else false fn if let loop mut return struct true while
 punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
                 & && &= | || |= ^ ^= !
@@ -52,9 +52,22 @@ Choices, close to Rust's, that the owner can still change:
 - A string ends on its line. There is no raw line break in one, and no `\` at the end of a line to go
   on with the next. An unfinished string is one token up to the line's end (`\n` or `\r`), so a missing
   quote can't swallow the rest of the file, and a file can be split at a line without cutting a string.
+- A plain string has no values in it: `{` and `}` are text. `f"Hello, {name}"` is to be the string with
+  values, later; how it treats private values is decided with logging (#65).
+- So every name directly before a quote (`f"…"`, `r"…"`, `foo"…"`) is reserved, as in Rust's 2021 edition:
+  one error, "reserved string prefix", over the name. The name and the string are one `Str` token, and the
+  escapes in it are not judged. With a space or a comment between them they are a name and a string.
+  `r#"…"#`, with any number of `#`, is reserved in the same way, on one line. An unfinished string after a
+  name is only that, "unterminated string": in `print(abc");` it is the opening quote that is missing.
+- A keyword is no prefix, unlike in Rust: `return"a"` is `return "a"`, and `rok fmt` puts the space in. No
+  keyword can become a prefix, so there is nothing to reserve.
+- The invisible characters that change the direction of text, U+202A to U+202E and U+2066 to U+2069, are
+  errors in strings and comments, as with rustc's lints: they can make code look like something else.
+  In a string, write the escape: `\u{202E}`.
 
 The token keeps the literal's source text. `unescape` gives what it stands for, borrowed if there is no
-escape. It has an answer for a literal with errors too: a bad escape stands for U+FFFD.
+escape. It has an answer for a literal with errors too: a bad escape stands for U+FFFD, and a prefix
+for nothing.
 
 ## Grammar
 
@@ -121,6 +134,13 @@ The parser never stops. At an error it records a diagnostic and goes on:
 - A missing token (`;`, `)`, a name) is reported and not invented: the tree has no node for it.
 - An unfinished string is an error over the whole token, and a bad escape one over the escape; both stay
   `Str` tokens, so the parser sees a literal.
+- Right after an unfinished string, a missing `,`, `;`, `)`, `]`, `{` or `}` of the same statement is no
+  error: the string may have swallowed it. If the string's line ends in `;`, so does the statement, and
+  the statement takes no `,`, `)`, `]` or `}` of the next line, which starts a new one, unless it starts
+  with an operator, `(` or `[`: those can still go on with a call or a list around the string. A block's
+  missing `}` is still an error. So a missing closing quote is usually one error, but not always: a
+  swallowed `{`, as in `if g("abc) {`, or a line without its `;` can give more.
+- The parser records no error at a string with a name before its quote: it has its own.
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
   to the next `fn` or `struct` is one `Error` node.
 - A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.
@@ -173,7 +193,8 @@ allows, and gives the same tree, spans and diagnostics for any number:
 - **Guess, then check.** Every piece is lexed and parsed at once, as if its cut were good. Its last token
   is the next piece's keyword, seen but not taken, so an open block ends there with the same error. A cut is
   bad only if the piece before it ends in an open comment, or if its parser, 256 levels deep, takes the
-  keyword as an error. Both are known when that piece is done.
+  keyword as an error. Both are known when that piece is done. What the parser drops after an unfinished
+  string needs no check: it looks back at one token, and an item starts by taking its keyword.
 - **Join.** The caller's thread adds the pieces in order: it copies the arrays and adds an offset to spans
   and indexes, since nothing in them points outside the piece. A piece with a bad cut is parsed again, up to
   the first cut after the comment; if that isn't clean either, to the end of the text. So a byte is read at
@@ -182,7 +203,8 @@ allows, and gives the same tree, spans and diagnostics for any number:
   47 MB program on 4 threads (2026-12-21, Apple M3 Max).
 - **When the grammar grows.** A rule that takes `fn` or `struct` anywhere but at the top level (nested
   functions, `impl` blocks, attributes, macros) needs a check like the one at 256 levels, and a case in the
-  tests. No rule may look past an item's keyword; `nth` asserts it.
+  tests. No rule may look past an item's keyword; `nth` asserts it. None may look back past
+  one either: the piece doesn't have what is before it.
 
 **One item again.** The same rule would let an edit parse one item and keep the rest: parse the text from
 the edited item's keyword to the next item's as a piece, and if its end is clean, put its tokens and nodes

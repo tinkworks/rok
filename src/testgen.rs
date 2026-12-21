@@ -1,6 +1,10 @@
 //! Test input shared by the syntax tests and the formatter's: a fixed-seed generator of programs in the
 //! milestone-1 subset, and damaged programs.
 
+mod typed;
+
+pub(crate) use typed::{Mistake, typed};
+
 /// `SplitMix64`: enough randomness for test input, and no dependency.
 pub(crate) struct Rng(pub(crate) u64);
 
@@ -416,5 +420,5 @@ pub(crate) const PIECES: &[&str] = &[
     "fn", "struct", "let", "mut", "if", "else", "while", "loop", "break", "continue", "return", "true", "false", "x", "S", "0", "0x",
     "1.5", "1.", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "->", "=", "==", "!", "<", ">", "<<=", "+", "-", "*", "/", "%", "&",
     "&&", "|", "||", "^", "/*", "*/", "//", "\n", " ", "\t", "\r", "é", "€", "😀", "\"", "'", "#", "@", "\\", "\0", "~", "?", "$", "`",
-    "\"a\"", "\\\"", "\\n", "\\x", "\\u{", "\\u{41}",
+    "\"a\"", "\\\"", "\\n", "\\x", "\\u{", "\\u{41}", "f\"", "r\"a\"", "r#\"a\"#", "if\"a\"", "\u{202E}", "\u{2066}",
 ];

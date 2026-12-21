@@ -2,11 +2,12 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::db::{Db, DefId, QueryKind};
+use super::db::{Db, DefId, KeyName, Namespace, QueryKind};
 use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
-use super::store::{Codec, Persist};
+use super::store::{self, Codec, Persist};
 use super::text::Text;
+use crate::check::{self, Ast, Checked, Env, Resolved, Sig};
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
 /// A file's text and its syntax tree; no tree for a file of 4 GiB or more.
@@ -80,6 +81,11 @@ impl Form {
             let (start, end) = d.tree.token_range(node);
             d.form_tokens(start, end)
         })
+    }
+
+    /// The tree and its words, for the checker, which names places by node.
+    fn ast(&self) -> Option<Ast<'_>> {
+        self.0.as_ref().map(|d| Ast::new(&d.tree, &d.text))
     }
 
     fn all_tokens(&self) -> impl Iterator<Item = (Kind, &str)> {
@@ -178,36 +184,74 @@ impl Query for DefParse {
     }
 }
 
-/// What a definition's users see of it: a function's tokens before its body, all of a struct's. Until
-/// types exist (#5) it is those tokens; then it will be the types they name.
-#[derive(Clone, Debug)]
-pub struct Sig {
-    form: Form,
-    /// A function's body, which is left out.
-    body: Option<NodeId>,
+type Encode<V> = fn(&V, &dyn Fn(DefId, &mut Vec<u8>)) -> Vec<u8>;
+
+/// The bytes of a result, the definitions in it by the names of their keys.
+fn bytes<V>(value: &V, db: &Db, encode: Encode<V>) -> Vec<u8> {
+    encode(value, &|def, out| store::put_key(out, KeyName::Def(db.def_key(def))))
 }
 
-impl Sig {
-    /// Where its tokens end in the definition's.
-    fn end(&self, d: &DefSyntaxData) -> usize {
-        self.body.map_or(d.tree.tokens().len(), |b| d.tree.token_range(b).0)
+/// Reads a definition's key, for one this database knows.
+fn known_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
+    let mut rest = store::Bytes(from);
+    let key = rest.key().filter(|k| matches!(k, KeyName::Def(_)))?;
+    *from = rest.0;
+    db.find_key(key).map(DefId)
+}
+
+/// A result that is compared as a value and hashed by its bytes.
+macro_rules! by_bytes {
+    ($V:ty, $domain:literal, $encode:path) => {
+        impl Value for $V {
+            fn same(&self, old: &Self) -> bool {
+                self == old
+            }
+
+            fn fingerprint(&self, db: &Db) -> ContentHash {
+                StableHasher::new($domain).write_bytes(&bytes(self, db, $encode)).finish()
+            }
+        }
+    };
+    ($V:ty, $domain:literal, $encode:path, $decode:path) => {
+        by_bytes!($V, $domain, $encode);
+
+        impl Persist for $V {
+            fn write(&self, db: &Db, out: &mut Vec<u8>) {
+                out.append(&mut bytes(self, db, $encode));
+            }
+
+            fn read(db: &Db, bytes: &[u8]) -> Option<Self> {
+                $decode(bytes, &|from| known_def(db, from))
+            }
+        }
+    };
+}
+by_bytes!(Sig, "signature", check::encode_sig);
+by_bytes!(Resolved, "resolve", check::encode_resolved, check::decode_resolved);
+by_bytes!(Checked, "type_check", check::encode_checked, check::decode_checked);
+
+/// Other definitions, as a check may read them.
+struct Others<'c, 'db>(&'c mut Cx<'db>);
+
+impl<'db> Env<'db> for Others<'_, 'db> {
+    fn name(&self, def: DefId) -> &'db str {
+        self.0.def_name(def)
     }
 
-    fn tokens(&self) -> impl Iterator<Item = (Kind, &str)> {
-        self.form.0.iter().flat_map(|d| d.form_tokens(0, self.end(d)))
+    fn lookup(&mut self, ns: Namespace, name: &str) -> Option<DefId> {
+        self.0.defined(ns, name)
+    }
+
+    fn first_named_as(&mut self, def: DefId) -> Option<DefId> {
+        self.0.first_named_as(def)
+    }
+
+    fn signature(&mut self, def: DefId) -> Result<&'db Sig, Cycle> {
+        self.0.get::<Signature>(def)
     }
 }
 
-impl Value for Sig {
-    fn same(&self, old: &Self) -> bool {
-        self.form.is_gone() == old.form.is_gone() && self.tokens().eq(old.tokens())
-    }
-
-    fn fingerprint(&self, _: &Db) -> ContentHash {
-        self.form.0.as_ref().map_or_else(absent, |d| d.hash_form("signature", 0, self.end(d)))
-    }
-}
-
+/// What a definition's users see of it: the types it names, and nothing of a body.
 pub(super) struct Signature;
 
 impl Query for Signature {
@@ -215,17 +259,14 @@ impl Query for Signature {
     const KIND: QueryKind = QueryKind::Signature;
 
     fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Sig, Cycle> {
-        let form = cx.get::<DefForm>(def)?.clone();
-        let body = form.0.as_ref().and_then(|d| {
-            let item = d.tree.children_rev(d.tree.root()).last()?;
-            d.tree.children_rev(item).find(|&n| d.tree.kind(n) == Kind::Block)
-        });
-        Ok(Sig { form, body })
+        let Some(ast) = cx.get::<DefForm>(def)?.ast() else { return Ok(Sig::gone()) };
+        // Its own check reports what is wrong: this result says only that something is.
+        Ok(check::signature(ast, &mut Others(cx), &mut Vec::new()))
     }
 }
 
 /// The result of a stage that doesn't exist yet: a hash of its input, so that it changes exactly when
-/// its input does. Name resolution, type checking and code generation replace these (#4).
+/// its input does. Code generation replaces it (#6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage(pub ContentHash);
 
@@ -253,32 +294,34 @@ fn stage(name: &'static str, input: ContentHash) -> Stage {
     Stage(StableHasher::new(name).write_hash(input).finish())
 }
 
-/// Placeholder: reads the definition's form. The resolver will read the names in scope too.
+/// What each name in a definition means. Reads its form and the names it uses, whether they are found or not.
 pub(super) struct Resolve;
 
 impl Query for Resolve {
     type Key = DefId;
     const KIND: QueryKind = QueryKind::Resolve;
-    const STORED: Option<Codec<Stage>> = Some(Codec::new());
+    const STORED: Option<Codec<Resolved>> = Some(Codec::new());
 
-    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Stage, Cycle> {
-        let form = cx.get::<DefForm>(def)?;
-        Ok(stage("resolve", form.fingerprint(cx.db())))
+    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Resolved, Cycle> {
+        let Some(ast) = cx.get::<DefForm>(def)?.ast() else { return Ok(Resolved::default()) };
+        Ok(check::resolve(ast, &mut Others(cx), def))
     }
 }
 
-/// Placeholder: reads the resolution and the definition's own signature, which its body is checked
-/// against. The checker will read the signatures of what the body uses too, and never their bodies.
+/// Checks a definition: reads its form, its signature, what its names mean and the signatures of what it
+/// uses, never their bodies.
 pub(super) struct TypeCheck;
 
 impl Query for TypeCheck {
     type Key = DefId;
     const KIND: QueryKind = QueryKind::TypeCheck;
-    const STORED: Option<Codec<Stage>> = Some(Codec::new());
+    const STORED: Option<Codec<Checked>> = Some(Codec::new());
 
-    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Stage, Cycle> {
-        cx.get::<Signature>(def)?;
-        Ok(stage("type_check", cx.get::<Resolve>(def)?.0))
+    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Checked, Cycle> {
+        let Some(ast) = cx.get::<DefForm>(def)?.ast() else { return Ok(Checked::gone()) };
+        let sig = cx.get::<Signature>(def)?;
+        let names = cx.get::<Resolve>(def)?;
+        check::check(ast, &mut Others(cx), def, sig, names)
     }
 }
 
@@ -290,7 +333,7 @@ impl Query for Codegen {
     const KIND: QueryKind = QueryKind::Codegen;
 
     fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Stage, Cycle> {
-        Ok(stage("codegen", cx.get::<TypeCheck>(def)?.0))
+        Ok(stage("codegen", cx.get::<TypeCheck>(def)?.fingerprint(cx.db())))
     }
 }
 

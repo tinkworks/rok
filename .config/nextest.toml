@@ -9,3 +9,8 @@ retries = 0
 failure-output = "immediate-final"
 # Names the tests that were skipped: those that run a linked file need a Mac (docs/link.md).
 status-level = "skip"
+
+# The job `macos` counts the tests in the report, which has only those that ran.
+[profile.macos]
+inherits = "ci"
+junit = { path = "junit.xml" }
