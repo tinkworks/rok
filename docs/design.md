@@ -68,11 +68,13 @@ In the owner's words:
 > plugins. Also let's get something like tear and aeneas built into rok early on for correctness and property
 > testing and formal verification
 
-("Rock" is rok and "BLUD" is Blood.) What each one means, as the owner chose on 2026-12-21:
+("Rock" is rok and "BLUD" is Blood.) What each one means, as the owner chose on 2026-12-21. The issues
+#13 to #22 place them in milestone 2; the owner's "early on" sets no date.
 
 1. **One cache per user, shared by every worktree.** `~/Library/Caches/rok` on macOS, `%LOCALAPPDATA%\rok`
-   on Windows, `$XDG_CACHE_HOME/rok` on Linux; `ROK_CACHE` moves it. It is content-addressed by definition
-   hash, safe for parallel writers, and swept to a size cap. Compiled output holds no worktree path, so a
+   on Windows, `$XDG_CACHE_HOME/rok` on Linux (`~/.cache/rok` when it is unset); `ROK_CACHE` moves it. It is
+   content-addressed by definition hash, safe for parallel writers, and swept to a size cap. Compiled
+   output holds no worktree path, so a
    result made in one worktree is reused in another; the debugger maps paths back.
 2. **Faster than Blood, like for like.** rok dev builds against `blood --dev` for compile time, rok release
    builds against Blood's release for run time. Each must at least match, and 2x is the target. Blood's
@@ -84,8 +86,11 @@ In the owner's words:
    time per phase and query hits on every build. Every rok program samples stacks and keeps coarse
    counters, readable live from the same machine without a rebuild. Exact counts and remote export are
    switched on per run; nothing listens on the network by default. The 1% is measured in CI.
-5. **Frame pointers in every build.** They cost one register, roughly 1 to 3% of run time (to be measured),
-   and they make the 1 ms step-out and cheap stack sampling possible. The owner: "if we find later it's a
+5. **Frame pointers in every build.** They cost one register. The run-time cost on x86_64-linux, against rustc
+   without them, is to be measured; the limit is set from that measurement. On aarch64-darwin there is
+   nothing to measure: Apple's arm64 ABI requires a frame record ("Writing ARM64 code for Apple
+   platforms"), so rustc keeps frame pointers there already. They make the 1 ms step-out
+   and cheap stack sampling possible. The owner: "if we find later it's a
    bottleneck to performance goals we can revisit before 1.0".
 6. **Compiler plugins: checkers first, then generators.** Like Kotlin's FIR checkers [O9], a checker reads
    resolved, typed definitions and reports diagnostics; it runs as a query and is cached per definition.
@@ -271,5 +276,6 @@ The owner, 2026-12-21:
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
 - **`unsafe` only in the lexer's SIMD module,** to reach the 2 ms parse goal of #3 on one core. It is
   listed in AGENTS.md's unsafe boundaries, with its own tests and a scalar fallback.
-- **Targets are set now and re-based when Blood ships:** milestone 1's numbers are relative to rustc. When
-  Blood's compiler is public, it is timed like for like and the targets rise to at least match it.
+- **Targets are set now and re-based when Blood ships:** milestone 1's targets are set now from rustc: its
+  run time is relative to rustc, the compile times are absolute. When Blood's compiler is public, it is timed
+  like for like and the targets rise to at least match it.
