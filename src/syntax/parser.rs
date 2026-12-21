@@ -15,12 +15,15 @@ pub(super) const MAX_DEPTH: u32 = 256;
 pub(super) struct Parser<'t> {
     kinds: &'t [Kind],
     tokens: &'t Tokens,
-    /// The text the tokens are of, read only where a string has an error.
+    /// The text the tokens' spans are in, a piece's own if it is one, read only where a string has an error.
     text: &'t [u8],
     /// The current token, at most `eof`. Everything before it is consumed.
     pos: usize,
+    /// The last token: `Eof`, or the `fn` or `struct` that starts the next piece, seen but not taken.
     eof: usize,
     depth: u32,
+    /// The last token was taken though it isn't `Eof`: it belongs to the next piece of the text.
+    pub(super) overran: bool,
     pub(super) nodes: Vec<Node>,
     pub(super) diagnostics: Vec<Diagnostic>,
     /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
@@ -118,23 +121,22 @@ impl<'t> Parser<'t> {
             pos: 0,
             eof,
             depth: 0,
+            overran: false,
             nodes,
             diagnostics: Vec::new(),
             if_marks: Vec::new(),
         }
     }
 
-    pub(super) fn file(&mut self) {
-        while !self.at(Kind::Eof) {
+    /// Parses items up to the last token. The caller adds the `File` node.
+    pub(super) fn items(&mut self) {
+        while self.pos < self.eof {
             match self.current() {
                 Kind::FnKw => self.fn_item(),
                 Kind::StructKw => self.struct_item(),
                 _ => self.error_until(starts_item, "expected an item: `fn` or `struct`"),
             }
         }
-        let first = 0;
-        let end = Self::index(self.kinds.len());
-        self.nodes.push(Node { kind: Kind::File, start: 0, end, first });
     }
 
     // Cursor.
@@ -149,9 +151,11 @@ impl<'t> Parser<'t> {
         self.current() == kind
     }
 
-    /// The `n`th token after the current one.
+    /// The `n`th token after the current one. It may not be past the last token: in a piece of a text that is
+    /// the next piece's keyword, and what one thread would see after it isn't known here (`pieces.rs`).
     #[inline]
     fn nth(&self, n: usize) -> Kind {
+        debug_assert!(self.pos.saturating_add(n) <= self.eof, "looks past the end of a piece");
         self.kinds.get(self.pos.saturating_add(n).min(self.eof)).copied().unwrap_or(Kind::Eof)
     }
 
@@ -159,6 +163,10 @@ impl<'t> Parser<'t> {
     fn bump(&mut self) {
         if self.pos < self.eof {
             self.pos = self.pos.saturating_add(1);
+        } else {
+            // The last token stays. Taking a keyword that isn't this piece's has to be noticed, and only
+            // `error_token` can, so that nothing else pays for the check.
+            debug_assert!(self.overran || self.at(Kind::Eof), "took the next piece's keyword");
         }
     }
 
@@ -180,15 +188,10 @@ impl<'t> Parser<'t> {
     // Nodes.
 
     /// A token or node index as stored. Token indexes always fit, since a text is under 4 GiB; a node
-    /// index that doesn't is caught once, at the end, by [`Parser::overflow`].
+    /// index that doesn't is caught once, at the end, by `Piece::into_tree`.
     #[inline]
     fn index(i: usize) -> u32 {
         u32::try_from(i).unwrap_or(u32::MAX)
-    }
-
-    /// A node or token index didn't fit in `u32`.
-    pub(super) fn overflow(&self) -> bool {
-        u32::try_from(self.nodes.len()).is_err() || u32::try_from(self.kinds.len()).is_err()
     }
 
     #[inline]
@@ -216,7 +219,8 @@ impl<'t> Parser<'t> {
     }
 
     /// Records that something isn't there before the current token. Not right after an unfinished string,
-    /// which has its error and may have swallowed it.
+    /// which has its error and may have swallowed it. This looks back over one token only, and an item takes
+    /// its keyword before it misses anything, so a piece of a text never needs the one before it.
     #[cold]
     #[inline(never)]
     fn missing(&mut self, message: &'static str) {
@@ -248,6 +252,9 @@ impl<'t> Parser<'t> {
     /// Records an error and puts the current token in an `Error` node.
     fn error_token(&mut self, message: &'static str) {
         self.error(message);
+        if self.pos >= self.eof && !self.at(Kind::Eof) {
+            self.overran = true;
+        }
         let m = self.start();
         self.bump();
         self.finish(m, Kind::Error);

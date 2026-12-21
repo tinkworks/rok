@@ -165,8 +165,8 @@ the tree itself is the thing kept across edits. Here the incremental queries of 
 definitions, not nodes: an edit re-lexes and reparses the file (about 42 ns a line, measured in
 [bench](../bench/README.md)), each top-level item (`Tree::items`) is cut out by its span, and a
 query's input is the item's text or a hash of its tokens. Two parses of an unchanged item give
-the same subtree, its offsets shifted by the text before it, so the query layer can compare them and skip what didn't change, without the tree
-sharing memory. What that needs from the tree is cheap to build, compact and deterministic:
+the same subtree, its offsets shifted by the text before it, so the query layer can compare them and
+skip what didn't change, without the tree sharing memory. What that needs from the tree is cheap to build, compact and deterministic:
 
 - **Postorder** lets an operator wrap the operand already parsed (`a` then `+ b`) by pushing one
   node, with no moving or patching; a preorder array would have to insert before the operand.
@@ -176,8 +176,37 @@ sharing memory. What that needs from the tree is cheap to build, compact and det
 - **Spans** are byte offsets into the file, from token offsets, so a diagnostic or a definition's
   position is two loads.
 
-If profiles later show that a reparse of the whole file dominates an edit, an item can be reparsed
-alone: items are independent, and the lexer can start at any item's first byte.
+## In pieces
+
+`parse` uses the caller's thread. `parse_on` (`src/syntax/pieces.rs`) may use up to as many as the caller
+allows, and gives the same tree, spans and diagnostics for any number:
+
+- **Cuts.** The text is cut into pieces of about the same length, one a thread, each at a line
+  that begins with `fn` or `struct`. A text gets a second thread from 64 KiB on, so a piece is about 32 KiB
+  or more, but the next such line can make one shorter. Only a block comment runs past the end of a line, so such a
+  line starts an item unless it is in one. A keyword elsewhere in a line is never a cut: it may be in a
+  line comment or a string. A token added later that can hold a raw line break needs a check of its own.
+- **Guess, then check.** Every piece is lexed and parsed at once, as if its cut were good. Its last token
+  is the next piece's keyword, seen but not taken, so an open block ends there with the same error. A cut is
+  bad only if the piece before it ends in an open comment, or if its parser, 256 levels deep, takes the
+  keyword as an error. Both are known when that piece is done. What the parser drops after an unfinished
+  string needs no check: it looks back at one token, and an item starts by taking its keyword.
+- **Join.** The caller's thread adds the pieces in order: it copies the arrays and adds an offset to spans
+  and indexes, since nothing in them points outside the piece. A piece with a bad cut is parsed again, up to
+  the first cut after the comment; if that isn't clean either, to the end of the text. So a byte is read at
+  most five times, whatever the text: the search for cuts is one of them.
+- **Memory.** Joining copies, so the peak is about twice that of one thread: 1.0 GB against 0.53 for a
+  47 MB program on 4 threads (2026-12-21, Apple M3 Max).
+- **When the grammar grows.** A rule that takes `fn` or `struct` anywhere but at the top level (nested
+  functions, `impl` blocks, attributes, macros) needs a check like the one at 256 levels, and a case in the
+  tests. No rule may look past an item's keyword; `nth` asserts it. None may look back past
+  one either: the piece doesn't have what is before it.
+
+**One item again.** The same rule would let an edit parse one item and keep the rest: parse the text from
+the edited item's keyword to the next item's as a piece, and if its end is clean, put its tokens and nodes
+in place of the old ones and shift those after it. This is not built. The arrays are flat, so the shift
+still touches everything after the edit, about what a join costs (0.4 ms for 100,000 lines), but only
+the item is lexed and parsed.
 
 ## Tests
 
@@ -188,3 +217,9 @@ alone: items are independent, and the lexer can start at any item's first byte.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset
   parse without an error and print back byte for byte; random pieces of the language, random bytes
   (decoded as UTF-8 first, invalid sequences replaced) and damaged programs print back byte for byte, keep the tree's shape and never panic.
+  The lexer gives what `scan` gives byte by byte, on the same texts and at every edge of a 64-byte block.
+- Pieces, `src/syntax/pieces.rs` `tests` and `props`: cuts forced at every byte of a text and at random ones, in
+  comments and tokens too, give the tree of one piece, for up to 16 pieces of generated and damaged programs,
+  random pieces and random bytes. `cargo test --release a_million -- --ignored` runs 1.2 million cases, 820,000 of them with pieces to join.
+- Work, counted in bytes read and not in time: `the_work_grows_with_the_text`, in the lexer and in the pieces,
+  on open comments, 100,000 open brackets, one huge item and the like.
