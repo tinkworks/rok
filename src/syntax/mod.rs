@@ -62,6 +62,30 @@ pub fn parse(text: &str) -> Result<Tree, TooLarge> {
 mod tests {
     use super::*;
 
+    fn pieces(text: &str, start: u32, end: u32) -> Vec<(Kind, Span)> {
+        trivia(text, Span { start, end }).collect()
+    }
+
+    /// #21: a piece never runs past the end of the span it was asked for.
+    #[test]
+    fn trivia_stops_at_the_end_of_its_span() {
+        let text = "a  /* c */  b";
+        // The whole gap: whitespace, the comment, whitespace.
+        let whole: Vec<_> = pieces(text, 1, 12).iter().map(|(_, s)| (s.start, s.end)).collect();
+        assert_eq!(whole, [(1, 3), (3, 10), (10, 12)]);
+        // Ending inside the comment: the comment is cut there and keeps its kind.
+        let cut = pieces(text, 1, 6);
+        assert_eq!(cut.iter().map(|(_, s)| (s.start, s.end)).collect::<Vec<_>>(), [(1, 3), (3, 6)]);
+        assert_eq!(cut[1].0, pieces(text, 1, 12)[1].0);
+        // Ending inside the whitespace.
+        assert_eq!(pieces(text, 1, 2).iter().map(|(_, s)| (s.start, s.end)).collect::<Vec<_>>(), [(1, 2)]);
+        // Starting inside the gap: the first piece starts at the span's start.
+        assert_eq!(pieces(text, 2, 12).first().map(|(_, s)| s.start), Some(2));
+        assert_eq!(pieces(text, 11, 12).iter().map(|(_, s)| (s.start, s.end)).collect::<Vec<_>>(), [(11, 12)]);
+        // Empty.
+        assert_eq!(pieces(text, 5, 5), []);
+    }
+
     fn tree(text: &str) -> Tree {
         let t = parse(text).unwrap();
         t.check().unwrap();
@@ -311,6 +335,16 @@ mod props {
                 at = span.end;
             }
             assert_eq!(at, gap.end, "token {i}: gap {gap:?}\n{text:?}");
+            // #21: the pieces of a part of the gap cover exactly that part, and nothing past it.
+            let mid = gap.start.midpoint(gap.end);
+            for part in [Span { start: gap.start, end: mid }, Span { start: mid, end: gap.end }, Span { start: mid, end: mid }] {
+                let mut at = part.start;
+                for (_, span) in trivia(text, part) {
+                    assert!(span.start == at && span.end <= part.end, "token {i}: {span:?} in {part:?}\n{text:?}");
+                    at = span.end;
+                }
+                assert_eq!(at, part.end, "token {i}: part {part:?} of {gap:?}\n{text:?}");
+            }
         }
     }
 
