@@ -1,0 +1,212 @@
+//! The syntax tree: a flat array of nodes in postorder over the token array. See docs/syntax.md.
+
+use std::fmt::Write as _;
+
+use super::{Diagnostic, Kind, Span, Tokens};
+
+/// A node's index in its tree. Postorder: children come before their parent, and the root is last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub u32);
+
+/// One node: its kind, the tokens it covers and the first node of its subtree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Node {
+    pub(super) kind: Kind,
+    /// First token, inclusive.
+    pub(super) start: u32,
+    /// Last token, exclusive.
+    pub(super) end: u32,
+    /// The node's subtree is `first..=self`.
+    pub(super) first: u32,
+}
+
+/// A parsed text: its tokens, its nodes and what was wrong with it.
+///
+/// The tree holds no text, so it can be kept and compared without the text it came from; the methods
+/// that give text back take it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tree {
+    pub(super) tokens: Tokens,
+    pub(super) nodes: Vec<Node>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
+
+/// A step of a walk over the tree in source order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Enter(NodeId),
+    Token(usize),
+    Exit(NodeId),
+}
+
+impl Tree {
+    /// The `File` node, which covers every token.
+    pub fn root(&self) -> NodeId {
+        NodeId(u32::try_from(self.nodes.len().saturating_sub(1)).unwrap_or(0))
+    }
+
+    /// The number of nodes.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Never true: there is always the root.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+
+    /// The lexer's and the parser's errors, in the order found.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    fn node(&self, id: NodeId) -> Node {
+        self.nodes.get(id.0 as usize).copied().unwrap_or(Node { kind: Kind::Error, start: 0, end: 0, first: 0 })
+    }
+
+    pub fn kind(&self, id: NodeId) -> Kind {
+        self.node(id).kind
+    }
+
+    /// The tokens a node covers, `start..end`.
+    pub fn token_range(&self, id: NodeId) -> (usize, usize) {
+        let n = self.node(id);
+        (n.start as usize, n.end as usize)
+    }
+
+    /// The bytes a node covers, from its first token to its last; trivia around it belongs to its parent.
+    pub fn span(&self, id: NodeId) -> Span {
+        let n = self.node(id);
+        let start = self.tokens.span(n.start as usize).start;
+        let end = if n.end > n.start { self.tokens.span((n.end as usize).saturating_sub(1)).end } else { start };
+        Span { start, end }
+    }
+
+    /// The children of a node, last first. No allocation.
+    pub fn children_rev(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let first = self.node(id).first;
+        let mut next = id.0;
+        std::iter::from_fn(move || {
+            if next <= first {
+                return None;
+            }
+            let child = next.saturating_sub(1);
+            next = self.node(NodeId(child)).first;
+            Some(NodeId(child))
+        })
+    }
+
+    /// The children of a node, in source order.
+    pub fn children(&self, id: NodeId) -> Vec<NodeId> {
+        let mut kids: Vec<NodeId> = self.children_rev(id).collect();
+        kids.reverse();
+        kids
+    }
+
+    /// The top-level items: the root's children.
+    pub fn items(&self) -> Vec<NodeId> {
+        self.children(self.root())
+    }
+
+    /// Walks the tree in source order, every token once, without recursion: a left-nested chain such
+    /// as `a + b + c + …` is as deep as it is long.
+    pub fn walk(&self, mut f: impl FnMut(Event)) {
+        struct Frame {
+            node: NodeId,
+            cursor: usize,
+            base: usize,
+        }
+        let root = self.root();
+        let mut kids: Vec<NodeId> = self.children_rev(root).collect();
+        let mut stack = vec![Frame { node: root, cursor: self.node(root).start as usize, base: 0 }];
+        f(Event::Enter(root));
+        while let Some(top) = stack.last_mut() {
+            if kids.len() > top.base
+                && let Some(child) = kids.pop()
+            {
+                let (start, end) = self.token_range(child);
+                (top.cursor..start).for_each(|t| f(Event::Token(t)));
+                top.cursor = end;
+                f(Event::Enter(child));
+                let base = kids.len();
+                kids.extend(self.children_rev(child));
+                stack.push(Frame { node: child, cursor: start, base });
+            } else {
+                let (_, end) = self.token_range(top.node);
+                (top.cursor..end).for_each(|t| f(Event::Token(t)));
+                f(Event::Exit(top.node));
+                stack.pop();
+            }
+        }
+    }
+
+    /// The text again, token by token, from walking the tree. `text` must be the text that was parsed.
+    pub fn print(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        self.walk(|e| {
+            if let Event::Token(t) = e {
+                out.push_str(self.token_text(text, t));
+            }
+        });
+        out
+    }
+
+    /// The text of token `t`.
+    pub fn token_text<'a>(&self, text: &'a str, t: usize) -> &'a str {
+        let s = self.tokens.span(t);
+        text.get(s.start as usize..s.end as usize).unwrap_or_default()
+    }
+
+    /// The tree as indented lines, trivia left out: for tests and for reading. Its size grows with the
+    /// square of the tree's depth.
+    pub fn dump(&self, text: &str) -> String {
+        fn indent(out: &mut String, depth: usize) {
+            out.extend(std::iter::repeat_n("  ", depth));
+        }
+        let mut out = String::new();
+        let mut depth = 0usize;
+        self.walk(|e| match e {
+            Event::Enter(n) => {
+                indent(&mut out, depth);
+                let _ = writeln!(out, "{:?}", self.kind(n));
+                depth = depth.saturating_add(1);
+            }
+            Event::Exit(_) => depth = depth.saturating_sub(1),
+            Event::Token(t) if !self.tokens.kind(t).is_trivia() && self.tokens.kind(t) != Kind::Eof => {
+                indent(&mut out, depth);
+                let _ = writeln!(out, "{:?} {:?}", self.tokens.kind(t), self.token_text(text, t));
+            }
+            Event::Token(_) => {}
+        });
+        out
+    }
+
+    /// Checks the shape every tree must have: the root covers every token, every node is a node kind,
+    /// and children are in order, inside their parent and don't overlap.
+    #[cfg(test)]
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let root = self.node(self.root());
+        if root.kind != Kind::File || root.start != 0 || root.end as usize != self.tokens.len() || root.first != 0 {
+            return Err(format!("root {root:?} over {} tokens", self.tokens.len()));
+        }
+        for (i, n) in self.nodes.iter().enumerate() {
+            let id = NodeId(u32::try_from(i).map_err(|e| e.to_string())?);
+            if !n.kind.is_node() || n.start > n.end || n.first as usize > i {
+                return Err(format!("node {i}: {n:?}"));
+            }
+            let mut limit = n.end;
+            for c in self.children_rev(id) {
+                let c = self.node(c);
+                if c.end > limit || c.start < n.start {
+                    return Err(format!("node {i}: child {c:?} outside {n:?} or out of order"));
+                }
+                limit = c.start;
+            }
+        }
+        Ok(())
+    }
+}

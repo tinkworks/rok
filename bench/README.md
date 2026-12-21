@@ -1,4 +1,28 @@
-# rustc baseline
+# Benchmarks
+
+## Parse
+
+`parse.rs` times rok's lexer and parser (#3) on a generated program of exactly 100,000 lines: small
+functions in the milestone-1 subset that each call the one before, every eighth item a struct. It
+checks first that the program parses without an error and prints back byte for byte, then takes 200
+runs of each phase after 10 to warm up.
+
+2026-12-21, 16:41 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 4.5 (other
+builds running), rustc 1.100.1, `cargo bench --bench parse` (the release profile):
+
+| Phase | Min | Median |
+|---|---|---|
+| Lex: 2,178,202 bytes to 1,265,829 tokens | 4.08 ms | 4.33 ms |
+| Lex and parse: the tree of 556,600 nodes | 7.07 ms | 7.16 ms |
+
+**The 2 ms goal is not met**: 7.2 ms, about 72 ns a line or 300 MB/s. The lexer is 60% of it. With
+the tokens not stored, the lexer alone took 3.5 ms in a probe on the same machine: the time is in
+deciding, token by token, what the next byte starts, not in writing the arrays. Half the tokens are
+whitespace, kept as tokens so that the tree is lossless. The parser takes the other 2.9 ms. What
+might close the gap, not tried yet: classifying bytes many at a time with SIMD before splitting, and
+leaving whitespace out of the token array and finding it again between tokens.
+
+## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled
 binaries are not committed: build them with the commands below.
@@ -6,7 +30,7 @@ binaries are not committed: build them with the commands below.
 - `fib.rs`: naive recursive `fib(n)`, default 35.
 - `sieve.rs`: sieve of Eratosthenes up to `n`, default 5×10⁷.
 
-## Measured
+### Measured
 
 2026-12-21, 14:17 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 1.8. rustc 1.100.1
 (20ddd0171 2026-11-25), LLVM back end. Each line is `hyperfine -N --warmup 2 --runs 10`, run from this
@@ -35,7 +59,7 @@ loading std's metadata, generating std's glue and calling the system linker. Cra
 because no `rustc_codegen_cranelift` was installed on that machine. No Blood baseline exists yet: its
 compiler has not been released (see [../docs/inspiration.md](../docs/inspiration.md)).
 
-## Reproduce
+### Reproduce
 
 ```bash
 hyperfine -N --warmup 2 --runs 10 \

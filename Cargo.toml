@@ -8,6 +8,11 @@ license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/rok"
 publish = false
 
+[[bench]]
+name = "parse"
+path = "bench/parse.rs"
+harness = false
+
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
