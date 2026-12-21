@@ -125,3 +125,14 @@ references and algebraic effects, not anomalyco's.
 | T5 | Android's libunwindstack, https://android.googlesource.com/platform/system/unwinding/+/main/libunwindstack/AndroidVersions.md | Apache-2.0, with a BSD part | Crash reports read call-frame tables |
 | T6 | Flutter issue 163984, https://github.com/flutter/flutter/issues/163984 | GitHub terms | From iOS 26 an app on a device can't make code it wrote itself executable; code a debugger writes still runs |
 | T7 | Rune's rune-gpu and rune-wgsl, https://github.com/anomalyco/rune | MIT | The model for rok's GPU layer |
+
+### Tasks, encryption and logging
+
+| Tag | Source | License | Used for |
+|---|---|---|---|
+| N1 | fiat-crypto, https://github.com/mit-plv/fiat-crypto | MIT, Apache-2.0 or BSD-1-Clause | Field arithmetic generated with proofs |
+| N2 | s2n-bignum, https://github.com/awslabs/s2n-bignum | Apache-2.0, ISC or MIT-0 | Proven big-number routines for arm64 and x86-64 |
+| N3 | rustls, https://github.com/rustls/rustls | Apache-2.0, ISC or MIT | A TLS layer with no input or output of its own |
+| N4 | Swift's OSLogPrivacy, https://developer.apple.com/documentation/os/oslogprivacy | Terms (Apple) | Values hidden in logs unless marked public |
+| N5 | secrecy, https://github.com/iqlusioninc/crates/tree/main/secrecy | Apache-2.0 or MIT | A type that keeps a value out of logs |
+| N6 | tokio, https://github.com/tokio-rs/tokio | MIT | The runtime to measure against |
