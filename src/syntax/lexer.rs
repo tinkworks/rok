@@ -109,8 +109,11 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
     Ok(Tokens { kinds, spans, errors })
 }
 
-/// The pieces of trivia in `span`, a gap between two tokens (`Tokens::trivia_before`): whitespace, line
-/// comments and block comments, in order.
+/// The pieces of trivia in `span`, usually a gap between two tokens (`Tokens::trivia_before`):
+/// whitespace, line comments and block comments, in order. The pieces cover `span` exactly: the last
+/// is cut at its end, and a span that starts inside a gap or a comment is read as if the text began
+/// there, so its first piece starts at `span.start`. Only a span inside one gap is meaningful: bytes
+/// that are not trivia come out as the tokens they would be.
 pub fn trivia(text: &str, span: Span) -> impl Iterator<Item = (Kind, Span)> + '_ {
     let b = text.as_bytes();
     let mut i = span.start as usize;
@@ -119,6 +122,7 @@ pub fn trivia(text: &str, span: Span) -> impl Iterator<Item = (Kind, Span)> + '_
     std::iter::from_fn(move || {
         let c = *b.get(i).filter(|_| i < end)?;
         let (kind, next) = scan(b, i, c, &mut sink);
+        let next = next.min(end);
         let piece = (kind, self::span(i, next));
         i = next;
         Some(piece)
