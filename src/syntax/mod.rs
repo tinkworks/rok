@@ -47,7 +47,7 @@ impl std::error::Error for TooLarge {}
 /// [`Tree::diagnostics`], and the tree holds every byte whatever they are.
 pub fn parse(text: &str) -> Result<Tree, TooLarge> {
     let mut tokens = lex(text)?;
-    let mut p = parser::Parser::new(&tokens);
+    let mut p = parser::Parser::new(&tokens, text);
     p.file();
     if p.overflow() {
         return Err(TooLarge);
@@ -240,9 +240,75 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
             let at = u32::try_from(text.find('"').unwrap()).unwrap();
             let first = Diagnostic { span: Span { start: at, end: at.saturating_add(3) }, message: "unterminated string" };
             assert_eq!(t.diagnostics().first(), Some(&first));
-            assert_eq!(messages(&text), ["unterminated string", "expected `;`"]);
+            assert_eq!(messages(&text), ["unterminated string"]);
             assert_eq!(t.dump(&text).matches("LetStmt").count(), 2);
         }
+    }
+
+    #[test]
+    fn a_missing_quote_is_one_error() {
+        // In each, the string swallows the rest of its line.
+        for line in
+            ["print(\"abc);", "print(a, g(\"abc));", "let s = \"abc;", "let s = [a, \"abc];", "x = S { a: \"abc };", "return (\"abc);"]
+        {
+            for next in ["let y = 1;", "g(y);", "return;", "(y);", "*y = 1;"] {
+                // `(` and `*` go on with the call the string is in: in a list, that is one more error.
+                if next.starts_with(['(', '*']) && line.contains("g(") {
+                    continue;
+                }
+                let text = format!("fn f() {{\n    {line}\n    {next}\n}}\n");
+                assert_eq!(messages(&text), ["unterminated string"], "{text}");
+                // The next line is a statement of its own, unless it could go on with a call or a list before it.
+                if !next.starts_with(['(', '*']) {
+                    let t = tree(&text);
+                    let block = t.children(t.items()[0]).into_iter().find(|&n| t.kind(n) == Kind::Block).unwrap();
+                    assert_eq!(t.children(block).len(), 2, "{text}");
+                }
+            }
+        }
+        // A list that goes on after the line keeps its elements.
+        assert_eq!(messages("fn f() { g(\"a,\n  b,\n  c); }"), ["unterminated string"]);
+    }
+
+    #[test]
+    fn a_missing_quote_hides_no_error_of_another_line() {
+        let first = "unterminated string";
+        for (rest, others) in [
+            ("] g(); }", vec!["expected a statement"]),
+            ("let = 1; }", vec!["expected a name"]),
+            ("g(1 2); }", vec!["expected `,`"]),
+            ("g() h(); }", vec!["expected `;`"]),
+            ("", vec!["expected `}`"]),
+            ("fn g() {}", vec!["expected `}`"]),
+            ("let t = \"x; }", vec![first, "expected `}`"]),
+        ] {
+            let mut expected = vec![first];
+            expected.extend(others);
+            assert_eq!(messages(&format!("fn f() {{\n    print(\"abc);\n{rest}")), expected, "{rest}");
+        }
+        // Without a missing quote nothing is dropped.
+        assert_eq!(messages("fn f() { print(\"abc\"\n let y = \"a\"\n g(); }").len(), 4);
+    }
+
+    #[test]
+    fn a_reserved_prefix_is_one_error_and_the_rest_parses() {
+        let reserved = ["reserved string prefix"];
+        for s in
+            ["let s = f\"a {b}\";", "print(f\"a\", r\"\\d\", 1);", "if foo\"a\" == x { }", "let a = [b\"a\", c];", "x.f\"a\";", "f\"a\";"]
+        {
+            let n = s.matches('"').count() / 2;
+            assert_eq!(messages(&format!("fn f() {{ {s} g(); }}\nfn h() {{}}")), reserved.repeat(n), "{s}");
+        }
+        assert_eq!(messages("fn f\"a\"() {}\nfn g() {}"), reserved);
+        assert_eq!(messages("fn f() { let f\"a\" = 1; }"), reserved);
+        let text = "fn f() { print(f\"a\", 1); }";
+        let t = tree(text);
+        assert_eq!(t.diagnostics(), [Diagnostic { span: Span { start: 15, end: 16 }, message: reserved[0] }]);
+        assert!(t.dump(text).contains("Str \"f\\\"a\\\"\"\n"), "{}", t.dump(text));
+        // With a space it is what it was: a name, then a string.
+        assert_eq!(messages("fn f() { print(f \"a\"); }"), ["expected `,`"]);
+        // A keyword is no prefix.
+        clean("fn f() { return\"a\"; }");
     }
 
     #[test]
@@ -406,8 +472,30 @@ mod props {
     #[test]
     fn a_damaged_program_prints_back_and_keeps_the_shape() {
         let mut rng = Rng(0x00DA_3A6E);
-        for seed in 0..CASES {
-            round_trip(&damaged(seed, &mut rng));
+        let (mut prefixes, mut turns) = (0usize, 0usize);
+        for seed in 0..CASES.saturating_mul(4) {
+            let text = damaged(seed, &mut rng);
+            let t = round_trip(&text);
+            // Every string with a prefix has its error, over the prefix, and nothing else has one.
+            let mut reserved = t.diagnostics().iter().filter(|d| d.message == "reserved string prefix").map(|d| d.span);
+            for i in 0..t.tokens().len() {
+                let s = t.token_text(&text, i);
+                if t.tokens().kind(i) == Kind::Str && !s.starts_with('"') {
+                    let start = t.tokens().span(i).start;
+                    let end = start.saturating_add(u32::try_from(s.find('"').unwrap()).unwrap());
+                    assert_eq!(reserved.next(), Some(Span { start, end }), "{text:?}");
+                    prefixes = prefixes.saturating_add(1);
+                }
+            }
+            assert_eq!(reserved.next(), None, "{text:?}");
+            // Every text-direction character has an error of its own, wherever it is.
+            for (at, _) in text.match_indices(['\u{202E}', '\u{2066}']) {
+                let start = u32::try_from(at).unwrap();
+                let span = Span { start, end: start.saturating_add(3) };
+                assert!(t.diagnostics().iter().any(|d| d.span == span), "{at} in {text:?}");
+                turns = turns.saturating_add(1);
+            }
         }
+        assert!(prefixes > 50 && turns > 50, "only {prefixes} prefixes and {turns} text-direction characters generated");
     }
 }

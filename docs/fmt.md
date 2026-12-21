@@ -32,9 +32,11 @@ fails leaves the file as it was.
 
 - **Indent** 4 spaces, never tabs. Lines end in `\n`, with no trailing spaces; the file ends in one
   `\n`, and an empty file stays empty. The inside of a block comment is the exception (below).
-- **Width 100**, counted in characters. A line that is wider is broken where it can be. 100 is rustfmt's default and leaves room for
-  two files side by side; this repository's Rust uses 140 (`rustfmt.toml`), but rok code is indented by
-  blocks more than by long signatures. A comment at the end of a line isn't counted.
+- **Width 100**, counted in characters, not columns: a double-width character or an emoji counts as one,
+  and a combining mark as one more. A line that is wider is broken where it can be. 100 is rustfmt's
+  default and leaves room for two files side by side; this repository's Rust uses 140 (`rustfmt.toml`),
+  but rok code is indented by blocks more than by long signatures. A comment at the end of a line isn't
+  counted.
 - **Braces** open on the line of what they belong to (`fn f() {`, `if x {`, `} else {`) and close on a
   line of their own. An empty block or struct is `{}`. After a condition or a header whose last line is
   indented, the `{` is on a line of its own, to set the block apart from it.

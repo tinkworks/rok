@@ -24,7 +24,7 @@ int           = digit (digit | '_')* suffix?  |  '0' ('x' | 'o' | 'b') (letter |
 float         = digit (digit | '_')* '.' digit (digit | '_')* suffix?
 suffix        = (letter | digit | '_')+                  such as `i64`, judged by the type checker
 string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
-escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'
+escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'     one to six hex digits
 keyword       = break continue else false fn if let loop mut return struct true while
 punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
                 & && &= | || |= ^ ^= !
@@ -52,9 +52,20 @@ Choices, close to Rust's, that the owner can still change:
 - A string ends on its line. There is no raw line break in one, and no `\` at the end of a line to go
   on with the next. An unfinished string is one token up to the line's end (`\n` or `\r`), so a missing
   quote can't swallow the rest of the file, and a file can be split at a line without cutting a string.
+- A plain string has no values in it: `{` and `}` are text. `f"Hello, {name}"` is to be the string with
+  values, later; how it treats private values is decided with logging (#65).
+- So every name directly before a quote (`f"…"`, `r"…"`, `foo"…"`) is reserved, as in Rust's 2021 edition:
+  one error, "reserved string prefix", over the name. The name and the string are one `Str` token, and the
+  escapes in it are not judged. With a space or a comment between them they are a name and a string.
+- A keyword is no prefix, unlike in Rust: `return"a"` is `return "a"`, and `rok fmt` puts the space in. No
+  keyword can become a prefix, so there is nothing to reserve.
+- The invisible characters that change the direction of text, U+202A to U+202E and U+2066 to U+2069, are
+  errors in strings and comments, as with rustc's lints: they can make code look like something else.
+  In a string, write the escape: `\u{202E}`.
 
 The token keeps the literal's source text. `unescape` gives what it stands for, borrowed if there is no
-escape. It has an answer for a literal with errors too: a bad escape stands for U+FFFD.
+escape. It has an answer for a literal with errors too: a bad escape stands for U+FFFD, and a prefix
+for nothing.
 
 ## Grammar
 
@@ -121,6 +132,11 @@ The parser never stops. At an error it records a diagnostic and goes on:
 - A missing token (`;`, `)`, a name) is reported and not invented: the tree has no node for it.
 - An unfinished string is an error over the whole token, and a bad escape one over the escape; both stay
   `Str` tokens, so the parser sees a literal.
+- Right after an unfinished string, a missing `,`, `;`, `)`, `]`, `{` or `}` of the same statement is no
+  error: the string may have swallowed it. If the string's line ends in `;`, so does the statement, and
+  the next line starts a new one, unless it starts with an operator, `(` or `[`, which can still go on
+  with a call or a list around the string. A block's missing `}` is still an error.
+- The parser records no error at a string with a reserved prefix: it has its own.
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
   to the next `fn` or `struct` is one `Error` node.
 - A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.

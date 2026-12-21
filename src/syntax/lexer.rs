@@ -52,7 +52,7 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
     // that are never written are never mapped.
     let guess = b.len().saturating_add(1);
     let mut kinds = Vec::with_capacity(guess);
-    let mut spans = Vec::with_capacity(guess);
+    let mut spans: Vec<Span> = Vec::with_capacity(guess);
     let mut errors = Vec::new();
     let (ident, first) = masks(b);
     let mut block = 0usize;
@@ -84,10 +84,20 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
         if len == SPECIAL || (base == Kind::Int && at(b, after) == b'.') {
             // Comments, strings, floats, shifts and errors: rare, read byte by byte. Bytes inside them may
             // be marked as first bytes, so go on from the end.
+            let known = errors.len();
             let (kind, end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
-            if !kind.is_trivia() {
-                kinds.push(kind);
-                spans.push(Span { start, end: offset(end) });
+            match (spans.last_mut(), kinds.last_mut()) {
+                _ if kind.is_trivia() => string::comment_directions(b, i, end, &mut errors),
+                // A name touching the quote is a prefix, part of the string's token: every one is reserved.
+                (Some(name), Some(last)) if kind == Kind::Str && *last == Kind::Ident && name.end == start => {
+                    string::reserve_prefix(*name, known, &mut errors);
+                    name.end = offset(end);
+                    *last = kind;
+                }
+                _ => {
+                    kinds.push(kind);
+                    spans.push(Span { start, end: offset(end) });
+                }
             }
             block = end.wrapping_shr(6);
             bits = first.get(block).copied().unwrap_or(0) & u64::MAX.wrapping_shl(bit_u32(end & 63));

@@ -66,6 +66,16 @@ fn fmt_leaves_a_file_with_syntax_errors_alone() {
 }
 
 #[test]
+fn fmt_leaves_a_file_with_a_reserved_string_prefix_alone() {
+    let text = "fn  f(){ g( f\"a {b}\" ) }";
+    let d = dir("fmt-prefix", &[("bad.rok", text)]);
+    let (code, out, err) = rok(&["fmt", d.to_str().unwrap()]);
+    assert_eq!((code, out.as_str()), (Some(3), ""));
+    assert!(err.contains("bad.rok:1:13: reserved string prefix\n"), "{err}");
+    assert_eq!(std::fs::read_to_string(d.join("bad.rok")).unwrap(), text);
+}
+
+#[test]
 fn fmt_without_input_is_an_error() {
     let d = dir("fmt-empty", &[("notes.txt", "")]);
     assert_eq!(rok(&["fmt", d.to_str().unwrap()]).0, Some(4));

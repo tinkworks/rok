@@ -6,7 +6,7 @@
 //! token ends up in the tree.
 
 use super::tree::Node;
-use super::{Diagnostic, Kind, Tokens};
+use super::{Diagnostic, Kind, Tokens, string};
 
 /// How deep expressions, types and blocks may nest before the parser stops descending. Past it the
 /// next token goes in an `Error` node: random input can nest a million parentheses, and the stack can't.
@@ -15,6 +15,8 @@ pub(super) const MAX_DEPTH: u32 = 256;
 pub(super) struct Parser<'t> {
     kinds: &'t [Kind],
     tokens: &'t Tokens,
+    /// The text the tokens are of, read only where a string has an error.
+    text: &'t [u8],
     /// The current token, at most `eof`. Everything before it is consumed.
     pos: usize,
     eof: usize,
@@ -104,12 +106,22 @@ fn recovers(kind: Kind) -> bool {
 }
 
 impl<'t> Parser<'t> {
-    pub(super) fn new(tokens: &'t Tokens) -> Self {
+    pub(super) fn new(tokens: &'t Tokens, text: &'t str) -> Self {
         let eof = tokens.kinds.len().saturating_sub(1);
         // About three nodes for every four tokens in code; at most one more per token is rare. Reserving
         // a node per token costs address space, not memory, and saves copying the array as it grows.
         let nodes = Vec::with_capacity(tokens.kinds.len().saturating_add(1));
-        Parser { kinds: &tokens.kinds, tokens, pos: 0, eof, depth: 0, nodes, diagnostics: Vec::new(), if_marks: Vec::new() }
+        Parser {
+            kinds: &tokens.kinds,
+            tokens,
+            text: text.as_bytes(),
+            pos: 0,
+            eof,
+            depth: 0,
+            nodes,
+            diagnostics: Vec::new(),
+            if_marks: Vec::new(),
+        }
     }
 
     pub(super) fn file(&mut self) {
@@ -161,7 +173,7 @@ impl<'t> Parser<'t> {
 
     fn expect(&mut self, kind: Kind, message: &'static str) {
         if !self.eat(kind) {
-            self.error(message);
+            self.missing(message);
         }
     }
 
@@ -196,7 +208,41 @@ impl<'t> Parser<'t> {
     #[inline(never)]
     fn error(&mut self, message: &'static str) {
         let span = self.tokens.span(self.pos);
+        // A string with a reserved prefix has its error already.
+        if self.at(Kind::Str) && self.text.get(span.start as usize) != Some(&b'"') {
+            return;
+        }
         self.diagnostics.push(Diagnostic { span, message });
+    }
+
+    /// Records that something isn't there before the current token. Not right after an unfinished string,
+    /// which has its error and may have swallowed it.
+    #[cold]
+    #[inline(never)]
+    fn missing(&mut self, message: &'static str) {
+        if self.unfinished_string().is_none() {
+            self.error(message);
+        }
+    }
+
+    /// The text of the token before the current one if it is a string without its closing quote.
+    fn unfinished_string(&self) -> Option<&'t [u8]> {
+        let errors = &self.tokens.errors;
+        let last = self.pos.checked_sub(1).filter(|_| !errors.is_empty())?;
+        if self.tokens.kind(last) != Kind::Str {
+            return None;
+        }
+        // The lexer's errors are in the order of their ends, and an unfinished string's ends with it.
+        let span = self.tokens.span(last);
+        let from = errors.partition_point(|d| d.span.end < span.end);
+        let mut here = errors.get(from..)?.iter().take_while(|d| d.span.end == span.end);
+        here.find(|d| d.message == string::UNTERMINATED)?;
+        self.text.get(span.start as usize..span.end as usize)
+    }
+
+    /// Whether an unfinished string that was just read ends in `;`: its statement ended on that line.
+    fn statement_swallowed(&self) -> bool {
+        self.unfinished_string().is_some_and(|s| s.trim_ascii_end().ends_with(b";"))
     }
 
     /// Records an error and puts the current token in an `Error` node.
@@ -252,8 +298,8 @@ impl<'t> Parser<'t> {
                 break;
             }
             if !self.eat(Kind::Comma) {
-                self.error("expected `,`");
-                if !starts(self.current()) {
+                self.missing("expected `,`");
+                if self.statement_swallowed() || !starts(self.current()) {
                     break;
                 }
             }
@@ -425,7 +471,7 @@ impl<'t> Parser<'t> {
         if self.eat(Kind::Semi) {
             self.finish(m, Kind::ExprStmt);
         } else if !self.at(Kind::RBrace) {
-            self.error("expected `;`");
+            self.missing("expected `;`");
             self.finish(m, Kind::ExprStmt);
         }
     }
@@ -458,7 +504,8 @@ impl<'t> Parser<'t> {
         self.leave();
     }
 
-    /// A prefix operator and its operand, or a postfix expression. False if nothing parsed.
+    /// A prefix operator and its operand, or a postfix expression. False if nothing can follow it: nothing
+    /// parsed, or an unfinished string swallowed the statement's end.
     fn unary(&mut self, structs: Structs) -> bool {
         let kind = match self.current() {
             Kind::Minus | Kind::Bang | Kind::Star => Kind::PrefixExpr,
@@ -516,9 +563,15 @@ impl<'t> Parser<'t> {
     fn atom(&mut self, structs: Structs) -> bool {
         let m = self.start();
         match self.current() {
-            Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw => {
+            Kind::Int | Kind::Float | Kind::TrueKw | Kind::FalseKw => {
                 self.bump();
                 self.finish(m, Kind::Literal);
+            }
+            Kind::Str => {
+                self.bump();
+                self.finish(m, Kind::Literal);
+                // The next line's `(` or `*` doesn't go on with a statement that has ended.
+                return !self.statement_swallowed();
             }
             Kind::Ident if structs == Structs::Allowed && self.nth(1) == Kind::LBrace => self.struct_expr(),
             Kind::Ident => {
@@ -573,7 +626,7 @@ impl<'t> Parser<'t> {
         if self.at(Kind::LBrace) {
             self.block();
         } else {
-            self.error("expected `{`");
+            self.missing("expected `{`");
         }
     }
 
