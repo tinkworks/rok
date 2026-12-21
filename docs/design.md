@@ -12,7 +12,8 @@ The owner's goals, in the owner's words:
 > Rust 1.100, then self host forever. One of the goals should be that we can rewrite all tinkworks tools
 > in rok and make them compiler tools or part of stdlib, or way easier to write and maintain
 
-So rok is written in Rust 1.100 until it can compile itself, and from then on in rok. The test of the
+So rok is written in Rust 1.100 until a rok-built compiler is no slower than the Rust-built one (goal 9
+below), and from then on in rok. The test of the
 language is whether the tinkworks tools get simpler to write and maintain in it, or become part of the
 compiler or its standard library.
 
@@ -107,11 +108,46 @@ of run time; debug data and the cache's disk reads take some compile time, kept 
 virus scanning makes the shared store slower there than on macOS or Linux; plugins add queries but no
 rewrites. The verification and test features cost nothing outside `rok test` and `rok verify`.
 
+More, the same day:
+
+> Also design cli tools and lsp and something like go fmt so there is only one way to write and format the
+> language unless that goes against other goals
+
+> Also ensure that llms have a very easy time writing and understanding and debugging rok code. Probably
+> need mcp with v2 spec for all rok tools
+
+> Macros are something I think I want to support
+
+10. **One way to write it: `rok fmt` with no options.** It prints the lossless syntax tree back in one
+    canonical layout. Editors format on save through the language server, and `rok fmt --check` fails CI.
+    The compiler still builds unformatted code, so the edit loop never stops for spacing.
+11. **The language server is the compiler.** `rok lsp` runs the same queries as `rok build`, one process per
+    workspace, reading and writing the shared cache. Diagnostics match the compiler's, a build's results are
+    reused in the editor, and plugin checkers show live. It also serves `rok fmt` and the debugger.
+12. **One `rok` binary, and its commands and MCP tools match one to one:** build, run, test, verify, fmt,
+    lsp, debug, top, cache, expand, fix and explain. Every command has `--json` output, and `rok mcp`
+    serves the same commands as MCP tools with the same names and schemas, from one table, so they can't
+    drift. The debugger and the monitoring are tools too, so an agent can set breakpoints, step and read
+    profiles. It targets the newest stable MCP revision.
+13. **Easy for LLMs to write, read and debug.** Types are required on every signature, struct field and
+    public item, and inferred only inside function bodies, so code reads without running the compiler and
+    type checking stays local. Every error has a stable code, a JSON form and a suggested fix that
+    `rok fix` applies, and `rok explain <code>` describes it. The language reference and an `llms.txt` are
+    generated from the compiler, so they can't drift from it.
+14. **Macros: typed syntax macros and compile-time functions.** Hygienic pattern macros match and produce
+    typed syntax trees, not raw tokens, and Zig-style compile-time functions generate code. Both are pure
+    by capability, like plugins, and cached per call site by the hash of their inputs, so an unchanged call
+    is never expanded again. Expanded code is formatted, seen by the language server and the debugger, and
+    shown by `rok expand`. Derives become ordinary library macros.
+
+These cost little: formatting and explicit signatures are part of parsing and checking anyway, and macro
+expansion is cached like any query. What macros give up is Rust's procedural macros on token streams.
+
 ### Not now
 
 - Verifying the compiler, and dependent types.
 - Resumable effect handlers, async and green threads.
-- Procedural and token-stream macros. Built-in derives only, perhaps typed compile-time functions later.
+- Procedural macros on token streams. Typed syntax macros and compile-time functions instead (goal 14).
 - Lifetime parameters in signatures, specialization, negative impls, auto traits leaking out.
 - Source compatibility with Rust, or a Rust FFI. A C ABI is enough.
 - A package registry: a workspace is a store.
@@ -233,5 +269,7 @@ The owner, 2026-12-21:
 - **Second-class borrows,** as described under Memory. Iterators and views become closures, indices or
   generators instead of structs that hold references.
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
+- **`unsafe` only in the lexer's SIMD module,** to reach the 2 ms parse goal of #3 on one core. It is
+  listed in AGENTS.md's unsafe boundaries, with its own tests and a scalar fallback.
 - **Targets are set now and re-based when Blood ships:** milestone 1's numbers are relative to rustc. When
   Blood's compiler is public, it is timed like for like and the targets rise to at least match it.
