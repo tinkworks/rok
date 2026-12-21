@@ -1,0 +1,161 @@
+//! What can be wrong with a definition: one table of codes, and a diagnostic that names its place by node.
+
+use crate::query::{DefId, Namespace};
+use crate::syntax::NodeId;
+
+macro_rules! codes {
+    ($($(#[$doc:meta])* $name:ident = $code:literal, $title:literal;)*) => {
+        /// Every error of resolution and type checking. A code keeps its meaning for ever: a new error
+        /// gets a new one, and one that goes away leaves its number unused.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Code {
+            $($(#[$doc])* $name,)*
+        }
+
+        impl Code {
+            pub const ALL: &[Code] = &[$(Code::$name,)*];
+
+            /// As it is shown and searched for: `R0201`. The letter is not rustc's, whose `E0201` means something else.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Code::$name => $code,)*
+                }
+            }
+
+            /// What is wrong, in general.
+            pub fn title(self) -> &'static str {
+                match self {
+                    $(Code::$name => $title,)*
+                }
+            }
+        }
+    };
+}
+
+codes! {
+    // Names.
+    UnknownName = "R0101", "no variable or function has this name";
+    UnknownType = "R0102", "no type has this name";
+    DefinedTwice = "R0103", "two definitions have one name";
+    UsedBeforeLet = "R0104", "a variable is used before its `let`";
+    UnknownField = "R0105", "the type has no such field";
+    NamedTwice = "R0106", "a parameter or field is named twice";
+    // Types.
+    Mismatch = "R0201", "a value has another type than its place needs";
+    NoValue = "R0202", "a function's body ends without the value it returns";
+    BadOperand = "R0203", "an operator doesn't take a value of this type";
+    ArgumentCount = "R0204", "a call has too many or too few arguments";
+    NotAFunction = "R0205", "something that isn't a function is called";
+    FunctionAsValue = "R0206", "a function is used without calling it";
+    NotIndexable = "R0207", "only arrays and slices can be indexed";
+    NotAReference = "R0208", "only a reference can be dereferenced";
+    LiteralOutOfRange = "R0209", "an integer literal doesn't fit its type";
+    BadLiteral = "R0210", "a number isn't written as rok reads it";
+    UnknownElement = "R0211", "nothing says what type this has";
+    InfiniteSize = "R0212", "a struct contains itself";
+    TypeNotHere = "R0213", "a type can't be used in this place";
+    ArrayLength = "R0214", "an array's length isn't an integer literal";
+    MissingField = "R0215", "a struct literal leaves out a field";
+    NotAssignable = "R0216", "only a variable, or a part of one, can be assigned to";
+    OutsideLoop = "R0217", "`break` or `continue` outside a loop";
+    BreakValue = "R0218", "only `loop` gives the value of a `break`";
+}
+
+/// Which tokens of a node are meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Part {
+    Whole,
+    /// The name it defines or uses: a variable's, a field's after its `.`, a struct literal's.
+    Name,
+    /// Its last token: the `}` of a block.
+    End,
+    /// The definition's own name, whatever the node, so that it stays when the body changes.
+    Item,
+}
+
+/// A place in a definition: by node, never by offset, so that it outlives edits elsewhere and formatting.
+/// [`View::place_span`](crate::query::View::place_span) finds it in the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub node: NodeId,
+    pub part: Part,
+}
+
+impl Place {
+    pub const ITEM: Place = Place { node: NodeId(0), part: Part::Item };
+
+    pub(super) fn whole(node: NodeId) -> Place {
+        Place { node, part: Part::Whole }
+    }
+
+    pub(super) fn name(node: NodeId) -> Place {
+        Place { node, part: Part::Name }
+    }
+}
+
+/// A second place that explains the first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Related {
+    /// The definition it is in, if it is another one.
+    pub def: Option<DefId>,
+    pub at: Place,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: Code,
+    pub at: Place,
+    /// What was expected and what was found.
+    pub message: String,
+    pub related: Vec<Related>,
+    /// Of a name that isn't defined. [`View::show`](crate::query::View::show) looks for one that is close to it
+    /// among all there are now, so that this diagnostic doesn't depend on them.
+    pub unknown: Option<Unknown>,
+    pub fix: Option<Fix>,
+}
+
+/// What to write in the definition in place of what is there, to make the error go away: for a tool to apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix {
+    pub at: Place,
+    pub with: String,
+}
+
+/// A name nobody defines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unknown {
+    pub ns: Namespace,
+    pub name: Box<str>,
+    /// The closest variable there was.
+    pub near: Option<Box<str>>,
+}
+
+impl Diagnostic {
+    pub(super) fn new(code: Code, at: Place, message: String) -> Self {
+        Diagnostic { code, at, message, related: Vec::new(), unknown: None, fix: None }
+    }
+
+    pub(super) fn unknown(mut self, ns: Namespace, name: &str, near: Option<&str>) -> Self {
+        self.unknown = Some(Unknown { ns, name: name.into(), near: near.map(Into::into) });
+        self
+    }
+
+    pub(super) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
+        self.related.push(Related { def, at, message: message.into() });
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Code;
+
+    #[test]
+    fn a_code_is_used_once_and_they_are_in_order() {
+        let codes: Vec<_> = Code::ALL.iter().map(|c| c.as_str()).collect();
+        assert!(codes.is_sorted_by(|a, b| a < b), "{codes:?}");
+        assert!(Code::ALL.iter().all(|c| !c.title().is_empty()));
+    }
+}

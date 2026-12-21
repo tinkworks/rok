@@ -1,0 +1,50 @@
+fn takes(n: u64) {}
+
+fn f(n: u64, xs: &[i64]) {
+    let mut i = 0;
+//          - `i` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
+//              + 0u64
+    while i < n {
+//        ^^^^^ R0201 both sides of `<` must have one type, found `i64` and `u64`
+        i += 1;
+    }
+    let j = 0xff;
+//      - `j` is an `i64` because nothing here says otherwise: write `0xffu64` to make it a `u64`
+//          ++++ 0xffu64
+    takes(j);
+//        ^ R0201 expected `u64`, found `i64`
+    let k = 1 + 2;
+//      + k: u64
+//      - `k` is an `i64` because nothing here says otherwise: write `k: u64` to make it a `u64`
+    let l = n * (k + 1);
+//          ^^^^^^^^^^^ R0201 both sides of `*` must have one type, found `u64` and `i64`
+    let mut sum = 0;
+//          --- `sum` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
+//                + 0u64
+    sum = n;
+//        ^ R0201 expected `i64`, found `u64`
+    sum = n + 1;
+    let mut m = 0;
+//          - `m` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
+//              + 0u64
+    m += n;
+//  ^^^^^^ R0201 both sides of `+=` must have one type, found `i64` and `u64`
+    let none = -1;
+    n + none;
+//  - both sides must have one type
+//      ^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let said = 0i64;
+    n == said;
+//  - both sides must have one type
+//       ^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let p = 5;
+    n == p * said;
+//  - both sides must have one type
+//       ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    n == p + 1i64;
+//  - both sides must have one type
+//       ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    n == { p };
+//  - both sides must have one type
+//         ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+}

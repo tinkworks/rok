@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 use super::build_id::{BuildId, NoBuildId};
 use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
+use super::names::Names;
 #[cfg(test)]
-use super::probe::{Names, Uses};
-use super::queries::{Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Sig, Signature, Stage, TypeCheck};
+use super::probe::{FileNames, Uses};
+use super::queries::{Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, Stage, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
+use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
 /// Counts edits: a [`Db::sync`] that finds an input changed makes a new revision.
@@ -52,15 +54,19 @@ pub enum QueryKind {
     Items,
     /// Input made by [`Db::sync`]: one definition's text.
     DefEntry,
+    /// Input made by [`Db::sync`]: which definitions have one name, in any file.
+    Name,
     /// One definition's syntax tree, from its text alone, without what formatting may change.
     DefForm,
     /// The same tree with the text and the places in it.
     DefParse,
     /// What a definition's users see of it.
     Signature,
-    /// Placeholders until name resolution, type checking and code generation exist (#4).
+    /// What the names in it mean.
     Resolve,
+    /// Its typed body and everything that is wrong with it.
     TypeCheck,
+    /// Placeholder until code generation exists (#6).
     Codegen,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
     #[cfg(test)]
@@ -75,6 +81,7 @@ impl QueryKind {
         QueryKind::ParseFile,
         QueryKind::Items,
         QueryKind::DefEntry,
+        QueryKind::Name,
         QueryKind::DefForm,
         QueryKind::DefParse,
         QueryKind::Signature,
@@ -94,6 +101,7 @@ impl QueryKind {
             QueryKind::ParseFile => "parse_file",
             QueryKind::Items => "items",
             QueryKind::DefEntry => "def_entry",
+            QueryKind::Name => "name",
             QueryKind::DefForm => "def_form",
             QueryKind::DefParse => "def_parse",
             QueryKind::Signature => "signature",
@@ -147,6 +155,8 @@ pub enum KeyName<'a> {
     Workspace,
     File(&'a str),
     Def(DefKey<'a>),
+    /// A name that a definition of any file may have.
+    Name(&'a str),
 }
 
 /// A file's definitions in source order. A reader sees their keys only, so an edit inside a body, or
@@ -195,6 +205,8 @@ struct DefEntry {
     file: FileId,
     ns: Namespace,
     name: Box<str>,
+    /// Its name's row in [`Names`].
+    name_id: u32,
     nth: u32,
     /// The item's text; `None` when it is gone.
     text: Option<Text>,
@@ -267,6 +279,7 @@ pub struct Db {
     /// Files set or removed since the last sync.
     dirty: Vec<FileId>,
     defs: Vec<DefEntry>,
+    pub(super) names: Names,
     pass: u64,
     pub(super) memos: Memos,
     pub(super) waits: Waits,
@@ -300,6 +313,7 @@ impl Db {
             present_at: Revision(0),
             dirty: Vec::new(),
             defs: Vec::new(),
+            names: Names::default(),
             pass: 0,
             memos: Memos::default(),
             waits: Waits::default(),
@@ -393,6 +407,7 @@ impl Db {
         dirty.dedup();
         if !dirty.is_empty() {
             self.settle();
+            self.names.settle();
             self.revision = Revision(self.revision.0.saturating_add(1));
             let parsed = self.parse(&dirty);
             for (&file, parsed) in dirty.iter().zip(parsed) {
@@ -480,6 +495,7 @@ impl Db {
             if e.pass != pass && e.text.is_some() {
                 e.text = None;
                 e.changed_at = now;
+                self.names.remove(e.name_id, def, now);
                 // Whatever read them runs again: a query without a memo is one that changed.
                 self.memos.forget(def);
             }
@@ -522,7 +538,8 @@ impl Db {
         }
         let nth = u32::try_from(ids.iter().filter(|d| defs[d.0 as usize].ns == ns).count()).unwrap_or(u32::MAX);
         let def = DefId(u32::try_from(defs.len()).expect("fewer than 2^32 definitions"));
-        defs.push(DefEntry { file, ns, name: name.into(), nth, text: None, changed_at: self.revision, start: 0, pass });
+        let name_id = self.names.add(name);
+        defs.push(DefEntry { file, ns, name: name.into(), name_id, nth, text: None, changed_at: self.revision, start: 0, pass });
         f.by_name.entry(name.into()).or_default().push(def);
         f.defs.push(def);
         def
@@ -534,6 +551,9 @@ impl Db {
         e.pass = pass;
         e.start = span.start;
         if e.text.as_deref() != Some(text) {
+            if e.text.is_none() {
+                self.names.define(e.name_id, def, e.ns, self.revision);
+            }
             e.text = Some(Text::new(text));
             e.changed_at = self.revision;
         }
@@ -558,6 +578,24 @@ impl Db {
         DefKey { file: &self.files[e.file.0 as usize].path, ns: e.ns, name: &e.name, nth: e.nth }
     }
 
+    /// A definition's name.
+    pub(super) fn def_name(&self, def: DefId) -> &str {
+        &self.defs[def.0 as usize].name
+    }
+
+    /// Its namespace and its name's row.
+    pub(super) fn def_name_id(&self, def: DefId) -> (Namespace, u32) {
+        let e = &self.defs[def.0 as usize];
+        (e.ns, e.name_id)
+    }
+
+    /// The definition that a name means, given the name's row: the first by path and then by order.
+    pub(super) fn defined(&self, ns: Namespace, name: u32) -> Option<DefId> {
+        let mut of_ns = self.names.defs(name).filter(|d| d.1 == ns).map(|d| d.0);
+        let first = of_ns.next()?;
+        Some(of_ns.fold(first, |a, b| if self.def_key(b) < self.def_key(a) { b } else { a }))
+    }
+
     /// The revision an input last changed in; `None` for a query.
     pub(super) fn input_changed_at(&self, dep: Dep) -> Option<Revision> {
         let i = dep.index as usize;
@@ -566,6 +604,7 @@ impl Db {
             QueryKind::ParseFile => Some(self.files[i].parsed_at),
             QueryKind::Items => Some(self.files[i].items_at),
             QueryKind::DefEntry => Some(self.defs[i].changed_at),
+            QueryKind::Name => Some(self.names.changed_at(dep.index)),
             _ => None,
         }
     }
@@ -584,6 +623,16 @@ impl Db {
             QueryKind::ParseFile => text_hash(self.files[i].parsed.as_ref().map(|p| &p.text)),
             QueryKind::Items => self.files[i].items.fingerprint(self),
             QueryKind::DefEntry => text_hash(self.defs[i].text.as_ref()),
+            QueryKind::Name => {
+                let mut keys: Vec<_> = self.names.defs(dep.index).map(|d| self.def_key(d.0)).collect();
+                keys.sort_unstable();
+                let mut h = StableHasher::new("name");
+                h.write_str(self.names.name(dep.index));
+                for k in keys {
+                    h.write_str(k.file).write_str(k.ns.name()).write_u64(u64::from(k.nth));
+                }
+                h.finish()
+            },
         )
     }
 
@@ -595,6 +644,7 @@ impl Db {
             QueryKind::Files => KeyName::Workspace,
             QueryKind::ParseFile | QueryKind::Items => name::<FileId>(self, dep.index),
             QueryKind::DefEntry => name::<DefId>(self, dep.index),
+            QueryKind::Name => KeyName::Name(self.names.name(dep.index)),
         )
     }
 
@@ -603,12 +653,31 @@ impl Db {
         match name {
             KeyName::Workspace => Some(0),
             KeyName::File(path) => self.paths.get(path).map(|f| f.0),
+            KeyName::Name(name) => Some(self.names.id(name)),
             KeyName::Def(k) => {
                 let ids = self.files[self.paths.get(k.file)?.0 as usize].by_name.get(k.name)?;
                 ids.iter().map(|d| d.0).find(|&d| self.def_key(DefId(d)) == k)
             }
         }
     }
+}
+
+/// A message and where it belongs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub file: FileId,
+    pub span: Span,
+    pub message: String,
+}
+
+/// A diagnostic with its places in the files as they are now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub code: Code,
+    pub main: Note,
+    pub related: Vec<Note>,
+    /// The text to put in place of what is there, as its message, to make the error go away.
+    pub fix: Option<Note>,
 }
 
 fn item_name<'a>(tree: &Tree, item: NodeId, text: &'a str) -> &'a str {
@@ -672,11 +741,12 @@ impl<'db> View<'db> {
         self.get::<Signature>(def)
     }
 
-    pub fn resolve(self, def: DefId) -> Result<&'db Stage, Cycle> {
+    pub fn resolve(self, def: DefId) -> Result<&'db Resolved, Cycle> {
         self.get::<Resolve>(def)
     }
 
-    pub fn type_check(self, def: DefId) -> Result<&'db Stage, Cycle> {
+    /// Its typed body, and everything that resolution and type checking say is wrong with it.
+    pub fn type_check(self, def: DefId) -> Result<&'db Checked, Cycle> {
         self.get::<TypeCheck>(def)
     }
 
@@ -688,19 +758,48 @@ impl<'db> View<'db> {
     /// [`Form`] names places by node, and this finds them after formatting or an edit above moved them.
     /// `None` when the definition is gone.
     pub fn node_span(self, def: DefId, node: NodeId) -> Option<(FileId, Span)> {
-        let row = &self.0.defs[def.0 as usize];
         let span = self.def_syntax(def).ok()?.0.as_ref()?.tree.span(node);
-        let at = |x: u32| row.start.saturating_add(x);
-        Some((row.file, Span { start: at(span.start), end: at(span.end) }))
+        Some(self.in_file(def, span))
     }
 
-    /// Every stage that exists for every definition of every file, as a build would ask for them, on
-    /// [`Db::set_threads`] threads. Returns how many definitions there are.
+    /// Where a diagnostic's place is in its file now. `None` when the definition is gone.
+    pub fn place_span(self, def: DefId, place: Place) -> Option<(FileId, Span)> {
+        let syntax = self.def_syntax(def).ok()?.0.as_ref()?;
+        Some(self.in_file(def, Ast::new(&syntax.tree, &syntax.text).span(place)))
+    }
+
+    fn in_file(self, def: DefId, span: Span) -> (FileId, Span) {
+        let row = &self.0.defs[def.0 as usize];
+        let at = |x: u32| row.start.saturating_add(x);
+        (row.file, Span { start: at(span.start), end: at(span.end) })
+    }
+
+    /// One of [`View::type_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
+    /// the definition is gone.
+    pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
+        let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
+        let mut message = d.message.clone();
+        if let Some(u) = &d.unknown {
+            let defs = self.files().iter().flat_map(|&f| self.items(f).defs.iter()).map(|&d| self.def_key(d));
+            let globals = defs.filter(|k| k.ns == u.ns).map(|k| k.name).chain(builtin_names(u.ns));
+            if let Some(near) = closest(&u.name, globals.chain(u.near.as_deref())) {
+                message.push_str(&format!(": did you mean `{near}`?"));
+            }
+        }
+        let related = d.related.iter().filter_map(|r| {
+            let (file, span) = self.place_span(r.def.unwrap_or(def), r.at)?;
+            Some(Note { file, span, message: r.message.clone() })
+        });
+        let fix = d.fix.as_ref().and_then(|f| place(f.at, f.with.clone()));
+        Some(Shown { code: d.code, main: place(d.at, message)?, related: related.collect(), fix })
+    }
+
+    /// Checks every definition of every file, on [`Db::set_threads`] threads. Returns how many there are.
     pub fn check(self) -> usize {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
-            let _ = cx.get::<Codegen>(def);
+            let _ = cx.get::<TypeCheck>(def);
         });
         defs.len()
     }
@@ -745,18 +844,26 @@ impl<'db> View<'db> {
 #[cfg(test)]
 impl View<'_> {
     pub(super) fn names(self, file: FileId) -> Result<Vec<String>, Cycle> {
-        self.get::<Names>(file).map(|n| n.0.iter().map(|(name, _)| name.to_string()).collect())
+        self.get::<FileNames>(file).map(|n| n.0.iter().map(|(name, _)| name.to_string()).collect())
     }
 
     pub(super) fn uses(self, def: DefId) -> Result<Stage, Cycle> {
         self.get::<Uses>(def).copied()
     }
 
+    /// The hash of what a query of a definition says, which means the same in every database.
+    pub(crate) fn said(self, kind: QueryKind, def: DefId) -> ContentHash {
+        with_query!(kind, Q => { let _ = self.get::<Q>(<<Q as Query>::Key as Key>::at(def.0)); };
+            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => (),
+        );
+        self.0.fingerprint(Dep { kind, index: def.0 })
+    }
+
     /// What a query that is up to date read, by name.
     pub(super) fn deps(self, kind: QueryKind, index: u32) -> Vec<String> {
         let show = |d: &Dep| format!("{} {:?}", d.kind.name(), self.0.key_name(*d));
         with_query!(kind, Q => self.0.memos.current::<Q>(index).deps.iter().map(show).collect();
-            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => Vec::new(),
+            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => Vec::new(),
         )
     }
 }

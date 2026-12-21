@@ -1,0 +1,26 @@
+struct P {
+    x: i64,
+}
+
+fn f(n: i64, p: &P, xs: [bool; 3]) {
+    n[0];
+//  ^ R0207 only arrays and slices can be indexed, found `i64`
+    p[0];
+//  ^ R0207 only arrays and slices can be indexed, found `P`
+    xs[true];
+//     ^^^^ R0201 an index is an integer, found `bool`
+    xs[p];
+//     ^ R0201 an index is an integer, found `&P`
+    xs[0][1];
+//  ^^^^^ R0207 only arrays and slices can be indexed, found `bool`
+    "text"[0];
+//  ^^^^^^ R0207 only arrays and slices can be indexed, found a string literal
+    *n;
+//   ^ R0208 `*` takes a reference, found `i64`
+    *xs;
+//   ^^ R0208 `*` takes a reference, found `[bool; 3]`
+    *1;
+//   ^ R0208 `*` takes a reference, found an integer
+    **p;
+//   ^^ R0208 `*` takes a reference, found `P`
+}

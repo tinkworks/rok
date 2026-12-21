@@ -1,6 +1,10 @@
 //! Test input shared by the syntax tests and the formatter's: a fixed-seed generator of programs in the
 //! milestone-1 subset, and damaged programs.
 
+mod typed;
+
+pub(crate) use typed::{Mistake, typed};
+
 /// `SplitMix64`: enough randomness for test input, and no dependency.
 pub(crate) struct Rng(pub(crate) u64);
 
