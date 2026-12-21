@@ -121,6 +121,9 @@ jobs:
     if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # which push to main was last green
     outputs:
       macos: ${{ steps.plan.outputs.macos }}
     steps:
@@ -129,17 +132,21 @@ jobs:
           persist-credentials: false
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
       - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
-      # A push is compared with main before it. ci-verdict writes the output itself, and only once it has an answer.
+      # A push is compared with the last push whose run was green, not with the one before: after a red `macos`,
+      # a change to a doc must not turn main green, and a push replaced while waiting was never judged.
+      # ci-verdict writes the output itself, and only once it has an answer.
       - id: plan
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           base=HEAD^1
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            base=$BEFORE
-            git fetch --quiet --depth=1 origin "$BEFORE" || true # without it, the plan fails
+            green="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
+            base=$(gh api "$green" --jq '.workflow_runs[0].head_sha // empty') || base=
+            if [[ -n "$base" ]]; then git fetch --quiet --depth=1 origin "$base" || base=; fi
+            echo "last green push: ${base:-not found}"
           fi
-          if ! ci-verdict plan --base "$base" --check macos; then
+          if [[ -z "$base" ]] || ! ci-verdict plan --base "$base" --check macos; then
             echo "::warning::could not tell what changed, so the macos job runs"
             echo "macos=true" >>"$GITHUB_OUTPUT"
           fi
@@ -167,7 +174,7 @@ jobs:
       - if: ${{ !inputs.test }}
         run: |
           ran=$(grep -c '<testcase ' target/nextest/macos/junit.xml || true)
-          want=$(grep -rhE '^ *fn [a-z0-9_]+_on_macos\(' src tests | wc -l | tr -d ' ')
+          want=$(grep -rhE --include='*.rs' --exclude-dir=target '^([^/]*[^/A-Za-z0-9_])?fn +[A-Za-z0-9_]+_on_macos *[(<]' . | wc -l | tr -d ' ')
           if ((want < MIN)); then want=$MIN; fi
           echo "$ran of at least $want _on_macos tests ran"
           ((ran >= want))
@@ -250,3 +257,9 @@ jobs:
           SHA: ${{ inputs.ref || github.sha }}
           RUN_ID: ${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
+      # `gate` takes a skipped job for one that wasn't needed. A run cancelled just before `macos` started
+      # skips it too.
+      - if: always() && github.event_name != 'workflow_dispatch' && needs.scope.outputs.only != 'true' && needs.changes.outputs.macos != 'false' && needs.macos.result == 'skipped'
+        run: |
+          echo "::error::macos was needed and didn't run"
+          exit 1

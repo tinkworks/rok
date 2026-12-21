@@ -24,7 +24,8 @@ cargo fmt --check && cargo lint && cargo t
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. The job `macos` runs the tests named `_on_macos` on Apple silicon, only when a path in
-`ci-verdict.toml` changes: list there new code that changes what an executable holds. `ci` is the one check to
+`ci-verdict.toml` changes: list there new code that changes what an executable holds
+(`tests/macos_paths.rs` checks what the linker uses). `ci` is the one check to
 require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and lock-rules, released binaries that
 `scripts/pinned-binary.sh` downloads and checks; they are copied from the template, so a bump is made there and
 copied out, never here.
