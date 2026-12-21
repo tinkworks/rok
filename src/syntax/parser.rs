@@ -6,7 +6,7 @@
 //! token ends up in the tree.
 
 use super::tree::Node;
-use super::{Diagnostic, Kind, Span, Tokens};
+use super::{Diagnostic, Kind, Tokens};
 
 /// How deep expressions, types and blocks may nest before the parser stops descending. Past it the
 /// next token goes in an `Error` node: random input can nest a million parentheses, and the stack can't.
@@ -14,17 +14,15 @@ pub(super) const MAX_DEPTH: u32 = 256;
 
 pub(super) struct Parser<'t> {
     kinds: &'t [Kind],
-    starts: &'t [u32],
-    /// The current token: never trivia, at most `eof`.
+    tokens: &'t Tokens,
+    /// The current token, at most `eof`. Everything before it is consumed.
     pos: usize,
-    /// One past the last token consumed: where a node that consumed nothing goes.
-    last_end: usize,
     eof: usize,
     depth: u32,
     pub(super) nodes: Vec<Node>,
     pub(super) diagnostics: Vec<Diagnostic>,
-    /// A node index didn't fit in `u32`.
-    pub(super) overflow: bool,
+    /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
+    if_marks: Vec<Mark>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,21 +105,10 @@ fn recovers(kind: Kind) -> bool {
 impl<'t> Parser<'t> {
     pub(super) fn new(tokens: &'t Tokens) -> Self {
         let eof = tokens.kinds.len().saturating_sub(1);
-        // About one node for every two tokens in code.
-        let nodes = Vec::with_capacity(tokens.kinds.len().checked_div(2).unwrap_or(0));
-        let mut p = Parser {
-            kinds: &tokens.kinds,
-            starts: &tokens.starts,
-            pos: 0,
-            last_end: 0,
-            eof,
-            depth: 0,
-            nodes,
-            diagnostics: Vec::new(),
-            overflow: false,
-        };
-        p.skip_trivia();
-        p
+        // About three nodes for every four tokens in code; at most one more per token is rare. Reserving
+        // a node per token costs address space, not memory, and saves copying the array as it grows.
+        let nodes = Vec::with_capacity(tokens.kinds.len().saturating_add(1));
+        Parser { kinds: &tokens.kinds, tokens, pos: 0, eof, depth: 0, nodes, diagnostics: Vec::new(), if_marks: Vec::new() }
     }
 
     pub(super) fn file(&mut self) {
@@ -132,47 +119,37 @@ impl<'t> Parser<'t> {
                 _ => self.error_until(starts_item, "expected an item: `fn` or `struct`"),
             }
         }
-        let first = self.index(0);
-        let end = self.index(self.kinds.len());
+        let first = 0;
+        let end = Self::index(self.kinds.len());
         self.nodes.push(Node { kind: Kind::File, start: 0, end, first });
     }
 
     // Cursor.
 
+    #[inline]
     fn current(&self) -> Kind {
         self.kinds.get(self.pos).copied().unwrap_or(Kind::Eof)
     }
 
+    #[inline]
     fn at(&self, kind: Kind) -> bool {
         self.current() == kind
     }
 
-    /// The `n`th token after the current one, trivia skipped.
-    fn nth(&self, mut n: usize) -> Kind {
-        let mut i = self.pos;
-        while n > 0 && i < self.eof {
-            i = i.saturating_add(1);
-            if !self.kinds.get(i).copied().unwrap_or(Kind::Eof).is_trivia() {
-                n = n.saturating_sub(1);
-            }
-        }
-        self.kinds.get(i).copied().unwrap_or(Kind::Eof)
+    /// The `n`th token after the current one.
+    #[inline]
+    fn nth(&self, n: usize) -> Kind {
+        self.kinds.get(self.pos.saturating_add(n).min(self.eof)).copied().unwrap_or(Kind::Eof)
     }
 
-    fn skip_trivia(&mut self) {
-        while self.kinds.get(self.pos).is_some_and(|k| k.is_trivia()) {
-            self.pos = self.pos.saturating_add(1);
-        }
-    }
-
+    #[inline]
     fn bump(&mut self) {
         if self.pos < self.eof {
             self.pos = self.pos.saturating_add(1);
-            self.last_end = self.pos;
-            self.skip_trivia();
         }
     }
 
+    #[inline]
     fn eat(&mut self, kind: Kind) -> bool {
         let here = self.at(kind);
         if here {
@@ -189,32 +166,36 @@ impl<'t> Parser<'t> {
 
     // Nodes.
 
-    fn index(&mut self, i: usize) -> u32 {
-        u32::try_from(i).unwrap_or_else(|_| {
-            self.overflow = true;
-            u32::MAX
-        })
+    /// A token or node index as stored. Token indexes always fit, since a text is under 4 GiB; a node
+    /// index that doesn't is caught once, at the end, by [`Parser::overflow`].
+    #[inline]
+    fn index(i: usize) -> u32 {
+        u32::try_from(i).unwrap_or(u32::MAX)
     }
 
+    /// A node or token index didn't fit in `u32`.
+    pub(super) fn overflow(&self) -> bool {
+        u32::try_from(self.nodes.len()).is_err() || u32::try_from(self.kinds.len()).is_err()
+    }
+
+    #[inline]
     fn start(&self) -> Mark {
         Mark { node: self.nodes.len(), token: self.pos }
     }
 
-    /// Ends the node begun at `m`. One that consumed nothing is empty, right after the last token
-    /// consumed, so that it stays inside its parent.
+    /// Ends the node begun at `m`: the tokens consumed since. One that consumed nothing is empty, before
+    /// the current token, so that it stays inside its parent.
+    #[inline]
     fn finish(&mut self, m: Mark, kind: Kind) {
-        let (mut start, end) = if self.last_end > m.token { (m.token, self.last_end) } else { (self.last_end, self.last_end) };
-        if let Some(first) = self.nodes.get(m.node) {
-            start = start.min(first.start as usize);
-        }
-        let node = Node { kind, start: self.index(start), end: self.index(end), first: self.index(m.node) };
+        let node = Node { kind, start: Self::index(m.token), end: Self::index(self.pos), first: Self::index(m.node) };
         self.nodes.push(node);
     }
 
+    #[cold]
+    #[inline(never)]
     fn error(&mut self, message: &'static str) {
-        let start = self.starts.get(self.pos).copied().unwrap_or(0);
-        let end = self.starts.get(self.pos.saturating_add(1)).copied().unwrap_or(start);
-        self.diagnostics.push(Diagnostic { span: Span { start, end }, message });
+        let span = self.tokens.span(self.pos);
+        self.diagnostics.push(Diagnostic { span, message });
     }
 
     /// Records an error and puts the current token in an `Error` node.
@@ -237,6 +218,7 @@ impl<'t> Parser<'t> {
     }
 
     /// Goes one level deeper, or, past `MAX_DEPTH`, wraps the current token as an error and refuses.
+    #[inline]
     fn enter(&mut self) -> bool {
         if self.depth >= MAX_DEPTH {
             if self.at(Kind::Eof) {
@@ -250,6 +232,7 @@ impl<'t> Parser<'t> {
         true
     }
 
+    #[inline]
     fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
@@ -596,7 +579,8 @@ impl<'t> Parser<'t> {
     /// `if c {} else if d {} else {}`. The chain is a loop, not recursion, so that a long one can't
     /// overflow the stack: each `else if` is an `IfExpr` inside the one before, finished last to first.
     fn if_expr(&mut self) {
-        let mut marks = vec![self.start()];
+        let base = self.if_marks.len();
+        self.if_marks.push(self.start());
         loop {
             self.bump();
             self.condition();
@@ -605,13 +589,15 @@ impl<'t> Parser<'t> {
                 break;
             }
             if self.at(Kind::IfKw) {
-                marks.push(self.start());
+                self.if_marks.push(self.start());
                 continue;
             }
             self.body();
             break;
         }
-        while let Some(m) = marks.pop() {
+        while self.if_marks.len() > base
+            && let Some(m) = self.if_marks.pop()
+        {
             self.finish(m, Kind::IfExpr);
         }
     }

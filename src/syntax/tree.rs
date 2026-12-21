@@ -79,7 +79,11 @@ impl Tree {
     }
 
     /// The bytes a node covers, from its first token to its last; trivia around it belongs to its parent.
+    /// The root, which has none, covers the whole text.
     pub fn span(&self, id: NodeId) -> Span {
+        if id == self.root() {
+            return Span { start: 0, end: self.tokens.span(self.tokens.len().saturating_sub(1)).end };
+        }
         let n = self.node(id);
         let start = self.tokens.span(n.start as usize).start;
         let end = if n.end > n.start { self.tokens.span((n.end as usize).saturating_sub(1)).end } else { start };
@@ -144,12 +148,15 @@ impl Tree {
         }
     }
 
-    /// The text again, token by token, from walking the tree. `text` must be the text that was parsed.
+    /// The text again, token by token with the trivia before each, from walking the tree. `text` must be
+    /// the text that was parsed.
     pub fn print(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         self.walk(|e| {
             if let Event::Token(t) = e {
-                out.push_str(self.token_text(text, t));
+                let gap = self.tokens.trivia_before(t);
+                let end = self.tokens.span(t).end;
+                out.push_str(text.get(gap.start as usize..end as usize).unwrap_or_default());
             }
         });
         out
@@ -176,7 +183,7 @@ impl Tree {
                 depth = depth.saturating_add(1);
             }
             Event::Exit(_) => depth = depth.saturating_sub(1),
-            Event::Token(t) if !self.tokens.kind(t).is_trivia() && self.tokens.kind(t) != Kind::Eof => {
+            Event::Token(t) if self.tokens.kind(t) != Kind::Eof => {
                 indent(&mut out, depth);
                 let _ = writeln!(out, "{:?} {:?}", self.tokens.kind(t), self.token_text(text, t));
             }
