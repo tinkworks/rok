@@ -165,49 +165,59 @@ The owner, 2026-12-21, on what rok should grow into (dictated, so "Roc" is rok; 
 > and debugger tools that will best support those end goals and experiences
 
 None of these features is in milestone 1, and mobile is low priority. But thirteen choices are cheap to make
-now and expensive to change later, so the owner chose to make them now. Milestone 1's time targets still hold
-with them.
+now and expensive to change later, so the owner chose to make them now. Milestone 1's time targets are
+unchanged.
 
 For GPUs, numeric work and games:
 
-1. **MIR keeps structured control flow** (#5, #6). `if`, `loop`, `break` and `continue` stay nested regions
-   in the flat arrays, and `quick` flattens them as it emits. A closure's `break` or `return` out of its call
-   becomes a region exit. Metal's shading language has no `goto` and WGSL and Vulkan's SPIR-V need
+1. **MIR keeps structured control flow** (#5, #6). `if`, `loop`, `break`, `continue` and `return` stay nested
+   regions in the flat arrays, and `quick` flattens them as it emits. A closure's `break` or `return` out of its
+   call is an explicit exit in the MIR: a back end lowers it to a checked return value, or to a branch where the
+   closure is inlined. Metal's shading language has no `goto` and WGSL and Vulkan's SPIR-V need
    structure [T1, T2, T3]; fusing loops, vectorizing and differentiating want it too.
 2. **Scalar and vector types are data** (#5): interned as kind, bits and lanes, with size and alignment read
    from the type. Nothing assumes a value is 8 bytes. `quick` rejects what it can't emit yet.
 3. **MIR pointers carry an address space** (#5). It is always `host` for now, and inferred: users don't
    write it.
-4. **One set of float rules** (#5, #6): strict IEEE by default in every back end and the interpreter. Fused
-   multiply-add is explicit, and "may reorder" is a flag on an operation. There is no global fast-math.
+4. **One set of float rules** (#5, #6): strict IEEE by default in the CPU back ends and the interpreter. Fused
+   multiply-add is explicit, and "may reorder" is a flag on an operation. There is no global fast-math. GPU
+   languages allow some differences, so a GPU back end follows the same rules where it can and documents the rest.
 5. **A back end returns an artifact** (#6, #7): its kind, bytes, relocations, bindings and source map, for one
-   definition, instance and target. Machine code for this executable is one kind.
-6. **The cache key names what made the artifact** (#4, #13): beside the compiler version, target, options and
-   plugin hashes, it has the back end, the CPU or GPU features, the instance's arguments and the artifact kind.
+   definition, instance and target. Source-map offsets are relative to the definition and hold no path, so moving
+   text above it changes nothing. Machine code for this executable is one kind.
+6. **An artifact's cache key names what made it** (#4, #13): beside the compiler version, options and plugin
+   hashes, it has the back end, the `Target`, the instance's arguments and the artifact kind. A front-end result
+   is keyed only by what its query read, so parsing and checking are reused across targets and back ends, and
+   between `rok build` and `rok lsp`.
 
 For mobile, and for rok inside other programs:
 
-7. **One `Target` record** (#13): architecture, OS, device or simulator, minimum OS, SDK, page size and object
-   format. It is passed everywhere and is part of the cache key; the compiler never reads the host instead.
+7. **One `Target` record** (#13): architecture, OS, device or simulator, minimum OS, SDK, page size, object
+   format, and CPU or GPU features with a fixed baseline per architecture. Code is keyed by all of it; a front-end
+   query only if it asks, for a layout or a target condition. Only the command line reads the host, once, to fill
+   in the default.
 8. **Code blobs are position-independent with symbolic relocations** (#6, #7). The Mach-O executable is one
    writer over them; static and shared libraries are others, later. Page size comes from `Target`.
 9. **The runtime can be a guest** (#6, #15). Start-up can run twice without harm, from `main` or from an exported
-   function; any thread may enter; it takes over no signals; and its symbols carry a prefix per library, so two
-   rok libraries fit in one app.
+   function; any thread may enter; as a guest it takes over no signals; and its symbols carry a prefix per
+   library, so two rok libraries fit in one app.
 10. **Panics abort, and leave enough for crash tables** (#6), as described under Memory.
 11. **The debugger's controller is separate from the process it controls** (#14). It talks to a small interface:
-    memory, registers, breakpoints, write code. `debug/os` implements it for local processes. An app on an
-    iPhone can't rewrite its own code [T6], so a remote implementation comes later, and so can a GPU one.
+    memory, registers, breakpoints, write code. `debug/os` implements it for local processes. From iOS 26
+    an app on a device can't make code it wrote itself executable [T6], so a remote implementation comes later, and so can a GPU one.
 12. **Interpreted and compiled code can share values** (#16). The interpreter keeps values in the target's memory
-    layout, as typed buffers, and a call doesn't assume how its callee runs. Inside the compiler everything
-    stays interpreted, so this needs no `unsafe` there.
+    layout, as typed buffers: pointers in them are symbolic (a buffer and an offset) and padding is zeroed, so
+    results stay deterministic. A call doesn't assume how its callee runs. For now everything inside the compiler
+    is interpreted, so this needs no `unsafe` there.
 13. **The host app switches monitoring on when rok is a library** (#15): the exception in requirement 4.
 
 The GPU layer takes after Rune's rune-gpu and rune-wgsl [T7], written in rok. From ExecuTorch it takes the idea of
 lowering part of a program to a chosen target ahead of time [T4].
 
-Not decided yet: how a GPU kernel is written, which GPU back ends come after Metal, what rok takes from MLIR,
-what an out-of-bounds access does on a GPU, inline assembly, and the shape of the mobile packages.
+A GPU kernel is a `kernel fn`: ordinary rok that also runs on the CPU, and that can't allocate, open files or
+print.
+
+Not decided yet: which GPU back ends rok gets and in what order, what rok takes from MLIR, what an out-of-bounds access does on a GPU, inline assembly, and the shape of the mobile packages.
 
 ### Not now
 

@@ -121,7 +121,7 @@ references and algebraic effects, not anomalyco's.
 | T1 | Metal Shading Language Specification, https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf | Terms (Apple) | No `goto` in shaders |
 | T2 | WebGPU Shading Language, https://www.w3.org/TR/WGSL/ | Terms (W3C) | Structured control flow |
 | T3 | SPIR-V specification, https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html | Terms (Khronos) | Structured control flow for shaders |
-| T4 | ExecuTorch, https://github.com/pytorch/executorch | BSD | Lowering part of a program to a chosen target ahead of time |
-| T5 | Android's libunwindstack, https://android.googlesource.com/platform/system/unwinding/+/main/libunwindstack/AndroidVersions.md | AOSP | Crash reports read call-frame tables |
-| T6 | Flutter issue 163984, https://github.com/flutter/flutter/issues/163984 | GitHub terms | From iOS 18.4 an app can't rewrite its own code |
+| T4 | ExecuTorch, https://github.com/pytorch/executorch | BSD-3-Clause | Lowering part of a program to a chosen target ahead of time |
+| T5 | Android's libunwindstack, https://android.googlesource.com/platform/system/unwinding/+/main/libunwindstack/AndroidVersions.md | Apache-2.0, with a BSD part | Crash reports read call-frame tables |
+| T6 | Flutter issue 163984, https://github.com/flutter/flutter/issues/163984 | GitHub terms | From iOS 26 an app on a device can't make code it wrote itself executable; code a debugger writes still runs |
 | T7 | Rune's rune-gpu and rune-wgsl, https://github.com/anomalyco/rune | MIT | The model for rok's GPU layer |
