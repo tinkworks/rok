@@ -53,6 +53,60 @@ When anomalyco publishes Blood's compiler, the same programs are written in Bloo
 4. A Rust programmer reads it at once: structs, enums, `match`, traits, modules.
 5. Typed capabilities, so tests and sandboxes swap IO at compile time.
 
+### More of the owner's requirements, 2026-12-21
+
+In the owner's words:
+
+> I want the Rock programming language to have:
+> - Sharable caches in between work trees on a localhost, no matter what host that is (macOS, Windows, or Linux).
+> - It to be at least as fast, if not twice as fast, as BLUD.
+> - Have a debugger that can step in and step out almost instantaneously with very little overhead.
+> - Performance observability and monitoring to be first-class and always there.
+
+> Also have something prepared for compiler plugins, take inspiration from Kotlin fir checkers and compiler
+> plugins. Also let's get something like tear and aeneas built into rok early on for correctness and property
+> testing and formal verification
+
+("Rock" is rok and "BLUD" is Blood.) What each one means, as the owner chose on 2026-12-21:
+
+1. **One cache per user, shared by every worktree.** `~/Library/Caches/rok` on macOS, `%LOCALAPPDATA%\rok`
+   on Windows, `$XDG_CACHE_HOME/rok` on Linux; `ROK_CACHE` moves it. It is content-addressed by definition
+   hash, safe for parallel writers, and swept to a size cap. Compiled output holds no worktree path, so a
+   result made in one worktree is reused in another; the debugger maps paths back.
+2. **Faster than Blood, like for like.** rok dev builds against `blood --dev` for compile time, rok release
+   builds against Blood's release for run time. Each must at least match, and 2x is the target. Blood's
+   tools (bgrep, bjq, bfd, bdu, bawk) are ported to rok to compare run times.
+3. **A built-in debugger: step in, out and over in under 1 ms.** It uses rok's own debug data and patchable
+   code, attaching slows nothing until a breakpoint is set, and a debug build runs within 10% of a plain
+   `quick` build. It speaks DAP, so editors use it.
+4. **Always-on monitoring under 1% of run time, in the compiler and in every program.** The compiler reports
+   time per phase and query hits on every build. Every rok program samples stacks and keeps coarse
+   counters, readable live from the same machine without a rebuild. Exact counts and remote export are
+   switched on per run; nothing listens on the network by default. The 1% is measured in CI.
+5. **Frame pointers in every build.** They cost one register, roughly 1 to 3% of run time (to be measured),
+   and they make the 1 ms step-out and cheap stack sampling possible. The owner: "if we find later it's a
+   bottleneck to performance goals we can revisit before 1.0".
+6. **Compiler plugins: checkers first, then generators.** Like Kotlin's FIR checkers [O9], a checker reads
+   resolved, typed definitions and reports diagnostics; it runs as a query and is cached per definition.
+   Declaration generators (Kotlin's FIR extensions) come next. No IR rewriting before 1.0: it would cost
+   compile time and break the debugger's mapping, the shared cache and the monitoring. Plugins are rok
+   code run in the compiler, pure by capability: a plugin's signature can't ask for `Fs`, `Net` or `Clock`,
+   so its output depends only on its inputs, and its hash is part of the cache key.
+7. **Property and model tests in the language,** as tear does for Rust [O10]: generators derived for every
+   type, `property` and `model` (state-machine) tests that `rok test` runs, shrinking, failures saved and
+   replayed first, and a fake clock through capabilities. Tests compile only under `rok test`.
+8. **Contracts, then a Lean export.** `requires` and `ensures` in the language, checked by the property tests
+   at no cost to normal builds. Then `rok verify` exports the pure model of a program to Lean, as Aeneas
+   does for Rust [O11, O12], cached per definition and run in CI, never in the edit loop. Second-class
+   borrows make that translation simpler than Rust's.
+9. **Self-hosting when it is no slower.** rok switches to compiling itself only once the rok-built compiler
+   is at least as fast as the Rust-built one, cold and incremental. Until then self-compilation runs in CI.
+
+What these cost, and why the owner accepted it: frame pointers and the always-on sampling take a few percent
+of run time; debug data and the cache's disk reads take some compile time, kept lazy and small; Windows'
+virus scanning makes the shared store slower there than on macOS or Linux; plugins add queries but no
+rewrites. The verification and test features cost nothing outside `rok test` and `rok verify`.
+
 ### Not now
 
 - Verifying the compiler, and dependent types.
@@ -172,11 +226,12 @@ These measure each tool's algorithms and libraries, not code generation, and Blo
 compile times. Its build commands show it can emit LLVM IR that `clang` links [B5, B6]. On Hacker News,
 commenters doubted the numbers until the source ships [B4].
 
-## Open questions for the owner
+## Decided
 
-- Do we accept second-class borrows? They rule out some Rust idioms, such as an iterator that holds a
-  `&Vec`, in exchange for compile speed and no lifetimes in signatures.
-- Do we write the `quick` back end for the first milestone, or start on Cranelift and add `quick` after?
-  Cranelift is quicker to reach, but caps how fast a cold compile can get.
-- Do we wait for Blood's compiler before fixing the final targets? Its tool numbers don't compare
-  compilers.
+The owner, 2026-12-21:
+
+- **Second-class borrows,** as described under Memory. Iterators and views become closures, indices or
+  generators instead of structs that hold references.
+- **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
+- **Targets are set now and re-based when Blood ships:** milestone 1's numbers are relative to rustc. When
+  Blood's compiler is public, it is timed like for like and the targets rise to at least match it.

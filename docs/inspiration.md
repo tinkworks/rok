@@ -107,3 +107,7 @@ references and algebraic effects, not anomalyco's.
 | O6 | Vale, https://github.com/ValeLang/Vale, and Hylo, https://www.hylo-lang.org | Apache-2.0 | Generational references; mutable value semantics |
 | O7 | Pestov and McCall, "Implementing Swift Generics", LLVM Developers' Meeting 2017 | Talk | Witness tables |
 | O8 | Koka, https://github.com/koka-lang/koka | Its own license | Effect types, reference only |
+| O9 | Kotlin's K2 compiler, FIR checkers and compiler plugins, https://github.com/JetBrains/kotlin | Apache-2.0 (its license/ folder) | Checkers and declaration generators as plugins |
+| O10 | anomalyco/tear, https://github.com/anomalyco/tear | MIT | Property and model tests with shrinking and saved failures |
+| O11 | Aeneas, https://github.com/AeneasVerif/aeneas | Apache-2.0 | A pure functional model of safe code, proved in Lean |
+| O12 | Charon, https://github.com/AeneasVerif/charon | Apache-2.0 | The intermediate form Aeneas reads |
