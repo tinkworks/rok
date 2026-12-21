@@ -84,3 +84,34 @@ hyperfine -N --warmup 2 --runs 10 \
   'rustc -C opt-level=0 sieve.rs -o sieve0' 'rustc -C opt-level=3 sieve.rs -o sieve3'
 hyperfine -N --warmup 2 --runs 10 './fib0 35' './fib3 35' './sieve0 50000000' './sieve3 50000000'
 ```
+
+## Query
+
+`query.rs` times the query core (#4, [../docs/query.md](../docs/query.md)) on the same 100k-line program:
+an edit inside one function body (`f5000`'s, a byte longer or shorter, so every item after it moves), then
+a check that asks every stage that exists, for every one of the 10,526 definitions. The stages after
+each definition's parse are still placeholders. It asserts first that an edit parses one definition
+again, then takes 200 edits after 10 to warm up, and 30 cold checks with and without timing.
+
+2026-12-21, 21:15 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 3.9 to 6.2 (other
+builds running), rustc 1.100.1, `cargo bench --bench query` (the release profile), three runs:
+
+| | Min | Median |
+|---|---|---|
+| Edit and check | 4.89 to 5.20 ms | 4.93 to 5.33 ms |
+| Cold check: set the text, then every query | 18.1 to 19.6 ms | 18.2 to 20.2 ms |
+
+**The 20 ms goal is met** for the stages that exist. Of an edit, on average over 200, re-parsing the file
+takes 4.2 to 4.4 ms, as in the parse benchmark (4.16 to 4.41 ms in between these runs), and finding its items
+and comparing their text 0.4 to 0.7 ms; the one definition's parse and its placeholders take microseconds,
+and checking the other 10,525 definitions' memos the rest. The first edit after the cold check is slower: its
+parse took 4.9 ms or more, so timing that one alone overstates the step.
+
+Before BLAKE3, with a weak hash of every text (20:58 UTC, load 2.5 to 2.8, three runs), the edit's median
+was 5.87 to 5.94 ms and the cold check's 13.8 to 14.3 ms. The edit is faster because it compares texts
+instead of hashing the file. The cold check is slower because it hashes each definition's text, and three
+placeholder stages for each: without the stages' hashes its median was 16.4 to 16.6 ms (one run, load 13),
+and real stages won't have them.
+
+Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median by
+−0.2% to +0.1% against timing none, and the edit's by 0.0% to +0.6%, within the noise.
