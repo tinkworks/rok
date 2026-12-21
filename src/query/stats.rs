@@ -8,13 +8,18 @@ use std::time::Duration;
 
 use super::db::QueryKind;
 
+const KINDS: usize = QueryKind::ALL.len();
+
 /// What one kind of query did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueryStats {
     /// Already checked in this revision: answered from the memo.
     pub hits: u64,
-    /// Checked again after an edit, with nothing it read changed: answered from the memo.
+    /// Checked again after an edit, with nothing it read changed: answered from the memo. Or found to be
+    /// part of a cycle by checking alone.
     pub verified: u64,
+    /// Found in the store by what it reads: not run.
+    pub loaded: u64,
     /// Run.
     pub executed: u64,
     /// Run, and the result was the same as before, so what reads it need not run (early cutoff).
@@ -27,7 +32,7 @@ pub struct QueryStats {
 impl QueryStats {
     /// Of the lookups, those answered without running.
     pub fn reused(&self) -> u64 {
-        self.hits.saturating_add(self.verified)
+        self.hits.saturating_add(self.verified).saturating_add(self.loaded)
     }
 
     /// The time of all runs, estimated from the timed ones.
@@ -47,6 +52,7 @@ impl Sub for QueryStats {
         QueryStats {
             hits: self.hits.saturating_sub(o.hits),
             verified: self.verified.saturating_sub(o.verified),
+            loaded: self.loaded.saturating_sub(o.loaded),
             executed: self.executed.saturating_sub(o.executed),
             cut_off: self.cut_off.saturating_sub(o.cut_off),
             timed: self.timed.saturating_sub(o.timed),
@@ -55,12 +61,10 @@ impl Sub for QueryStats {
     }
 }
 
-/// The counters of every kind of query.
+/// The counters of every kind of query. A thread counts its own and adds them up when it is done.
 #[derive(Clone, Debug)]
 pub struct Stats {
-    kinds: Vec<QueryStats>,
-    /// Time one run in this many of each kind; 0 times none.
-    pub(super) sample_every: u64,
+    kinds: [QueryStats; KINDS],
 }
 
 /// One run in 64 is timed: reading the clock costs about 20 ns, and a run of the cheapest query about
@@ -69,7 +73,7 @@ pub const DEFAULT_SAMPLE_EVERY: u64 = 64;
 
 impl Default for Stats {
     fn default() -> Self {
-        Stats { kinds: vec![QueryStats::default(); QueryKind::ALL.len()], sample_every: DEFAULT_SAMPLE_EVERY }
+        Stats { kinds: [QueryStats::default(); KINDS] }
     }
 }
 
@@ -88,9 +92,15 @@ impl Stats {
         &mut self.kinds[kind as usize]
     }
 
-    /// Whether the next run of `kind` is to be timed.
-    #[inline]
-    pub(super) fn should_time(&self, kind: QueryKind) -> bool {
-        self.sample_every != 0 && self.get(kind).executed.is_multiple_of(self.sample_every)
+    pub(super) fn add(&mut self, other: &Stats) {
+        for (s, o) in self.kinds.iter_mut().zip(&other.kinds) {
+            s.hits = s.hits.saturating_add(o.hits);
+            s.verified = s.verified.saturating_add(o.verified);
+            s.loaded = s.loaded.saturating_add(o.loaded);
+            s.executed = s.executed.saturating_add(o.executed);
+            s.cut_off = s.cut_off.saturating_add(o.cut_off);
+            s.timed = s.timed.saturating_add(o.timed);
+            s.timed_nanos = s.timed_nanos.saturating_add(o.timed_nanos);
+        }
     }
 }

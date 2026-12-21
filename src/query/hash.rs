@@ -28,19 +28,22 @@ const HASH: u8 = 2;
 /// Hashes what is written to it, for one purpose, its domain: the same writes in two domains give two
 /// hashes. Each write is framed by its type, and bytes by their length, so `"ab"` then `"c"` and `"a"`
 /// then `"bc"` differ.
+///
+/// It keeps what is written and hashes it at the end: nearly every input is under 1 KiB, and
+/// `blake3::Hasher` is 1.9 KB to set up and move.
 #[derive(Clone, Debug)]
-pub struct StableHasher(blake3::Hasher);
+pub struct StableHasher(Vec<u8>);
 
 impl StableHasher {
     pub fn new(domain: &'static str) -> Self {
-        let mut h = Self(blake3::Hasher::new());
+        let mut h = Self(Vec::with_capacity(256));
         h.write_str(domain);
         h
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> &mut Self {
         self.framed(BYTES, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        self.0.update(bytes);
+        self.0.extend_from_slice(bytes);
         self
     }
 
@@ -54,18 +57,19 @@ impl StableHasher {
     }
 
     pub fn write_hash(&mut self, h: ContentHash) -> &mut Self {
-        self.0.update(&[HASH]).update(&h.0);
+        self.0.push(HASH);
+        self.0.extend_from_slice(&h.0);
         self
     }
 
     fn framed(&mut self, tag: u8, x: u64) {
         let mut frame = [tag; 9];
         frame[1..].copy_from_slice(&x.to_le_bytes());
-        self.0.update(&frame);
+        self.0.extend_from_slice(&frame);
     }
 
     pub fn finish(&self) -> ContentHash {
-        ContentHash(*self.0.finalize().as_bytes())
+        ContentHash(*blake3::hash(&self.0).as_bytes())
     }
 }
 
