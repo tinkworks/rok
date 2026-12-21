@@ -1,0 +1,580 @@
+//! MIR: a function between the type checker (#5) and what runs it, a back end (#6) or the interpreter
+//! (#16, #31). docs/mir.md has the rules, the text form and how a back end walks it.
+//!
+//! A [`Body`] is flat arrays. Its operations are in the order they happen, with `if` and `loop` as nested
+//! regions between an opening operation and its [`Op::End`]. A **value** is what one operation gives; it fits
+//! in registers and is used exactly once, in the region it was made in. Everything else is in a **local**.
+
+mod builder;
+mod interp;
+mod layout;
+mod memory;
+mod number;
+mod parse;
+mod persist;
+mod print;
+#[cfg(test)]
+mod sample;
+#[cfg(test)]
+mod tests;
+mod validate;
+
+use std::fmt;
+
+use crate::check::{ScalarKind, Space, Ty, TypeKind, Types};
+use crate::query::DefId;
+use crate::syntax::NodeId;
+
+pub use builder::{Arg, Builder, Defs, Label, Proj};
+pub use interp::{Code, Limits, Run, Stop, Why, run};
+pub use layout::Layouts;
+pub use parse::{ParseError, Program, parse};
+pub use persist::{decode, encode};
+pub use print::print;
+pub use validate::{Invalid, validate, validate_calls};
+
+macro_rules! ids {
+    ($($(#[$doc:meta])* $name:ident)*) => {
+        $($(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub u32);
+
+        impl $name {
+            pub fn index(self) -> usize {
+                self.0 as usize
+            }
+        })*
+    };
+}
+ids! {
+    /// An operation of [`Body::insts`]; also the value it gives.
+    InstId
+    /// A local of [`Body::locals`]. The parameters come first, then the others in the order they begin.
+    LocalId
+    /// A place of [`Body::places`].
+    PlaceId
+    /// A constant of [`Body::consts`].
+    ConstId
+    /// A function that is called, of [`Body::callees`].
+    CalleeId
+    /// The first of an operation's operands in [`Body::args`]. What is called or made says how many there are.
+    ArgsId
+}
+
+/// What an operand is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Use {
+    /// The value of an operation, which this uses up.
+    Value(InstId),
+    /// What a local holds when the operation runs.
+    Copy(LocalId),
+    /// The same, after which the local holds nothing.
+    Move(LocalId),
+    Const(ConstId),
+}
+
+/// A [`Use`] in four bytes: two bits say which, thirty are the index.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Operand(u32);
+
+const INDEX_BITS: u32 = 30;
+
+impl Operand {
+    /// # Panics
+    /// If the index is 2^30 or more. No definition is that long.
+    pub fn new(of: Use) -> Operand {
+        let (tag, i) = match of {
+            Use::Value(InstId(i)) => (0, i),
+            Use::Copy(LocalId(i)) => (1, i),
+            Use::Move(LocalId(i)) => (2, i),
+            Use::Const(ConstId(i)) => (3, i),
+        };
+        assert!(i >> INDEX_BITS == 0, "a definition has fewer than 2^30 of anything");
+        Operand(tag << INDEX_BITS | i)
+    }
+
+    pub fn get(self) -> Use {
+        let i = self.0 & ((1 << INDEX_BITS) - 1);
+        match self.0 >> INDEX_BITS {
+            0 => Use::Value(InstId(i)),
+            1 => Use::Copy(LocalId(i)),
+            2 => Use::Move(LocalId(i)),
+            _ => Use::Const(ConstId(i)),
+        }
+    }
+}
+
+impl fmt::Debug for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// An enum whose variants are listed, each with its name in the text form.
+macro_rules! named {
+    ($($(#[$doc:meta])* $name:ident { $($(#[$vdoc:meta])* $variant:ident = $text:literal,)* })*) => {
+        $($(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum $name {
+            $($(#[$vdoc])* $variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &[$name] = &[$($name::$variant,)*];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text,)*
+                }
+            }
+        })*
+    };
+}
+named! {
+    /// What happens when a result doesn't fit its type. Neither is ever undefined.
+    Overflow {
+        /// The program stops there.
+        Stops = "checked",
+        /// The bits that fit are kept.
+        Wraps = "wrapping",
+    }
+    /// The last three can't overflow, and always say [`Overflow::Wraps`].
+    BinOp {
+        Add = "add",
+        Sub = "sub",
+        Mul = "mul",
+        /// Towards zero. Dividing by zero stops the program in either form: no bits would be right.
+        Div = "div",
+        /// With the sign of the left operand. By zero as [`BinOp::Div`].
+        Rem = "rem",
+        /// The amount may be of any integer type. One that isn't in `0..bits` overflows, and wraps to its
+        /// remainder by the number of bits.
+        Shl = "shl",
+        /// Keeps the sign of a signed number.
+        Shr = "shr",
+        And = "and",
+        Or = "or",
+        Xor = "xor",
+    }
+    /// What a conversion does with a number that doesn't fit.
+    Fit {
+        /// The program stops there.
+        Stops = "checked",
+        /// The bits that fit are kept.
+        Wraps = "wrapping",
+        /// It becomes the nearest number that fits.
+        Clamps = "clamping",
+    }
+    CmpOp {
+        Eq = "eq",
+        Ne = "ne",
+        Lt = "lt",
+        Le = "le",
+        Gt = "gt",
+        Ge = "ge",
+    }
+    /// A function of the runtime.
+    Builtin {
+        /// A string and a newline.
+        Print = "print",
+        /// An `i64` in decimal and a newline.
+        PrintI64 = "print_i64",
+        /// A new slice of this many elements, all bytes zero. A length that is negative, or whose elements
+        /// don't fit in the address space, stops the program.
+        AllocArray = "alloc_array",
+    }
+}
+
+impl BinOp {
+    pub fn can_overflow(self) -> bool {
+        !matches!(self, BinOp::And | BinOp::Or | BinOp::Xor)
+    }
+
+    pub fn is_shift(self) -> bool {
+        matches!(self, BinOp::Shl | BinOp::Shr)
+    }
+}
+
+impl Builtin {
+    /// How many operands it takes.
+    pub fn arity(self) -> usize {
+        1
+    }
+}
+
+/// An operation. What it reads, it reads before it writes anything, its operands in the order given here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    /// The local's storage begins. It holds nothing yet.
+    Live(LocalId),
+    /// It ends. Leaving a region by `break`, `continue`, `return` or `exit` ends what began in it without this.
+    Dead(LocalId),
+    /// The whole of a local, of any type.
+    Set {
+        to: LocalId,
+        value: Operand,
+    },
+    /// The value in a place, copied.
+    Load {
+        ty: Ty,
+        from: PlaceId,
+    },
+    /// Into a part of a local, or through a reference.
+    Store {
+        to: PlaceId,
+        value: Operand,
+    },
+    /// From place to place, for a type that is no value.
+    Copy {
+        to: PlaceId,
+        from: PlaceId,
+    },
+    /// A struct of its fields, or an array of its elements, in order.
+    Make {
+        to: LocalId,
+        parts: ArgsId,
+    },
+    /// An array of the same element.
+    Fill {
+        to: LocalId,
+        value: Operand,
+    },
+    /// A reference to a place. `ty` says whether it is a `&mut`.
+    Ref {
+        ty: Ty,
+        place: PlaceId,
+    },
+    /// A reference as one that allows less: `&mut T` as `&T`, or to an array as to a slice.
+    Coerce {
+        ty: Ty,
+        value: Operand,
+    },
+    /// The length of a slice or a string, a `u64`.
+    Len {
+        of: Operand,
+    },
+    /// Stops the program unless `index`, read as an unsigned number, is below `len`. Its value is the index as
+    /// a `u64`, for a [`Step::Index`].
+    Bounds {
+        index: Operand,
+        len: Operand,
+    },
+    /// On two of `ty`, but for a shift's amount.
+    Binary {
+        op: BinOp,
+        overflow: Overflow,
+        ty: Ty,
+        left: Operand,
+        right: Operand,
+    },
+    /// Of two of `ty`, to a `bool`.
+    Compare {
+        op: CmpOp,
+        ty: Ty,
+        left: Operand,
+        right: Operand,
+    },
+    Neg {
+        overflow: Overflow,
+        ty: Ty,
+        of: Operand,
+    },
+    /// Every bit of an integer, or a `bool`.
+    Not {
+        ty: Ty,
+        of: Operand,
+    },
+    /// An integer as one of another type.
+    Convert {
+        fit: Fit,
+        ty: Ty,
+        of: Operand,
+    },
+    /// Calls a function that returns nothing or a value. If it has exits, an [`Op::OnExit`] for each follows.
+    Call {
+        callee: CalleeId,
+        args: ArgsId,
+    },
+    /// Calls one whose result is no value. It is written when the function returns.
+    CallInto {
+        callee: CalleeId,
+        args: ArgsId,
+        to: LocalId,
+    },
+    /// `ty` is what it gives, or [`Ty::UNIT`].
+    CallBuiltin {
+        which: Builtin,
+        ty: Ty,
+        args: ArgsId,
+    },
+    /// Uses up a value for nothing.
+    Discard {
+        value: Operand,
+    },
+
+    /// Opens a region that runs if `cond`, and up to its `Else`, if `other` is one and not its `End`.
+    If {
+        cond: Operand,
+        other: InstId,
+        end: InstId,
+    },
+    /// Ends the region of the `If` at `of` and opens the other one.
+    Else {
+        of: InstId,
+    },
+    /// Opens a region that runs until something leaves it.
+    Loop {
+        end: InstId,
+    },
+    /// Opens the region that runs if the call before it leaves by this exit. Its end is never reached.
+    OnExit {
+        exit: u32,
+        end: InstId,
+    },
+    /// Closes the region opened at `of`. In a loop, goes back to its start.
+    End {
+        of: InstId,
+    },
+
+    /// Leaves the loop opened at `of`, which may be any around it. Ends the region it is in, as do the rest.
+    Break {
+        of: InstId,
+    },
+    /// Goes back to the start of a loop.
+    Continue {
+        of: InstId,
+    },
+    Return {
+        value: Option<Operand>,
+    },
+    /// Leaves the call by another way than returning: a closure's `break`, or its `return` from the function
+    /// around it. What it carries, it has written through a reference.
+    Exit {
+        exit: u32,
+    },
+
+    /// Leaves the loop if not `cond`, and goes on if so. The one jump that doesn't end its region.
+    BreakUnless {
+        cond: Operand,
+        of: InstId,
+    },
+}
+
+/// An operation and where it comes from: a node of the definition's own tree, never an offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Inst {
+    pub op: Op,
+    pub node: NodeId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Local {
+    pub ty: Ty,
+    /// What declares it, for the debugger.
+    pub node: NodeId,
+    /// A [`Op::Ref`] takes its address, so it must be in memory.
+    pub addressed: bool,
+    /// Something is called between its beginning and its end, so a register that a call may lose can't keep it.
+    pub crosses_call: bool,
+}
+
+/// A place: a local, and the way from it to a part or to what it refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub local: LocalId,
+    pub steps: List,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// To what a reference refers to.
+    Deref,
+    Field(u32),
+    /// To an element of an array or slice. The index is a `u64` that is known to be in bounds, because it is a
+    /// [`Op::Bounds`]' or because the compiler proved it.
+    Index(Operand),
+}
+
+/// A constant. Of a vector, every lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Const {
+    pub ty: Ty,
+    /// The bits, those above the type's zero; for a string, its place in [`Body::strings`].
+    pub bits: u64,
+}
+
+/// A struct that is used: what its layout is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Struct {
+    pub def: DefId,
+    /// In [`Body::tys`].
+    pub fields: List,
+}
+
+/// A function that is called, as its users see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Callee {
+    pub def: DefId,
+    /// In [`Body::tys`].
+    pub params: List,
+    pub ret: Ty,
+    /// How many ways it has to leave but returning, numbered from 1.
+    pub exits: u32,
+}
+
+/// A part of one of the arrays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct List {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The `len` of them from `start` on, if they are all there.
+fn part<T>(all: &[T], start: u32, len: usize) -> Option<&[T]> {
+    all.get(start as usize..)?.get(..len)
+}
+
+/// A function. It says everything a reader needs: the layout of the structs it uses follows from
+/// [`Body::structs`] and the target, and what it calls is in [`Body::callees`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Body {
+    pub types: Types,
+    pub structs: Vec<Struct>,
+    pub callees: Vec<Callee>,
+    pub tys: Vec<Ty>,
+    /// How many of the locals are parameters.
+    pub params: u32,
+    pub ret: Ty,
+    pub exits: u32,
+    pub locals: Vec<Local>,
+    pub insts: Vec<Inst>,
+    pub places: Vec<Place>,
+    pub steps: Vec<Step>,
+    pub args: Vec<Operand>,
+    pub consts: Vec<Const>,
+    pub strings: Vec<Box<str>>,
+}
+
+/// What a place is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceInfo {
+    pub ty: Ty,
+    pub space: Space,
+    /// It can be written to: no `&` is on the way.
+    pub mutable: bool,
+    /// It is reached through a reference, so it is not in the local.
+    pub indirect: bool,
+}
+
+/// Whether a type's values fit in registers: a scalar, a vector, a reference or a string.
+pub fn is_value(types: &Types, ty: Ty) -> bool {
+    matches!(types.kind(ty), TypeKind::Scalar(_) | TypeKind::Str | TypeKind::Ref { .. })
+}
+
+/// Whether it is an integer, or a vector of them.
+fn is_int(types: &Types, ty: Ty) -> bool {
+    matches!(types.kind(ty), TypeKind::Scalar(s) if s.kind != ScalarKind::Bool)
+}
+
+/// Whether a reference to it has two words: an address and a length.
+fn is_slice(types: &Types, ty: Ty) -> bool {
+    matches!(types.kind(ty), TypeKind::Slice { .. })
+}
+
+/// Each lookup is `None` for an index that isn't in its table, which no valid body has.
+impl Body {
+    pub fn op(&self, id: InstId) -> Option<Op> {
+        self.insts.get(id.index()).map(|i| i.op)
+    }
+
+    pub fn local_ty(&self, id: LocalId) -> Option<Ty> {
+        self.locals.get(id.index()).map(|l| l.ty)
+    }
+
+    /// The type of the value an operation gives; `None` if it gives none.
+    pub fn value_ty(&self, id: InstId) -> Option<Ty> {
+        match self.op(id)? {
+            Op::Load { ty, .. }
+            | Op::Ref { ty, .. }
+            | Op::Coerce { ty, .. }
+            | Op::Binary { ty, .. }
+            | Op::Neg { ty, .. }
+            | Op::Not { ty, .. }
+            | Op::Convert { ty, .. } => Some(ty),
+            Op::Len { .. } | Op::Bounds { .. } => Some(Ty::U64),
+            Op::Compare { .. } => Some(Ty::BOOL),
+            Op::Call { callee, .. } => self.callees.get(callee.index()).map(|c| c.ret).filter(|&t| t != Ty::UNIT),
+            Op::CallBuiltin { ty, .. } => Some(ty).filter(|&t| t != Ty::UNIT),
+            _ => None,
+        }
+    }
+
+    pub fn operand_ty(&self, operand: Operand) -> Option<Ty> {
+        match operand.get() {
+            Use::Value(id) => self.value_ty(id),
+            Use::Copy(l) | Use::Move(l) => self.local_ty(l),
+            Use::Const(c) => self.consts.get(c.index()).map(|c| c.ty),
+        }
+    }
+
+    pub fn steps(&self, place: Place) -> Option<&[Step]> {
+        part(&self.steps, place.steps.start, place.steps.len as usize)
+    }
+
+    pub fn args(&self, first: ArgsId, len: usize) -> Option<&[Operand]> {
+        part(&self.args, first.0, len)
+    }
+
+    pub fn ty_list(&self, list: List) -> Option<&[Ty]> {
+        part(&self.tys, list.start, list.len as usize)
+    }
+
+    /// The types of a struct's fields.
+    pub fn fields(&self, def: DefId) -> Option<&[Ty]> {
+        self.ty_list(self.structs.iter().find(|s| s.def == def)?.fields)
+    }
+
+    /// Where one step from a place leads.
+    fn step(&self, from: PlaceInfo, step: Step) -> Option<PlaceInfo> {
+        match (step, self.types.kind(from.ty)) {
+            (Step::Deref, TypeKind::Ref { space, mutable, to }) => {
+                Some(PlaceInfo { ty: to, space, mutable: mutable && from.mutable, indirect: true })
+            }
+            (Step::Field(i), TypeKind::Struct(def)) => Some(PlaceInfo { ty: *self.fields(def)?.get(i as usize)?, ..from }),
+            (Step::Index(_), TypeKind::Array { elem, .. } | TypeKind::Slice { elem }) => Some(PlaceInfo { ty: elem, ..from }),
+            _ => None,
+        }
+    }
+
+    pub fn place(&self, id: PlaceId) -> Option<PlaceInfo> {
+        let place = *self.places.get(id.index())?;
+        let start = PlaceInfo { ty: self.local_ty(place.local)?, space: Space::Host, mutable: true, indirect: false };
+        self.steps(place)?.iter().try_fold(start, |at, &s| self.step(at, s))
+    }
+
+    /// The bytes it takes, on the heap and off it.
+    pub fn bytes(&self) -> usize {
+        fn of<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        size_of::<Body>()
+            + size_of_val(self.types.made())
+            + of(&self.structs)
+            + of(&self.callees)
+            + of(&self.tys)
+            + of(&self.locals)
+            + of(&self.insts)
+            + of(&self.places)
+            + of(&self.steps)
+            + of(&self.args)
+            + of(&self.consts)
+            + of(&self.strings)
+            + self.strings.iter().map(|s| s.len()).sum::<usize>()
+    }
+}
+
+/// An index as it is stored.
+fn index(i: usize) -> u32 {
+    u32::try_from(i).expect("a definition has fewer than 2^32 of anything")
+}

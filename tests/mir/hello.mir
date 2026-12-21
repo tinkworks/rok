@@ -1,0 +1,5 @@
+// tests/fixtures/hello.rok
+fn main() {
+  print "Hello, world!"
+  return
+}
