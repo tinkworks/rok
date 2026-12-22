@@ -56,9 +56,11 @@ millisecond between.
 
 The program has the terminal: its input and output are rok's own, and rok only passes on its error output. Ctrl-C ends both.
 
-**No program outlives rok,** unless rok is killed by `SIGKILL`, which nobody can catch.
+**No program outlives rok** when rok ends in an ordinary way: by itself, by a signal that a terminal, a shell or a service manager
+sends to stop it, or because its caller is gone. After `SIGKILL`, which nobody can catch, and signals that report a crash, such as
+`SIGABRT`, the program goes on.
 
-- `SIGTERM`, `SIGHUP` and `SIGINT` that reach rok are passed on to the program. When that has ended, rok ends by the same signal. So
+- `SIGTERM`, `SIGHUP`, `SIGINT` and `SIGQUIT` that reach rok are passed on to the program. When that has ended, rok ends by the same signal. So
   `nohup` doesn't keep `rok run` going.
 - With `--json` and as a tool, a program has a process group of its own, and rok kills all of it: at such a signal, when the call is
   cancelled, when the server's input ends, and at the time limit. In a plain `rok run` the program stays in rok's group, or
@@ -68,7 +70,7 @@ The program has the terminal: its input and output are rok's own, and rok only p
   why.
 
 **What `main` returns** is the exit code. It has to be from 0 to 255, all that the system passes on. Any other number stops the program
-with an error instead of being cut to 8 bits (the owner's decision, 2026-12-21), however it was started. By itself it prints this
+with an error instead of being cut to 8 bits (the owner's decision, 2026-12-21, for 256 or more; that a negative one does too is ours), however it was started. By itself it prints this
 to its error output, and ends by `SIGTRAP`, as after a failed check:
 
 ```text

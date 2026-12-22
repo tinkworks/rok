@@ -1194,7 +1194,7 @@ fn main() {
                 let sent = Command::new("/bin/kill").args([format!("-{signal}"), to.0.id().to_string()]).status().unwrap();
                 assert!(sent.success());
             };
-            for signal in [1, 2, 15] {
+            for signal in [1, 2, 3, 15] {
                 for json in [false, true] {
                     let mut run = d.command(env!("CARGO_BIN_EXE_rok"));
                     run.args(["run", "loops.rok"]).args(json.then_some("--json")).stdout(Stdio::null()).stderr(Stdio::null());

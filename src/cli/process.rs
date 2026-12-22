@@ -12,7 +12,7 @@ mod unix {
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group, waitid};
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use signal_hook::iterator::Signals;
     use signal_hook::low_level::emulate_default_handler;
 
@@ -81,7 +81,7 @@ mod unix {
     fn watch() -> io::Result<()> {
         static WATCHES: OnceLock<Result<(), String>> = OnceLock::new();
         let start = || {
-            let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+            let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
             std::thread::Builder::new().spawn(move || signals.forever().for_each(caught)).map(|_| ())
         };
         WATCHES.get_or_init(|| start().map_err(|e: io::Error| e.to_string())).clone().map_err(io::Error::other)
