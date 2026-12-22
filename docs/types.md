@@ -4,6 +4,9 @@ What name resolution and type checking accept, for the milestone-1 subset ([synt
 hand to the next stages. The code is `src/check/` (#5), run as queries ([query.md](query.md)). The table of
 errors is `src/check/code.rs`; `tests/check/` has a small program for each.
 
+Contracts aren't checked yet: a function is checked as if it had none, but a parameter that a condition reads is used
+([contracts.md](contracts.md)).
+
 Each rule below is marked:
 
 - **settled**: the owner decided it, on the date given.
@@ -105,19 +108,23 @@ Each rule below is marked:
     *Refusal.*
 21. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
     how large one is depends on the target, so whether it is too large is for the back end to say. *Proposed.*
+    One of simple data, such as numbers, and of at most 64 bytes is copied when it is used. A larger one, or one that
+    owns memory, is moved, unless it is borrowed or copied with `.copy()` ([borrow.md](borrow.md)).
+    *Settled 2026-12-21.*
 22. **What never gives a value**, such as `return x`, `break` or `loop {}`, fits in every place that wants one, an
     operand included: `1 + return` is right. The end of a block, or of the function, isn't reached if something in it
     that always runs never ends, so no value is needed there. *Proposed.* There is nothing in it to look at: `*`, `&`,
     `.x`, `[i]` and a call of it are errors. *Refusal.*
 23. **A part of a value that no variable holds** can be assigned to through a reference, as in `*&mut 1 = n;`. What is
     assigned says of which type it is, if it doesn't itself. *Proposed.*
-24. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. *That it is
+24. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. One that isn't from 0 to
+    255 stops the program, *settled 2026-12-21*. *That it is
     the program's number was settled 2026-12-21; the rest is a refusal.*
 
 A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may
 get another meaning.
 
-**Not checked here, but by the borrow checker, which comes next:** assigning to a variable that isn't `mut` or
+**Not checked here, but by the borrow checker ([borrow.md](borrow.md)):** assigning to a variable that isn't `mut` or
 borrowing it as `&mut`, using what was moved, reading a `let x: i64;` before it has a value, and returning a
 reference to a variable.
 

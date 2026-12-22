@@ -1,0 +1,25 @@
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.0.69)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 382.5.3)
+	/System/Library/Frameworks/RokMissing.framework/Versions/A/RokMissing (compatibility version 1.0.0, current version 1.0.0, weak)
+    -linked_dylibs:
+        attributes       load path
+                         /usr/lib/libSystem.B.dylib
+                         /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+                         /System/Library/Frameworks/Metal.framework/Versions/A/Metal
+        weak-link        /System/Library/Frameworks/RokMissing.framework/Versions/A/RokMissing
+    -imports:
+      0x0000  _MTLCreateSystemDefaultDevice  (from Metal)
+      0x0001  _missing_library [weak-import] (from RokMissing)
+      0x0002  _CFBooleanGetValue  (from CoreFoundation)
+      0x0003  _write  (from libSystem)
+      0x0004  _exit  (from libSystem)
+      0x0005  _kCFBooleanTrue  (from CoreFoundation)
+    -fixups:
+        segment         section          address             type   target
+        __DATA_CONST    __got            0x100024000           bind  Metal/_MTLCreateSystemDefaultDevice
+        __DATA_CONST    __got            0x100024008           bind  RokMissing/_missing_library [weak-import]
+        __DATA_CONST    __got            0x100024010           bind  CoreFoundation/_CFBooleanGetValue
+        __DATA_CONST    __got            0x100024018           bind  libSystem/_write
+        __DATA_CONST    __got            0x100024020           bind  libSystem/_exit
+        __DATA_CONST    __got            0x100024028           bind  CoreFoundation/_kCFBooleanTrue

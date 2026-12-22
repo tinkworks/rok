@@ -110,6 +110,14 @@ fn recovers(kind: Kind) -> bool {
         || matches!(kind, Kind::Eof | Kind::Semi | Kind::Comma | Kind::RParen | Kind::RBracket | Kind::RBrace | Kind::LBrace | Kind::Eq)
 }
 
+/// What an error in a contract doesn't skip: the body, the return type and whatever ends the item.
+fn ends_clause(kind: Kind) -> bool {
+    starts_item(kind) || matches!(kind, Kind::LBrace | Kind::Arrow | Kind::Eof)
+}
+
+/// For a clause after the body or in it.
+const MISPLACED_CLAUSE: &str = "`requires` and `ensures` go between a function's signature and its body";
+
 impl<'t> Parser<'t> {
     pub(super) fn new(tokens: &'t Tokens, text: &'t str) -> Self {
         let eof = tokens.kinds.len().saturating_sub(1);
@@ -137,6 +145,7 @@ impl<'t> Parser<'t> {
             match self.current() {
                 Kind::FnKw => self.fn_item(),
                 Kind::StructKw => self.struct_item(),
+                _ if self.clause_word().is_some() => self.error_until(starts_item, MISPLACED_CLAUSE),
                 _ => self.error_until(starts_item, "expected an item: `fn` or `struct`"),
             }
         }
@@ -355,17 +364,111 @@ impl<'t> Parser<'t> {
             self.error("expected `(`");
         }
         if self.at(Kind::Arrow) {
-            let r = self.start();
-            self.bump();
-            self.ty();
-            self.finish(r, Kind::RetType);
+            self.ret_type();
         }
         if self.at(Kind::LBrace) {
             self.block();
+        } else if self.clause_word().is_some() {
+            self.contract();
+            if self.at(Kind::LBrace) {
+                self.block();
+            } else {
+                self.missing("expected a function body");
+            }
+        } else if self.kinds.get(self.pos.wrapping_sub(2)) == Some(&Kind::Arrow) && self.clause_word_at(self.pos.wrapping_sub(1)).is_some()
+        {
+            // `-> requires a > 0 {`: the clause's word was read as the type.
+            self.skip_in_contract("expected a type between `->` and the contract");
+            if self.at(Kind::LBrace) {
+                self.block();
+            }
         } else {
             self.error("expected a function body");
         }
         self.finish(m, Kind::Fn);
+    }
+
+    fn ret_type(&mut self) {
+        let m = self.start();
+        self.bump();
+        self.ty();
+        self.finish(m, Kind::RetType);
+    }
+
+    // Contracts.
+
+    /// The clause that the current token starts, if a clause may start here. The words aren't keywords: the
+    /// lexer gives a name, and only where no name can follow is it asked whether it is one of them.
+    fn clause_word(&self) -> Option<Kind> {
+        self.clause_word_at(self.pos)
+    }
+
+    fn clause_word_at(&self, token: usize) -> Option<Kind> {
+        if self.kinds.get(token) != Some(&Kind::Ident) {
+            return None;
+        }
+        let span = self.tokens.span(token);
+        match self.text.get(span.start as usize..span.end as usize)? {
+            b"requires" => Some(Kind::Requires),
+            b"ensures" => Some(Kind::Ensures),
+            _ => None,
+        }
+    }
+
+    /// The clauses after a signature, up to the body. A name can't go on with a condition, so the word of
+    /// the next clause ends this one. Kept out of `fn_item`: most functions have none.
+    #[inline(never)]
+    fn contract(&mut self) {
+        let mut ensured = false;
+        loop {
+            if let Some(kind) = self.clause_word() {
+                if ensured && kind == Kind::Requires {
+                    self.error("`requires` goes before `ensures`");
+                }
+                ensured |= kind == Kind::Ensures;
+                let m = self.start();
+                self.bump();
+                // A `{` here is the body's.
+                if starts_expr(self.current()) && !self.at(Kind::LBrace) {
+                    self.condition();
+                } else {
+                    self.skip_in_contract("expected a condition");
+                }
+                self.finish(m, kind);
+            } else if self.at(Kind::Arrow) {
+                self.error("the return type goes before `requires` and `ensures`");
+                self.ret_type();
+            } else if self.at_struct_fields() {
+                self.error("a struct literal in a condition needs parentheses");
+                let m = self.start();
+                self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_init, "expected a field");
+                self.finish(m, Kind::Error);
+            } else if ends_clause(self.current()) || self.unfinished_string().is_some() {
+                return;
+            } else if self.at(Kind::Comma) {
+                self.skip_in_contract("each condition needs its own `requires` or `ensures`");
+            } else {
+                self.skip_in_contract("expected `requires`, `ensures` or the function's body");
+            }
+        }
+    }
+
+    /// `{ x:` after a name, which no body starts with: the fields of a struct literal. A token that isn't a
+    /// piece's last has one after it, so this doesn't look past the end.
+    fn at_struct_fields(&self) -> bool {
+        self.at(Kind::LBrace)
+            && self.kinds.get(self.pos.wrapping_sub(1)) == Some(&Kind::Ident)
+            && self.nth(1) == Kind::Ident
+            && self.nth(2) == Kind::Colon
+    }
+
+    /// Records an error and skips to what may follow a contract.
+    fn skip_in_contract(&mut self, message: &'static str) {
+        if ends_clause(self.current()) {
+            self.missing(message);
+        } else {
+            self.error_until(ends_clause, message);
+        }
     }
 
     fn param(&mut self) {
@@ -499,7 +602,12 @@ impl<'t> Parser<'t> {
         if self.eat(Kind::Semi) {
             self.finish(m, Kind::ExprStmt);
         } else if !self.at(Kind::RBrace) {
-            self.missing("expected `;`");
+            // `requires a > 0;` in a body: the word was read as a name. With a line break after it, it is one.
+            let gap = self.tokens.trivia_before(self.pos);
+            let clause = self.pos == m.token.saturating_add(1)
+                && self.clause_word_at(m.token).is_some()
+                && self.text.get(gap.start as usize..gap.end as usize).is_some_and(|gap| !gap.contains(&b'\n'));
+            self.missing(if clause { MISPLACED_CLAUSE } else { "expected `;`" });
             self.finish(m, Kind::ExprStmt);
         }
     }
