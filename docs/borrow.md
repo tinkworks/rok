@@ -101,6 +101,8 @@ what to write instead. `R0301` has a fix that a tool can apply.
 - **Closures** use the variables around them. What a closure uses counts as borrowed, read or `&mut`, from where it is
   made to its last use; one that is only passed down, as in `each`, holds nothing after the call.
   `break` and `return` in one leave blocks as they do here.
+  A reference that such an exit carries out of a call ([mir.md](mir.md)) comes from what the call was given, as its result
+  does (rule 9), and the exit ends the blocks that it leaves (rule 10).
 
 ## Compared
 
