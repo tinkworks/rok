@@ -159,7 +159,7 @@ struct Pair {i64, i64}
             body.write(&one, &mut bytes);
             let there = <Body as Persist>::read(&other, &bytes).unwrap();
             assert_eq!((there.fingerprint(&other), there.insts.len()), (body.fingerprint(&one), body.insts.len()));
-            assert!(there.structs.iter().all(|s| s.def == moved[2]));
+            assert!(there.structs.iter().all(|s| s.of.def == moved[2]));
             assert_eq!(<Body as Persist>::read(&one, &bytes).as_ref(), Some(*body));
             assert_eq!(<Body as Persist>::read(&Db::new(), &bytes), None, "a definition it doesn't know");
         }
@@ -172,7 +172,7 @@ struct Pair {i64, i64}
     fn a_known_answer_pins_the_hash_across_hosts() {
         let program = parse(TEXT).unwrap();
         let (db, _) = db(&program, 0);
-        assert_eq!(program.bodies[1].1.fingerprint(&db).to_string(), "361b9bca4a22b17b1c1d5ad4b4a1bd0e7d58024d3f73531f2309756543922ba6");
+        assert_eq!(program.bodies[1].1.fingerprint(&db).to_string(), "0926c365a5e31aa3073a80cffd97af7fef813176944d510f98f6950db7156175");
     }
 
     #[test]

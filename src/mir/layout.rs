@@ -27,7 +27,7 @@ impl Layouts {
             // Those of the structs it holds are known: they come first.
             let fields = body.ty_list(s.fields)?.iter().map(|&f| all.of(body, f)).collect::<Option<Vec<_>>>()?;
             let layout = Layout::fields(fields, |at| all.offsets.push(at))?;
-            all.structs.push((s.def, layout, start));
+            all.structs.push((s.of.def, layout, start));
         }
         Some(all)
     }

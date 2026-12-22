@@ -16,7 +16,7 @@ struct World {
 struct Item {
     parts: Vec<Ty>,
     ret: Ty,
-    exits: u32,
+    exits: Vec<Ty>,
 }
 
 impl Defs for World {
@@ -32,8 +32,8 @@ impl Defs for World {
         self.items[def.0 as usize].ret
     }
 
-    fn exits(&self, def: DefId) -> u32 {
-        self.items[def.0 as usize].exits
+    fn exit(&self, def: DefId, i: usize) -> Option<Ty> {
+        self.items[def.0 as usize].exits.get(i).copied()
     }
 }
 
@@ -85,7 +85,7 @@ pub(super) fn program(seed: u64) -> Program {
     let mut names = Vec::new();
     for i in 0..structs {
         let parts = (0..g.rng.below(5)).map(|_| g.storable(0)).collect();
-        g.world.items.push(Item { parts, ret: Ty::ERROR, exits: 0 });
+        g.world.items.push(Item { parts, ret: Ty::ERROR, exits: Vec::new() });
         names.push(format!("S{i}"));
     }
     let fns = 1 + g.rng.below(4);
@@ -96,11 +96,12 @@ pub(super) fn program(seed: u64) -> Program {
             1 => g.storable(0),
             _ => g.int(),
         };
-        let exits = if g.rng.chance(30) { 2 } else { 0 };
+        // One that carries nothing, and one that does.
+        let exits = if g.rng.chance(30) { vec![Ty::UNIT, g.storable(0)] } else { Vec::new() };
         g.world.items.push(Item { parts, ret, exits });
         names.push(format!("f{i}"));
     }
-    g.world.items.push(Item { parts: Vec::new(), ret: Ty::UNIT, exits: 0 });
+    g.world.items.push(Item { parts: Vec::new(), ret: Ty::UNIT, exits: Vec::new() });
     names.push("main".into());
     let mut bodies = Vec::new();
     for def in structs..g.world.items.len() {
@@ -166,7 +167,7 @@ impl Gen<'_> {
 
     fn function(&mut self, def: usize, structs: usize) -> super::Body {
         let Item { parts, ret, exits } = &self.world.items[def];
-        let (parts, ret, exits) = (parts.clone(), *ret, *exits);
+        let (parts, ret, exits) = (parts.clone(), *ret, exits.clone());
         self.vars.clear();
         self.calls = 0;
         for ty in parts {
@@ -176,7 +177,8 @@ impl Gen<'_> {
         }
         let own = self.ty(ret);
         self.b.returns(own);
-        self.b.exits(exits);
+        let exits: Vec<Ty> = exits.into_iter().map(|ty| self.ty(ty)).collect();
+        self.b.exits(&exits);
         if def + 1 == self.world.items.len() {
             // Every struct is used somewhere, so that the text names it, and each function is called.
             for i in 0..structs {
@@ -294,7 +296,7 @@ impl Gen<'_> {
     fn jump(&mut self) {
         let first = self.vars.len();
         let loops = self.loops.len();
-        let exits = self.world.items[self.callable].exits;
+        let exits = self.world.items[self.callable].exits.clone();
         match self.rng.below(4) {
             0 | 1 if loops > 0 => {
                 let l = self.loops[self.rng.below(loops)];
@@ -304,9 +306,10 @@ impl Gen<'_> {
                 let l = self.loops[self.rng.below(loops)];
                 self.b.continue_(l);
             }
-            3 if exits > 0 => {
-                let e = 1 + index(self.rng.below(exits as usize));
-                self.b.exit(e);
+            3 if !exits.is_empty() => {
+                let i = self.rng.below(exits.len());
+                let value = (exits[i] != Ty::UNIT).then(|| self.operand(exits[i], 0));
+                self.b.exit(1 + u16::try_from(i).unwrap(), value);
             }
             _ => self.leave(self.world.items[self.callable].ret),
         }
@@ -352,17 +355,23 @@ impl Gen<'_> {
     fn call_statement(&mut self, f: usize) {
         self.calls += 1;
         let Item { parts, ret, exits } = &self.world.items[f];
-        let (parts, ret, exits) = (parts.clone(), *ret, *exits);
+        let (parts, ret, exits) = (parts.clone(), *ret, exits.clone());
         // What is made for one argument mustn't come after the value of another begins.
         let args: Vec<Arg> = parts.iter().map(|&p| self.operand(p, 1)).collect();
         let def = DefId(index(f));
         let handle = |g: &mut Self| {
-            for e in 1..=exits {
-                g.b.begin_on_exit(e);
+            for (e, &ty) in (1..).zip(&exits) {
+                let first = g.vars.len();
+                let own = g.ty(ty);
+                if let Some(local) = g.b.begin_on_exit(e, own) {
+                    // In no region that `move_var` moves from.
+                    g.vars.push(Var { local, ty, holds: true, region: usize::MAX, fixed: false });
+                }
                 g.block(1, 3);
                 if g.b.reachable() {
                     g.jump();
                 }
+                g.vars.truncate(first);
                 g.b.end();
             }
         };
@@ -416,7 +425,11 @@ impl Gen<'_> {
             self.b.store(local, &path, v);
             return;
         }
-        let to: Vec<Var> = self.vars.iter().copied().filter(|v| v.holds && !v.fixed && is_value(&self.world.types, v.ty)).collect();
+        // A reference only to a variable that ends with what it is to.
+        let here = *self.regions.last().unwrap();
+        let fits = |v: &Var| v.region == here || !matches!(self.kind(v.ty), TypeKind::Ref { .. });
+        let to: Vec<Var> =
+            self.vars.iter().copied().filter(|v| v.holds && !v.fixed && is_value(&self.world.types, v.ty) && fits(v)).collect();
         if !to.is_empty() {
             let to = to[self.rng.below(to.len())];
             let v = self.operand(to.ty, 0);

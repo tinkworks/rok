@@ -76,7 +76,7 @@ pub enum Stop {
     /// The program stopped itself.
     Panic { why: Why, def: DefId, node: NodeId },
     /// The first function left by an exit.
-    Exit(u32),
+    Exit(u16),
     /// It took more steps than it may.
     Steps { def: DefId, node: NodeId },
     /// It took more memory than it may.
@@ -92,6 +92,8 @@ pub enum Stop {
 pub struct Run {
     /// The bytes of what the function returned.
     pub result: Result<Vec<u8>, Stop>,
+    /// The bytes of what it carried, if it left by an exit.
+    pub carried: Vec<u8>,
     pub output: Vec<u8>,
     pub steps: u64,
 }
@@ -112,9 +114,13 @@ pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &
         output: Vec::new(),
         result: Vec::new(),
     };
+    let mut carried = Vec::new();
     let result = match it.start(def, args).and_then(|()| it.run()) {
         Ok(None) => Ok(std::mem::take(&mut it.result)),
-        Ok(Some(exit)) => Err(Stop::Exit(exit)),
+        Ok(Some(exit)) => {
+            carried = std::mem::take(&mut it.result);
+            Err(Stop::Exit(exit))
+        }
         Err(halt) => {
             let at = it.frames.last().map(|f| (&it.loaded[f.code as usize], f.pc as usize));
             let (def, node) = at.map_or((def, NodeId(0)), |(l, pc)| (l.def, l.body.insts.get(pc).map_or(NodeId(0), |i| i.node)));
@@ -127,7 +133,7 @@ pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &
             })
         }
     };
-    Run { result, output: it.output, steps: limits.steps - it.steps }
+    Run { result, carried, output: it.output, steps: limits.steps - it.steps }
 }
 
 /// A [`Stop`] without its place.
@@ -206,7 +212,7 @@ enum Next {
     /// Another frame is the last now.
     Frame,
     /// The first function is done, by an exit or by returning.
-    Done(Option<u32>),
+    Done(Option<u16>),
 }
 
 struct Interp<'c> {
@@ -295,7 +301,7 @@ impl<'c> Interp<'c> {
     }
 
     /// Runs until the first function is left: by which exit, or by returning.
-    fn run(&mut self) -> Do<Option<u32>> {
+    fn run(&mut self) -> Do<Option<u16>> {
         loop {
             let frame = *self.frames.last().ok_or(INVALID)?;
             let code = Rc::clone(&self.loaded[frame.code as usize]);
@@ -413,7 +419,7 @@ impl<'c> Interp<'c> {
                     at = at.and_then(|a| forward(a, offset));
                 }
             }
-            info = c.body.step(info, step).ok_or(INVALID)?;
+            info = c.body.step(info, step, |ty| c.body.fields(ty)).ok_or(INVALID)?;
         }
         Ok(Spot { ty: info.ty, at, len })
     }
@@ -430,14 +436,7 @@ impl<'c> Interp<'c> {
         let next = Next::At(pc + 1);
         let value = match inst.op {
             Op::Live(l) => {
-                let home = *c.locals.get(l.index()).ok_or(INVALID)?;
-                if home.memory {
-                    // A turn of a loop that was left early didn't end it.
-                    self.release(f, l)?;
-                    self.work(home.size)?;
-                    let buf = self.memory.alloc(home.size)?;
-                    self.slot(f, l)?.buf = Some(buf);
-                }
+                self.live(c, f, l)?;
                 return Ok(next);
             }
             Op::Dead(l) => {
@@ -497,6 +496,19 @@ impl<'c> Interp<'c> {
         Ok(next)
     }
 
+    /// Begins a local.
+    fn live(&mut self, c: &Loaded<'_>, f: Frame, l: LocalId) -> Do {
+        let home = *c.locals.get(l.index()).ok_or(INVALID)?;
+        if home.memory {
+            // A turn of a loop that was left early didn't end it.
+            self.release(f, l)?;
+            self.work(home.size)?;
+            let buf = self.memory.alloc(home.size)?;
+            self.slot(f, l)?.buf = Some(buf);
+        }
+        Ok(())
+    }
+
     /// Gives back a local's buffer, if it has one.
     fn release(&mut self, f: Frame, l: LocalId) -> Do {
         if let Some(buf) = self.slot(f, l)?.buf.take() {
@@ -513,7 +525,7 @@ impl<'c> Interp<'c> {
         self.work(whole)?;
         let new = self.memory.alloc(whole)?;
         let (elem, count) = match c.body.types.kind(ty) {
-            TypeKind::Struct(def) => (None, c.body.fields(def).ok_or(INVALID)?.len()),
+            TypeKind::Struct(_) => (None, c.body.fields(ty).ok_or(INVALID)?.len()),
             TypeKind::Array { elem, len } => (Some(elem), usize::try_from(len).map_err(|_| INVALID)?),
             _ => return Err(INVALID),
         };
@@ -678,7 +690,7 @@ impl<'c> Interp<'c> {
         let known = &c.callees[callee.index()];
         let code = match known.get() {
             Some(i) => i,
-            None => self.load(it.def)?,
+            None => self.load(it.def().ok_or(INVALID)?)?,
         };
         known.set(Some(code));
         let l = Rc::clone(&self.loaded[code as usize]);
@@ -718,7 +730,7 @@ impl<'c> Interp<'c> {
         let around = self.frames.len().checked_sub(2).map(|i| self.frames[i]);
         if let Some(from) = from {
             let Some(to) = around else {
-                self.result = self.take_result(c, from)?;
+                self.result = self.take_result(c, c.body.ret, from)?;
                 return Ok(Next::Done(None));
             };
             let caller = Rc::clone(&self.loaded[to.code as usize]);
@@ -741,9 +753,9 @@ impl<'c> Interp<'c> {
         Ok(Next::Frame)
     }
 
-    /// The bytes of what the first function returns.
-    fn take_result(&mut self, c: &Loaded<'_>, from: Source) -> Do<Vec<u8>> {
-        let size = size(c.layouts.of(c.body, c.body.ret))?;
+    /// The bytes of what the first function returns, or its exit carries.
+    fn take_result(&mut self, c: &Loaded<'_>, ty: Ty, from: Source) -> Do<Vec<u8>> {
+        let size = size(c.layouts.of(c.body, ty))?;
         let buf = self.memory.alloc(size)?;
         let at = Addr { buf, at: 0 };
         self.write(at, size, from)?;
@@ -753,19 +765,32 @@ impl<'c> Interp<'c> {
         Ok(self.memory.bytes(at, size)?.to_vec())
     }
 
-    /// Leaves the last frame by an exit, to the region of the caller that handles it.
-    fn exit(&mut self, exit: u32) -> Do<Next> {
+    /// Leaves the last frame by an exit, to the region of the caller that handles it, with what it carries.
+    fn exit(&mut self, c: &Loaded<'_>, f: Frame, exit: u16, value: Option<Operand>) -> Do<Next> {
         self.tick(exit.into())?;
-        let Some(around) = self.pop_frame()? else { return Ok(Next::Done(Some(exit))) };
+        let from = value.map(|v| self.source(c, f, v)).transpose()?;
+        let Some(around) = self.frames.len().checked_sub(2).map(|i| self.frames[i]) else {
+            if let Some(from) = from {
+                let ty = c.body.exit_ty(c.body.exits, exit).ok_or(INVALID)?;
+                self.result = self.take_result(c, ty, from)?;
+            }
+            self.pop_frame()?;
+            return Ok(Next::Done(Some(exit)));
+        };
         let caller = Rc::clone(&self.loaded[around.code as usize]);
         let mut at = around.pc + 1;
-        loop {
+        let to = loop {
             match caller.body.insts.get(at as usize).map(|i| i.op) {
-                Some(Op::OnExit { exit: e, .. }) if e == exit => break,
+                Some(Op::OnExit { exit: e, to, .. }) if e == exit => break to,
                 Some(Op::OnExit { end, .. }) => at = end.0 + 1,
                 _ => return Err(Halt::Wrong("a call is left by an exit that nothing handles")),
             }
+        };
+        if let Some((to, from)) = to.zip(from) {
+            self.live(&caller, around, to)?;
+            self.set(&caller, around, to, from)?;
         }
+        self.pop_frame()?;
         self.frames.last_mut().ok_or(INVALID)?.pc = at + 1;
         Ok(Next::Frame)
     }
@@ -799,7 +824,7 @@ impl<'c> Interp<'c> {
             }
             Op::Continue { of } => of.0 + 1,
             Op::Return { value } => return self.ret(c, f, value),
-            Op::Exit { exit } => return self.exit(exit),
+            Op::Exit { exit, value } => return self.exit(c, f, exit, value),
             _ => return Err(INVALID),
         }))
     }
