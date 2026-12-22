@@ -133,7 +133,7 @@ fn fmt_goes_on_when_its_output_is_closed() {
 fn replace_reports_an_edit_made_meanwhile_and_keeps_it() {
     let d = dir("replace-edit", &[("a.rok", "edited")]);
     let e = rok::files::replace(&d.join("a.rok"), UNFORMATTED, FORMATTED).unwrap_err();
-    assert!(e.to_string().contains("changed while"), "{e}");
+    assert!(e.to_string().contains("changed after it was read"), "{e}");
     assert_eq!(std::fs::read_to_string(d.join("a.rok")).unwrap(), "edited");
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "the temporary file is gone");
 }
@@ -355,6 +355,224 @@ mod output {
     }
 }
 
+/// Two errors with a fix that is safe, one of which is only found once the other is gone.
+const FIXABLE: &str = "fn f(n: u64) {\n    let i = 0; // why\n    while i < n {\n        i += 1;\n    }\n}\n";
+const FIXED: &str = "fn f(n: u64) {\n    let mut i = 0u64; // why\n    while i < n {\n        i += 1;\n    }\n}\n";
+
+/// `rok fix` and `rok explain`.
+mod fixing {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use rok::cli::json::{Json, parse};
+    use rok::cli::schema::validate;
+    use rok::explain::explain;
+
+    use super::{FIXABLE, FIXED, dir, rok};
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn json(args: &[&str]) -> Json {
+        parse(rok(args).1.trim_end()).unwrap()
+    }
+
+    fn array<'a>(json: &'a Json, name: &str) -> &'a [Json] {
+        json.get(name).and_then(Json::as_array).unwrap_or_else(|| panic!("no {name} in {json}"))
+    }
+
+    fn string<'a>(json: &'a Json, name: &str) -> &'a str {
+        json.get(name).and_then(Json::as_str).unwrap_or_else(|| panic!("no {name} in {json}"))
+    }
+
+    #[test]
+    fn it_fixes_a_folder_in_rounds_and_says_what_it_did() {
+        let d = dir("fix-write", &[("a.rok", FIXABLE), ("sub/b.rok", "fn other() {}\n")]);
+        let (folder, file) = (d.to_str().unwrap(), d.join("a.rok"));
+        let name = file.display();
+        let lines = |word: &str| format!("{name}:2:17: {word}[R0201]: write `0u64`\n{name}:2:9: {word}[R0301]: write `mut i`\n");
+        assert_eq!(rok(&["fix", "--check", folder]), (Some(1), lines("fixable"), String::new()));
+        let diff = format!(
+            "--- {name}\n+++ {name}\n@@ -1,5 +1,5 @@\n fn f(n: u64) {{\n-    let i = 0; // why\n+    let mut i = 0u64; // why\n     while i < n {{\n         i += 1;\n     }}\n"
+        );
+        assert_eq!(rok(&["fix", "--diff", folder]), (Some(1), diff, String::new()));
+        assert_eq!(read(&file), FIXABLE, "both change nothing");
+        assert_eq!(rok(&["fix", folder]), (Some(0), lines("fixed"), String::new()));
+        assert_eq!(read(&file), FIXED);
+        assert_eq!(rok(&["fix", folder]), (Some(0), String::new(), String::new()));
+        assert_eq!(rok(&["check", folder]).0, Some(0));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "no temporary file is left");
+    }
+
+    #[test]
+    fn what_needs_a_person_is_shown_and_left() {
+        let text = "fn f() -> i64 { let x = 1; g(); g() }\nfn g() -> i64 { 1; }\n";
+        let d = dir("fix-left", &[("a.rok", text)]);
+        let file = d.join("a.rok");
+        let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
+        assert_eq!((code, stdout.as_str(), read(&file).as_str()), (Some(3), "", text));
+        for fix in ["remove `x`", "write `let _ = ` before it", "remove the `;`"] {
+            assert!(stderr.contains(&format!("\nfix: {fix} (not applied: it may not be what you mean)\n")), "{fix}: {stderr}");
+        }
+        let found = json(&["fix", "--json", file.to_str().unwrap()]);
+        let why = array(&found, "diagnostics").iter().map(|d| string(d.get("fix").unwrap(), "not_applied"));
+        assert_eq!(why.collect::<Vec<_>>(), ["it may not be what you mean"; 3]);
+        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: remove `x`\n"), "only `fix` says why");
+    }
+
+    /// `i` is compared with a `u64`, and later needed as an `i64`: `0u64` may be the wrong way out.
+    #[test]
+    fn a_number_that_something_else_needs_as_an_i64_stays() {
+        let text = "fn f(n: u64) { let i = 0; while i < n {} g(i); }\nfn g(x: i64) { print_i64(x); }\n";
+        let d = dir("fix-moves", &[("a.rok", text)]);
+        let file = d.join("a.rok");
+        let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
+        assert_eq!((code, stdout.as_str(), read(&file).as_str()), (Some(3), "", text));
+        assert!(stderr.contains("(not applied: the function would still have errors, which may ask for another fix)"), "{stderr}");
+    }
+
+    #[test]
+    fn nothing_changes_if_a_name_is_not_sure() {
+        let d = dir("fix-unsure", &[("a.rok", FIXABLE), ("b.rok", "fn f() {}\n"), ("ok.rok", FIXABLE), ("latin1.rok", "")]);
+        let path = |name: &str| d.join(name).to_str().unwrap().to_string();
+        let (code, stdout, stderr) = rok(&["fix", &path("a.rok"), &path("b.rok")]);
+        assert_eq!((code, stdout.as_str()), (Some(3), ""));
+        assert!(stderr.contains("(not applied: `f` is defined more than once"), "{stderr}");
+        // A file that can't be read may define any name.
+        std::fs::write(d.join("latin1.rok"), b"\xe9").unwrap();
+        for other in ["latin1.rok", "missing.rok"] {
+            assert_eq!(rok(&["fix", &path("ok.rok"), &path(other)]).0, Some(4));
+        }
+        assert_eq!((read(&d.join("a.rok")).as_str(), read(&d.join("ok.rok")).as_str()), (FIXABLE, FIXABLE));
+        let broken = format!("{FIXABLE}fn g() {{ let = 1; }}\n");
+        let d = dir("fix-syntax", &[("a.rok", &broken)]);
+        let (code, stdout, stderr) = rok(&["fix", d.to_str().unwrap()]);
+        assert_eq!((code, stdout.as_str(), read(&d.join("a.rok"))), (Some(3), "", broken));
+        assert!(stderr.contains("(not applied: the file has syntax errors)"), "{stderr}");
+        // Several programs in one folder each have a `main`, which nobody calls. Only the first is checked for borrows.
+        let main = |n: usize| format!("fn main() {{\n    let x = {n};\n    x = 2;\n    print_i64(x);\n}}\n");
+        let d = dir("fix-mains", &[("a.rok", &main(1)), ("b.rok", &main(3))]);
+        assert_eq!(rok(&["fix", d.to_str().unwrap()]).0, Some(3));
+        assert_eq!(read(&d.join("a.rok")), main(1).replace("let x", "let mut x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_written_stays_and_the_others_are_fixed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = dir("fix-read-only", &[("a.rok", FIXABLE), ("b.rok", &FIXABLE.replace("fn f", "fn g"))]);
+        std::fs::set_permissions(d.join("a.rok"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let found = json(&["fix", "--json", d.to_str().unwrap()]);
+        assert_eq!(found.get("exit").unwrap().to_string(), "4");
+        assert_eq!(array(&found, "changed"), [d.join("b.rok").to_str().unwrap().into()]);
+        assert_eq!((array(&found, "fixes").len(), read(&d.join("a.rok")).as_str()), (2, FIXABLE));
+        let [failed, error] = array(&found, "diagnostics") else { panic!("{found}") };
+        assert!(string(failed, "message").contains("read-only"), "{found}");
+        assert_eq!(string(error.get("fix").unwrap(), "not_applied"), "the file was left as it is");
+    }
+
+    /// The programs with errors that tests/check.rs has, each in a folder of its own: its name, and the folder.
+    fn wrong_programs(name: &str) -> Vec<(String, std::path::PathBuf)> {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/check/err");
+        let mut found: Vec<_> = std::fs::read_dir(from).unwrap().map(|e| e.unwrap().path()).collect();
+        found.sort();
+        let of = |path: &std::path::PathBuf| {
+            let program = path.file_stem().unwrap().to_str().unwrap().to_string();
+            let text = read(path);
+            let mut files = vec![("a.rok", String::new())];
+            for line in text.split_inclusive('\n') {
+                if let Some(name) = line.strip_prefix("//# ") {
+                    files.push((name.trim(), String::new()));
+                }
+                files.last_mut().unwrap().1.push_str(line);
+            }
+            let files: Vec<_> = files.iter().map(|(name, text)| (*name, text.as_str())).collect();
+            let d = dir(&format!("{name}/{program}"), &files);
+            (program, d)
+        };
+        found.iter().map(of).collect()
+    }
+
+    /// Each error by its code and message, and how often it is there.
+    fn errors(found: &Json) -> BTreeMap<(String, String), usize> {
+        let mut all = BTreeMap::new();
+        for d in array(found, "diagnostics") {
+            *all.entry((string(d, "code").to_string(), string(d, "message").to_string())).or_default() += 1;
+        }
+        all
+    }
+
+    #[test]
+    fn every_diagnostic_of_the_wrong_programs_has_a_code_with_a_page_and_a_json_form() {
+        let help = json(&["help", "check", "--json"]);
+        let schema = array(&help, "commands")[0].get("output").unwrap();
+        let mut count = 0;
+        for (name, folder) in wrong_programs("fix-codes") {
+            let args = ["check", "--all-errors", folder.to_str().unwrap()];
+            let stderr = rok(&args).2;
+            let found = json(&[&args[..], &["--json"]].concat());
+            validate(schema, &found).unwrap();
+            for d in array(&found, "diagnostics") {
+                let code = d.get("code").and_then(Json::as_str).unwrap_or_else(|| panic!("{name}: no code: {d}"));
+                assert!(explain(code).is_some(), "{name}: {code} has no page");
+                // The same place, code and message as in the text.
+                let place = d.get("place").unwrap();
+                let start = place.get("start").unwrap();
+                let at = |of: &str| start.get(of).unwrap().to_string();
+                let line = format!("{}:{}:{}: error[{code}]: {}\n", string(place, "path"), at("line"), at("column"), string(d, "message"));
+                assert!(stderr.contains(&line), "{name}: {line} isn't in {stderr}");
+                count += 1;
+            }
+            assert_eq!(stderr.matches(": error").count(), array(&found, "diagnostics").len(), "{name}");
+        }
+        assert!(count > 300, "{count}");
+    }
+
+    #[test]
+    fn fixing_the_wrong_programs_takes_errors_away_and_brings_none() {
+        let mut count = 0;
+        for (name, folder) in wrong_programs("fix-corpus") {
+            let folder = folder.to_str().unwrap();
+            let before = errors(&json(&["check", "--all-errors", "--json", folder]));
+            let found = json(&["fix", "--all-errors", "--json", folder]);
+            let made = array(&found, "fixes").len();
+            count += made;
+            let after = json(&["check", "--all-errors", "--json", folder]);
+            for (error, n) in errors(&after) {
+                assert!(n <= before.get(&error).copied().unwrap_or(0), "{name}: {error:?} is new");
+            }
+            assert_eq!(before.values().sum::<usize>() - errors(&after).values().sum::<usize>(), made, "{name}: one error for each fix");
+            assert_eq!(array(&json(&["fix", "--check", "--json", folder]), "fixes"), [], "{name}: a second run has nothing to do");
+            // What is left has its reason, and none is that the engine refused.
+            for d in array(&found, "diagnostics").iter().filter_map(|d| d.get("fix")) {
+                assert!(
+                    ["it may not be what you mean", "the function would still have errors, which may ask for another fix"]
+                        .contains(&string(d, "not_applied")),
+                    "{name}: {d}"
+                );
+            }
+        }
+        println!("{count} fixes");
+        assert!(count >= 10, "{count}");
+    }
+
+    #[test]
+    fn explain_prints_a_page_a_list_or_near_codes() {
+        let (code, page, _) = rok(&["explain", "r0306"]);
+        assert!(code == Some(0) && page.starts_with("R0306: something is used while"), "{page}");
+        assert!(page.contains("\nWrong:\n\n    ") && !page.contains(['\u{1b}', '#']), "{page}");
+        let (code, list, _) = rok(&["explain"]);
+        assert_eq!((code, list.lines().count()), (Some(0), rok::explain::all().count()));
+        assert!(list.contains("\nR0306  something is used while"), "{list}");
+        let says = "rok explain: there is no error code `R0310`. Near it: R0309, R0308, R0307. `rok explain` lists all\n";
+        assert_eq!(rok(&["explain", "R0310"]), (Some(2), String::new(), says.into()));
+        let page = json(&["explain", "--json", "R0306"]);
+        assert!(string(&array(&page, "errors")[0], "text").starts_with("# R0306: "));
+        assert!(array(&json(&["explain", "--json"]), "errors").iter().all(|e| e.get("text").is_none()));
+    }
+}
+
 /// The commands as one table: `--json`, `rok check` and `rok mcp` (docs/cli.md).
 mod table {
     use std::io::Write as _;
@@ -364,7 +582,7 @@ mod table {
     use rok::cli::json::{Json, parse};
     use rok::cli::schema::validate;
 
-    use super::{FORMATTED, ON_A_MAC, UNFORMATTED, dir, rok};
+    use super::{FIXABLE, FORMATTED, ON_A_MAC, UNFORMATTED, dir, rok};
 
     fn at<'a>(json: &'a Json, path: &str) -> &'a Json {
         path.split('.').fold(json, |json, name| match name.parse::<usize>() {
@@ -426,12 +644,15 @@ mod table {
             ("main.rok", "fn main() -> i64 { print(\"é\"); 7 }\n"),
             // A code, a second place and a fix.
             ("wrong.rok", "fn g(x: u64) {}\nfn h() { let a = 1; g(a); }\n"),
+            ("fixable.rok", FIXABLE),
+            ("unused.rok", "fn f() { let x = 1; }\n"),
         ];
         let d = dir("table-json", &files);
         std::fs::write(d.join("latin1.txt"), b"\xe9").unwrap();
         let file = |name: &str| d.join(name).to_str().unwrap().to_string();
         let (ok, ugly, bad, latin1, missing) =
             (&file("ok.rok"), &file("ugly.rok"), &file("bad.rok"), &file("latin1.txt"), &file("missing"));
+        let (fixable, unused) = (&file("fixable.rok"), &file("unused.rok"));
         let (main, wrong, program) = (&file("main.rok"), &file("wrong.rok"), &file("program"));
         let cases: &[(&[&str], i32)] = &[
             (&["build", main, "--output", program], if ON_A_MAC { 0 } else { 5 }),
@@ -451,6 +672,16 @@ mod table {
             (&["fmt", "--check", ugly], 1),
             (&["fmt", ugly, bad], 3),
             (&["fmt", missing], 4),
+            (&["fix", "--check", main], 0),
+            (&["fix", "--check", fixable], 1),
+            (&["fix", "--diff", fixable], 1),
+            (&["fix", fixable], 0),
+            (&["fix", "--check", unused], 3),
+            (&["fix", unused], 3),
+            (&["fix", missing], 4),
+            (&["explain"], 0),
+            (&["explain", "R0306"], 0),
+            (&["explain", "R0310"], 2),
             (&["help"], 0),
             (&["help", "fmt"], 0),
             (&["help", "nope"], 2),
@@ -636,7 +867,7 @@ mod table {
                 assert!(!same || name != "fmt", "fmt changes a file, or this test sees nothing");
             }
         }
-        assert_eq!(readers, ["check", "help", "version"]);
+        assert_eq!(readers, ["check", "explain", "help", "version"]);
     }
 
     #[test]

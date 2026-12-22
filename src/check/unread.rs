@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::ast::Ast;
 use super::body::{Body, Builtin, ExprId, ExprKind, LocalId};
-use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related};
+use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Suggestion};
 use super::flaw::first;
 use super::resolve::Resolved;
 use super::types::{Ty, TypeKind, index};
@@ -156,7 +156,7 @@ impl<'a> Unread<'_, 'a> {
             gone.edits = None;
             gone.unclear = writes.iter().any(|&i| self.is_unclear(i, known));
         }
-        d.fix = if gone.unclear {
+        let fix = if gone.unclear {
             None
         } else if let Some(edits) = gone.edits {
             let message = if gone.others { format!("remove `{name}` and what only it uses") } else { format!("remove `{name}`") };
@@ -172,6 +172,9 @@ impl<'a> Unread<'_, 'a> {
                 edits: self.outermost(places.map(|at| Edit { at, with: other.clone() }).collect()),
             })
         };
+        if let Some(fix) = fix {
+            d.suggest(Suggestion::Unused, fix);
+        }
         bound(&mut d.related, PLACES);
         d
     }
