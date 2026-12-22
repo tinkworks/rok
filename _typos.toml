@@ -1,5 +1,10 @@
+# Tables of hexadecimal numbers, written by clang.
+[files]
+extend-exclude = ["tests/encodings.txt", "src/codegen/arm64/constants.txt"]
+
 [default]
 locale = "en-us"
 
 [default.extend-words]
 mek = "mek" # tinkworks/mek
+ands = "ands" # an arm64 instruction
