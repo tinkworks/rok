@@ -5,6 +5,7 @@ use super::json::Json;
 /// What a JSON value looks like.
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
+    Boolean,
     Integer,
     String,
     /// One of these strings.
@@ -55,6 +56,7 @@ impl Shape {
     pub fn schema(&self) -> Json {
         let of = |name: &str| Json::object([("type", name.into())]);
         match self {
+            Shape::Boolean => of("boolean"),
             Shape::Integer => of("integer"),
             Shape::String => of("string"),
             Shape::OneOf(words) => Json::object([("type", "string".into()), ("enum", Json::strings(words.iter().copied()))]),
