@@ -20,7 +20,7 @@ use crate::artifact::{ArtifactId, Artifacts, SymbolId};
 use crate::target::Target;
 
 pub use entitlements::{BadEntitlement, Entitlement, Entitlements};
-pub use file::write;
+pub use file::{write, write_bytes};
 pub use libraries::{Import, ImportKind, Libraries, Library, LibraryError};
 pub use patch::{Patch, PatchError, Relink};
 
@@ -79,7 +79,7 @@ impl Image {
     /// Links the artifacts in `ids`, in that order, out of one store or several, such as one of each back-end thread.
     /// The bytes depend only on those artifacts, their order, their target and the options: not on which store
     /// holds what, on other artifacts and names, or on the order things were made in. So a caller gives the
-    /// definitions' order, whatever order they were compiled in. A constant that comes up again is left out.
+    /// functions in the order of their definitions' keys, whatever order they were compiled in and whichever files they are in. A constant that comes up again is left out.
     pub fn link(stores: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Result<(Self, Times), LinkError> {
         Self::link_with(stores, ids, options, &System::default())
     }

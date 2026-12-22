@@ -6,6 +6,7 @@
 //! it instead of an artifact. So an emitter needs no check after each instruction, and no wrong code gets out.
 #![expect(clippy::many_single_char_names, reason = "operands have the names the architecture's manual gives them")]
 
+use std::collections::HashMap;
 use std::fmt;
 
 use super::constant::constant;
@@ -71,7 +72,7 @@ pub enum Operand {
 }
 
 /// Why a check stops the program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trap {
     Bounds,
     Overflow,
@@ -110,8 +111,12 @@ struct Site {
     trap: Trap,
     source: u32,
     of: SymbolId,
-    written: bool,
+    /// In a group of `end_sites` already.
+    grouped: bool,
 }
+
+/// From how many places of failed checks on `end_sites` sorts them, rather than search; measured in docs/codegen.md.
+const SORT_SITES: usize = 32;
 
 /// How far a conditional branch to a place not yet written is assumed to go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,8 +151,13 @@ pub struct Asm {
     /// Where the last label was bound, or the last inverted branch lands: code from there on can be reached.
     bound: u32,
     sites: Vec<Site>,
-    /// Where the names of definitions are, for the messages of failed checks.
+    /// `sites` in the order their code is written, and where each kind and definition starts in that.
+    order: Vec<u32>,
+    groups: Vec<(u32, usize, usize)>,
+    /// Where the name of a definition was last written, for the messages of failed checks: searched from the end
+    /// below `SORT_SITES` places, as there are few, and looked up in `named` from there on.
     names: Vec<(SymbolId, u32)>,
+    named: HashMap<SymbolId, u32>,
     pool: Vec<u8>,
     data: Vec<Data>,
     /// Every return goes here.
@@ -179,7 +189,10 @@ impl Asm {
             waiting: 0,
             bound: 0,
             sites: Vec::new(),
+            order: Vec::new(),
+            groups: Vec::new(),
             names: Vec::new(),
+            named: HashMap::new(),
             pool: Vec::new(),
             data: Vec::new(),
             exit: Label(0),
@@ -233,6 +246,7 @@ impl Asm {
         self.bound = 0;
         self.sites.clear();
         self.names.clear();
+        self.named.clear();
         self.pool.clear();
         self.data.clear();
         self.exit = self.label();
@@ -468,7 +482,7 @@ impl Asm {
         })
     }
 
-    /// The slot's value is dead: a later one may have its place.
+    /// The slot's value is dead: a later one may have its place. Only a live slot of this function may be released.
     pub fn release(&mut self, slot: Slot) {
         if self.slots.release(slot).is_none() {
             self.fail(AsmError::Frame);
@@ -631,7 +645,7 @@ impl Asm {
             return s.label;
         }
         let label = self.label();
-        self.sites.push(Site { label, trap, source, of, written: false });
+        self.sites.push(Site { label, trap, source, of, grouped: false });
         label
     }
 
@@ -816,47 +830,104 @@ impl Asm {
         self.code.resize(self.code.len().next_multiple_of(4), 0);
     }
 
-    /// The code of failed checks. For each kind there is one call of the runtime, with the definition's name, which
-    /// all places of that kind share: each is a constant, the place, and a branch. The name stands before the first
-    /// call that needs it: a length in 4 bytes, and the text.
+    /// The code of failed checks. For each kind and definition there is one call of the runtime, with the
+    /// definition's name, which all places of that kind share: each is a constant, the place, and a branch. The name
+    /// stands before the first call that needs it: a length in 4 bytes, and the text. The kinds and definitions come
+    /// in the order of their first place.
+    ///
+    /// From `SORT_SITES` places on, they are sorted into those groups, so the time grows with their number and its
+    /// logarithm: a search for each group's places, as `end_few_sites` does, would grow with its square once many
+    /// definitions are inlined into one function.
     fn end_sites(&mut self, store: &Artifacts) {
-        for i in 0..self.sites.len() {
-            let Some(&first) = self.sites.get(i).filter(|s| !s.written) else { continue };
-            let (trap, of) = (first.trap, first.of);
-            let name = self.name(store, of);
-            let (to, place) = if trap == Trap::Message { (X2, X3) } else { (X0, X1) };
-            self.bind(first.label);
-            self.mark(first.source, of);
-            self.constant(place, first.source.into());
-            let shared = self.label();
-            self.bind(shared);
-            let mut alone = true;
-            // The rest go back to the call, which is here already, so none is run into.
-            let call = self.at();
-            self.put_fitting(adr(to, i64::from(name) - i64::from(call)));
-            self.call_runtime(trap.function());
-            for k in i + 1..self.sites.len() {
-                let Some(s) = self.sites.get_mut(k).filter(|s| s.trap == trap && s.of == of) else { continue };
-                s.written = true;
-                let s = *s;
-                if alone {
-                    alone = false;
-                    // A stack trace can't tell the places apart that share the call, so it isn't given one of them.
-                    self.marks.push(SourceMark { code: call, source: 0, of });
-                }
-                self.bind(s.label);
-                self.mark(s.source, of);
-                self.constant(place, s.source.into());
-                self.b(shared);
+        if self.sites.len() < SORT_SITES {
+            self.end_few_sites(store);
+            return;
+        }
+        let (mut order, mut groups) = (std::mem::take(&mut self.order), std::mem::take(&mut self.groups));
+        let sites = &self.sites;
+        order.clear();
+        order.extend(0..u32::try_from(sites.len()).unwrap_or(u32::MAX));
+        order.sort_unstable_by_key(|&i| sites.get(i as usize).map(|s| (s.trap, s.of, i)));
+        groups.clear();
+        for (at, pair) in order.iter().enumerate() {
+            let site = |i: &u32| sites.get(*i as usize).map(|s| (s.trap, s.of));
+            if at == 0 || order.get(at - 1).and_then(site) != site(pair) {
+                groups.push((*pair, at, at));
+            }
+            if let Some(last) = groups.last_mut() {
+                last.2 = at + 1;
             }
         }
+        groups.sort_unstable();
+        for &(_, start, end) in &groups {
+            let (mut shared, mut call) = (self.exit, 0);
+            for (n, &i) in order.get(start..end).unwrap_or(&[]).iter().enumerate() {
+                let Some(&s) = self.sites.get(i as usize) else { continue };
+                if n == 0 {
+                    (shared, call) = self.first_site(store, s);
+                } else {
+                    self.other_site(s, shared, call, n == 1);
+                }
+            }
+        }
+        (self.order, self.groups) = (order, groups);
+    }
+
+    /// `end_sites` for a few places: for each kind and definition, its places are searched for among the rest.
+    fn end_few_sites(&mut self, store: &Artifacts) {
+        for i in 0..self.sites.len() {
+            let Some(&first) = self.sites.get(i).filter(|s| !s.grouped) else { continue };
+            let (shared, call) = self.first_site(store, first);
+            let mut alone = true;
+            for k in i + 1..self.sites.len() {
+                let Some(s) = self.sites.get_mut(k).filter(|s| (s.trap, s.of) == (first.trap, first.of)) else { continue };
+                s.grouped = true;
+                let s = *s;
+                self.other_site(s, shared, call, alone);
+                alone = false;
+            }
+        }
+    }
+
+    /// A place after the first of its kind and definition, which goes back to its call.
+    fn other_site(&mut self, s: Site, shared: Label, call: u32, second: bool) {
+        if second {
+            // A stack trace can't tell the places apart that share the call, so it isn't given one of them.
+            self.marks.push(SourceMark { code: call, source: 0, of: s.of });
+        }
+        self.bind(s.label);
+        self.mark(s.source, s.of);
+        self.constant(if s.trap == Trap::Message { X3 } else { X1 }, s.source.into());
+        self.b(shared);
+    }
+
+    /// The first place of a kind and definition, and the call that the others go back to, which is here already,
+    /// so none is run into: its label, and where the call is.
+    fn first_site(&mut self, store: &Artifacts, first: Site) -> (Label, u32) {
+        let (trap, of) = (first.trap, first.of);
+        let name = self.name(store, of);
+        let (to, place) = if trap == Trap::Message { (X2, X3) } else { (X0, X1) };
+        self.bind(first.label);
+        self.mark(first.source, of);
+        self.constant(place, first.source.into());
+        let shared = self.label();
+        self.bind(shared);
+        let call = self.at();
+        self.put_fitting(adr(to, i64::from(name) - i64::from(call)));
+        self.call_runtime(trap.function());
+        (shared, call)
     }
 
     /// Where a definition's name is, near enough for `adr`. Writes it here if it isn't yet.
     fn name(&mut self, store: &Artifacts, of: SymbolId) -> u32 {
         let at = self.at();
-        if let Some((_, there)) = self.names.iter().rev().find(|(symbol, there)| *symbol == of && at - there < 0xf_ff00) {
-            return *there;
+        let there = if self.sites.len() < SORT_SITES {
+            self.names.iter().rev().find(|(symbol, _)| *symbol == of).map(|&(_, there)| there)
+        } else {
+            self.named.get(&of).copied()
+        };
+        if let Some(there) = there.filter(|there| at - there < 0xf_ff00) {
+            return there;
         }
         // Another store's symbol has no name here, and `push` refuses the function for it.
         let name = u32::try_from(of.index()).ok().filter(|_| of.store() == store.number());
@@ -864,7 +935,11 @@ impl Asm {
         self.code.extend_from_slice(&u32::try_from(name.len()).unwrap_or(0).to_le_bytes());
         self.code.extend_from_slice(name);
         self.align();
-        self.names.push((of, at));
+        if self.sites.len() < SORT_SITES {
+            self.names.push((of, at));
+        } else {
+            self.named.insert(of, at);
+        }
         at
     }
 
@@ -951,8 +1026,8 @@ pub enum AsmError {
     Operand,
     /// A label that is bound twice, or used and never bound, or another function's.
     Label,
-    /// More than 1 GiB of slots, an alignment over 16, a slot released twice, room for arguments after the first
-    /// slot, a register that isn't callee-saved, or a page size that can't be.
+    /// More than 1 GiB of slots, an alignment over 16, a slot released twice or not this function's, room for
+    /// arguments after the first slot, a register that isn't callee-saved, or a page size that can't be.
     Frame,
     /// Both x16 and x17 are operands where a third register is needed.
     Scratch,

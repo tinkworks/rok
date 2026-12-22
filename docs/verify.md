@@ -116,7 +116,7 @@ recursion goes by induction on its own.
 **Readable and the same each time.** Names are the source's. One that is a Lean keyword is written `«by»`, and so
 is one that Lean reads as its own only in some places, such as `assert` at the start of a line. A test asks Lean for its
 keywords and reads the others from its parser's source, so it fails when a new version has one that is missing here. A name that
-the prelude or Lean uses gets a number, `len₁`; a local without a source name is the MIR's, `«_3»`, and a variable that
+the prelude or Lean uses gets a number, `len₁`, and so does a field called as a type of its struct's fields, which it would hide; a local without a source name is the MIR's, `«_3»`, and a variable that
 is called `_3` is `_3₁`. A value of the MIR is
 used once, so it is written where it is used, `(← n.sub 1)`, if nothing happens in between; else it gets the MIR's
 number, `let «%3» : i64 ← …`. Lean runs the `(← …)` of a line from the left, the inner ones first, which is the MIR's order.
@@ -132,7 +132,8 @@ mutual recursion, a result with a `&mut` parameter, two `&mut` to fields that ar
 `tests/mir/exits.mir`, has Lean accept them, runs 853 calls on both sides with the same answers, stops included, and
 checks a proof that `clamp`'s result lies between its bounds. It has Lean accept names that Lean has already, such as
 `main`, `id`, `List` and `repeat`, and each word that is Lean's own only in some places, as a function, a struct, a
-field, a parameter and a variable.
+field, a parameter and a variable. It also runs one program under random names, most of them Lean's, the prelude's or the export's
+own, and compares it with the interpreter, so that no name hides another.
 
 ## What isn't yet
 

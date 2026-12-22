@@ -85,10 +85,10 @@ impl Code {
     /// The second argument is the address of `data`.
     fn address(&mut self, data: SymbolId) {
         match self.arch {
-            // lea rsi, [rip + data]
+            // lea rsi, [rip + data]: the field ends the instruction.
             Arch::X86_64 => {
                 self.bytes.extend([0x48, 0x8d, 0x35]);
-                self.reloc(RelocKind::PageOffset, data, 0);
+                self.reloc(RelocKind::PcRel32, data, -4);
             }
             // adrp x1, data; add x1, x1, :lo12:data
             Arch::Aarch64 => {

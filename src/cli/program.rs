@@ -238,18 +238,30 @@ impl Program {
     /// Makes the executable. `name` goes into its signature.
     pub(super) fn link(&mut self, name: &str, context: &mut Context) -> Result<Image, Exit> {
         let view = self.db.sync();
-        link(view, name).map_err(|e| match e {
-            NoProgram::Faults(faults) => show(view, &self.paths, None, &faults, context),
-            NoProgram::NoMain => {
-                // There is a file, or there would be no program.
-                let others = self.paths.len().saturating_sub(1);
-                let more = if others == 0 { String::new() } else { format!(", nor in the other files, {others} of them") };
-                let first = self.paths.first().map_or(Path::new(""), PathBuf::as_path);
-                context.failed(first, &format!("there is no function `main` here to start in{more}"));
-                Exit::Source
-            }
-            NoProgram::Broken(why) => context.failed_at_all(format!("{MISTAKE} ({why})"), Exit::Source),
-        })
+        link(view, name).map_err(|e| unmade(view, &self.paths, e, context))
+    }
+
+    /// Makes the executable of a release build, for x86-64 Linux.
+    #[cfg(feature = "cranelift")]
+    pub(super) fn link_release(&mut self, context: &mut Context) -> Result<Vec<u8>, Exit> {
+        let view = self.db.sync();
+        link_release(view).map_err(|e| unmade(view, &self.paths, e, context))
+    }
+}
+
+/// Says why there is no executable.
+fn unmade(view: View<'_>, paths: &[PathBuf], e: NoProgram, context: &mut Context) -> Exit {
+    match e {
+        NoProgram::Faults(faults) => show(view, paths, None, &faults, context),
+        NoProgram::NoMain => {
+            // There is a file, or there would be no program.
+            let others = paths.len().saturating_sub(1);
+            let more = if others == 0 { String::new() } else { format!(", nor in the other files, {others} of them") };
+            let first = paths.first().map_or(Path::new(""), PathBuf::as_path);
+            context.failed(first, &format!("there is no function `main` here to start in{more}"));
+            Exit::Source
+        }
+        NoProgram::Broken(why) => context.failed_at_all(format!("{MISTAKE} ({why})"), Exit::Source),
     }
 }
 
@@ -520,6 +532,24 @@ pub enum NoProgram {
     Broken(String),
 }
 
+/// The functions, sorted by their keys. Most names differ in their first 16 bytes, and comparing those as one number is quicker
+/// than comparing keys (bench/README.md).
+fn in_key_order(view: View<'_>) -> Vec<DefId> {
+    let start = |def| {
+        let name = view.def_key(def).name.as_bytes();
+        let mut start = [0; 16];
+        let len = name.len().min(16);
+        start[..len].copy_from_slice(&name[..len]);
+        u128::from_be_bytes(start)
+    };
+    let mut all: Vec<(u128, DefId)> = functions(view).map(|def| (start(def), def)).collect();
+    all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| view.def_key(a.1).cmp(&view.def_key(b.1))));
+    let all: Vec<DefId> = all.into_iter().map(|(_, def)| def).collect();
+    // The names decide only as long as all functions have the same folder.
+    debug_assert!(all.is_sorted_by_key(|&def| view.def_key(def)));
+    all
+}
+
 /// Makes the executable of a program that has no [`faults`], for [`CODE_TARGET`]. `name` goes into its signature. The same
 /// definitions make the same bytes, whichever files they are in and in whatever order.
 pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
@@ -529,9 +559,7 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     let (mut objects, mut faults) = (Vec::new(), Vec::new());
     // By key, which doesn't say where a definition is. So the constants, which come with the functions that use them, have one
     // order too.
-    let mut in_order: Vec<DefId> = functions(view).collect();
-    in_order.sort_unstable_by_key(|&def| view.def_key(def));
-    for def in in_order {
+    for def in in_key_order(view) {
         match view.codegen(def).map(|made| &made.0) {
             Ok(Ok(object)) => objects.push(object),
             Ok(Err(NoCode::BackEnd(e))) => faults.extend(said(at_name(view, def), e.to_string())),
@@ -551,8 +579,7 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     let main_symbol = view.symbol(&mut store, main).map_err(|e| broken(&e))?;
     let used = objects.iter().fold(Used::default(), |all, object| all.and(object.used()));
     // If `main` returns a number, that is the exit code. One that can't be stops the program, at all of `main`.
-    let gives_number = view.signature(main).is_ok_and(|s| matches!(s.kind, SigKind::Fn { ret, .. } if ret != Ty::UNIT));
-    let node = view.def_form(main).ok().and_then(Form::root).filter(|_| gives_number);
+    let node = exit_number(view, main);
     let runtime = match node {
         Some(node) => runtime::add_to_with_number(&mut store, main_symbol, node.0, used),
         None => runtime::add_to(&mut store, main_symbol, used),
@@ -565,6 +592,53 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     let identifier = &name[..name.floor_char_boundary(255)];
     let options = Options { entry, identifier, spare: SPARE, threads };
     Image::link(&[&store], &ids, &options).map(|(image, _)| image).map_err(|e| broken(&e))
+}
+
+/// The node of `main` that a program stops at if `main` returns a number that is no exit code, or `None` if it returns
+/// nothing.
+fn exit_number(view: View<'_>, main: DefId) -> Option<NodeId> {
+    let gives_number = view.signature(main).is_ok_and(|s| matches!(s.kind, SigKind::Fn { ret, .. } if ret != Ty::UNIT));
+    view.def_form(main).ok().and_then(Form::root).filter(|_| gives_number)
+}
+
+/// Functions that make a thread worth starting to compile them.
+#[cfg(feature = "cranelift")]
+const FUNCTIONS_FOR_A_THREAD: usize = 64;
+
+/// Makes the executable of a release build of a program that has no [`faults`]: optimized x86-64 code for Linux, by
+/// Cranelift (docs/cranelift.md), whatever system rok runs on. The functions are compiled on several threads, and the
+/// bytes are the same on any number of them, whichever files the definitions are in and in whatever order.
+#[cfg(feature = "cranelift")]
+pub fn link_release(view: View<'_>) -> Result<Vec<u8>, NoProgram> {
+    use crate::codegen::cranelift::{Failed, Parts, executable};
+
+    let main = functions(view).find(|&d| view.def_key(d).name == "main").ok_or(NoProgram::NoMain)?;
+    view.lower();
+    let mut in_order: Vec<DefId> = functions(view).collect();
+    in_order.sort_unstable_by_key(|&def| view.def_key(def));
+    let (mut bodies, mut faults) = (Vec::new(), Vec::new());
+    for &def in &in_order {
+        match view.mir(def).map(|lowered| lowered.body()) {
+            Ok(Some(body)) => bodies.push((def, body)),
+            Ok(None) | Err(_) => faults.extend(mistake(at_name(view, def))),
+        }
+    }
+    if !faults.is_empty() {
+        return Err(NoProgram::Faults(faults));
+    }
+    let names: HashMap<DefId, String> = in_order.iter().map(|&def| (def, symbol_name(view.def_key(def).name).into_owned())).collect();
+    let name = |def: DefId| names.get(&def).cloned().unwrap_or_default();
+    let number = exit_number(view, main).map(|node| node.0);
+    let parallel = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+    let threads = bodies.len().div_ceil(FUNCTIONS_FOR_A_THREAD).clamp(1, parallel);
+    executable(Parts { functions: &bodies, name: &name, main, number }, threads).map_err(|e| match e {
+        Failed::Functions(failed) => {
+            let mut faults: Vec<Fault> = failed.iter().filter_map(|(def, e)| said(at_name(view, *def), e.to_string())).collect();
+            faults.sort_by_key(|f| (f.file, f.span.start));
+            NoProgram::Faults(faults)
+        }
+        e => NoProgram::Broken(e.to_string()),
+    })
 }
 
 /// What a program that stopped itself wrote last: `panic: WHY at node NODE of SYMBOL`, a node of the function's tree
@@ -603,6 +677,28 @@ mod tests {
         assert_eq!(program.view().files().len(), all.len());
         assert_eq!(functions(program.view()).count(), all.len());
         assert_eq!(name(Path::new("./src//a.rok")), "src/a.rok");
+    }
+
+    #[test]
+    fn functions_are_in_the_order_of_their_keys() {
+        // The same first 16 bytes and more, less than 16, and one name that starts another.
+        let long = "name_of_16_bytes";
+        let ends = ["", "e", "es", "e_b", "e_a", "E", "z", "0"];
+        let mut names: Vec<String> = ends.iter().map(|end| format!("{long}{end}")).collect();
+        names.extend((1..16).map(|len| long[..len].to_string()));
+        names.extend(["b", "B", "_", "name_of_16_bytez", "name_of_15_byte_s"].map(String::from));
+        let mut program = Program::new();
+        for (i, chunk) in names.chunks(3).enumerate() {
+            let text = chunk.iter().fold(String::new(), |text, name| text + "fn " + name + "() {}\n");
+            program.add(Path::new(&format!("{}.rok", 9 - i % 10)), text);
+        }
+        let view = program.view();
+        let order: Vec<&str> = in_key_order(view).into_iter().map(|def| view.def_key(def).name).collect();
+        let mut by_key: Vec<DefId> = functions(view).collect();
+        by_key.sort_by_key(|&def| view.def_key(def));
+        assert_eq!(order, by_key.iter().map(|&def| view.def_key(def).name).collect::<Vec<_>>());
+        names.sort();
+        assert_eq!(order, names);
     }
 
     #[cfg(unix)]
