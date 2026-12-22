@@ -7,7 +7,7 @@ use super::{Answer, Command, Context, Effect, Exit, Run, input};
 pub(super) static COMMAND: Command = Command {
     name: "check",
     summary: "Checks rok files for errors, without building them.",
-    details: "Finds the errors in syntax, names and types that `rok build` would. The files make one program, but need no \
+    details: "Finds the errors that `rok build` would: in syntax, names and types, and in how values and references are used. The files make one program, but need no \
               `main`. Exits 0 when there are no errors, 3 when there are and 4 when there is no input or a file can't be \
               read. With several, the highest. If a file can't be read, only the syntax of the others is checked.",
     args: &[input::ALL, input::PATHS],
