@@ -188,6 +188,14 @@ is parsing the one file and finding its items, about 7 ms; a program of several 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
 thread by −0.4% to +1.3% against timing none, within the noise.
 
+## Levenshtein
+
+[levenshtein/](levenshtein/README.md) has one task, the distances of many pairs of strings (#77), in three rows that are never
+mixed: plain, bit-parallel and SIMD, each in Rust and C++, the first two also in rok, which can't compile them yet. On an
+Apple M3 Max, 2026-12-21, 23:40 UTC, 1-minute load 9 to 13, the plain row on words of 4 to 64 letters takes 386 ms in Rust, 475 ms
+in Rust with overflow checks, and 392 ms in C++ (medians of 9). That page has the other rows, the method, the commands
+and what decides the speed.
+
 ## Link
 
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
