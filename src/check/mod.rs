@@ -8,6 +8,7 @@ mod code;
 mod flaw;
 mod infer;
 mod literal;
+mod made;
 mod names;
 mod persist;
 mod resolve;

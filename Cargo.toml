@@ -24,6 +24,11 @@ path = "bench/link.rs"
 harness = false
 
 [[bench]]
+name = "mir"
+path = "bench/mir.rs"
+harness = false
+
+[[bench]]
 name = "parse"
 path = "bench/parse.rs"
 harness = false
