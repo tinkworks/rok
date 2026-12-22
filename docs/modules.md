@@ -392,7 +392,7 @@ document and what they wait for. Inside a lane, steps go one after the other.
 | A4, A5, A6 | Defaults on the first line; dotted types; named arguments | `syntax/parser/{first_line,types,exprs}.rs`, `fmt/` | A2 |
 | C1 | A reader for `rok.toml`; finding the project, `src/` and `src/bin/` | `project.rs` (new) | |
 | C2 | Keys with the trait. Without files, and all in one folder for now, they are built: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
-| B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `query/{db,names,queries}.rs` | A3, A5, C2, B2 (the checker split) |
+| B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `check/checker/fields.rs`, `query/{db,names,queries}.rs` | A3, A5, C2 |
 | C4 | The commands: programs, reading by `use`, `build/` in the project | `cli/{program,input,output}.rs` | B3, C1 |
 | C5 | Symbols with folders, and code that doesn't hold its own name | `query/codegen.rs`, `codegen/quick/object.rs` | C3 (methods as definitions) |
 | F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
