@@ -3,8 +3,7 @@
 A design; nothing of it is built. It covers folders as modules, `pub` and `rok.toml` (#108), named arguments and default values (#118), and the parts of a
 dev build that are optimized (#122).
 
-Each rule is marked: **owner** (decided 2026-12-21 and 22), **ours** (we chose; easy to change, or it only refuses something that can be allowed later) or
-**open** (a question to the owner that isn't answered).
+Each rule is marked: **owner** (decided 2026-12-21 and 22), or **ours** (we chose; easy to change, or it only refuses something that can be allowed later).
 
 ## The rules: folders
 
@@ -62,9 +61,8 @@ pub fn get(port: i64) -> Response {
 
 1. **Everything is private to its folder unless marked `pub`:** functions, structs, enums, traits, macros. *Owner.*
 2. **A field too.** From other folders a private field can't be read, written, or given in a literal. So a struct with one is made only by its own folder,
-   which can keep it right. *Owner.*
-3. The variants of a `pub` enum and the methods of a `pub` trait are as visible as it is. A method in an `impl` block has its own `pub`. *Ours; #104, #105
-   and #109 have to agree.*
+   which can keep it right. *Owner.* Whether printing by itself shows a private field is a question in generics.md (#109).
+3. The cases of a `pub` enum and the methods of a `pub` trait are as visible as it is. A method in an `impl` block has its own `pub`. *Ours (#104, #105, #109).*
 4. **A `pub` signature may name only `pub` types.** Else a caller would hold something it can't name. *Ours.*
 5. `pub` means "for the whole project". There is no level between private and that. What *other* projects see is a separate list, later
    ([below](#other-projects)). *Ours.*
@@ -86,8 +84,8 @@ error in another folder. The message says which field is private and that `.copy
 5. **Tests are beside the code,** in any file of the folder, and see its private names. A folder of tests in `src/` is an ordinary module and sees what is
    `pub`. A `use` needed only by a test is used. *Ours; #17 decides how a test is written.*
 6. **`impl Trait for Type`** has to be in the folder of the trait or of the type. rok reads only the folders a program uses (below), so one anywhere else
-   would change what a program means by being read or not. *Open: question 2 in docs/generics.md
-   (#142). "Foreign" then means another module. The rule can be relaxed later, not narrowed.*
+   would change what a program means by being read or not. The type is the one before its `<`: for `Vec<User>` it is `Vec`. A trait's methods need no `use`.
+   *Owner; generics.md (#109) has the details.*
 
 ### `rok.toml`
 
@@ -95,12 +93,13 @@ error in another folder. The message says which field is private and that `.copy
 name = "notes"
 version = "0.1.0"
 optimize = ["net.codec"]          # src/net/codec
+native = ["json"]                 # a library that may call code that isn't rok
 ```
 
 - **Every key can be left out,** and an empty file is right: it marks the project folder. The program is then named after the folder, which differs between
   worktrees, so `rok` suggests a `name`. *Owner: small, with a name and a version. The rest: ours.*
-- **An unknown key is an error** with "did you mean": a typo in `optimize` must not just make a program slow. Which libraries may call code that isn't rok
-  will be a key too (docs/capabilities.md, rule 20, #140). *Ours.*
+- **An unknown key is an error** with "did you mean": a typo in `optimize` must not just make a program slow. *Ours.*
+- **`native` names the libraries that may call code that isn't rok.** The project's own code always may (capabilities.md, #113). *Owner; its name: ours.*
 - **It is found** by going up from the path given, or from where rok runs, to the first folder that has one, but not past a folder with `.git`. A folder
   below with its own `rok.toml` is another project and no module of this one. *Ours.*
 - **No code, no commands and no conditions** in it, ever. It is TOML with strings, lists of strings and one level of tables; the rest is refused. *Ours.*
@@ -135,7 +134,7 @@ connect(timeout: slow(), host: host)   // slow() runs first
    ([types.md](types.md), rule 6). *Owner for the written ones; ours for defaults.*
 3. **A default runs at each call that leaves the argument out,** never once for all. It means what it means where the function is: it may use private names
    of that folder. *Ours, as in Swift and Kotlin.*
-4. **A default can't use another parameter,** can't fail, and can't need a capability: nothing at the call would show it. *Refusal.* Kotlin allows earlier
+4. **A default can't use another parameter,** can't throw, and can't need a capability: nothing at the call would show it. *Refusal.* Kotlin allows earlier
    parameters (`len: Int = b.size`) [K1]; in rok that is `len: i64? = none` until it is allowed.
 5. **Parameters with defaults come last.** *Refusal.* Swift's guide advises the same order [S1].
 6. **A default for a reference** can only be a text literal: any other value would be gone before the call. *Refusal.*
@@ -259,7 +258,6 @@ program that isn't in the tree; medians of 41, the middle of three runs):
 
 | Files | List the folders | Read | Ask each file's time |
 |---|---|---|---|
-
 | 100 | 0.14 ms | 0.73 ms | 0.09 ms |
 | 1,000 | 1.4 ms | 7.2 ms | 1.1 ms |
 | 10,000 | 18 ms | 111 ms | 15 ms |
@@ -273,7 +271,7 @@ repository of 10,000 files to build a small tool would cost more than building i
 - **A default is a definition of its own,** cut out in the sync like an item: `connect(port)`, a function without parameters that returns the parameter's
   type. It has its own form, names, check and MIR through the queries that exist. An error in it is reported there. The `connect` around it is checked again
   when it changes, since its text did, and comes out the same.
-- **`default_value(default)`** says what a call has to do: write a constant (a number, perhaps with `-`, `true`, `false`, text, `none`, a variant without
+- **`default_value(default)`** says what a call has to do: write a constant (a number, perhaps with `-`, `true`, `false`, text, `none`, a case without
   parts), or call the default's function. Lowering a call reads it, and type checking doesn't.
 - The typed body lists a call's arguments in the order they run, each with its parameter's number. A default is checked once, for all types, so it can't
   depend on which `T` a generic gets (#109).
@@ -299,7 +297,7 @@ bytes, of the same call without names.
 - **The code's key names** the back end and, apart from it, whether overflow is checked. Both follow from the definition's project and folder, and are part
   of the key of `codegen`, never an input of everything. So another folder in `optimize` leaves the rest as it is, and a program can hold both kinds.
 - **Calls across** use one convention, the one in [codegen.md](codegen.md): numbers widened to 64 bits by whoever makes them, a frame record in every
-  function. **One part of it doesn't fit:** a function that can fail leaves its exit's number in x8, and Cranelift 0.134 returns values in x0 to x7 and v0
+  function. **One part of it doesn't fit:** a function that can throw leaves its exit's number in x8, and Cranelift 0.134 returns values in x0 to x7 and v0
   to v7 only (`isa/aarch64/abi.rs`). **It moves to x2** (proposed): a result takes x0 and x1 at most, and Cranelift can return three numbers. Best before
   anything uses exits.
 - **Panics, stack traces and the sampler** use the same runtime functions and frame pointers.
@@ -320,7 +318,7 @@ New codes, numbered in `R01xx` for names and `R02xx` for calls when they are bui
 | `main` is `pub`, is called, or is outside `src/` and `src/bin/`; projects use each other in a circle | remove `pub`; –; –; –, with the whole circle, one `use` a line |
 | no parameter has this name; an argument is given twice, or missing (`R0204` today) | the closest one; –; –, with its name and type |
 | an unnamed argument follows a named one | add its name |
-| a default uses a parameter, can fail or needs a capability | – |
+| a default uses a parameter, can throw or needs a capability | – |
 | a parameter without a default follows one with | move it, if nothing calls the function |
 | `::`, `import`, `pub(crate)`, `pub use`, `use a.{b, c}` | the rok form, where there is one |
 
@@ -358,11 +356,11 @@ document and what they wait for. Inside a lane, steps go one after the other.
 
 | | What | Files under `src/` | Waits for |
 |---|---|---|---|
-| A1, A2 | All words and code ranges at once; then the parser and `rok fmt` split into files | `syntax/`, `fmt/` | #126, #94, #125 |
+| A1, A2 | All words and code ranges at once; then the parser and `rok fmt` split into files | `syntax/`, `fmt/` | #126, #125 |
 | A3 | `use`, `pub`, and the items of the other designs; cuts | `syntax/parser/items.rs`, `syntax/pieces.rs`, `fmt/items.rs` | A2 |
 | A4, A5, A6 | Defaults on the first line; dotted types; named arguments | `syntax/parser/{first_line,types,exprs}.rs`, `fmt/` | A2 |
 | C1 | A reader for `rok.toml`; finding the project, `src/` and `src/bin/` | `project.rs` (new) | |
-| C2 | Keys without files and with the trait, all in one folder for now: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | #135, #99 |
+| C2 | Keys without files and with the trait, all in one folder for now: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
 | B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `query/{db,names,queries}.rs` | A3, A5, C2, B2 (the checker split) |
 | C4 | The commands: programs, reading by `use`, `build/` in the project | `cli/{program,input,output}.rs` | B3, C1 |
 | C5 | Symbols with folders, and code that doesn't hold its own name | `query/codegen.rs`, `codegen/quick/object.rs` | C3 (methods as definitions) |
@@ -378,7 +376,7 @@ renamed folder's functions are found.
 
 ## What the neighbors have to agree with
 
-- **#104, enums:** in `when`, a bare `Cash` is a variant of the value's type, whichever folder that is from. Elsewhere it is `pay.Payment.Cash`.
+- **#104, enums:** in `when`, a bare `Cash` is a case of the value's type, whichever folder that is from. Elsewhere it is `pay.Payment.Cash`.
 - **#105, #109, methods and generics:** `impl User` is in the folder that defines `User`; an `impl` of a trait in the trait's or the type's. A method's key
   has both. Which back end an instance gets is rule 4 of [optimized parts](#the-rules-optimized-parts-of-a-dev-build).
 - **#113, capabilities:** `Fs`, `Net` and `Out` are built-in names that need no `use`. What a program may do is in `main`, not in `rok.toml`.
@@ -389,7 +387,7 @@ renamed folder's functions are found.
 
 ## What the owner answered
 
-2026-12-22. Nothing here is open but where an `impl` may stand, which docs/generics.md asks.
+2026-12-22. Nothing here is open.
 
 | Question | Answer | Not chosen |
 |---|---|---|
@@ -397,4 +395,6 @@ renamed folder's functions are found.
 | Where names start | in `src/` | in the folder with `rok.toml`, which we recommended |
 | Several programs | each file in `src/bin/` | any folder with a `main`, which we recommended; a list in `rok.toml` |
 | Folders that use each other | allowed inside one project, and rok can show the circles | an error, as in Go |
+| Where `impl Trait for Type` stands | in the folder of the trait or of the type | anywhere in the project; anywhere |
+| Who may call code that isn't rok | your project, and libraries that `rok.toml` names | anyone; only files listed as trusted |
 | Fields of a `pub` struct | only those marked `pub` are visible | all; all but those marked `private` |
