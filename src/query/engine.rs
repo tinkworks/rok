@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use super::db::{Db, DefId, Dep, FileId, Items, KeyName, Namespace, QueryKind, Revision, View, lock};
 use super::hash::{ContentHash, StableHasher};
+use super::mir::Mir;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
 use super::queries::{Codegen, DefForm, DefParse, Resolve, Signature, TypeCheck};
@@ -96,6 +97,7 @@ macro_rules! with_query {
             QueryKind::Signature => { type $Q = Signature; $e }
             QueryKind::Resolve => { type $Q = Resolve; $e }
             QueryKind::TypeCheck => { type $Q = TypeCheck; $e }
+            QueryKind::Mir => { type $Q = Mir; $e }
             QueryKind::Codegen => { type $Q = Codegen; $e }
             #[cfg(test)]
             QueryKind::Names => { type $Q = FileNames; $e }
@@ -135,6 +137,7 @@ memos! {
     signature: Signature -> crate::check::Sig,
     resolve: Resolve -> crate::check::Resolved,
     type_check: TypeCheck -> crate::check::Checked,
+    mir: Mir -> crate::lower::Lowered,
     codegen: Codegen -> super::queries::Stage,
     #[cfg(test)]
     names: FileNames -> super::probe::NameList,

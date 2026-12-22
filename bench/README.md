@@ -264,6 +264,25 @@ and of 10,000 over one function:
 MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
 unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 2.1 to 2.3 ms.
 
+## Lowering
+
+`lower.rs` times lowering ([../docs/mir.md](../docs/mir.md)) of the 100k-line program: the `mir` query of all 10,526
+definitions, type checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
+took 2.7 ms on one thread in the same quarter of an hour, so finding out what to build, and the queries, take 4.6 ms.
+
+2026-12-22, 00:17 to 00:20 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 10 to 15 (other builds
+running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), three runs of 60 each:
+
+| Threads | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| Median, ms | 7.3 | 5.3 to 5.9 | 3.0 to 3.2 | 1.8 to 2.4 | 1.4 to 2.2 |
+| Fastest, ms | 6.8 | 4.2 | 2.8 | 1.7 | 1.3 |
+
+- **Hello world**, inside one process: 2.8 to 3.1 µs from its text to its MIR, and 3.2 to 3.5 µs to its output in
+  the interpreter (medians of 1000).
+- **An edit in one body** of that program, up to all its MIR, on one thread: 6.1 to 7.8 ms. That parses the file, which is
+  the whole program, and checks every memo.
+
 ## Link
 
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
