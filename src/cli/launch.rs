@@ -11,7 +11,7 @@ use std::{env, fs};
 use super::json::Json;
 use super::program::{DEBUG, PANIC, Program, Stop, debugged};
 use super::{Context, Exit, process};
-use crate::link::{Image, write};
+use crate::link::write_bytes;
 
 /// How much of what a program writes to each of its outputs goes into the JSON answer, in bytes: the first of it.
 const KEPT: usize = 64 << 10;
@@ -74,7 +74,7 @@ impl Ended {
 /// Runs the image in the current folder and waits for its end. As text it has the terminal: rok only reads its error
 /// output on the way. Else nobody could tell its output from rok's, so both are kept, and it reads nothing.
 pub(super) fn launch(
-    image: &Image,
+    image: &[u8],
     name: &Path,
     args: &[std::ffi::OsString],
     limit: Option<Duration>,
@@ -93,7 +93,7 @@ pub(super) fn launch(
         command.stdin(Stdio::null()).stdout(Stdio::piped());
     }
     // Once this returns, the program has started and doesn't need the file. So whatever ends rok, nothing is left.
-    let child = write(&path, image).and_then(|()| process::start(&mut command, !context.text));
+    let child = write_bytes(&path, image).and_then(|()| process::start(&mut command, !context.text));
     let _ = fs::remove_file(&path);
     let _ = fs::remove_dir(&folder);
     let ended = child.and_then(|child| watch(child, limit, &program.places(), context));

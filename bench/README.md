@@ -558,19 +558,24 @@ Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a 
 
 ### Release builds through Cranelift
 
-`cranelift.rs` links `fib` and `sieve` of `tests/mir`, with the numbers above, through the Cranelift back end (#115,
-[../docs/cranelift.md](../docs/cranelift.md)), with the system's `cc` and a runtime in C, and times them beside the same
-functions in Rust at `-O3`: the fastest and the median of ten runs, after one. It needs x86-64 Linux, rustc and `cc`; elsewhere it says so and exits with 2.
+`cranelift.rs` builds `fib` and `sieve` of `tests/fixtures` with `rok build --release` (#115,
+[../docs/cranelift.md](../docs/cranelift.md)), with rok's own runtime and linker, and times them beside the same functions
+in Rust at `-O3`: the fastest and the median of ten runs, after one. Then it times `rok build --release` of hello world
+and of `program.rs`'s 100,000 lines, whole processes, against `rustc -O3` of the same in Rust. It needs x86-64 Linux and
+rustc; elsewhere it says so and exits with 2.
 
-2026-12-22, 04:17 to 04:20 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
-load 0.8 to 1.0, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
+2026-12-22, 15:44 to 15:53 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
+load 1.2 to 1.8, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
 
-| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+| | `rok build --release`, median | `rustc -O3`, median | Ratio of medians |
 |---|---|---|---|
-| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
-| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+| `fib(35)` | 114.0 to 120.0 ms | 77.4 to 77.7 ms | 1.47 to 1.54 |
+| `sieve(50000000)` | 784.3 to 848.3 ms | 796.5 to 871.5 ms | 0.97 to 1.00 |
+| Compiling hello world | 6.2 to 6.6 ms | 180.6 to 200.8 ms | 0.03 |
+| Compiling the 100,000 lines | 837 to 916 ms | 27.2 to 28.8 s | 0.03 |
 
-docs/cranelift.md says why `fib` is slower, and what Cranelift costs the build of rok.
+docs/cranelift.md says why `fib` is slower, how rustc is made to compile all of the 100,000 lines, and what Cranelift
+costs the build of rok.
 
 ## Levenshtein
 

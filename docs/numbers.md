@@ -22,8 +22,7 @@ Each rule below is marked:
 | a shift by the type's width or more | stops | uses the count's low bits | owner; the release build's rule is ours |
 | a shift by a negative amount | stops | uses the count's low bits | ours: as too wide a shift |
 
-- **Owner:** `+%` wraps in every build. Which other operators have such a form is **open**; recommended: `+%`, `-%`,
-  `*%`, and no more until a program needs one.
+- **Owner:** `+%`, `-%` and `*%` wrap in every build. *Ours:* no other operator has such a form until a program needs one.
 - **In a GPU kernel's release build nothing in this table stops,** and a failed conversion doesn't either: that they
   aren't checked is the **owner's**, and [gpu.md](gpu.md) has the numbers that come out. This document is about the CPU.
 - **Ours: `<<` drops the bits that it shifts out,** without a stop, as in Rust: a shift moves bits.

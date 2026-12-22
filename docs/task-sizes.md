@@ -127,7 +127,10 @@ So a proof saves 8 times on macOS and 2 times on Linux, for small tasks. For the
 | Run the unknown part on the thread's own stack | No memory for each task | Only for what never waits, since a task may change threads: 4 to 10 points more |
 | Tasks without stacks (`async` inside) | Close to tokio's memory | A second way to compile, and recursion needs memory from the heap anyway |
 
-**Recommendation** (ours):
+**Decided, 2026-12-22: the owner keeps proven small stacks first,** as on 2026-12-21, with large ones only where there is no proof. So points 1 and 2 below are not the order; point 4
+holds all the more, since the proof reaches only what the library lets it.
+
+**Recommendation** (ours, not followed in points 1 and 2):
 
 1. **Build the large stack first, for all tasks,** and make it good: reserve 256 KiB, touch nothing, and give back the pages below a task that waits after a deep call. That needs no proof.
 2. **Then add the proof as a saving of memory** for small tasks. Nothing may depend on it to work. rok says which tasks have no proof, and why.

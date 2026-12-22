@@ -6,8 +6,8 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 
 | Command | What it does | Its own JSON fields |
 |---|---|---|
-| `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
-| `rok run [--timeout <SECONDS>] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
+| `rok build [--release] [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
+| `rok run [--timeout <SECONDS>] [--release] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
 | `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)), and how values and references are used ([borrow.md](borrow.md)) | `file_count` |
 | `rok fix [--check] [--diff] [--all-errors] <PATHS>...` | Fixes errors in place, where there is only one way to ([below](#fixing-errors)) | `file_count`, `changed`, `fixable`, `fixes`, `diff` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
@@ -22,8 +22,10 @@ two programs in one folder are to be checked one by one: each has a `main`. If o
 the others is checked, since a name may be missing for that reason. The same if one has a part of rok that isn't built yet
 (`R0060`), and as text it says so at the end. `check` finds what `build` would, but needs no `main`.
 
-`build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
-then say that this system has no back end yet.
+`build` and `run` make dev builds for macOS on Apple silicon, and only there. With `--release` they make release builds
+([cranelift.md](cranelift.md)) for x86-64 Linux, and only there. Elsewhere they report the errors in the code, and then say
+that this system has no back end yet for that kind of build: never one of the other kind instead. A `rok` built without its
+Cargo feature `cranelift` says that it has no release builds.
 
 ## Exit codes
 
@@ -36,7 +38,7 @@ The same for every command (the owner's decision, 2026-12-21). With several reas
 | 2 | The command line is wrong. Nothing was done |
 | 3 | The rok code has errors |
 | 4 | No input, or something that can't be read or written |
-| 5 | Temporary: rok can't build programs on this system yet. It goes away once it can on each |
+| 5 | Temporary: rok can't make this kind of build on this system yet. It goes away once it can on each |
 
 `rok run` exits with the program's own code (the owner's decision, 2026-12-21). When rok itself fails, so that the
 program didn't run, it prints a message and exits with a code from the table. With `--json`, `program_exit` tells the
@@ -126,6 +128,9 @@ The same program run by itself holds no line, and prints
 panic: index out of bounds at node 13 of at
 ```
 
+A release build says the same and ends the same way, but it doesn't stop at an overflow, which wraps there
+([design.md](design.md#the-languages-rules-so-far)).
+
 13 is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), as in a line of `debug`, `debug at node 57 of stamped: 12`, and only rok can turn it into a line, from
 the same source. A function whose name starts with `_` has `rok.` in front there, as in a debugger, so that it can't be taken for one
 of the system's. If a program is ended by another signal, rok says which.
@@ -141,9 +146,9 @@ The owner's decision, 2026-12-21 (`src/cli/output.rs`).
   already gets none: it may hold someone's own files, and git would silently ignore them.
 - Only finished programs go there, never the cache, and `rok run` leaves nothing in it.
 - If `build` is a symlink or a file, that is an error: a program never lands somewhere else unasked.
-- A program is always a new file, renamed to its place ([link.md](link.md)). So a symlink of that name is replaced, whatever it leads
-  to, a program that is running goes on, and after any error the one that was there is still whole. If the file holds the same
-  program already, it is left alone, and macOS doesn't check it again when it starts.
+- A program is always a new file, renamed to its place ([link.md](link.md)), in both kinds of build. So a symlink of that name is
+  replaced, whatever it leads to, a program that is running goes on, and after any error the one that was there is still whole. If the
+  file holds the same program already, it is left alone, and macOS doesn't check it again when it starts.
 - A path without a name for a program, such as `..rok`, needs `-o`. An output that is one of the program's own files is refused,
   and so is one that ends in `.rok`: it would replace code, or look like it. All are exit code 2.
 - The name and the place may change. `BUILD_FOLDER` is the one constant that holds them.
