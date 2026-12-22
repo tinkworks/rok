@@ -1,7 +1,7 @@
 # rok: syntax of the milestone-1 subset
 
 The lexer and parser in `src/syntax/` read the subset that [design.md](design.md) lists for the first
-milestone: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion, `if`, `while` and
+milestone, and forms of the next ones as they are built: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion, `if`, `while` and
 `loop`, structs passed by value, fixed arrays and slices, `&` and `&mut` parameters. `print_i64` and
 `alloc_array` are ordinary calls to names the resolver knows, and `f64` literals lex already, for
 `nbody`. String literals parse too, for hello world (#76). [types.md](types.md) says what all of it means. Types such as `i64` are
@@ -35,7 +35,7 @@ escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u
 char          = "'" (escape | "\'" | any character but "'", '\', '\n' and '\r') "'"
 fstring       = 'f"' text ('{' token* '}' text)* '"'          several tokens, on one line
 text          = (escape | '{{' | '}}' | any character but '"', '\', '{', '}', '\n' and '\r')*
-keyword       = break continue else false fn if let loop mut return struct true while
+keyword       = break continue else enum false fn if let loop mut return struct true while
                 and the reserved words
 punctuation   = ( ) { } [ ] , ; : . .. -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
                 & && &= | || |= ^ ^= ! ?
@@ -55,11 +55,11 @@ a perfect hash for keywords. Comments, strings, characters, floats, shifts and e
 
 Every word that the next steps need is a keyword or a plain name now, so that no later step changes the lexer.
 
-- **Reserved**, beside the keywords that the grammar below uses: `const` `dyn` `enum` `extern` `for` `impl` `in` `move`
+- **Reserved**, beside the keywords above: `const` `dyn` `extern` `for` `impl` `in` `move`
   `none` `pub` `self` `Self` `throw` `throws` `trait` `type` `use` `when` `where` `with`. Each is a token of its own
-  kind (`Kind::is_reserved`). As a name it is one error, `R0026`, that says so and suggests another one, such as `type_`;
-  the parser goes on as if it were the name. An older keyword gives the same error where only a name can be meant, as
-  in `let true = 1`.
+  kind (`Kind::is_reserved`), and the grammar uses `none` and `when` already. As a name it is one error, `R0026`, that says so and suggests another one, such as `type_`;
+  the parser goes on as if it were the name. A keyword from above gives the same error where only a name can be meant, as
+  in `let true = 1`. `enum`, `fn` and `struct` never do: they start an item, wherever they stand.
 - **Special only in their place**, and names anywhere else: `as` `ensures` `framework` `kernel` `macro` `model` `needs`
   `ok` `old` `op` `check` `property` `requires` `result` `secret` `view`. The lexer gives an `Ident`, and the parser asks
   for its text where the word can stand, with the next token if it needs it: `kernel` before `fn`, `view` before
@@ -118,18 +118,21 @@ for nothing.
 
 ## Grammar
 
-What isn't built yet is not in it: "Not built yet", below.
+What isn't built yet is not in it: "Not built yet", below. What stands behind `read, not checked` is a tree, and one
+`R0060`.
 
 `?` is optional, `*` is any number, `( )` groups. A comma-separated list may end with a comma.
 
 ```text
 file       = item*
-item       = fn | struct
+item       = fn | struct | enum
 fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? contract block
 contract   = ('requires' cond)* ('ensures' cond)*       names anywhere else (contracts.md)
 param      = 'mut'? ident ':' type
 struct     = 'struct' ident '{' (field (',' field)* ','?)? '}'
 field      = ident ':' type
+enum       = 'enum' ident '{' (case (',' case)* ','?)? '}'                 read, not checked: R0060
+case       = ident ('(' (field (',' field)* ','?)? ')')?
 
 type       = ident                         i64, u64, bool, a struct
            | '[' type ';' expr ']'         fixed array
@@ -141,7 +144,7 @@ stmt       = 'let' 'mut'? ident (':' type)? ('=' expr)? ';'
            | block_like ';'?               ends at its `}`, as in Rust
            | expr ';'
            | ';'
-block_like = if | while | loop | block
+block_like = if | while | loop | when | block
 
 expr       = assign
 assign     = or (assign_op assign)?        right-associative
@@ -167,12 +170,32 @@ atom       = int | float | string | 'true' | 'false'
            | '[' expr ';' expr ']'
            | block_like
            | 'break' expr? | 'continue' | 'return' expr?
-if         = 'if' cond block ('else' (if | block))?
-while      = 'while' cond block
+if         = 'if' (cond | iflet) block ('else' (if | block))?       no `else` that has a `->` behind it
+while      = 'while' (cond | iflet) block
+iflet      = 'let' 'mut'? ident '=' cond                       read, not checked: R0060; no `&&`, `||` or `=` outside brackets
 loop       = 'loop' block
 cond       = expr, without a struct literal outside parentheses: `if x {` opens the body;
              in a contract it doesn't start with `{` either
+
+when       = 'when' cond? '{' arm* '}'                         read, not checked: R0060
+arm        = patterns ('if' expr)? '->' expr                   each on a new line, but the first and an `else`
+           | expr '->' expr                                    in a `when` without a value
+           | 'else' '->' expr                                  the last
+patterns   = pattern ('|' pattern)*
+pattern    = '_'                                               not alone in an arm: that is `else`
+           | ident                                             a case, if it has a capital first letter, or a new name
+           | (ident '.')* ident '(' (patterns (',' patterns)* ','?)? ')'      a case with parts
+           | ident ('.' ident)+                                a case
+           | '(' patterns ')'
+           | '-'? int | 'true' | 'false' | 'none'
 ```
+
+**Where an arm ends.** A line break means nothing in rok but between the arms of a `when`. There, outside of brackets that the arm
+opened, a `(`, a `[` or a `{` that begins a line doesn't go on with what is before it, so it begins the next arm: `A -> f` and on the
+next line `(b) -> 1` are two arms. An operator or a `.` that begins a line does go on, so no arm may begin with one, and `(-1) -> …`
+needs its parentheses. The `if` and the condition of an arm hold no assignment. In a `when` without a value that isn't a statement, the
+end of a block or the value of an arm, a missing `else` is an error of the parser; in these it is none if the `when` gives nothing, which only the
+checker will know.
 
 Left-associative operators chain in a loop, not by recursion, and so does `else if`: a long chain
 can't overflow the stack. Nesting is limited to 256 levels of expressions, types and blocks together;
@@ -192,6 +215,7 @@ The type checker's codes start at `R0101`.
 | `R0026` | a reserved word is used as a name |
 | `R0030` to `R0034` | punctuation that is missing |
 | `R0040`, `R0041` | a struct literal in a condition; code nested too deeply |
+| `R0042` to `R0044` | an arm of a `when`; `match`, which rok doesn't have; an `if let` |
 | `R0050` to `R0052` | contracts |
 | `R0060` | a form that isn't built yet |
 
@@ -232,8 +256,10 @@ The parser never stops. At an error it records a diagnostic and goes on:
   swallowed `{`, as in `if g("abc) {`, or a line without its `;` can give more.
 - The parser records no error at a string with a name before its quote: it has its own.
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
-  to the next `fn` or `struct` is one `Error` node.
-- A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.
+  to the next `fn`, `struct` or `enum` is one `Error` node.
+- A block that is still open at `fn`, `struct`, `enum` or the end of the file ends there, with one error.
+- In an arm, what is wrong goes up to its `->` or the end of its line, with whatever is in brackets opened there. `=>` counts as `->`.
+- `match x { … }` as a statement, the value of a `let` or the value of an arm is one error, and one `Error` node up to its `}`. `match` is a name anywhere else.
 - In a contract, tokens that belong to no clause go into one `Error` node, up to the body, a `->` or the next item.
   A `requires` after an `ensures`, or a `->` after a clause, is one error and is parsed all the same.
 - Lists stop at a token that belongs to their parent: a parameter list at `{`, `}` or `;`.
@@ -248,18 +274,26 @@ only the errors of syntax, in all of the program's files, and as text says so at
 form may define names, and without them others would seem to be missing. `rok fmt` leaves the file alone, as with every
 error of syntax.
 
-- **Items**: `enum`, `trait`, `impl`, `extern`, `use`, `const`, `type`, `macro`, `property`, `model`, and an item after `pub`,
+**Read, not checked.** An `enum`, a `when` and an `if let` have nodes of their own, `Kind::is_unchecked`, and the parser has no error
+for them, so `rok fmt` formats them. `Tree::errors` is what the other commands show: `Tree::diagnostics`, the mistakes, and one
+`R0060` at the first word of each such form that is in no other. One with a mistake in it, or right behind it, has only the mistake's error, and one
+in an `Error` node none. What isn't read yet and stands in such a form is the same one error. `Tree::has_unbuilt` says whether there is any,
+also where a mistake hides it.
+
+Not read yet:
+
+- **Items**: `trait`, `impl`, `extern`, `use`, `const`, `type`, `macro`, `property`, `model`, and an item after `pub`,
   `view`, `kernel` or `extern`. One node, from its first word to the end of its block or its `;`, or up to the next item if it
   has neither. An item in a block belongs to the block's node: braces are counted.
 - **On a function's first line**: `throws`, `needs` and `where`, up to the next contract or the body; `self`, `&self`
   and `&mut self`.
 - **Types**: `T?`, `(T)` as in `(&i64)?`, `dyn T`, `impl T`, `Self`, `secret T`, and `fn (…)`, unless the `fn` begins a
   line. That one always starts an item, since nobody may look past the keyword a piece ends with.
-- **Expressions**: `f"…"`, `'a'`, `none`, `self`, `Self`, `when`, `for` and `with` with their block, `throw`, `a..b` with
+- **Expressions**: `f"…"`, `'a'`, `none`, `self`, `Self`, `for` and `with` with their block, `throw`, `a..b` with
   either end left out, `x?`, `name!(…)`, and closures, which `|` or `||` starts where an expression can. So `|` and `||`
   right after `return` or `break` start a closure and are no longer an "or".
 
-Forms with no new word or token keep the errors they had: type arguments (`Vec<T>`), `if let`, `x else y`, named
+Forms with no new word or token keep the errors they had: type arguments (`Vec<T>`), `x else y`, named
 arguments and default values. The step that builds a form takes its case out of the parser's functions named `unbuilt_…`.
 
 A tree keeps its first 10,000 diagnostics about code and its first 10,000 about comments, in the order of where they
@@ -276,7 +310,8 @@ A parse gives a `Tree` of three flat arrays:
   spans, so the tree is lossless without storing it;
 - **nodes**: 16 bytes each, a kind, the range of tokens it covers and the index of the first node of
   its subtree, stored in **postorder**: children before their parent, the root (`File`) last;
-- **diagnostics**: a code, a span and a message.
+- **diagnostics**: a code, a span and a message;
+- and whether it has a form that is read and not checked, so that a tree without one is never searched for it.
 
 A node's span is from its first token to its last, so trivia between nodes belongs to the parent.
 Children are found by walking back from the node: its last child is the node before it, and each
@@ -306,7 +341,7 @@ skip what didn't change, without the tree sharing memory. What that needs from t
 allows, and gives the same tree, spans and diagnostics for any number:
 
 - **Cuts.** The text is cut into pieces of about the same length, one a thread, each at a line
-  that begins with `fn` or `struct`. A text gets a second thread from 64 KiB on, so a piece is about 32 KiB
+  that begins with `fn`, `struct` or `enum`. A text gets a second thread from 64 KiB on, so a piece is about 32 KiB
   or more, but the next such line can make one shorter. Only a block comment runs past the end of a line, so such a
   line starts an item unless it is in one. A keyword elsewhere in a line is never a cut: it may be in a
   line comment or a string. A token added later that can hold a raw line break needs a check of its own.
@@ -322,7 +357,7 @@ allows, and gives the same tree, spans and diagnostics for any number:
   most five times, whatever the text: the search for cuts is one of them.
 - **Memory.** Joining copies, so the peak is about twice that of one thread: 1.0 GB against 0.53 for a
   47 MB program on 4 threads (2026-12-21, Apple M3 Max).
-- **When the grammar grows.** A rule that takes `fn` or `struct` anywhere but at the top level (nested
+- **When the grammar grows.** A rule that takes `fn`, `struct` or `enum` anywhere but at the top level (nested
   functions, attributes, macros) needs a check like those, which set `overran`, and a case in the tests (`trouble`). No rule may look past an item's keyword; `nth` asserts it. None may look back past
   one either: the piece doesn't have what is before it.
 
@@ -356,6 +391,9 @@ What the grammar must keep for this is what the pieces need, above. How long it 
   examples of [contracts.md](contracts.md). The generated programs of `props` have contracts too.
 - `src/syntax/mod.rs` `unbuilt`: every reserved word in every place of a name, every other special word as a name
   everywhere, each form that isn't built yet as one error that hides no other, and a word alone on the line before an item.
+- `src/syntax/cases.rs`: the trees of enums, `when` and `if let`; where an arm ends; some 60 forms written as in another language, each one error at
+  its place; `R0060` once for each outermost form and never beside a mistake in it. The generated programs with these forms (`src/testgen/cases.rs`) are in
+  the tests of pieces and of edits too, and other space between their tokens gives the same tree, if the arms still begin their lines.
 - `src/syntax/string.rs` `tests`: each rule and error of strings with its span, and every short literal,
   damaged ones included, against a second reading of the rules that shares no code.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset

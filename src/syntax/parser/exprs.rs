@@ -1,11 +1,12 @@
 //! Blocks, statements and expressions, by precedence climbing.
 
 use super::items::starts_unbuilt_item;
+use super::patterns::goes_on;
 use super::{Kind, Mark, Parser, Problem, recovers, starts_item, starts_name};
 
 /// Whether a struct literal may start here: not in an `if` or `while` condition, where `{` opens the body.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Structs {
+pub(super) enum Structs {
     Allowed,
     Forbidden,
 }
@@ -40,7 +41,7 @@ fn infix(kind: Kind) -> Option<(u8, u8)> {
 const PREFIX: u8 = 21;
 
 /// What binds tighter than `..`: all but an assignment.
-const RANGE: u8 = 3;
+pub(super) const RANGE: u8 = 3;
 
 pub(super) fn starts_expr(kind: Kind) -> bool {
     matches!(
@@ -93,13 +94,14 @@ impl Parser<'_> {
             return;
         }
         self.bump();
+        let by_line = std::mem::replace(&mut self.by_line, false);
         loop {
             match self.current() {
                 Kind::RBrace => {
                     self.bump();
                     break;
                 }
-                Kind::Eof | Kind::FnKw | Kind::StructKw => {
+                Kind::Eof | Kind::EnumKw | Kind::FnKw | Kind::StructKw => {
                     self.error(Problem::MissingRBrace);
                     break;
                 }
@@ -115,6 +117,7 @@ impl Parser<'_> {
                 _ => self.error_token(Problem::ExpectedStatement),
             }
         }
+        self.by_line = by_line;
         self.leave();
         self.finish(m, Kind::Block);
     }
@@ -128,7 +131,10 @@ impl Parser<'_> {
             self.ty();
         }
         if self.eat(Kind::Eq) {
-            self.expr();
+            self.whole_expr();
+        }
+        if !self.at(Kind::Semi) && self.at_match() {
+            self.match_expr();
         }
         self.expect(Kind::Semi, Problem::MissingSemicolon);
         self.finish(m, Kind::LetStmt);
@@ -147,9 +153,14 @@ impl Parser<'_> {
             }
             return;
         }
-        self.expr();
+        self.whole_expr();
         if self.eat(Kind::Semi) {
             self.finish(m, Kind::ExprStmt);
+        } else if !self.at(Kind::RBrace) && self.at_match() {
+            self.match_expr();
+            if self.eat(Kind::Semi) || !self.at(Kind::RBrace) {
+                self.finish(m, Kind::ExprStmt);
+            }
         } else if !self.at(Kind::RBrace) {
             // `requires a > 0;` in a body: the word was read as a name. With a line break after it, it is one.
             let gap = self.tokens.trivia_before(self.pos);
@@ -167,6 +178,25 @@ impl Parser<'_> {
         self.expr_bp(0, Structs::Allowed);
     }
 
+    /// A whole expression where a `match` may be written by habit. What is `match & x {` begins its arms and not a struct
+    /// literal: that is no use of a variable named `match`.
+    pub(super) fn whole_expr(&mut self) {
+        let habit = self.at(Kind::Ident) && matches!(self.nth(1), Kind::Amp | Kind::Minus | Kind::Star) && self.word() == Some(b"match");
+        self.expr_bp(0, if habit { Structs::Forbidden } else { Structs::Allowed });
+    }
+
+    /// An expression between two brackets, where a line break ends nothing.
+    fn expr_in_brackets(&mut self) {
+        let outer = std::mem::replace(&mut self.by_line, false);
+        self.expr();
+        self.by_line = outer;
+    }
+
+    /// The condition of an `if` or a `while`, as [`Parser::condition`]: it may be a `let`.
+    fn if_condition(&mut self) -> bool {
+        if self.at(Kind::LetKw) { self.let_condition() } else { self.condition() }
+    }
+
     /// The condition of an `if`, a `while` or a clause. Whether it has a struct literal without its parentheses,
     /// which may have taken the `{` of what follows.
     pub(super) fn condition(&mut self) -> bool {
@@ -176,7 +206,7 @@ impl Parser<'_> {
         std::mem::replace(&mut self.bare, outer)
     }
 
-    fn expr_bp(&mut self, min: u8, structs: Structs) {
+    pub(super) fn expr_bp(&mut self, min: u8, structs: Structs) {
         if !self.enter() {
             return;
         }
@@ -220,6 +250,7 @@ impl Parser<'_> {
         }
         loop {
             match self.current() {
+                Kind::LParen | Kind::LBracket if self.arm_ends_before(0) => return true,
                 Kind::LParen => {
                     let a = self.start();
                     self.list(
@@ -234,7 +265,7 @@ impl Parser<'_> {
                 }
                 Kind::LBracket => {
                     self.bump();
-                    self.expr();
+                    self.expr_in_brackets();
                     self.expect(Kind::RBracket, Problem::MissingRBracket);
                     self.finish(m, Kind::IndexExpr);
                 }
@@ -300,7 +331,7 @@ impl Parser<'_> {
                 // The next line's `(` or `*` doesn't go on with a statement that has ended.
                 return !self.statement_swallowed();
             }
-            Kind::Ident if structs == Structs::Allowed && self.nth(1) == Kind::LBrace => self.struct_expr(),
+            Kind::Ident if structs == Structs::Allowed && self.nth(1) == Kind::LBrace && !self.arm_ends_before(1) => self.struct_expr(),
             Kind::Ident if structs == Structs::Forbidden && self.nth(1) == Kind::LBrace && self.bare_struct() => self.struct_expr(),
             Kind::Ident => {
                 self.bump();
@@ -308,7 +339,7 @@ impl Parser<'_> {
             }
             Kind::LParen => {
                 self.bump();
-                self.expr();
+                self.expr_in_brackets();
                 self.expect(Kind::RParen, Problem::MissingRParen);
                 self.finish(m, Kind::ParenExpr);
             }
@@ -317,10 +348,11 @@ impl Parser<'_> {
             Kind::IfKw => self.if_expr(),
             Kind::WhileKw => {
                 self.bump();
-                let struct_literal = self.condition();
+                let struct_literal = self.if_condition();
                 self.body(struct_literal);
                 self.finish(m, Kind::WhileExpr);
             }
+            Kind::WhenKw if !self.used_as_name() => self.when_expr(),
             Kind::LoopKw => {
                 self.bump();
                 self.body(false);
@@ -375,11 +407,13 @@ impl Parser<'_> {
         self.if_marks.push(self.start());
         loop {
             self.bump();
-            let struct_literal = self.condition();
+            let struct_literal = self.if_condition();
             self.body(struct_literal);
-            if !self.eat(Kind::ElseKw) {
+            // `else ->` is the last arm of the `when` around it.
+            if !self.at(Kind::ElseKw) || self.nth(1) == Kind::Arrow {
                 break;
             }
+            self.bump();
             if self.at(Kind::IfKw) {
                 self.if_marks.push(self.start());
                 continue;
@@ -396,6 +430,12 @@ impl Parser<'_> {
 
     /// `[a, b, c]` or `[x; n]`.
     fn array(&mut self) {
+        let outer = std::mem::replace(&mut self.by_line, false);
+        self.elements();
+        self.by_line = outer;
+    }
+
+    fn elements(&mut self) {
         let m = self.start();
         self.bump();
         if self.eat(Kind::RBracket) {
@@ -439,7 +479,7 @@ impl Parser<'_> {
     // What isn't built yet: each form is one error and, whole, one `Error` node. The step that builds a form takes its
     // case out of here (docs/syntax.md, "Not built yet").
 
-    /// `when`, `for` and `with`: up to the end of the block.
+    /// `for` and `with`: up to the end of the block.
     fn unbuilt_block(&mut self) {
         self.error(Problem::NotBuilt);
         let m = self.start();
@@ -485,7 +525,7 @@ impl Parser<'_> {
                     self.finish(m, Kind::Error);
                 }
             }
-            Kind::WhenKw | Kind::ForKw | Kind::WithKw if !self.used_as_name() => self.unbuilt_block(),
+            Kind::ForKw | Kind::WithKw if !self.used_as_name() => self.unbuilt_block(),
             Kind::ThrowKw if !self.used_as_name() => {
                 self.error(Problem::NotBuilt);
                 self.bump();
@@ -496,6 +536,10 @@ impl Parser<'_> {
             Kind::Pipe | Kind::PipePipe => self.unbuilt_closure(),
             Kind::MoveKw if matches!(self.nth(1), Kind::Pipe | Kind::PipePipe) => self.unbuilt_closure(),
             k if k.is_reserved() => self.error_token(Problem::ReservedWord),
+            // `a && let b = c`.
+            Kind::LetKw if matches!(self.pos.checked_sub(1).and_then(|p| self.kinds.get(p)), Some(Kind::AmpAmp | Kind::PipePipe)) => {
+                self.let_joined();
+            }
             _ => {
                 self.error_token(Problem::ExpectedExpression);
                 return false;
@@ -506,7 +550,9 @@ impl Parser<'_> {
 
     /// An expression, if one starts here.
     fn operand(&mut self, min: u8, structs: Structs) {
-        if starts_expr(self.current()) && !(structs == Structs::Forbidden && self.at(Kind::LBrace)) {
+        // A `-` on the next line goes on with an arm, as it does with any other value.
+        let ended = self.arm_ends_before(0) && !goes_on(self.current());
+        if starts_expr(self.current()) && !ended && !(structs == Structs::Forbidden && self.at(Kind::LBrace)) {
             self.expr_bp(min, structs);
         }
     }

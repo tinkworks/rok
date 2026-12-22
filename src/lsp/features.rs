@@ -91,7 +91,7 @@ fn syntax_errors(view: View<'_>, file: FileId, out: &mut Vec<Problem>) {
         out.push(Problem::whole(TooLarge.to_string()));
         return;
     };
-    out.extend(tree.diagnostics().iter().map(Problem::from));
+    out.extend(tree.errors().iter().map(Problem::from));
     // By place, as `rok check` lists them.
     out.sort_by_key(|p| p.span.start);
     if tree.omitted() > 0 {

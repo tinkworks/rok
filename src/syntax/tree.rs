@@ -1,7 +1,9 @@
 //! The syntax tree: a flat array of nodes in postorder over the token array. See docs/syntax.md.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use super::code::{Code, Problem};
 use super::{Diagnostic, Kind, Span, Tokens};
 
 /// A node's index in its tree. Postorder: children come before their parent, and the root is last.
@@ -35,6 +37,8 @@ pub struct Tree {
     pub(super) diagnostics: Vec<Diagnostic>,
     /// How many more there were.
     pub(super) omitted: usize,
+    /// Whether a node [is unchecked](Kind::is_unchecked).
+    pub(super) unchecked: bool,
 }
 
 /// A step of a walk over the tree in source order.
@@ -65,7 +69,7 @@ impl Tree {
         &self.tokens
     }
 
-    /// The lexer's and the parser's errors, in the order of where they start: the first
+    /// The lexer's and the parser's errors, without those that [`Tree::errors`] adds, in the order of where they start: the first
     /// [`MAX_DIAGNOSTICS`], and [`Tree::omitted`] counts the rest. Empty only if there was none.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
@@ -74,6 +78,60 @@ impl Tree {
     /// How many errors there were after those in [`Tree::diagnostics`].
     pub fn omitted(&self) -> usize {
         self.omitted
+    }
+
+    /// Whether something in it isn't built yet, which may define names, or say what one means.
+    pub fn has_unbuilt(&self) -> bool {
+        self.unchecked || self.diagnostics.iter().any(|d| d.code == Code::NotBuilt)
+    }
+
+    /// What is wrong with the text for whoever goes on with it: [`Tree::diagnostics`], and an error for each form
+    /// that is read but not checked yet. One in another has none, nor has one with a mistake in it or right behind
+    /// it, for that comes first. What else isn't built in such a form is the same error, not a second one. `rok fmt`
+    /// needs only the diagnostics: a form can be formatted as soon as it is read.
+    pub fn errors(&self) -> Cow<'_, [Diagnostic]> {
+        if !self.unchecked {
+            return Cow::Borrowed(&self.diagnostics);
+        }
+        // The outermost ones, last first.
+        let mut forms = Vec::new();
+        let mut next = self.root().0;
+        while let Some(n) = next.checked_sub(1) {
+            let node = self.node(NodeId(n));
+            // What is in an `Error` node has its error.
+            let outermost = node.kind.is_unchecked() || node.kind == Kind::Error;
+            if node.kind.is_unchecked() {
+                forms.push(node);
+            }
+            next = if outermost { node.first } else { n };
+        }
+        let mut rest = self.diagnostics.as_slice();
+        let mut out = Vec::with_capacity(rest.len().saturating_add(forms.len()));
+        for form in forms.into_iter().rev() {
+            let first = self.tokens.span(form.start as usize);
+            let behind = self.tokens.span(form.end as usize).start;
+            // What is wrong at its first word is missing before it.
+            let (before, others) = rest.split_at(rest.partition_point(|d| d.span.start <= first.start));
+            let (inside, after) = others.split_at(others.partition_point(|d| d.span.start <= behind));
+            out.extend_from_slice(before);
+            // A comment is no part of a definition, so what is wrong with one says nothing of its code.
+            if inside.iter().all(|d| d.code == Code::NotBuilt || d.in_comment()) {
+                out.push(Diagnostic::new(first, Problem::NotBuilt));
+            }
+            out.extend(inside.iter().filter(|d| d.code != Code::NotBuilt));
+            rest = after;
+        }
+        out.extend_from_slice(rest);
+        Cow::Owned(out)
+    }
+
+    /// Whether the arm `id` begins as one must: after the `{`, on a line of its own, or with `else`. The tokens of a
+    /// definition say all about its tree but this.
+    pub(crate) fn arm_begins(&self, text: &str, id: NodeId) -> bool {
+        let t = self.node(id).start as usize;
+        self.tokens.kind(t) == Kind::ElseKw
+            || t.checked_sub(1).is_some_and(|p| self.tokens.kind(p) == Kind::LBrace)
+            || self.tokens.breaks_line(text.as_bytes(), t)
     }
 
     fn node(&self, id: NodeId) -> Node {

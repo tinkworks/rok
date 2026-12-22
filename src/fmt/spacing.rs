@@ -14,6 +14,7 @@ pub(super) fn word(k: Kind) -> bool {
             | Kind::BreakKw
             | Kind::ContinueKw
             | Kind::ElseKw
+            | Kind::EnumKw
             | Kind::FalseKw
             | Kind::FnKw
             | Kind::IfKw

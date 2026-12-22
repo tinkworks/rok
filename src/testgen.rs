@@ -1,9 +1,11 @@
 //! Test input shared by the syntax tests and the formatter's: a fixed-seed generator of programs in the
 //! milestone-1 subset, and damaged programs.
 
+mod cases;
 mod typed;
 mod unread;
 
+pub(crate) use cases::{Gap, cases, damaged_cases, gaps};
 pub(crate) use typed::{Mistake, mixed, typed};
 pub(crate) use unread::unread;
 
@@ -85,12 +87,18 @@ struct Gen {
     /// The string literals in `out`, in order.
     strings: Vec<String>,
     wide: bool,
+    /// With enums, `when` and `if let`.
+    cases: bool,
+    /// In an arm of a `when` and in no bracket: no line break but where the arm goes on.
+    by_line: bool,
 }
 
 impl Gen {
     fn tok(&mut self, s: &str) {
         self.out.push_str(s);
-        let gap = if self.wide && self.rng.chance(95) {
+        let gap = if self.by_line {
+            self.rng.pick(&[" ", " ", " ", "  ", "\t", " /* c */ "])
+        } else if self.wide && self.rng.chance(95) {
             " "
         } else if self.wide {
             self.rng.pick(COMMENTS)
@@ -127,7 +135,13 @@ impl Gen {
 
     fn file(&mut self) {
         for _ in 0..self.rng.below(4) {
-            if self.rng.chance(30) { self.struct_item() } else { self.fn_item() }
+            if self.cases && self.rng.chance(30) {
+                self.enum_item();
+            } else if self.rng.chance(30) {
+                self.struct_item();
+            } else {
+                self.fn_item();
+            }
         }
     }
 
@@ -228,14 +242,14 @@ impl Gen {
     }
 
     fn block(&mut self, depth: usize) {
-        self.tok("{");
-        for _ in 0..self.rng.below(4) {
-            self.stmt(depth);
-        }
-        if self.rng.chance(40) {
-            self.value(depth);
-        }
-        self.tok("}");
+        self.within("{", "}", |g| {
+            for _ in 0..g.rng.below(4) {
+                g.stmt(depth);
+            }
+            if g.rng.chance(40) {
+                g.value(depth);
+            }
+        });
     }
 
     /// An expression where a statement starts: one that begins with `if`, `while`, `loop` or `{`
@@ -243,7 +257,7 @@ impl Gen {
     fn value(&mut self, depth: usize) {
         let at = self.out.len();
         self.expr(depth, true);
-        if ["if", "while", "loop", "{"].iter().any(|k| self.out[at..].starts_with(k)) {
+        if ["if", "while", "loop", "when", "{"].iter().any(|k| self.out[at..].starts_with(k)) {
             self.out.insert_str(at, "( ");
             self.tok(")");
         }
@@ -287,15 +301,18 @@ impl Gen {
     }
 
     fn block_like(&mut self, depth: usize) {
+        if self.cases && self.rng.chance(40) {
+            return self.when(depth);
+        }
         match self.rng.below(4) {
             0 => {
                 self.tok("if");
-                self.expr(depth, false);
+                self.if_condition(depth);
                 self.block(depth);
                 while self.rng.chance(30) {
                     self.tok("else");
                     self.tok("if");
-                    self.expr(depth, false);
+                    self.if_condition(depth);
                     self.block(depth);
                 }
                 if self.rng.chance(50) {
@@ -305,7 +322,7 @@ impl Gen {
             }
             1 => {
                 self.tok("while");
-                self.expr(depth, false);
+                self.if_condition(depth);
                 self.block(depth);
             }
             2 => {
@@ -313,6 +330,21 @@ impl Gen {
                 self.block(depth);
             }
             _ => self.block(depth),
+        }
+    }
+
+    fn if_condition(&mut self, depth: usize) {
+        if self.cases && self.rng.chance(30) {
+            self.tok("let");
+            if self.rng.chance(30) {
+                self.tok("mut");
+            }
+            self.name();
+            self.tok("=");
+            // What is joined with `&&` or assigned needs parentheses.
+            self.within("(", ")", |g| g.expr(depth, true));
+        } else {
+            self.expr(depth, false);
         }
     }
 
@@ -338,6 +370,7 @@ impl Gen {
                 if op.starts_with('|') && (self.out[at..].contains("break") || self.out[at..].contains("return")) {
                     op = "+";
                 }
+                self.may_break();
                 self.tok(op);
                 self.expr(d, structs);
             }
@@ -354,59 +387,50 @@ impl Gen {
                     self.out.insert_str(at, "( ");
                     self.tok(")");
                 }
-                self.tok("(");
-                self.commas(3, |g| g.expr(d, true));
-                self.tok(")");
+                self.within("(", ")", |g| g.commas(3, |g| g.expr(d, true)));
             }
             6 => {
                 self.expr(d, structs);
-                self.tok("[");
-                self.expr(d, true);
-                self.tok("]");
+                self.within("[", "]", |g| g.expr(d, true));
             }
             7 => {
                 self.expr(d, structs);
+                self.may_break();
                 self.tok(".");
                 self.name();
             }
             8 => {
-                self.tok("(");
-                self.expr(d, true);
-                self.tok(")");
+                self.within("(", ")", |g| g.expr(d, true));
             }
             9 => {
-                self.tok("[");
-                if self.rng.chance(30) {
-                    self.expr(d, true);
-                    self.tok(";");
-                    self.expr(d, true);
-                } else {
-                    self.commas(3, |g| g.expr(d, true));
-                }
-                self.tok("]");
+                self.within("[", "]", |g| {
+                    if g.rng.chance(30) {
+                        g.expr(d, true);
+                        g.tok(";");
+                        g.expr(d, true);
+                    } else {
+                        g.commas(3, |g| g.expr(d, true));
+                    }
+                });
             }
             10 if structs => {
                 self.name();
-                self.tok("{");
-                self.commas(3, |g| {
-                    g.name();
-                    if g.rng.chance(70) {
-                        g.tok(":");
-                        g.expr(d, true);
-                    }
+                self.within("{", "}", |g| {
+                    g.commas(3, |g| {
+                        g.name();
+                        if g.rng.chance(70) {
+                            g.tok(":");
+                            g.expr(d, true);
+                        }
+                    });
                 });
-                self.tok("}");
             }
             11 if self.wide && self.rng.chance(50) => {
                 self.tok("if");
                 self.expr(0, false);
-                self.tok("{");
-                self.expr(d, true);
-                self.tok("}");
+                self.within("{", "}", |g| g.value(d));
                 self.tok("else");
-                self.tok("{");
-                self.expr(0, true);
-                self.tok("}");
+                self.within("{", "}", |g| g.value(0));
             }
             11 => self.block_like(d),
             12 => {
@@ -428,7 +452,7 @@ pub(crate) fn program(seed: u64, wide: bool) -> String {
 
 /// The same program, and the string literals in it, in order.
 pub(crate) fn program_and_strings(seed: u64, wide: bool) -> (String, Vec<String>) {
-    let mut g = Gen { rng: Rng(seed), out: String::new(), strings: Vec::new(), wide };
+    let mut g = Gen { rng: Rng(seed), out: String::new(), strings: Vec::new(), wide, cases: false, by_line: false };
     g.file();
     (g.out, g.strings)
 }
@@ -436,7 +460,10 @@ pub(crate) fn program_and_strings(seed: u64, wide: bool) -> (String, Vec<String>
 /// A program with up to four pieces inserted, ranges deleted or the rest cut off: it may or may not
 /// still parse.
 pub(crate) fn damaged(seed: u64, rng: &mut Rng) -> String {
-    let mut text = program(seed, false);
+    damage(program(seed, false), rng)
+}
+
+fn damage(mut text: String, rng: &mut Rng) -> String {
     for _ in 0..=rng.below(4) {
         let at = rng.below(text.len().saturating_add(1));
         let at = (0..=at).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
@@ -576,8 +603,18 @@ pub(crate) const PIECES: &[&str] = &[
     "property",
     "secret",
     "as",
+    "match",
+    "_",
+    "=>",
+    "A(x)",
+    "\nA -> ",
+    "\nelse -> ",
+    "when x {\n",
+    "when {\n",
+    "if let ",
     "\npub\n",
     "\nview\n",
     "\nkernel\n",
     "\nimpl A {\n",
+    "\nenum E {\n",
 ];

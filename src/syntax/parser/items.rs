@@ -1,4 +1,4 @@
-//! Items: functions, structs, and those that aren't built yet.
+//! Items: functions, structs, enums, and those that aren't built yet.
 
 use super::{Kind, Parser, Problem, starts_item, starts_name};
 
@@ -9,7 +9,7 @@ pub(super) fn ends_garbage(kind: Kind) -> bool {
 
 /// The words that start an item of a kind that isn't built yet, or stand before one.
 pub(super) fn starts_unbuilt_item(kind: Kind) -> bool {
-    matches!(kind, Kind::ConstKw | Kind::EnumKw | Kind::ExternKw | Kind::ImplKw | Kind::PubKw | Kind::TraitKw | Kind::TypeKw | Kind::UseKw)
+    matches!(kind, Kind::ConstKw | Kind::ExternKw | Kind::ImplKw | Kind::PubKw | Kind::TraitKw | Kind::TypeKw | Kind::UseKw)
 }
 
 impl Parser<'_> {
@@ -76,6 +76,62 @@ impl Parser<'_> {
         self.name(Problem::FieldName);
         self.expect(Kind::Colon, Problem::MissingColon);
         self.ty();
+        self.finish(m, Kind::FieldDef);
+    }
+
+    /// `enum Name { Case, Case(part: type) }`. Whether two cases have one name, and how one begins, is for the checker.
+    pub(super) fn enum_item(&mut self) {
+        self.unchecked = true;
+        let m = self.start();
+        self.bump();
+        self.name(Problem::EnumName);
+        if self.at(Kind::LBrace) {
+            let c = self.start();
+            self.list(Kind::RBrace, starts_name, starts_item, Self::case_def, Problem::ExpectedCase);
+            self.finish(c, Kind::CaseList);
+        } else {
+            self.error(Problem::MissingLBrace);
+        }
+        self.finish(m, Kind::Enum);
+    }
+
+    fn case_def(&mut self) {
+        let m = self.start();
+        self.name(Problem::CaseName);
+        if matches!(self.current(), Kind::LParen | Kind::LBrace) {
+            let p = self.start();
+            let close = if self.at(Kind::LParen) {
+                Kind::RParen
+            } else {
+                // `Card { number: i64 }`, as Rust has it too.
+                self.error(Problem::MissingLParen);
+                Kind::RBrace
+            };
+            self.list(
+                close,
+                |k| starts_name(k) || matches!(k, Kind::Amp | Kind::AmpAmp | Kind::LBracket | Kind::LParen),
+                |k| starts_item(k) || matches!(k, Kind::LBrace | Kind::RBrace | Kind::Semi),
+                Self::part_def,
+                Problem::ExpectedPart,
+            );
+            self.finish(p, Kind::PartList);
+        }
+        self.finish(m, Kind::CaseDef);
+    }
+
+    fn part_def(&mut self) {
+        let m = self.start();
+        if starts_name(self.current()) && self.nth(1) == Kind::Colon {
+            self.name(Problem::FieldName);
+            self.bump();
+        } else {
+            self.error(Problem::UnnamedPart);
+        }
+        self.ty();
+        if self.pos == m.token {
+            // A reserved word that begins no type: a part takes a token at least, or the list would never end.
+            self.error_token(Problem::ReservedWord);
+        }
         self.finish(m, Kind::FieldDef);
     }
 

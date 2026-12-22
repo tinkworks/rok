@@ -5,7 +5,8 @@ use super::exprs::{Groups, Shape};
 use super::print::{INDENT, Printer, column, is_break};
 use super::spacing::{ASK, ONE, slot, spacing};
 use super::{
-    BREAK, CLOSE, CLOSE_COMMA, DOT, ELEM, FORCE, ITEM, Kind, LINE, Layout, NEEDS_COMMA, OP, OPEN, POP, PUSH, RHS, TRAILING, WEAK, WIDTH,
+    BREAK, CLOSE, CLOSE_COMMA, DOT, ELEM, FORCE, GUARD, ITEM, Kind, LINE, Layout, NEEDS_COMMA, OP, OPEN, POP, PUSH, RHS, TRAILING, WEAK,
+    WIDTH,
 };
 
 /// One level of the printer's stack: a block, a struct's fields or a group.
@@ -18,7 +19,7 @@ pub(super) struct Frame {
     pub(super) indent: usize,
     /// Not on one line.
     pub(super) broken: bool,
-    /// A list of short elements: as many on a line as fit.
+    /// A list of short elements, or patterns joined by `|`: as many on a line as fit.
     pub(super) fill: bool,
     /// The column it starts at.
     pub(super) col: usize,
@@ -90,6 +91,7 @@ impl<'a> Layout<'a> {
             let mut last_line = false;
             let mut space = self.space(t);
             let mark = st.groups.mark(t) & BREAK;
+            let last_resort = mark == WEAK && st.groups.mark(t) & GUARD == 0;
             if self.has_comment(t) {
                 found.clear();
                 self.comments_before(t, &mut found);
@@ -120,8 +122,8 @@ impl<'a> Layout<'a> {
                 return false;
             }
             let own_brace =
-                || self.is_open(st, t) && line_indent > column(st.frames.iter().rev().find(|f| f.end > t).map_or(0, |f| f.indent));
-            if past && (line_ends || (mark != 0 && (end.is_some() || mark != WEAK)) || own_brace()) {
+                || self.may_stand_apart(st, t) && line_indent > column(st.frames.iter().rev().find(|f| f.end > t).map_or(0, |f| f.indent));
+            if past && (line_ends || (mark != 0 && (end.is_some() || !last_resort)) || own_brace()) {
                 // The comma a broken list adds before its close, after the comments there.
                 let comma = !last_line && (l & NEEDS_COMMA != 0 || mark == CLOSE_COMMA);
                 return width.saturating_add(if comma { comments.saturating_add(1) } else { 0 }) <= WIDTH;
@@ -138,6 +140,11 @@ impl<'a> Layout<'a> {
     /// The `{` of a block, which goes on a line of its own after a header that was broken.
     fn is_open(&self, st: &State<'_>, t: usize) -> bool {
         self.flags(t) & PUSH != 0 || st.groups.mark(t) & OPEN != 0
+    }
+
+    /// The same, but not behind `return` or `break`: in an arm of a `when` a line break there ends the arm.
+    fn may_stand_apart(&self, st: &State<'_>, t: usize) -> bool {
+        self.is_open(st, t) && !matches!(self.kind(t.saturating_sub(1)), Kind::BreakKw | Kind::ReturnKw)
     }
 
     pub(super) fn print(&self, room: usize) -> String {
@@ -365,7 +372,7 @@ impl<'a> Layout<'a> {
             let inner = matches!(g.shape, Shape::List { .. } | Shape::Branch);
             let base = top.indent;
             let indent = if inner { base.saturating_add(1) } else { base };
-            let fill = g.shape == Shape::List { fill: true };
+            let fill = matches!(g.shape, Shape::List { fill: true } | Shape::Patterns);
             st.frames.push(Frame { end: g.end, base, indent, broken, fill, col });
             st.p.after_open |= broken && inner;
         }
@@ -387,6 +394,7 @@ impl<'a> Layout<'a> {
     /// Whether token `i` may stay on the line although its group is broken there.
     fn stays(&self, st: &State<'_>, i: usize, mark: u8, space: bool) -> bool {
         let top = st.top();
+        let whole = st.groups.mark(i) & GUARD != 0;
         let col = st.p.col.saturating_add(usize::from(space));
         let next = column(top.base.saturating_add(1));
         // A break would not bring it further left.
@@ -396,7 +404,9 @@ impl<'a> Layout<'a> {
         let first = top.indent == top.base;
         let fits = || self.fits(st, i, col, None, st.p.line_indent);
         match mark {
+            WEAK if whole => self.fits(st, i, col, Some(top.end), st.p.line_indent),
             WEAK => fits(),
+            OP if top.fill => fits(),
             // After a name of at most a level's width, as rustfmt: `self.x`, not `self` alone on a line.
             DOT => first && st.p.col.saturating_sub(top.col) <= INDENT.len() && fits(),
             OP => first && st.p.col <= next && fits(),
@@ -468,7 +478,7 @@ impl<'a> Layout<'a> {
                 }
             }
             RHS => self.open_value(st, i, &mut newline, after == After::Label),
-            _ => newline |= top.broken && self.is_open(st, i) && st.p.line_indent > column(indent),
+            _ => newline |= top.broken && self.may_stand_apart(st, i) && st.p.line_indent > column(indent),
         }
         if l & POP != 0 {
             st.frames.pop();

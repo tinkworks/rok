@@ -1234,7 +1234,9 @@ fn main() {
         for (name, text, at) in [("item", program, "1:1"), ("text", "fn  main() { let a = 1; print(f\"{a}\"); }\n", "1:31")] {
             let d = dir(&format!("programs-not-built-{name}"), &[("a.rok", text)]);
             let file = d.join("a.rok");
-            for command in ["check", "fmt", "build", "run"] {
+            // What is read already can be formatted: an enum is, and a string with values isn't.
+            let formats = name == "item";
+            for command in ["check", "fmt", "build", "run"].into_iter().filter(|&c| !(formats && c == "fmt")) {
                 let (code, out, stderr) = rok(&[command, file.to_str().unwrap()]);
                 assert_eq!((code, out.as_str()), (Some(3), ""), "{command}: {stderr}");
                 assert!(stderr.starts_with(&format!("{}:{at}: error[R0060]: not built yet", file.display())), "{command}: {stderr}");
@@ -1244,6 +1246,10 @@ fn main() {
                 assert_eq!(stderr.ends_with(&last), command != "fmt", "{command}: {stderr}");
             }
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
+            if formats {
+                assert_eq!(rok(&["fmt", file.to_str().unwrap()]).0, Some(0));
+                assert!(fs::read_to_string(&file).unwrap().starts_with("enum Color {\n    Red,\n}\n\nfn paint"));
+            }
         }
     }
 

@@ -33,6 +33,9 @@ A code keeps its meaning for ever.
 | [R0034](../errors/R0034.md) | a bracket isn't closed |
 | [R0040](../errors/R0040.md) | a struct literal in a condition without parentheses |
 | [R0041](../errors/R0041.md) | code is nested more than 256 levels deep |
+| [R0042](../errors/R0042.md) | an arm of a `when` isn't written as rok reads it |
+| [R0043](../errors/R0043.md) | `match`, which rok writes `when` |
+| [R0044](../errors/R0044.md) | an `if let` that doesn't give one value one name |
 | [R0050](../errors/R0050.md) | a `requires` or `ensures` that isn't between a function's signature and its body |
 | [R0051](../errors/R0051.md) | the return type, `requires` and `ensures` are in another order |
 | [R0052](../errors/R0052.md) | something in a contract that belongs to no clause |

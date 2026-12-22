@@ -367,7 +367,7 @@ fn the_examples_in_the_document_are_formatted() {
         assert_eq!(format(&code).unwrap(), code);
         examples += 1;
     }
-    assert_eq!(examples, 5);
+    assert_eq!(examples, 6);
 }
 
 #[test]
@@ -462,4 +462,48 @@ fn slashes_in_a_string_are_no_comment() {
     // What follows the string has no space before it: exactly 100 columns.
     let name = "a".repeat(87);
     check(&format!("fn f() {{ g(\"//\").{name}; }}"), &format!("fn f() {{\n    g(\"//\").{name};\n}}\n"));
+}
+
+#[test]
+fn an_enum_has_a_case_a_line() {
+    check(
+        "enum  E{A,B( x:i64,y : &[u64],),C()}enum F{}enum G { // c\nA // d\n}",
+        "enum E {\n    A,\n    B(x: i64, y: &[u64]),\n    C(),\n}\n\nenum F {}\n\nenum G { // c\n    A, // d\n}\n",
+    );
+    let long = |c: char| c.to_string().repeat(40);
+    let (a, b) = (long('a'), long('b'));
+    check(
+        &format!("enum E {{ Case({a}: i64, {b}: i64) }}"),
+        &format!("enum E {{\n    Case(\n        {a}: i64,\n        {b}: i64,\n    ),\n}}\n"),
+    );
+}
+
+#[test]
+fn a_when_has_an_arm_a_line() {
+    check(
+        "fn f(){let a=when p{Card( n,_ )if n==( - 1 )->0\n\n\n// c\n( - 1 )|none->{g()} // d\nx . Cash->b else->2};when{a->b\n(c)->d}}",
+        "fn f() {\n    let a = when p {\n        Card(n, _) if n == (-1) -> 0\n\n        // c\n        (-1) | none -> {\n            g()\n        } // d\n        \
+         x.Cash -> b\n        else -> 2\n    };\n    when {\n        a -> b\n        (c) -> d\n    }\n}\n",
+    );
+    check("fn f() { when x {} }", "fn f() {\n    when x {}\n}\n");
+    check("fn f() { if let mut a=&mut b.c{a} }", "fn f() {\n    if let mut a = &mut b.c {\n        a\n    }\n}\n");
+}
+
+/// What may be on the next line in an arm is, and what would end the arm there isn't.
+#[test]
+fn a_long_arm_breaks_where_it_goes_on() {
+    let long = |c: char| c.to_string().repeat(40);
+    let (a, b, c) = (long('a'), long('b'), long('c'));
+    let arm = |input: &str, expected: &str| {
+        check(&format!("fn f() {{ when x {{ {input} }} }}"), &format!("fn f() {{\n    when x {{\n        {expected}\n    }}\n}}\n"));
+    };
+    arm(&format!("A({a}) | B({b}) | C -> 1"), &format!("A({a}) | B({b})\n            | C -> 1"));
+    arm(&format!("A({a}) if {b} && y -> 1"), &format!("A({a})\n            if {b} && y -> 1"));
+    arm(&format!("A({a}) -> g({b}, y)"), &format!("A({a}) ->\n            g({b}, y)"));
+    arm(&format!("A({a}) if {b} && y -> {{ 1 }}"), &format!("A({a})\n            if {b} && y ->\n        {{\n            1\n        }}"));
+    // Behind a `return` its `{` can't stand apart.
+    arm(
+        &format!("A({a}) if {b} && y -> return {{ {c} }}"),
+        &format!("A({a})\n            if {b} && y -> return {{\n            {c}\n        }}"),
+    );
 }

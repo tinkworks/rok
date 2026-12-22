@@ -4,7 +4,7 @@ use super::{CLOSE, CLOSE_COMMA, DOT, ELEM, Kind, LINE, Layout, NodeId, OP, OPEN,
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shape {
-    /// The value after `=`: on that line or the next.
+    /// The value after `=` or an arm's `->`: on that line or the next.
     Rhs,
     List {
         fill: bool,
@@ -12,6 +12,8 @@ pub(super) enum Shape {
     /// Operators of one precedence, a chain of `.`, `[x; n]` or a whole `if`: the lines after the first
     /// break are one level deeper.
     Chain,
+    /// Patterns joined by `|`: as many on a line as fit, and the lines after the first one level deeper.
+    Patterns,
     /// A block of an `if` used as a value; broken when the `if` is.
     Branch,
 }
@@ -119,7 +121,11 @@ impl Layout<'_> {
             let kind = tree.kind(n);
             let (start, end) = tree.token_range(n);
             match kind {
-                Kind::ParamList | Kind::ArgList | Kind::ArrayExpr | Kind::StructExpr => self.list_group(n, kind, &mut g),
+                Kind::ParamList | Kind::ArgList | Kind::ArrayExpr | Kind::StructExpr | Kind::PartList | Kind::PatList => {
+                    self.list_group(n, kind, &mut g);
+                }
+                Kind::Arm => self.arm_groups(n, &mut g),
+                Kind::OrPat => self.pattern_group(n, &mut g),
                 Kind::BinExpr => {
                     let Some(left) = tree.children_rev(n).last() else { continue };
                     let op = tree.token_range(left).1;
@@ -161,7 +167,7 @@ impl Layout<'_> {
                     }
                     g.list.push(Group { start, end, shape: Shape::Chain });
                 }
-                Kind::LetStmt | Kind::FieldInit => {
+                Kind::LetStmt | Kind::LetCond | Kind::FieldInit => {
                     if let Some(value) = tree.children_rev(n).next() {
                         let v = tree.token_range(value).0;
                         if kind == Kind::FieldInit || self.kind(v.saturating_sub(1)) == Kind::Eq {
@@ -194,7 +200,7 @@ impl Layout<'_> {
         g
     }
 
-    fn value(g: &mut Groups, start: usize, end: usize) {
+    pub(super) fn value(g: &mut Groups, start: usize, end: usize) {
         g.set(start, RHS);
         g.list.push(Group { start, end, shape: Shape::Rhs });
     }
@@ -215,7 +221,7 @@ impl Layout<'_> {
         if close <= open.saturating_add(1) {
             return;
         }
-        let mut fill = matches!(kind, Kind::ArgList | Kind::ArrayExpr);
+        let mut fill = matches!(kind, Kind::ArgList | Kind::ArrayExpr | Kind::PatList);
         for c in tree.children_rev(n) {
             let (s, e) = tree.token_range(c);
             g.set(s, ELEM);
@@ -231,7 +237,7 @@ impl Layout<'_> {
         let last = e.saturating_sub(1);
         let widest = match self.kind(last) {
             Kind::Ident => SHORT_NAME,
-            Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw => SHORT_LITERAL,
+            Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw | Kind::NoneKw => SHORT_LITERAL,
             _ => return false,
         };
         e.saturating_sub(s) <= widest

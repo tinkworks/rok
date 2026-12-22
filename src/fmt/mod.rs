@@ -14,6 +14,7 @@ mod comments;
 mod exprs;
 mod items;
 mod lines;
+mod patterns;
 mod print;
 #[cfg(test)]
 mod props;
@@ -136,17 +137,17 @@ fn format_pieces(tree: &Tree, text: &str, pieces: usize) -> Result<String, Error
 const LINE: u16 = 1;
 /// The token starts an item: a line, with one blank line before it.
 const ITEM: u16 = 1 << 1;
-/// `{` of a block or a struct's fields: one level deeper after it.
+/// `{` of a block, of a struct's fields and the like: one level deeper after it.
 const PUSH: u16 = 1 << 2;
-/// The `}` of a block or a struct's fields: back one level.
+/// The `}` of one: back one level.
 const POP: u16 = 1 << 3;
 /// A list's trailing comma: dropped when the list is on one line.
 const TRAILING: u16 = 1 << 4;
 /// A prefix operator: no space after it.
 const PREFIX: u16 = 1 << 5;
-/// `(` of a call or of parameters, `[` of an index: no space before it.
+/// `(` of a call, of parameters or of a case's parts, `[` of an index: no space before it.
 const ATTACHED: u16 = 1 << 6;
-/// The `}` of a struct's fields without a trailing comma: one is added.
+/// The `}` of a struct's fields or an enum's cases without a trailing comma: one is added.
 const NEEDS_COMMA: u16 = 1 << 7;
 /// The first token of a list or an expression with a block on lines of its own in it: it can't be on one
 /// line, however short.
@@ -165,11 +166,13 @@ const OP: u8 = 4;
 const DOT: u8 = 5;
 /// `.` alone, or the length in `[x; n]`: broken only if what is up to the next break doesn't fit.
 const WEAK: u8 = 6;
-/// The value after `=`, an assignment operator or a field's `:`.
+/// The value after `=`, an assignment operator, a field's `:` or an arm's `->`.
 const RHS: u8 = 7;
 const BREAK: u8 = 0b111;
 /// `{` of an `if` used as a value.
 const OPEN: u8 = 1 << 3;
+/// Beside `WEAK`: the `if` of an arm of a `when`, which goes on a line of its own unless all of it fits.
+const GUARD: u8 = 1 << 4;
 
 /// The widest name in a list that is filled, as rustfmt's `short_array_element_width_threshold`.
 const SHORT_NAME: usize = 10;
@@ -197,6 +200,12 @@ fn matters(k: Kind) -> bool {
         k,
         Kind::Block
             | Kind::FieldList
+            | Kind::CaseList
+            | Kind::ArmList
+            | Kind::Enum
+            | Kind::PartList
+            | Kind::PatList
+            | Kind::LiteralPat
             | Kind::ParamList
             | Kind::ArgList
             | Kind::ArrayExpr
@@ -281,7 +290,7 @@ impl<'a> Layout<'a> {
             let last = end.saturating_sub(1);
             let has_block = last_block > start;
             match kind {
-                Kind::Block | Kind::FieldList => {
+                Kind::ArmList | Kind::Block | Kind::CaseList | Kind::FieldList => {
                     if self.mark_block(id, start, last) {
                         blocks.push(last);
                         last_block = last;
@@ -291,9 +300,10 @@ impl<'a> Layout<'a> {
                     self.items.push(id);
                     self.mark(start, LINE | ITEM);
                 }
-                Kind::ParamList | Kind::ArgList | Kind::ArrayExpr | Kind::StructExpr => {
+                Kind::ParamList | Kind::ArgList | Kind::ArrayExpr | Kind::StructExpr | Kind::PartList | Kind::PatList => {
                     let open = if kind == Kind::StructExpr { start.saturating_add(1) } else { start };
-                    let attached = if matches!(kind, Kind::ParamList | Kind::ArgList) { ATTACHED } else { 0 };
+                    let attached =
+                        if matches!(kind, Kind::ParamList | Kind::ArgList | Kind::PartList | Kind::PatList) { ATTACHED } else { 0 };
                     self.mark(open, attached | if has_block { FORCE } else { 0 });
                     if self.kind(last.saturating_sub(1)) == Kind::Comma {
                         self.mark(last.saturating_sub(1), TRAILING);
@@ -305,6 +315,7 @@ impl<'a> Layout<'a> {
                     }
                 }
                 Kind::PrefixExpr | Kind::RefExpr | Kind::RefType => self.mark(start, PREFIX),
+                Kind::LiteralPat if self.kind(start) == Kind::Minus => self.mark(start, PREFIX),
                 Kind::IfExpr if tree.children_rev(id).next().is_some_and(|c| tree.kind(c) == Kind::IfExpr) => {
                     // An `else if` is never on one line, so what its last `if` had taken back is again.
                     if let Some(c) = tree.children_rev(id).next()

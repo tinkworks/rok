@@ -4,6 +4,8 @@
 // Offsets and lengths come from the text: checked math only.
 #![deny(clippy::arithmetic_side_effects)]
 
+#[cfg(test)]
+mod cases;
 mod code;
 mod decode;
 mod edit;
@@ -706,7 +708,7 @@ mod contracts {
 mod unbuilt {
     use super::*;
 
-    const RESERVED: &str = "const dyn enum extern for impl in move none pub self Self throw throws trait type use when where with";
+    const RESERVED: &str = "const dyn extern for impl in move none pub self Self throw throws trait type use when where with";
     const IN_PLACE: &str = "as ensures framework kernel macro model needs ok old op check property requires result secret view";
 
     fn codes(text: &str) -> Vec<Code> {
@@ -716,7 +718,7 @@ mod unbuilt {
         // However it is cut.
         let all: Vec<usize> = text.match_indices('\n').map(|(i, _)| i.saturating_add(1)).collect();
         assert!(pieces::parse_cut(text, &all, &mut 0).unwrap() == t, "{text}");
-        t.diagnostics().iter().map(|d| d.code).collect()
+        t.errors().iter().map(|d| d.code).collect()
     }
 
     #[test]
@@ -795,7 +797,6 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
             "property adds(a: i64) requires a > 0 { a + 1 > a }",
             "model queue { op push(x: i64) requires a { b } check { c } }",
             // Without its end, up to the next item.
-            "enum E",
             "use a",
             "pub",
         ] {
@@ -805,7 +806,7 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
                 "{item}"
             );
             // In a body it is no better.
-            if !["view", "kernel", "macro", "property", "model", "enum E\n", "use a\n", "pub\n"]
+            if !["enum", "view", "kernel", "macro", "property", "model", "use a\n", "pub\n"]
                 .iter()
                 .any(|w| format!("{item}\n").starts_with(w))
             {
@@ -866,10 +867,12 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
             "break | x | x;",
             "for i in 0..n { g(i); }",
             "for x in &xs { if x { break; } }",
-            "when x { A -> 1, B(y) | C -> { y } else -> 2 }",
+            "when x { A -> 1\n B(y) | C -> { y } else -> 2 }",
             "let a = when { x > 1 -> 1 else -> 2 };",
             "with Fs.read_only(), Net.none() { g(); }",
             "throw E.Bad(1);",
+            "if let a = b { a }",
+            "while let mut a = b { a } g();",
             "if a { throw b }",
             "g(|x| x + 1);",
             "g(|| 1, 2);",
@@ -922,6 +925,8 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
             ("pub view", "struct B {}"),
             ("kernel", "fn b() {}"),
             ("extern", "fn b();"),
+            ("pub", "enum B { a }"),
+            ("view", "enum B { a }"),
             ("pub // c\n", "fn b() {}"),
         ] {
             let text = format!("fn a() {{}}\n{word}\n{item}\nfn c() {{}}\n");
@@ -954,7 +959,7 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
 #[cfg(test)]
 mod props {
     use super::*;
-    use crate::testgen::{PIECES, Rng, damaged, program, program_and_strings};
+    use crate::testgen::{PIECES, Rng, cases, damaged, program, program_and_strings};
 
     const CASES: u64 = 1000;
 
@@ -1156,7 +1161,7 @@ mod props {
 
     /// What makes cuts go wrong: comments and nesting left open, and items that start in them.
     fn trouble(rng: &mut Rng) -> String {
-        match rng.below(16) {
+        match rng.below(18) {
             0 => "/*\n".into(),
             1 => "\n*/".into(),
             2 => "\n/* a\nfn b() {}\n*/\n".into(),
@@ -1177,22 +1182,29 @@ mod props {
             13 => {
                 rng.pick(&["pub", "view", "pub view", "kernel", "pub // c", "extern", "x: ", "f\"{x"]).to_string()
                     + "\n"
-                    + rng.pick(&["fn", "struct"])
+                    + rng.pick(&["fn", "struct", "enum"])
                     + " b"
             }
             14 => {
                 rng.pick(&["impl A {", "pub trait B {", "enum C", "const D: i64 = ", "model e {", "use f", "when g {", "|h| "]).to_string()
                     + "\nfn b() {}\n"
             }
+            // An arm that is open where an item starts, and an `fn (` in one.
+            15 => {
+                rng.pick(&["when x {", "when { a ->", "when x {\nA(", "A -> 1 ", "if let a ", "enum C { A(", "match x {", "| B => "])
+                    .to_string()
+                    + rng.pick(&["\nfn (", " fn (", "\nenum D {", " enum D", "\n(", "\n| B ->", "\n    fn (a) -> 1"])
+            }
+            16 => "\nenum\n".into(),
             _ => rng.pick(PIECES).into(),
         }
     }
 
-    /// `text` with a line begun before most `fn`s and `struct`s, and up to two bits of trouble.
+    /// `text` with a line begun before most `fn`s, `struct`s and `enum`s, and up to two bits of trouble.
     fn with_cuts(rng: &mut Rng, text: &str) -> String {
         let mut out = String::new();
         for word in text.split_inclusive(' ') {
-            if (word.starts_with("fn") || word.starts_with("struct")) && rng.chance(80) {
+            if ["enum", "fn", "struct"].iter().any(|k| word.starts_with(k)) && rng.chance(80) {
                 out.push('\n');
             }
             out.push_str(word);
@@ -1207,18 +1219,19 @@ mod props {
     fn texts(rng: &mut Rng) -> [String; 4] {
         let mut text = String::new();
         for _ in 0..=rng.below(3) {
-            text.push_str(&program(rng.next(), false));
+            let seed = rng.next();
+            text.push_str(&if rng.chance(60) { cases(seed, false) } else { program(seed, false) });
         }
         let damaged = with_cuts(rng, &text);
         let mut pieces = String::new();
         let mut bytes = Vec::new();
         for _ in 0..rng.below(100) {
             pieces.push_str(rng.pick(PIECES));
-            pieces.push_str(rng.pick(&["", "", " ", "\nfn ", "\nstruct ", "\npub\nfn ", "\nview\nstruct "]));
+            pieces.push_str(rng.pick(&["", "", " ", "\nfn ", "\nstruct ", "\nenum ", "\npub\nfn ", "\nview\nstruct "]));
             bytes.extend((0..rng.below(8)).map(|_| u8::try_from(rng.next() & 0xFF).unwrap()));
-            bytes.extend_from_slice(rng.pick(&["", "\nfn", "\nstruct", "/*", "*/"]).as_bytes());
+            bytes.extend_from_slice(rng.pick(&["", "\nfn", "\nstruct", "\nenum", "/*", "*/"]).as_bytes());
         }
-        let clean = text.replace("fn ", "\nfn ").replace("struct ", "\nstruct ");
+        let clean = text.replace("fn ", "\nfn ").replace("struct ", "\nstruct ").replace("enum ", "\nenum ");
         [clean, damaged, pieces, String::from_utf8_lossy(&bytes).into_owned()]
     }
 
@@ -1307,13 +1320,29 @@ mod props {
             0..5 => rng.pick(PIECES).to_string(),
             5 => trouble(rng),
             6 => rng
-                .pick(&["\n", "\nfn ", "\nstruct ", "fn", "\n\n", "*/\n", "/*\n", "\u{FEFF}", "pub\n", "\nkernel\n", "pub ", "fn("])
+                .pick(&[
+                    "\n",
+                    "\nfn ",
+                    "\nstruct ",
+                    "fn",
+                    "\n\n",
+                    "*/\n",
+                    "/*\n",
+                    "\u{FEFF}",
+                    "pub\n",
+                    "\nkernel\n",
+                    "pub ",
+                    "fn(",
+                    "\nenum ",
+                    "\n(",
+                ])
                 .to_string(),
             7 => {
                 let (a, b) = (line(rng), line(rng));
                 text[a.min(b)..a.max(b)].to_string()
             }
             8 => program(rng.next(), false),
+            9 => cases(rng.next(), false),
             _ => String::new(),
         };
         format!("{}{new}{}", &text[..at], &text[to..])
@@ -1377,7 +1406,7 @@ mod props {
     fn typing_a_program_gives_the_tree_of_each_prefix() {
         let mut rng = Rng(0x7E47);
         for seed in 0..10 {
-            for text in [with_cuts(&mut rng, &program(seed, false)), damaged(seed, &mut rng)] {
+            for text in [with_cuts(&mut rng, &program(seed, false)), with_cuts(&mut rng, &cases(seed, false)), damaged(seed, &mut rng)] {
                 let mut tree = parse("").unwrap();
                 let mut before = "";
                 let ends = || text.char_indices().map(|(i, c)| i.saturating_add(c.len_utf8()));

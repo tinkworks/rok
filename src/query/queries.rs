@@ -100,7 +100,7 @@ impl DefSyntaxData {
         let tokens = self.tree.tokens();
         // In a definition without errors a comma before a closing bracket is a list's trailing one. With
         // errors it may be what is wrong, as in `f(,)`, and `rok fmt` leaves such a file alone.
-        let clean = Ast::new(&self.tree, &self.text).errors().next().is_none();
+        let clean = Ast::new(&self.tree, &self.text).is_formattable();
         let closes = |k: Kind| matches!(k, Kind::RParen | Kind::RBracket | Kind::RBrace);
         (start..end).filter(move |&t| match tokens.kind(t) {
             Kind::Eof => false,
@@ -113,8 +113,39 @@ impl DefSyntaxData {
         self.form_indices(start, end).map(|t| (self.tree.tokens().kind(t), self.tree.token_text(&self.text, t)))
     }
 
-    fn hash_form(&self, domain: &'static str, start: usize, end: usize) -> ContentHash {
-        hash_tokens(domain, &self.text, self.form_indices(start, end).map(|t| self.tree.tokens().span(t)))
+    /// Which of the form's tokens begin an arm of a `when`, by their number in it. A line break may end an arm, so the tokens
+    /// alone don't say: `A -> f` with `(b) -> 1` on the next line is two arms, and `A -> f(b) -> 1` is one with a mistake.
+    /// In a definition with a mistake it is every token that begins a line: what is left out may end there.
+    fn lines(&self) -> Vec<u32> {
+        let tokens = self.tree.tokens();
+        if !Ast::new(&self.tree, &self.text).is_formattable() {
+            let form = self.form_indices(0, tokens.len()).zip(0..);
+            return form.filter(|&(t, _)| tokens.breaks_line(self.text.as_bytes(), t)).map(|(_, n)| n).collect();
+        }
+        if !(0..tokens.len()).any(|t| tokens.kind(t) == Kind::WhenKw) {
+            return Vec::new();
+        }
+        let nodes = (0..=self.tree.root().0).map(NodeId);
+        let mut starts: Vec<usize> = nodes
+            .filter(|&n| self.tree.kind(n) == Kind::Arm && self.tree.arm_begins(&self.text, n))
+            .map(|n| self.tree.token_range(n).0)
+            .collect();
+        starts.sort_unstable();
+        let mut starts = starts.into_iter().peekable();
+        let form = self.form_indices(0, tokens.len()).zip(0..);
+        form.filter_map(|(t, n)| starts.next_if(|&s| s <= t).map(|_| n)).collect()
+    }
+
+    /// The hash of the whole form. One in which no line matters has that of its tokens.
+    fn hash(&self) -> ContentHash {
+        let tokens = self.form_indices(0, self.tree.tokens().len()).map(|t| self.tree.tokens().span(t));
+        let hash = hash_tokens("form", &self.text, tokens);
+        let lines = self.lines();
+        if lines.is_empty() {
+            return hash;
+        }
+        let lines: Vec<u8> = lines.iter().flat_map(|n| n.to_le_bytes()).collect();
+        StableHasher::new("form with lines").write_bytes(&hash.0).write_bytes(&lines).finish()
     }
 }
 
@@ -145,13 +176,15 @@ fn hash_tokens(domain: &'static str, text: &str, spans: impl Iterator<Item = Spa
 }
 
 impl Value for Form {
-    /// The tree's shape is a function of the tokens, so they are what is compared and hashed.
+    /// The tree's shape is a function of the tokens and of where the arms of a `when` begin, so these are what is
+    /// compared and hashed.
     fn same(&self, old: &Self) -> bool {
-        self.is_gone() == old.is_gone() && self.all_tokens().eq(old.all_tokens())
+        let lines = |f: &Self| f.0.as_ref().map_or_default(|d| d.lines());
+        self.is_gone() == old.is_gone() && self.all_tokens().eq(old.all_tokens()) && lines(self) == lines(old)
     }
 
     fn fingerprint(&self, _: &Db) -> ContentHash {
-        self.0.as_ref().map_or_else(absent, |d| *d.form_hash.get_or_init(|| d.hash_form("form", 0, d.tree.tokens().len())))
+        self.0.as_ref().map_or_else(absent, |d| *d.form_hash.get_or_init(|| d.hash()))
     }
 }
 

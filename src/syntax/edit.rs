@@ -1,7 +1,7 @@
 //! The tree of a text after an edit, from the tree before it: only the items the edit touches are lexed
 //! and parsed.
 //!
-//! It is the rule of `pieces.rs` again. A line that begins with `fn` or `struct`, and is an item of the old
+//! It is the rule of `pieces.rs` again. A line that begins with `fn`, `struct` or `enum`, and is an item of the old
 //! tree, is a place where the lexer and the parser start afresh. What is before the last one in front of
 //! the edit reads the same text as before, up to and including that keyword, which is as far as it looks.
 //! What is after the first one behind the edit reads the same text too, if the lexer and the parser get
@@ -168,6 +168,7 @@ impl Tree {
         if let Some(root) = self.nodes.last_mut() {
             *root = Node { kind: Kind::File, start: 0, end: index(self.tokens.kinds.len()), first: 0 };
         }
+        self.unchecked = (self.unchecked || piece.unchecked) && self.nodes.iter().any(|n| n.kind.is_unchecked());
         let errors = kept.saturating_add(piece.diagnostics.len());
         self.diagnostics.splice(kept..gone, piece.diagnostics.into_iter().map(|d| Diagnostic { span: shifted(d.span, start), ..d }));
         self.diagnostics.iter_mut().skip(errors).for_each(|d| d.span = shifted(d.span, byte));
@@ -177,7 +178,7 @@ impl Tree {
 }
 
 fn is_keyword(kind: Kind) -> bool {
-    matches!(kind, Kind::FnKw | Kind::StructKw)
+    matches!(kind, Kind::EnumKw | Kind::FnKw | Kind::StructKw)
 }
 
 /// Bytes compared at once, which the compiler vectorizes.
@@ -306,6 +307,11 @@ mod tests {
         let work = same(&text, &edit(1, "/*"));
         assert!((500 * item.len()..=2 * 510 * item.len()).contains(&work), "{work}");
         assert_eq!(same(&text, &text), 0);
+        // An `enum` begins an item as well as they do.
+        let item = "\nenum E { A, B }";
+        let (before, after) = (item.repeat(500), item.repeat(500));
+        let work = same(&format!("{before}{after}"), &format!("{before}{}{after}", item.replace('A', "A(a: b)")));
+        assert!(work <= 5 * item.len(), "{work}");
     }
 
     /// An `fn (` in a closure's parameters is a type, and an item once it begins a line.
