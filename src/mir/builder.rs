@@ -557,6 +557,10 @@ impl Builder {
         self.builtin(Builtin::PrintI64, Ty::UNIT, number);
     }
 
+    pub fn debug(&mut self, value: Arg) {
+        self.builtin(Builtin::Debug, Ty::UNIT, value);
+    }
+
     /// `ty` is the `&mut [T]` it gives.
     pub fn alloc_array(&mut self, len: Arg, ty: Ty) -> Arg {
         self.builtin(Builtin::AllocArray, ty, len)

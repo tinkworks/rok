@@ -174,6 +174,8 @@ fn nothing_outside_can_be_reached() {
     assert_eq!(why.message(&|_| "g"), "this can't run while compiling: `g` prints");
     assert_eq!(rok(text, vec![Value::i64(0)], LIMITS).result, Ok(Value::i64(0)), "`g` isn't called");
     let why = failed(rok("fn f() { print(\"x\"); }", vec![], LIMITS));
+    let shown = failed(rok("fn f() -> i64 { debug(1); 2 }", vec![], LIMITS));
+    assert_eq!((shown.why, shown.at.is_some()), (Cause::Prints(DefId(0)), true));
     assert_eq!((why.why, why.at.is_some()), (Cause::Prints(DefId(0)), true));
     // What is left of the interpreter's own ways out.
     assert_eq!(failed(rok("fn f() { }", vec![], LIMITS)).why, Cause::NoValue);

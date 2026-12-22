@@ -63,6 +63,11 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
      line added above changes no compiled code.
    - It doesn't count as touching anything, so it doesn't stop a result from being reused, and its line is then missing.
    - The release build gives an error for each `debug` that is left, with a fix that removes it. A test shows its lines if it fails.
+   - **Built so far:** `i64`, `u64`, `bool` and string literals. A struct, an array or a reference is an error that says what to write instead. A string is
+     shown as it is, without quotes, so one with a line break takes several lines. `rok run` writes `sum.rok:3:5: debug: 12`, the place first, as in an error,
+     so that a terminal or an editor can open it; a program that is run by itself still writes the node. If the line can't be written, the
+     program goes on. The Cranelift back end, which release builds will use, refuses a function with a `debug`. The error with its fix comes when `rok build` can
+     make a release build. In a constant that is computed while compiling it is refused, as `print` is ([comptime.md](comptime.md)).
 
 ### Giving less
 
@@ -355,7 +360,7 @@ G runtime, I library, J library and tools. Inside a lane they go one after the o
 | A1 | Reserve `with` and the rest; the ranges of codes | `syntax/{kind,lexer,string}.rs`, docs/syntax.md | #126 |
 | A4, A6 | `needs` on the first line; `with` among the expressions; both formatted | `parser/`, `fmt/`: `first_line.rs`, `exprs.rs` | A2, the split of the parser |
 | B4 | The set in the signature; R0501 to R0503; `print` needs `Out`, `main` has it | `check/{signature,needs}.rs` | A4, B3 (folders) |
-| D1 | `debug(x)` for numbers, `bool`s and literals | `lower/function.rs`, `check/checker/calls.rs` | |
+| D1 | `debug(x)` for numbers, `bool`s and literals | built: `check/checker/calls.rs`, `mir/interp.rs`, `arm64/runtime.rs`, `cli/launch.rs` | |
 | G2 | The start function's record; `Clock.now`, `Clock.date`, `Random.u64`, `Env.cores` | `arm64/runtime.rs`, `std/clock.rok` | G1 (`alloc`) |
 | D2 | The hidden parameter, and `print` through it | `lower/needs.rs`, `arm64/runtime.rs` | B4, G2 |
 | J1 | The one fix for a whole chain, and the chain on hovering | `cli/fix`, `lsp/` | B4, #130 |

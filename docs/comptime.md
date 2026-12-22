@@ -23,7 +23,7 @@ Everything here is *ours* unless it says **owner**.
   `quick` does in the emulator (`tests/comptime.rs`). A release build wraps on overflow: there a call that would have wrapped is still an
   error, for the interpreter always checks (**owner**, [design.md](design.md)).
 - **Nothing outside.** The interpreter has no way to read a file, the time or the environment. A function that prints is refused, at
-  the `print`, when it is called, even if that `print` wouldn't be reached, since its signature will say it one day.
+  the `print` or `debug`, when it is called, even if that wouldn't be reached: of a `print`, its signature will say it one day.
 - **It always ends,** at the latest at a limit: of steps, of memory, and of how many functions are inside each other. Taking the
   value out costs steps too.
 - **No `unsafe`,** and a deep recursion uses the interpreter's memory, not the compiler's stack.
@@ -97,7 +97,7 @@ code yet: it comes with the syntax.
 |---|---|
 | the function stopped itself | overflow, an index out of bounds, division by zero, a conversion that doesn't fit |
 | a limit | `while true {}`, endless recursion, `alloc_array(100000000)` |
-| it prints | `print_i64(x)` in it or in something it calls |
+| it prints | `print_i64(x)` or `debug(x)` in it or in something it calls |
 | something it calls has an error | |
 | its arguments or its result are no values | a `&[i64]` |
 
@@ -171,9 +171,8 @@ For the owner:
 1. The form of a constant, above.
 2. **The limits,** and who may raise them. Proposed: the numbers above for everyone, and later a higher limit written at the constant that
    needs it, so that a slow build has a visible reason; not in `rok.toml`, where it would hide it.
-3. **`debug(x)` while compiling,** once it exists. Proposed: let through, and shown as a note of the build
-   that runs the call. A build that finds the value saved doesn't run it and shows nothing, unless we keep the lines with
-   the value. `print` stays refused.
+3. **`debug(x)` while compiling** is to be a note of the build that runs the call, with an option of the compiler that runs it in every
+   build (the owner's decision, 2026-12-22). The option's name is open. Until this is built, `debug` is refused as `print` is, and `print` stays refused.
 
 Later:
 

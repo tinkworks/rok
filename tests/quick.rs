@@ -42,11 +42,12 @@ fn said(why: Why) -> &'static str {
 fn interpreted(p: &Program) -> Result<Ended, Stop> {
     let limits = Limits { steps: 1_000_000, memory: 64 << 20 };
     let ran = run(p, &Target::AARCH64_MACOS, limits, p.def("main").unwrap(), &[]);
+    let mut errors = ran.debugged.lines(|d| p.names[d.0 as usize].clone());
     match ran.result {
-        Ok(_) => Ok(Ended { output: ran.output, errors: Vec::new(), how: How::Exit(0) }),
+        Ok(_) => Ok(Ended { output: ran.output, errors, how: How::Exit(0) }),
         Err(Stop::Panic { why, def, node }) => {
-            let errors = format!("panic: {} at node {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
-            Ok(Ended { output: ran.output, errors: errors.into(), how: How::Trap(1) })
+            errors.extend_from_slice(format!("panic: {} at node {} of {}\n", said(why), node.0, p.names[def.0 as usize]).as_bytes());
+            Ok(Ended { output: ran.output, errors, how: How::Trap(1) })
         }
         Err(e) => Err(e),
     }
@@ -192,6 +193,33 @@ fn the_smallest_number_divided_by_minus_one_stops_in_the_emulator() {
     // An overflow still says so.
     let p = parse("fn main() {\n%0 = checked_add 9223372036854775807i64, 1i64 @4\ndiscard %0\nreturn\n}\n").unwrap();
     let expected = Ended { output: Vec::new(), errors: b"panic: integer overflow at node 4 of main\n".to_vec(), how: How::Trap(1) };
+    assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
+}
+
+/// `debug` of each type that it takes, at the ends of its range, from a register, a constant and memory. It is no part of the
+/// output, and what comes after a value stays in its register or place.
+#[test]
+fn debug_shows_the_same_in_the_emulator() {
+    let mut text =
+        "fn show(_0: i64, _1: u64, _2: bool, _3: str) {\ndebug _0 @1\ndebug _1 @2\ndebug _2 @3\ndebug _3 @70000\nreturn\n}\n".to_owned();
+    text += "fn main() {\nlive _0: [u64; 2]\n_0 = fill 18446744073709551615u64\n%0 = load _0[1u64]\ndebug %0 @7\n";
+    let mut want = "debug at node 7 of main: 18446744073709551615\n".to_owned();
+    for (signed, unsigned, truth, shown) in [
+        (i64::MIN, u64::MAX, true, ""),
+        (i64::MAX, 1 << 63, false, "Grüße: 1\\n2"),
+        (-1, (1 << 63) - 1, true, "x"),
+        (0, 0, false, "x"),
+        (10, u64::MAX - 5, true, "x"),
+    ] {
+        text += &format!("call show({signed}i64, {unsigned}u64, {truth}, \"{shown}\")\n");
+        let shown = shown.replace("\\n", "\n");
+        want += &format!("debug at node 1 of show: {signed}\ndebug at node 2 of show: {unsigned}\n");
+        want += &format!("debug at node 3 of show: {truth}\ndebug at node 70000 of show: {shown}\n");
+    }
+    text += "print_i64 1i64\n%1 = checked_add 9223372036854775807i64, 1i64 @9\ndebug %1\nreturn\n}\n";
+    want += "panic: integer overflow at node 9 of main\n";
+    let p = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let expected = Ended { output: b"1\n".to_vec(), errors: want.into(), how: How::Trap(1) };
     assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
 }
 

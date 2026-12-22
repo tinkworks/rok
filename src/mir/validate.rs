@@ -810,6 +810,10 @@ impl<'b> Checker<'b> {
                 let (param, ok) = match which {
                     Builtin::Print => (Ty::STR, ty == Ty::UNIT),
                     Builtin::PrintI64 => (Ty::I64, ty == Ty::UNIT),
+                    Builtin::Debug => {
+                        let shows = [Ty::I64, Ty::U64, Ty::BOOL, Ty::STR].contains(&found);
+                        (if shows { found } else { Ty::I64 }, ty == Ty::UNIT)
+                    }
                     Builtin::AllocArray => {
                         let len = matches!(types.kind(found), TypeKind::Scalar(Scalar { kind, lanes: 1, .. }) if kind != ScalarKind::Bool);
                         let slice =

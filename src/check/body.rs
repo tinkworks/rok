@@ -110,6 +110,7 @@ numbered! {
     /// `Len` is `x.len()`: its argument is a reference to a slice, whatever `x` is, and its result an `i64`.
     /// `Copy` is `x.copy()`: its argument is a `&T`, whether `x` is one or a `T`, and its result a `T`, which is a
     /// number, a `bool`, an array or a struct.
+    /// `Debug` takes an `i64`, a `u64`, a `bool` or a string, and gives nothing.
     Builtin {
         Print,
         PrintI64,
@@ -118,6 +119,7 @@ numbered! {
         ToU64,
         Len,
         Copy,
+        Debug,
     }
 }
 
@@ -139,6 +141,7 @@ impl Builtin {
             Builtin::ToU64 => "u64",
             Builtin::Len => "len",
             Builtin::Copy => "copy",
+            Builtin::Debug => "debug",
         }
     }
 

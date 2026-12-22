@@ -54,6 +54,8 @@ pub enum Error {
     TooLarge,
     /// The locals kept in memory need more than a frame may hold: Cranelift's limit, 1 GiB on x86-64.
     FrameTooLarge,
+    /// It has a `debug`, which no release build may have (the owner's decision, docs/capabilities.md).
+    Debug,
     /// Cranelift refused what it was given: a mistake in this back end.
     Cranelift(String),
     Artifact(ArtifactError),
@@ -71,6 +73,7 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "the Cranelift back end can't make code for {what} yet"),
             Self::TooLarge => f.write_str("a type is too large for the address space"),
             Self::FrameTooLarge => f.write_str("a function's frame is too large: its locals need more than 1 GiB of stack"),
+            Self::Debug => f.write_str("a release build can't have a `debug`: remove it"),
             Self::Cranelift(e) => write!(f, "Cranelift refused the code made for it, which is a mistake in this back end: {e}"),
             Self::Artifact(e) => e.fmt(f),
         }

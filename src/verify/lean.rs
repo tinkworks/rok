@@ -872,7 +872,7 @@ impl<'a> Fun<'a> {
             | Op::Convert { .. }
             | Op::Call { .. }
             | Op::CallBuiltin { .. } => {
-                if let Op::CallBuiltin { which: Builtin::Print | Builtin::PrintI64, .. } = self.op(id) {
+                if let Op::CallBuiltin { which: Builtin::Print | Builtin::PrintI64 | Builtin::Debug, .. } = self.op(id) {
                     return self.no(id, PRINTING);
                 }
                 if !self.inline[i] {

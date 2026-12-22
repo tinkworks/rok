@@ -2,7 +2,7 @@
 
 The lexer and parser in `src/syntax/` read the subset that [design.md](design.md) lists for the first
 milestone: `i64`, `u64` and `bool`, `let` and `let mut`, functions and recursion, `if`, `while` and
-`loop`, structs passed by value, fixed arrays and slices, `&` and `&mut` parameters. `print_i64` and
+`loop`, structs passed by value, fixed arrays and slices, `&` and `&mut` parameters. `print_i64`, `debug` and
 `alloc_array` are ordinary calls to names the resolver knows, and `f64` literals lex already, for
 `nbody`. String literals parse too, for hello world (#76). [types.md](types.md) says what all of it means. Types such as `i64` are
 names too: the parser doesn't tell them from a struct's name.

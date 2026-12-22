@@ -1,0 +1,19 @@
+fn half(n: u64) -> u64 {
+    debug(n);
+    n / 2
+}
+
+fn main() {
+    let mut i = 0;
+    let r = &mut i;
+    *r += 1;
+    debug(*r);
+    debug(1);
+    debug(-1);
+    debug(half(18446744073709551615) > 7);
+    debug("text");
+    debug(if i > 0 { "a" } else { "b" });
+    let p = [1u64, 2];
+    debug(p[1]);
+    debug(p.len());
+}

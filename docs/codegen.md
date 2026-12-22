@@ -209,6 +209,7 @@ half a cycle, since a cycle has room for only so many branches.
 | `rok.rt.start` | | the entry: calls the program's `main`, returns 0, or the number that `main` returns, which stops the program if it isn't from 0 to 255. Made for each program, since it names `main` |
 | `rok.rt.print` | x0, x1: a string's address and length | writes it and a newline to the output |
 | `rok.rt.print_i64` | x0: a number | writes it in decimal and a newline |
+| `rok.rt.debug` | x0, x1: a value, and its length if it is a string; x2: its kind (`Shown`); x3, x4: a place and a name | writes `debug at node 57 of stamped: 12` and a newline to the error output, in several writes. If that fails, the program goes on |
 | `rok.rt.alloc_array` | x0, x1: a count and an element's size | gives the address of that many zeros, or 0 without memory. Call it through `Asm::alloc_array`, which checks |
 | `rok.rt.panic` | x0, x1: a message; x2, x3: a name and a place | writes them to the error output, then `brk #1` |
 | `rok.rt.panic.*` | x0, x1: a name and a place | `panic` with the message for one kind of failure |

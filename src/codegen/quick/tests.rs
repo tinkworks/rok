@@ -45,12 +45,13 @@ fn said(why: Why) -> &'static str {
 
 fn interpreted(p: &Program) -> Option<Ended> {
     let limits = Limits { steps: 5_000_000, memory: 64 << 20 };
-    let Run { result, output, .. } = run(p, &Target::AARCH64_MACOS, limits, p.def("main").unwrap(), &[]);
+    let Run { result, output, debugged, .. } = run(p, &Target::AARCH64_MACOS, limits, p.def("main").unwrap(), &[]);
+    let mut errors = debugged.lines(|d| p.names[d.0 as usize].clone());
     match result {
-        Ok(_) => Some(Ended { output, errors: Vec::new(), how: How::Exit(0) }),
+        Ok(_) => Some(Ended { output, errors, how: How::Exit(0) }),
         Err(Stop::Panic { why, def, node }) => {
-            let errors = format!("panic: {} at node {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
-            Some(Ended { output, errors: errors.into(), how: How::Trap(1) })
+            errors.extend_from_slice(format!("panic: {} at node {} of {}\n", said(why), node.0, p.names[def.0 as usize]).as_bytes());
+            Some(Ended { output, errors, how: How::Trap(1) })
         }
         Err(_) => None,
     }
@@ -80,7 +81,12 @@ fn the_samples_of_the_mir_do_the_same_in_the_interpreter_and_the_emulator() {
     for seed in 0..3000 {
         // The generator makes vectors too, which this back end refuses. Their lanes away, the program is one like the others.
         let text = sample::program(seed).print();
-        let Ok(p) = parse(&text.replace("i32x4", "i32")) else { continue };
+        let mut text = text.replace("i32x4", "i32");
+        if seed % 2 == 0 {
+            // Both write a number, and here nearly all else is alike.
+            text = text.replace("print_i64 ", "debug ");
+        }
+        let Ok(p) = parse(&text) else { continue };
         let Some(expected) = interpreted(&p) else { continue };
         let image = built(&p, 0).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", p.print()));
         let ended = emulator::execute(image.bytes(), Writes::ALL, |_, _| {});

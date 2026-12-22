@@ -76,6 +76,20 @@ fn what_is_printed_reads_back_as_the_same_mir() {
     assert_eq!(seen.len(), 31, "the samples have every operation");
 }
 
+/// `debug` keeps the place, beside the output, of each value it shows, also in a program that stops later.
+#[test]
+fn debug_is_read_written_and_run() {
+    let text = "fn f(_0: str) {\n  debug _0 @3\n  return\n}\nfn main() {\n  debug 18446744073709551615u64 @1\n  call f(\"a\\nb\")\n  \
+                print \"out\"\n  debug -1i64\n  debug false @2\n  %0 = checked_neg -9223372036854775808i64\n  discard %0\n  return\n}\n";
+    let p = parse(text).unwrap();
+    assert_eq!(parse(&p.print()).unwrap().print(), p.print());
+    let ran = main_of(&p, Limits::default());
+    assert_eq!((ran.result.is_err(), ran.output.as_slice()), (true, &b"out\n"[..]));
+    let want = "debug at node 1 of main: 18446744073709551615\ndebug at node 3 of f: a\nb\n\
+                debug at node 0 of main: -1\ndebug at node 2 of main: false\n";
+    assert_eq!(String::from_utf8(ran.debugged.lines(|d| &p.names[d.0 as usize])).unwrap(), want);
+}
+
 #[test]
 fn a_mistake_in_a_text_is_found_on_its_line() {
     let body = |lines: &str| wrong(&format!("fn main() {{\n{lines}\n}}\n"));
@@ -85,6 +99,7 @@ fn a_mistake_in_a_text_is_found_on_its_line() {
     assert_eq!(body("  %0 = not 300u8\n  return"), "line 2: 300 doesn't fit");
     assert_eq!(body("  live _0: i64\n  print_i64 _0\n  return"), "line 3: _0 is read and may hold nothing");
     assert_eq!(body("  print true\n  return"), "line 2: bool where str is needed");
+    assert_eq!(body("  debug 1u8\n  return"), "line 2: u8 where i64 is needed");
     assert_eq!(body("  break '0"), "line 2: no loop around this is named '0");
     assert_eq!(body("  } else {\n  return"), "line 2: expected `fn` or `struct`, found `else`");
     assert_eq!(body("  print \"a\n  return"), "line 2: a string doesn't end");

@@ -70,6 +70,7 @@ order of whatever can be seen: calls, prints and stops.
 | `checked_`, `wrapping_` or `clamping_convert x to T` | an integer as another type: stops, keeps the bits, or takes the nearest |
 | `call f(x)`, `_1 = call f(x)` | a call; the second form is for a result that is no value |
 | `print x`, `print_i64 x`, `alloc_array n to T` | the runtime's |
+| `debug x` | shows an `i64`, a `u64`, a `bool` or a string on the error output, with this operation's node and the function's name. The interpreter keeps these apart from the output (`Run::debugged`) |
 | `discard %0` | uses up a value |
 | `if x {`, `} else {`, `loop '0 {`, `on_exit 1 {`, `on_exit 2, _3: T {`, `}` | regions |
 | `break '0`, `break '0 unless x`, `continue '0`, `return x`, `exit 1`, `exit 2, x` | ways out |

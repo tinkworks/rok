@@ -52,6 +52,8 @@ pub(super) struct Eval<'v> {
     code: &'v dyn Code,
     cells: Vec<V>,
     pub(super) output: String,
+    /// What `debug` showed, as a compiled program writes it.
+    pub(super) debugged: String,
     fuel: u32,
     depth: u32,
 }
@@ -109,7 +111,7 @@ fn operate(op: BinOp, ty: Ty, a: u64, by: Ty, b: u64) -> Result<u64, Why> {
 
 impl<'v> Eval<'v> {
     pub(super) fn new(view: View<'v>, code: &'v dyn Code) -> Self {
-        Eval { view, code, cells: Vec::new(), output: String::new(), fuel: 5_000, depth: 0 }
+        Eval { view, code, cells: Vec::new(), output: String::new(), debugged: String::new(), fuel: 5_000, depth: 0 }
     }
 
     /// Runs a function.
@@ -260,6 +262,16 @@ impl<'v> Eval<'v> {
                 match (which, arg) {
                     (Builtin::Print, V::Text(s)) => self.output += &(s + "\n"),
                     (Builtin::PrintI64, V::Bits(x)) => self.output += &format!("{}\n", x.cast_signed()),
+                    (Builtin::Debug, shown) => {
+                        let shown = match (shown, is(body.list(args)[0])) {
+                            (V::Text(s), _) => s,
+                            (V::Bits(x), Ty::BOOL) => (x == 1).to_string(),
+                            (V::Bits(x), ty) => number(ty, x).to_string(),
+                            (other, _) => panic!("debug of {other:?}"),
+                        };
+                        let (at, name) = (body.expr(e).node.0, self.view.def_key(f.def).name);
+                        self.debugged += &format!("debug at node {at} of {name}: {shown}\n");
+                    }
                     (Builtin::AllocArray, V::Bits(n)) => {
                         let TypeKind::Ref { to, .. } = body.types.kind(ty) else { panic!("no reference to an array") };
                         let TypeKind::Slice { elem } = body.types.kind(to) else { panic!("no slice") };

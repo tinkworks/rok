@@ -27,7 +27,7 @@ The subset, on aarch64-darwin, from source to a running executable:
 
 What the subset holds: `i64`, `u64` and `bool`; `let` and `let mut`; functions and recursion; `if`,
 `while` and `loop`; structs passed by value; fixed arrays and slices with bounds checks; `&` and `&mut`
-parameters; built-in `print_i64` and, for string literals only, `print` (#76); and one `alloc_array` intrinsic
+parameters; built-in `print_i64`, `debug` for one number, `bool` or string literal, and, for string literals only, `print` (#76); and one `alloc_array` intrinsic
 as the only heap. No generics, traits, `String` or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for

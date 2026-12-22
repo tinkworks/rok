@@ -1,5 +1,6 @@
 //! Running a program that was just made: from a file that is gone as soon as it has started.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use super::json::Json;
-use super::program::{PANIC, Program, Stop};
+use super::program::{DEBUG, PANIC, Program, Stop, debugged};
 use super::{Context, Exit, process};
 use crate::link::{Image, write};
 
@@ -68,6 +69,7 @@ pub(super) fn launch(
     name: &Path,
     args: &[std::ffi::OsString],
     limit: Option<Duration>,
+    program: &mut Program,
     context: &mut Context,
 ) -> Result<Ended, Exit> {
     if context.cancelled() || context.caller.gone() {
@@ -85,7 +87,7 @@ pub(super) fn launch(
     let child = write(&path, image).and_then(|()| process::start(&mut command, !context.text));
     let _ = fs::remove_file(&path);
     let _ = fs::remove_dir(&folder);
-    let ended = child.and_then(|child| watch(child, limit, context));
+    let ended = child.and_then(|child| watch(child, limit, &program.places(), context));
     ended.map_err(|e| context.failed_at_all(format!("the program can't be run: {e}"), Exit::Input))
 }
 
@@ -122,9 +124,13 @@ fn ended(status: ExitStatus, last: Vec<u8>, stdout: Kept, stderr: Kept) -> Ended
     Ended { code: code.to_le_bytes()[0], signal, stopped: None, last, stdout, stderr }
 }
 
-/// Passes on what the program writes to its error output, at once, but for a last line that says why it stopped.
-fn relay(mut from: impl Read) -> Vec<u8> {
-    let mut held = Held::default();
+/// Of a function's symbol and a node of its tree, the place as `path:line:column`.
+type Places<'a> = &'a (dyn Fn(&str, u32) -> Option<String> + Sync);
+
+/// Passes on what the program writes to its error output, at once, but for a last line that says why it stopped. A line
+/// of `debug` begins with its place in the source.
+fn relay(mut from: impl Read, places: Places<'_>) -> Vec<u8> {
+    let mut held = Held::new(places);
     let mut bytes = [0; 4096];
     loop {
         match from.read(&mut bytes) {
@@ -144,15 +150,33 @@ fn print(bytes: Vec<u8>) {
 /// The longest line that is held back, in bytes.
 const LONGEST: usize = 4096;
 
-/// Holds back a line that says why a program stopped, for as long as nothing comes after it.
-#[derive(Default)]
-struct Held {
+/// Holds back a line that says why a program stopped, for as long as nothing comes after it, and the start of one that
+/// `debug` writes until its place is there, which comes in pieces.
+struct Held<'a> {
     line: Vec<u8>,
     /// In the middle of another line.
     passing: bool,
+    places: Places<'a>,
+    /// The start of the lines of each `debug` that has a place, and what is shown for it: one may write very many.
+    known: HashMap<Vec<u8>, Vec<u8>>,
 }
 
-impl Held {
+impl<'a> Held<'a> {
+    fn new(places: Places<'a>) -> Self {
+        Held { line: Vec::new(), passing: false, places, known: HashMap::new() }
+    }
+
+    /// The start of a line of `debug`, with its place in the source if that is known.
+    fn placed(&mut self, start: &[u8]) -> Vec<u8> {
+        if let Some(shown) = self.known.get(start) {
+            return shown.clone();
+        }
+        let Some(place) = debugged(start).and_then(|(symbol, node)| (self.places)(symbol, node)) else { return start.to_vec() };
+        let shown = format!("{place}: debug: ").into_bytes();
+        self.known.insert(start.to_vec(), shown.clone());
+        shown
+    }
+
     /// What of all that came so far can be passed on now.
     fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -160,8 +184,21 @@ impl Held {
         rest.extend_from_slice(bytes);
         while !rest.is_empty() {
             let end = rest.iter().position(|&b| b == b'\n').map(|i| i + 1);
-            let start = &rest[..rest.len().min(PANIC.len())];
-            let stop = !self.passing && PANIC.as_bytes().starts_with(start) && end.unwrap_or(rest.len()) <= LONGEST;
+            let line = &rest[..end.unwrap_or(rest.len())];
+            let begins = |with: &str| !self.passing && with.as_bytes().starts_with(&line[..line.len().min(with.len())]);
+            if begins(DEBUG) {
+                if let Some(value) = line.windows(2).position(|w| w == b": ").map(|i| i + 2) {
+                    out.append(&mut self.placed(&rest[..value]));
+                    rest.drain(..value);
+                    self.passing = true;
+                    continue;
+                }
+                if end.is_none() && rest.len() <= LONGEST {
+                    self.line = rest;
+                    break;
+                }
+            }
+            let stop = begins(PANIC) && line.len() <= LONGEST;
             if stop && end.is_none_or(|end| end == rest.len()) {
                 self.line = rest;
                 break;
@@ -203,7 +240,7 @@ impl Kept {
 }
 
 /// Reads what the program writes until it ends, or until it is to be stopped.
-fn watch(mut child: Child, limit: Option<Duration>, context: &Context) -> io::Result<Ended> {
+fn watch(mut child: Child, limit: Option<Duration>, places: Places<'_>, context: &Context) -> io::Result<Ended> {
     let until = limit.map(|limit| Instant::now() + limit);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (done, wait) = mpsc::channel::<()>();
@@ -219,7 +256,7 @@ fn watch(mut child: Child, limit: Option<Duration>, context: &Context) -> io::Re
         let stderr = scope.spawn(move || {
             let (mut kept, mut line) = (Kept::default(), Vec::new());
             match stderr {
-                Some(stderr) if text => line = relay(stderr),
+                Some(stderr) if text => line = relay(stderr, places),
                 Some(stderr) => kept = Kept::read(stderr),
                 None => {}
             }
@@ -250,6 +287,10 @@ fn watch(mut child: Child, limit: Option<Duration>, context: &Context) -> io::Re
         (stdout.join().unwrap_or_default(), stderr, line)
     });
     let last = if text { line } else { stderr.first.split_inclusive(|&b| b == b'\n').next_back().unwrap_or_default().to_vec() };
+    let mut held = Held::new(places);
+    let mut first = held.pass(&stderr.first);
+    first.append(&mut held.line);
+    let stderr = Kept { first, ..stderr };
     Ok(Ended { stopped, ..ended(process::end(&mut child)?, last, stdout, stderr) })
 }
 
@@ -314,13 +355,43 @@ mod tests {
             ("", ""),
         ] {
             for cut in 1..=all.len().clamp(1, 20) {
-                let mut state = Held::default();
+                let mut state = Held::new(&|_, _| None);
                 let passed: Vec<u8> = all.as_bytes().chunks(cut).flat_map(|part| state.pass(part)).collect();
                 assert_eq!(
                     (passed.as_slice(), state.line.as_slice()),
                     (&all.as_bytes()[..all.len() - held.len()], held.as_bytes()),
                     "{cut}"
                 );
+            }
+        }
+    }
+
+    /// However the bytes are cut, the start of each line of `debug` is replaced, and nothing else is.
+    #[test]
+    fn a_line_of_debug_gets_its_place() {
+        let places = |symbol: &str, node: u32| (symbol == "f").then(|| format!("a.rok:{node}:1"));
+        let long = format!("debug at node {}\n", "1".repeat(LONGEST));
+        for (all, shown, held) in [
+            ("debug at node 3 of f: 12\n", "a.rok:3:1: debug: 12\n", ""),
+            ("debug at node 3 of f: a: b\nx\n", "a.rok:3:1: debug: a: b\nx\n", ""),
+            ("debug at node 3 of f: \ndebug at node 4 of f: 1\n", "a.rok:3:1: debug: \na.rok:4:1: debug: 1\n", ""),
+            ("debug at node 3 of f: 1\npanic: x\n", "a.rok:3:1: debug: 1\n", "panic: x\n"),
+            ("panic: x\ndebug at node 3 of f: 1\n", "panic: x\na.rok:3:1: debug: 1\n", ""),
+            // A value that begins like a line of its own.
+            ("debug at node 3 of f: panic: x\n", "a.rok:3:1: debug: panic: x\n", ""),
+            ("debug at node 3 of f: debug at node 4 of f: 1\n", "a.rok:3:1: debug: debug at node 4 of f: 1\n", ""),
+            // Of a function that isn't there, in the middle of a line, or cut off.
+            ("debug at node 3 of g: 1\n", "debug at node 3 of g: 1\n", ""),
+            ("a debug at node 3 of f: 1\n", "a debug at node 3 of f: 1\n", ""),
+            ("debug at node x of f: 1\n", "debug at node x of f: 1\n", ""),
+            ("debug at node 3\nb", "debug at node 3\nb", ""),
+            ("debug at node 3 of f:", "", "debug at node 3 of f:"),
+            (&long, &long, ""),
+        ] {
+            for cut in 1..=all.len().min(30) {
+                let mut state = Held::new(&places);
+                let passed: Vec<u8> = all.as_bytes().chunks(cut).flat_map(|part| state.pass(part)).collect();
+                assert_eq!((passed.as_slice(), state.line.as_slice()), (shown.as_bytes(), held.as_bytes()), "{cut}: {all}");
             }
         }
     }
@@ -336,7 +407,7 @@ mod tests {
         // Time for the shell to start the other one. If it takes longer, this only sees less.
         let limit = Duration::from_millis(500);
         let start = Instant::now();
-        let ended = watch(process::start(&mut command, true).unwrap(), Some(limit), &context).unwrap();
+        let ended = watch(process::start(&mut command, true).unwrap(), Some(limit), &|_, _| None, &context).unwrap();
         assert_eq!((ended.code, ended.stopped), (128 + 9, Some(Stopped::Limit(limit))));
         assert!(start.elapsed() < Duration::from_secs(20), "it waited for the other one");
     }

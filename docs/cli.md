@@ -81,7 +81,8 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
 at once: a program that runs doesn't need its file. So nothing is left, however rok ends, unless it is killed in the
 millisecond between.
 
-The program has the terminal: its input and output are rok's own, and rok only passes on its error output. Ctrl-C ends both.
+The program has the terminal: its input and output are rok's own, and rok only passes on its error output, with file, line and column at the start of each line that
+`debug` writes: `sum.rok:3:5: debug: 12`. Ctrl-C ends both.
 
 **No program outlives rok** when rok ends in an ordinary way: by itself, by a signal that a terminal, a shell or a service manager
 sends to stop it, or because its caller is gone. After `SIGKILL`, which nobody can catch, and signals that report a crash, such as
@@ -145,7 +146,8 @@ The owner's decision, 2026-12-21 (`src/cli/output.rs`).
 
 With `--json` a command prints one JSON object on one line to stdout, and nothing to stderr. A command line that
 doesn't parse is the exception: it is reported as text on stderr, with exit code 2. A program that `rok run --json` runs reads
-nothing, and what it writes is in `stdout` and `stderr`: the first 65,536 bytes of each, with the rest counted in `output_omitted`. If
+nothing, and what it writes is in `stdout` and `stderr`: the first 65,536 bytes of each, with the rest counted in `output_omitted`. The places of `debug`'s lines are
+put in after that, which can make `stderr` longer. If
 it stopped itself, a diagnostic has the place. `rok help --json` has the
 JSON Schema of each command's input and output. A later rok may add fields. A field that has no value is left
 out, never null.

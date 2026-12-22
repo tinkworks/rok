@@ -91,6 +91,9 @@ It calls `rok.rt.print`, `rok.rt.print_i64`, `rok.rt.alloc_array` and five of th
 of [codegen.md](codegen.md#the-runtime) in the System V registers. **There is no x86-64 runtime in rok yet:** the
 tests and the benchmark link one written in C (`tests/cranelift/harness.rs`).
 
+`rok.rt.debug` is never called: a function with a `debug` is refused (`Error::Debug`), since no release build may have one
+([capabilities.md](capabilities.md), rule 7).
+
 ## The artifact
 
 `Cranelift::function` pushes the same `Artifact` as `quick`: the code, its relocations by symbol, the source map by

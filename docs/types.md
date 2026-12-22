@@ -37,7 +37,7 @@ Each rule below is marked:
    parameters or two fields with one name are an error. *Refusal.*
 5. **One set of names for all files** in milestone 1: there are no modules. *Settled 2026-12-21.* A function and a
    struct may share a name; two functions or two structs may not, and the first, by path and then by order, has
-   it. *Proposed.* A definition can't have a built-in's name: `print`, `print_i64`, `alloc_array`, `i64`, `u64`,
+   it. *Proposed.* A definition can't have a built-in's name: `print`, `print_i64`, `debug`, `alloc_array`, `i64`, `u64`,
    `bool`. It can be called `len`, which is only ever found after a `.`. *Refusal.*
 6. **Order of evaluation** is left to right as written, always. In `a[i()] = v()`, `i()` runs first; the fields of a
    struct literal run in the order they are given. *Settled 2026-12-21.*
@@ -97,7 +97,7 @@ Each rule below is marked:
     reference points to. `&` of a value that isn't in a variable is allowed. *Proposed; that they aren't stored is
     settled in design.md.* In `let r = &5;` the value lives as long as `r` is used, as in Rust. *Settled 2026-12-21.*
 15. **Slices** have no size, so one is always behind a reference. *Proposed.*
-16. **String literals** can be kept in a `let` and given to `print`. Their type has no name, so no signature can
+16. **String literals** can be kept in a `let` and given to `print` and `debug`. Their type has no name, so no signature can
     have it. *Refusal, until there is a standard library.*
 17. **`alloc_array(n)`** gives a `&mut [T]`, `T` being what its place needs, and `i64` if nothing says. `let a: &mut
     [bool] = alloc_array(n);` takes a byte an element. *Proposed.*

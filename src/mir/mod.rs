@@ -27,7 +27,7 @@ use crate::query::DefId;
 use crate::syntax::NodeId;
 
 pub use builder::{Arg, Builder, Defs, Label, Proj};
-pub use interp::{CallSite, Code, Limits, MAX_CALLS, Run, Stop, Why, run, run_within};
+pub use interp::{CallSite, Code, Debugged, Limits, MAX_CALLS, Run, Stop, Why, run, run_within};
 pub use layout::Layouts;
 pub use parse::{ParseError, Program, parse};
 pub use persist::{decode, encode};
@@ -185,6 +185,8 @@ named! {
         /// A new slice of this many elements, all bytes zero. A length that is negative, or whose elements
         /// don't fit in the address space, stops the program.
         AllocArray = "alloc_array",
+        /// Shows an `i64`, a `u64`, a `bool` or a string on the error output, with its place (docs/codegen.md). In dev builds only.
+        Debug = "debug",
     }
 }
 

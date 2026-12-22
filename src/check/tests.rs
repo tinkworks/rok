@@ -109,6 +109,7 @@ fn verify(view: View<'_>, body: &Body) {
                 match which {
                     Builtin::Print => fits(arg, Ty::STR) && e.ty == Ty::UNIT,
                     Builtin::PrintI64 => fits(arg, Ty::I64) && e.ty == Ty::UNIT,
+                    Builtin::Debug => [Ty::I64, Ty::U64, Ty::BOOL, Ty::STR, Ty::NEVER].contains(&ty(arg)) && e.ty == Ty::UNIT,
                     Builtin::AllocArray => (int(ty(arg)) || ty(arg) == Ty::NEVER) && shown(e.ty).starts_with("&mut ["),
                     Builtin::Len => {
                         let slice = |to| matches!(t.kind(to), TypeKind::Slice { .. });

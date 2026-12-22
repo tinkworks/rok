@@ -1106,6 +1106,19 @@ fn main() {
 ";
     const OVERFLOW: &str = "fn main() -> i64 { let big = 9223372036854775807; print(\"é\"); big + 1 }\n";
 
+    /// Shows numbers, a text of two lines and a `bool`.
+    const DEBUG: &str = "fn _show(n: u64) -> u64 {
+    debug(n); n / 2
+}
+
+fn main() -> i64 {
+    debug(\"é: 1\\n2\"); print(\"é\");
+    let half = _show(_show(18446744073709551615) - 9223372036854775800);
+
+    debug(half < 9); i64(half)
+}
+";
+
     /// Its bytes, for the files in this order.
     fn linked(files: &[(&str, &str)]) -> Vec<u8> {
         let mut program = Program::new();
@@ -1355,7 +1368,7 @@ fn main() {
         use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
         use std::time::{Duration, Instant};
 
-        use super::{BOUNDS, OVERFLOW, all, dir};
+        use super::{BOUNDS, DEBUG, OVERFLOW, all, dir};
 
         const TRAPPED: Option<i32> = Some(128 + 5);
 
@@ -1429,7 +1442,7 @@ fn main() {
             ignore = "needs macOS on Apple silicon: it runs the linked file"
         )]
         fn a_stopped_program_says_where_on_macos() {
-            let d = Folder::new("mac-stopped", &[("bounds.rok", BOUNDS), ("overflow.rok", OVERFLOW)]);
+            let d = Folder::new("mac-stopped", &[("bounds.rok", BOUNDS), ("overflow.rok", OVERFLOW), ("shown.rok", DEBUG)]);
             let (code, stdout, stderr) = said(&d.rok(&["run", "bounds.rok"]));
             assert_eq!((code, stdout), (TRAPPED, "7\n".repeat(10)));
             assert_eq!(
@@ -1443,6 +1456,13 @@ fn main() {
             {
                 assert!(json.contains(part), "{part} is not in {json}");
             }
+            // `rok run` puts the place in front of what `debug` shows.
+            let shown = "shown.rok:6:5: debug: é: 1\n2\nshown.rok:2:5: debug: 18446744073709551615\nshown.rok:2:5: debug: 7\nshown.rok:9:5: debug: true\n";
+            assert_eq!(said(&d.rok(&["run", "shown.rok"])), (Some(3), "é\n".into(), shown.into()));
+            let json = said(&d.rok(&["run", "--json", "shown.rok"])).1;
+            assert!(json.contains(&format!("\"stderr\":\"{}\"", shown.replace('\n', "\\n"))), "{json}");
+            let stderr = said(&d.command(d.built("shown")).output().unwrap()).2;
+            assert!(stderr.starts_with("debug at node ") && stderr.contains(" of rok._show: 18446744073709551615\n"), "{stderr}");
             // By itself it knows the function, and a number that only rok can look up.
             let alone = d.command(d.built("bounds")).output().unwrap();
             assert_eq!(alone.status.signal(), Some(5));
