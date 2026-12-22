@@ -25,14 +25,14 @@ pub(crate) const ENVIRONMENT: &[&str] = &["DEVELOPER_DIR", "HOME", "PATH", "TMPD
 
 /// Cleans up when the harness ends, however it ends: Ctrl-C reaches the harness, but not a command in a group of its
 /// own, and without `unsafe` or a dependency the harness can't handle a signal. Each line it reads is the group that
-/// runs now, or empty. The input ends with the harness.
-const GUARD: &str = r#"trap '' HUP INT TERM
+/// runs now, or empty. The input ends with the harness. `kill -s`, because dash takes no `kill -KILL -- -1`.
+pub(crate) const GUARD: &str = r#"trap '' HUP INT TERM
 group=
 while read -r line; do group=$line; done
 if [ -n "$group" ]; then
-    kill -KILL -- "-$group"
+    kill -s KILL -- "-$group"
     tries=0
-    while [ "$tries" -lt 100 ] && kill -0 -- "-$group"; do
+    while [ "$tries" -lt 100 ] && kill -s 0 -- "-$group"; do
         sleep 0.1
         tries=$((tries + 1))
     done

@@ -4,16 +4,18 @@
 mod compare;
 
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::yield_now;
 use std::time::{Duration, Instant};
 
 use compare::machine::{Machine, commit, load, parse_load};
-use compare::process::{ENVIRONMENT, Runner, answer, output, peak_memory};
+use compare::process::{ENVIRONMENT, GUARD, Runner, answer, output, peak_memory};
 use compare::programs::{Program, Version, all, generated};
 use compare::report::{Context, markdown, perf_report, quote, samples_json};
-use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median, order};
+use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median, order, strip_failure};
 
 /// An empty folder for one test.
 fn scratch(name: &str) -> PathBuf {
@@ -234,6 +236,29 @@ fn an_interrupted_run_leaves_nothing_behind() {
     assert!(!harness.wait().unwrap().success());
     wait_until("the compiler lives on", &|| !alive());
     wait_until("the work folder is still there", &|| !dir.join("work").exists());
+}
+
+#[test]
+fn the_guard_works_in_every_shell_that_may_be_sh() {
+    // Linux has dash as /bin/sh, macOS has both.
+    for shell in ["/bin/sh", "/bin/dash", "/bin/bash"].into_iter().filter(|s| Path::new(s).exists()) {
+        let work = scratch("guard").join("work");
+        fs::create_dir(&work).unwrap();
+        let mut hung = Command::new("sleep").arg("60").process_group(0).spawn().unwrap();
+        let mut guard = Command::new(shell).args(["-c", GUARD, "sh"]).arg(&work).stdin(Stdio::piped()).spawn().unwrap();
+        writeln!(guard.stdin.take().unwrap(), "{}", hung.id()).unwrap();
+        // Its input ended there, as it does when the harness is stopped.
+        assert_eq!(hung.wait().unwrap().signal(), Some(9), "{shell}");
+        assert!(guard.wait().unwrap().success() && !work.exists(), "{shell}");
+    }
+}
+
+#[test]
+fn only_the_known_refusal_of_strip_is_no_failure() {
+    let refused = "exit status 1: strip: fatal error: file not in an order that can be processed (symbol table out of place): <work>/out";
+    assert!(matches!(strip_failure(Language::Rok, refused), Gap::Known(_)));
+    assert!(matches!(strip_failure(Language::Rust, refused), Gap::Failed(_)));
+    assert!(matches!(strip_failure(Language::Rok, "exit status 1: strip: no such file"), Gap::Failed(_)));
 }
 
 #[test]

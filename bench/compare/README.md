@@ -16,14 +16,15 @@ After `--`, `--program 10k` and `--tool rok` take only the names that contain th
 
 **What rok can't do yet, its rows say.** A warm cache: no command uses the cache ([docs/cache.md](../../docs/cache.md)), so an edit
 costs a whole build. A release build: `rok build` has no `--release`. Both rows fill themselves once rok can. Its size
-stripped: Apple's `strip` refuses all its files but `sieve`'s ("symbol table out of place"), so **a full run exits 1** until that is
-mended. Where rok has no back end (exit code 5, [docs/cli.md](../../docs/cli.md)), all its rows say so.
+stripped: Apple's `strip` refuses all its files but `sieve`'s ("symbol table out of place"). Those rows say "known defect", and that
+one refusal doesn't make the run fail; any other failure of `strip` does.
+Where rok has no back end (exit code 5, [docs/cli.md](../../docs/cli.md)), all its rows say so.
 
 Ctrl-C stops the compiler or program that is running and removes the work folder.
 
 | Exit code | Means |
 |---|---|
-| 0 | Every number was taken, or its row says "not yet" or "not installed" |
+| 0 | Every number was taken, or its row says "not yet", "not installed" or "known defect" |
 | 1 | Something failed, hung or printed a wrong answer: its rows say what, the others stand |
 | 2 | The command line is wrong |
 | 4 | No answer: no such program or compiler, no rustc, or a file that can't be written |
@@ -57,7 +58,7 @@ Ctrl-C stops the compiler or program that is running and removes the work folder
 
 - **Checks in the program are the same**: both stop on overflow and on an index out of bounds. `-O3` checks bounds, but not overflow, as
   a rok release build will.
-- **rok doesn't check borrows yet** (#123). rustc does, so rok's compiles leave that work out.
+- **Both check borrows,** so that work is in both compiles.
 - rustc loads its standard library, generates code from it and starts the system's linker or LLD. rok has only what it needs
   built in, and links by itself.
 - rustc keeps a cache in "incremental", and rok nothing: rok's edits are whole builds.
@@ -86,36 +87,35 @@ minute falls on all of them, in an order that changes each round: each comes abo
 
 ## Baseline
 
-rok 0.1.0 at commit 211f103 (with this harness's changes, not committed yet) and rustc 1.100.1, on an Apple M3 Max (16 cores, 128 GiB), macOS
-26.6.2: `cargo bench --bench compare -- --warmups 1 --runs 5`, run twice, 2026-12-22 at 06:13 and 06:15 UTC. The 1-minute load was 3.0 before the
-first run and 3.0 to 7.3 during both, part of it from the harness itself. Every sample: [baseline/](baseline/).
-Medians of the two runs, beside milestone 1's targets:
+rok 0.1.0 at commit 7812295 (with changes to this harness, not committed yet) and rustc 1.100.1, on an Apple M3 Max (16 cores, 128 GiB),
+macOS 26.6.2: `cargo bench --bench compare -- --warmups 1 --runs 5`, run twice, 2026-12-22 at 10:37 and 10:39 UTC. **The load was high**, 10.2 to
+12.1, with other builds running. Every sample: [baseline/](baseline/). Medians of the two runs, beside milestone 1's targets:
 
 | | rok, dev build | Target | rustc `-O0` | rustc `-O3` | rustc `-O0` incremental, LLD |
 |---|---|---|---|---|---|
-| Cold compile, `hello` | **2.21, 2.18 ms** | under 8 ms | 62.9, 62.9 ms | 66.7, 66.1 ms | 70.4, 69.1 ms |
-| Cold compile, `fib` | **2.37, 2.35 ms** | under 8 ms | 69.2, 71.0 ms | 87.7, 88.0 ms | 81.8, 80.9 ms |
-| Cold compile, `sieve` | **2.42, 2.37 ms** | none set | 70.9, 70.4 ms | 84.9, 84.4 ms | 79.2, 80.2 ms |
-| Cold compile, 10k lines | **6.88, 7.19 ms** | none set | 229, 229 ms | 752, 756 ms | 266, 267 ms |
-| Cold compile, 100k lines | **29.8, 28.8 ms** | under 500 ms | 1.76, 1.77 s | 3.39, 3.42 s | 2.11, 2.10 s |
-| The same again, warm cache, 100k lines | not yet: it keeps nothing | none set | | | 580, 579 ms |
-| Edit to a running binary, 100k lines | **31.7, 31.7 ms** | under 20 ms: **missed** | | | 606, 609 ms |
-| Run, `fib` | **41.6, 41.6 ms** | within 2x of `-O0` | 60.3, 59.9 ms | 27.3, 27.6 ms | 59.1, 59.4 ms |
-| Run, `sieve` | **163, 166 ms** | within 2x of `-O0` | 314, 321 ms | 93.5, 98.5 ms | 317, 321 ms |
-| Run, `structs` | **57.0, 57.0 ms** | none set | 43.2, 44.2 ms | 14.6, 14.7 ms | 44.2, 44.4 ms |
-| Start-up, `hello` | **1.10, 1.07 ms** | none set | 1.33, 1.27 ms | 1.29, 1.30 ms | 1.33, 1.30 ms |
+| Cold compile, `hello` | **2.67, 2.72 ms** | under 8 ms | 69.6, 71.2 ms | 73.5, 74.5 ms | 76.7, 77.3 ms |
+| Cold compile, `fib` | **2.42, 2.70 ms** | under 8 ms | 75.2, 77.9 ms | 93.3, 94.4 ms | 87.7, 88.4 ms |
+| Cold compile, `sieve` | **2.59, 2.58 ms** | none set | 74.2, 73.0 ms | 88.8, 87.7 ms | 83.4, 83.2 ms |
+| Cold compile, 10k lines | **7.35, 6.94 ms** | none set | 253, 253 ms | 785, 814 ms | 293, 293 ms |
+| Cold compile, 100k lines | **33.1, 33.5 ms** | under 500 ms | 1.85, 1.84 s | 4.03, 3.92 s | 2.24, 2.32 s |
+| The same again, warm cache, 100k lines | not yet: it keeps nothing | none set | | | 647, 641 ms |
+| Edit to a running binary, 100k lines | **38.9, 38.2 ms** | under 20 ms: **missed** | | | 682, 680 ms |
+| Run, `fib` | **43.0, 43.2 ms** | within 2x of `-O0` | 60.5, 60.3 ms | 27.6, 27.7 ms | 60.3, 59.9 ms |
+| Run, `sieve` | **175, 183 ms** | within 2x of `-O0` | 334, 341 ms | 108, 115 ms | 331, 337 ms |
+| Run, `structs` | **57.5, 56.5 ms** | none set | 44.2, 45.0 ms | 15.3, 15.1 ms | 45.2, 45.2 ms |
+| Start-up, `hello` | **1.30, 1.30 ms** | none set | 1.52, 1.54 ms | 1.58, 1.55 ms | 1.57, 1.60 ms |
 | File size, `hello` | **33.6 kB** | none set | 472 kB | 472 kB | 457 kB |
-| File size, 100k lines | **2.52 MB** | none set | 6.18 MB | 1.32 MB | 6.16 MB |
+| File size, 100k lines | **2.47 MB** | none set | 6.18 MB | 1.32 MB | 6.16 MB |
 
-**The runs agree** within 5.6%, but for rok's run of the 100k lines, under 2 ms, which moved by 11%. `structs` is the one program that runs slower
-than at `-O0`, by about 30%.
+**The runs agree** within 7%, with these exceptions: rok's compile of `fib` moved by 11%, rustc's of `structs` at `-O3` by 10%, and runs under 4 ms by up to
+18%. `structs` is the one program that runs slower than at `-O0`, by 25 to 30%.
 
-**Load matters.** Two runs of 9 at a load of 7.5 to 17.1, the same day at 03:11 and 03:45 UTC, gave rustc `fib` in 76.9 and 75.7 ms, 100k lines in 1.85 and
-1.88 s, 4.05 and 3.90 s at `-O3`, and an edit in 661 and 679 ms.
+**Load matters.** Two runs the same day at 06:13 and 06:15 UTC, at a load of 3.0 to 7.3, were faster on both sides. rustc took 62.9 ms for `hello`, 1.76 and
+1.77 s for 100k lines and 606 and 609 ms for the edit; rok, at commit 211f103 and so without borrow checking, 2.21 and 2.18 ms, 29.8 and 28.8 ms, and 31.7 ms.
 
-**Against the table made by hand** at a load of 1.8 ([../README.md](../README.md)), which stays, because design.md quotes it: `fib` compiles in 13 to
-19% less time here, of which rustup's `rustc`, which that table went through, explains about 10 ms. It runs 3 to 6% slower
-here. The `sieve` there is another text, so the two can't be compared.
+**Against the table made by hand** at a load of 1.8 ([../README.md](../README.md)), which stays, because design.md quotes it: `fib` compiles in 6 to 12%
+less time here, since that table went through rustup's `rustc`, about 10 ms. It runs 3 to 7% slower here, and the load is
+the likely reason. The `sieve` there is another text, so the two can't be compared.
 
 ## In CI
 

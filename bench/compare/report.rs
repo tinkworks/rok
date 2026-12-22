@@ -71,6 +71,7 @@ fn gap(gap: &Gap) -> String {
     match gap {
         Gap::NotYet(why) => format!("not yet: {why}"),
         Gap::NotInstalled => "not installed".to_owned(),
+        Gap::Known(why) => format!("known defect: {why}"),
         Gap::Failed(why) => format!("failed: {}", why.replace('|', "\\|").replace('\n', " ")),
     }
 }
