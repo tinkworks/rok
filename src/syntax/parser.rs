@@ -5,8 +5,9 @@
 //! error: it records it, skips or wraps what it can't place in an `Error` node, and goes on, so every
 //! token ends up in the tree.
 
+use super::code::{Code, Problem};
 use super::tree::Node;
-use super::{Diagnostic, Kind, Tokens, string};
+use super::{Diagnostic, Kind, Tokens};
 
 /// How deep expressions, types and blocks may nest before the parser stops descending. Past it the
 /// next token goes in an `Error` node: random input can nest a million parentheses, and the stack can't.
@@ -28,6 +29,8 @@ pub(super) struct Parser<'t> {
     pub(super) overran: bool,
     pub(super) nodes: Vec<Node>,
     pub(super) diagnostics: Vec<Diagnostic>,
+    /// One more than the last token with an error of the parser, or 0.
+    reported: usize,
     /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
     if_marks: Vec<Mark>,
 }
@@ -127,6 +130,7 @@ impl<'t> Parser<'t> {
             overran: false,
             nodes,
             diagnostics: Vec::new(),
+            reported: 0,
             if_marks: Vec::new(),
         }
     }
@@ -137,7 +141,7 @@ impl<'t> Parser<'t> {
             match self.current() {
                 Kind::FnKw => self.fn_item(),
                 Kind::StructKw => self.struct_item(),
-                _ => self.error_until(starts_item, "expected an item: `fn` or `struct`"),
+                _ => self.error_until(starts_item, Problem::ExpectedItem),
             }
         }
     }
@@ -182,9 +186,9 @@ impl<'t> Parser<'t> {
         here
     }
 
-    fn expect(&mut self, kind: Kind, message: &'static str) {
+    fn expect(&mut self, kind: Kind, problem: Problem) {
         if !self.at(kind) {
-            self.missing(message);
+            self.missing(problem);
         } else if !matches!(kind, Kind::RParen | Kind::RBracket | Kind::RBrace) || !self.statement_swallowed() {
             self.bump();
         }
@@ -218,15 +222,20 @@ impl<'t> Parser<'t> {
         self.nodes.push(node);
     }
 
+    /// Records an error at the current token, unless it has one: what else is missing before one token, as
+    /// each bracket still open at the end of an item, is most likely the same mistake. An item starts by
+    /// taking its keyword, so this never depends on the piece before.
     #[cold]
     #[inline(never)]
-    fn error(&mut self, message: &'static str) {
+    fn error(&mut self, problem: Problem) {
         let span = self.tokens.span(self.pos);
-        // A string with a reserved prefix has its error already.
-        if self.at(Kind::Str) && self.text.get(span.start as usize) != Some(&b'"') {
-            return;
+        // A character no token has, and a string with a reserved prefix, have the lexer's error.
+        let known = self.at(Kind::ErrorToken) || self.at(Kind::Str) && self.text.get(span.start as usize) != Some(&b'"');
+        let next = self.pos.saturating_add(1);
+        if !known && self.reported != next {
+            self.reported = next;
+            self.diagnostics.push(Diagnostic::new(span, problem));
         }
-        self.diagnostics.push(Diagnostic { span, message });
     }
 
     /// Records that something isn't there before the current token. Not right after an unfinished string,
@@ -234,9 +243,9 @@ impl<'t> Parser<'t> {
     /// its keyword before it misses anything, so a piece of a text never needs the one before it.
     #[cold]
     #[inline(never)]
-    fn missing(&mut self, message: &'static str) {
+    fn missing(&mut self, problem: Problem) {
         if self.unfinished_string().is_none() {
-            self.error(message);
+            self.error(problem);
         }
     }
 
@@ -260,7 +269,7 @@ impl<'t> Parser<'t> {
             self.passed = self.passed.saturating_add(1);
         }
         let mut here = errors.get(self.passed..)?.iter().take_while(|d| d.span.end == span.end);
-        here.find(|d| d.message == string::UNTERMINATED)?;
+        here.find(|d| d.code == Code::OpenString)?;
         self.text.get(span.start as usize..span.end as usize)
     }
 
@@ -271,8 +280,8 @@ impl<'t> Parser<'t> {
     }
 
     /// Records an error and puts the current token in an `Error` node.
-    fn error_token(&mut self, message: &'static str) {
-        self.error(message);
+    fn error_token(&mut self, problem: Problem) {
+        self.error(problem);
         if self.pos >= self.eof && !self.at(Kind::Eof) {
             self.overran = true;
         }
@@ -281,9 +290,38 @@ impl<'t> Parser<'t> {
         self.finish(m, Kind::Error);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn type_after_unknown(&mut self) {
+        self.unknown(Problem::ExpectedType);
+        if matches!(self.current(), Kind::Ident | Kind::LBracket | Kind::Amp | Kind::AmpAmp) {
+            self.ty();
+        }
+    }
+
+    /// As `unary`. Apart from it, and not calling it, so that the compiler still inlines the way to an atom.
+    #[cold]
+    #[inline(never)]
+    fn operand_after_unknown(&mut self, structs: Structs) -> bool {
+        self.unknown(Problem::ExpectedExpression);
+        // Not a `{`: in a condition it opens the body.
+        if !starts_expr(self.current()) || self.at(Kind::LBrace) {
+            return false;
+        }
+        self.expr_bp(PREFIX, structs);
+        !self.statement_swallowed()
+    }
+
+    /// Passes over characters no token has, which have their errors: what was expected may follow them.
+    fn unknown(&mut self, problem: Problem) {
+        while self.at(Kind::ErrorToken) {
+            self.error_token(problem);
+        }
+    }
+
     /// Records an error and puts tokens in one `Error` node up to one that `stop` accepts.
-    fn error_until(&mut self, stop: fn(Kind) -> bool, message: &'static str) {
-        self.error(message);
+    fn error_until(&mut self, stop: fn(Kind) -> bool, problem: Problem) {
+        self.error(problem);
         let m = self.start();
         self.bump();
         while !self.at(Kind::Eof) && !stop(self.current()) {
@@ -297,9 +335,9 @@ impl<'t> Parser<'t> {
     fn enter(&mut self) -> bool {
         if self.depth >= MAX_DEPTH {
             if self.at(Kind::Eof) {
-                self.error("nested too deeply");
+                self.error(Problem::TooDeep);
             } else {
-                self.error_token("nested too deeply");
+                self.error_token(Problem::TooDeep);
             }
             return false;
         }
@@ -314,11 +352,11 @@ impl<'t> Parser<'t> {
 
     /// `open elem (, elem)* ,? close`, the open token current. Wraps what can't start an element as an
     /// error, and stops early at a token that `stop` accepts.
-    fn list(&mut self, close: Kind, starts: fn(Kind) -> bool, stop: fn(Kind) -> bool, elem: fn(&mut Self), message: &'static str) {
+    fn list(&mut self, close: Kind, starts: fn(Kind) -> bool, stop: fn(Kind) -> bool, elem: fn(&mut Self), problem: Problem) {
         self.bump();
         while !self.at(close) && !self.at(Kind::Eof) && !stop(self.current()) {
             if !starts(self.current()) {
-                self.error_token(message);
+                self.error_token(problem);
                 continue;
             }
             elem(self);
@@ -326,13 +364,15 @@ impl<'t> Parser<'t> {
                 break;
             }
             if !self.eat_comma() {
-                self.missing("expected `,`");
-                if self.statement_swallowed() || !starts(self.current()) {
+                // What can't be an element ends the list: its bracket is missing, not a `,`. A character no token
+                // has is passed over, and the element after it is still the list's.
+                if self.statement_swallowed() || !(starts(self.current()) || self.at(Kind::ErrorToken)) {
                     break;
                 }
+                self.missing(Problem::MissingComma);
             }
         }
-        self.expect(close, close_message(close));
+        self.expect(close, missing_close(close));
     }
 
     // Items.
@@ -340,7 +380,7 @@ impl<'t> Parser<'t> {
     fn fn_item(&mut self) {
         let m = self.start();
         self.bump();
-        self.expect(Kind::Ident, "expected a function name");
+        self.expect(Kind::Ident, Problem::FunctionName);
         if self.at(Kind::LParen) {
             let p = self.start();
             self.list(
@@ -348,11 +388,11 @@ impl<'t> Parser<'t> {
                 |k| matches!(k, Kind::Ident | Kind::MutKw),
                 |k| starts_item(k) || matches!(k, Kind::LBrace | Kind::RBrace | Kind::Semi),
                 Self::param,
-                "expected a parameter",
+                Problem::ExpectedParameter,
             );
             self.finish(p, Kind::ParamList);
         } else {
-            self.error("expected `(`");
+            self.error(Problem::MissingLParen);
         }
         if self.at(Kind::Arrow) {
             let r = self.start();
@@ -363,7 +403,7 @@ impl<'t> Parser<'t> {
         if self.at(Kind::LBrace) {
             self.block();
         } else {
-            self.error("expected a function body");
+            self.error(Problem::MissingBody);
         }
         self.finish(m, Kind::Fn);
     }
@@ -371,8 +411,8 @@ impl<'t> Parser<'t> {
     fn param(&mut self) {
         let m = self.start();
         self.eat(Kind::MutKw);
-        self.expect(Kind::Ident, "expected a parameter name");
-        self.expect(Kind::Colon, "expected `:`");
+        self.expect(Kind::Ident, Problem::ParameterName);
+        self.expect(Kind::Colon, Problem::MissingColon);
         self.ty();
         self.finish(m, Kind::Param);
     }
@@ -380,13 +420,13 @@ impl<'t> Parser<'t> {
     fn struct_item(&mut self) {
         let m = self.start();
         self.bump();
-        self.expect(Kind::Ident, "expected a struct name");
+        self.expect(Kind::Ident, Problem::StructName);
         if self.at(Kind::LBrace) {
             let f = self.start();
-            self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_def, "expected a field");
+            self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_def, Problem::ExpectedField);
             self.finish(f, Kind::FieldList);
         } else {
-            self.error("expected `{`");
+            self.error(Problem::MissingLBrace);
         }
         self.finish(m, Kind::Struct);
     }
@@ -394,7 +434,7 @@ impl<'t> Parser<'t> {
     fn field_def(&mut self) {
         let m = self.start();
         self.bump();
-        self.expect(Kind::Colon, "expected `:`");
+        self.expect(Kind::Colon, Problem::MissingColon);
         self.ty();
         self.finish(m, Kind::FieldDef);
     }
@@ -417,10 +457,10 @@ impl<'t> Parser<'t> {
                     self.ty();
                     if self.eat(Kind::Semi) {
                         self.expr();
-                        self.expect(Kind::RBracket, "expected `]`");
+                        self.expect(Kind::RBracket, Problem::MissingRBracket);
                         self.finish(m, Kind::ArrayType);
                     } else {
-                        self.expect(Kind::RBracket, "expected `]` or `;`");
+                        self.expect(Kind::RBracket, Problem::MissingRBracketOrSemi);
                         self.finish(m, Kind::SliceType);
                     }
                 } else {
@@ -431,8 +471,9 @@ impl<'t> Parser<'t> {
                 }
                 self.leave();
             }
-            k if recovers(k) => self.error("expected a type"),
-            _ => self.error_token("expected a type"),
+            k if recovers(k) => self.error(Problem::ExpectedType),
+            Kind::ErrorToken => self.type_after_unknown(),
+            _ => self.error_token(Problem::ExpectedType),
         }
     }
 
@@ -452,7 +493,7 @@ impl<'t> Parser<'t> {
                     break;
                 }
                 Kind::Eof | Kind::FnKw | Kind::StructKw => {
-                    self.error("expected `}`");
+                    self.error(Problem::MissingRBrace);
                     break;
                 }
                 Kind::Semi => {
@@ -462,7 +503,7 @@ impl<'t> Parser<'t> {
                 }
                 Kind::LetKw => self.let_stmt(),
                 k if starts_expr(k) => self.expr_stmt(),
-                _ => self.error_token("expected a statement"),
+                _ => self.error_token(Problem::ExpectedStatement),
             }
         }
         self.leave();
@@ -473,14 +514,14 @@ impl<'t> Parser<'t> {
         let m = self.start();
         self.bump();
         self.eat(Kind::MutKw);
-        self.expect(Kind::Ident, "expected a name");
+        self.expect(Kind::Ident, Problem::VariableName);
         if self.eat(Kind::Colon) {
             self.ty();
         }
         if self.eat(Kind::Eq) {
             self.expr();
         }
-        self.expect(Kind::Semi, "expected `;`");
+        self.expect(Kind::Semi, Problem::MissingSemicolon);
         self.finish(m, Kind::LetStmt);
     }
 
@@ -499,7 +540,7 @@ impl<'t> Parser<'t> {
         if self.eat(Kind::Semi) {
             self.finish(m, Kind::ExprStmt);
         } else if !self.at(Kind::RBrace) {
-            self.missing("expected `;`");
+            self.missing(Problem::MissingSemicolon);
             self.finish(m, Kind::ExprStmt);
         }
     }
@@ -565,7 +606,7 @@ impl<'t> Parser<'t> {
                         starts_expr,
                         |k| starts_item(k) || matches!(k, Kind::Semi | Kind::RBrace),
                         Self::expr,
-                        "expected an argument",
+                        Problem::ExpectedArgument,
                     );
                     self.finish(a, Kind::ArgList);
                     self.finish(m, Kind::CallExpr);
@@ -573,13 +614,13 @@ impl<'t> Parser<'t> {
                 Kind::LBracket => {
                     self.bump();
                     self.expr();
-                    self.expect(Kind::RBracket, "expected `]`");
+                    self.expect(Kind::RBracket, Problem::MissingRBracket);
                     self.finish(m, Kind::IndexExpr);
                 }
                 Kind::Dot => {
                     self.bump();
                     if !self.eat(Kind::Ident) && !self.eat(Kind::Int) {
-                        self.error("expected a field name");
+                        self.error(Problem::FieldName);
                     }
                     self.finish(m, Kind::FieldExpr);
                 }
@@ -602,6 +643,7 @@ impl<'t> Parser<'t> {
                 return !self.statement_swallowed();
             }
             Kind::Ident if structs == Structs::Allowed && self.nth(1) == Kind::LBrace => self.struct_expr(),
+            Kind::Ident if structs == Structs::Forbidden && self.nth(1) == Kind::LBrace && self.bare_struct() => self.struct_expr(),
             Kind::Ident => {
                 self.bump();
                 self.finish(m, Kind::NameExpr);
@@ -609,7 +651,7 @@ impl<'t> Parser<'t> {
             Kind::LParen => {
                 self.bump();
                 self.expr();
-                self.expect(Kind::RParen, "expected `)`");
+                self.expect(Kind::RParen, Problem::MissingRParen);
                 self.finish(m, Kind::ParenExpr);
             }
             Kind::LBracket => self.array(),
@@ -639,22 +681,35 @@ impl<'t> Parser<'t> {
                 self.finish(m, kind);
             }
             k if recovers(k) => {
-                self.error("expected an expression");
+                self.error(Problem::ExpectedExpression);
                 return false;
             }
+            Kind::ErrorToken => return self.operand_after_unknown(structs),
             _ => {
-                self.error_token("expected an expression");
+                self.error_token(Problem::ExpectedExpression);
                 return false;
             }
         }
         true
     }
 
+    /// Whether the name and `{` here, in a condition, are a struct literal without its parentheses, which is
+    /// then an error: no statement starts with a name and a `:`. `S {}` and `S { a }` can't be told from a body.
+    #[inline(never)]
+    fn bare_struct(&mut self) -> bool {
+        // Each looks one token past one that isn't the last, so never past the end of a piece.
+        let bare = self.nth(2) == Kind::Ident && self.nth(3) == Kind::Colon;
+        if bare {
+            self.error(Problem::BareStructLiteral);
+        }
+        bare
+    }
+
     fn body(&mut self) {
         if self.at(Kind::LBrace) {
             self.block();
         } else {
-            self.missing("expected `{`");
+            self.missing(Problem::MissingLBrace);
         }
     }
 
@@ -695,7 +750,7 @@ impl<'t> Parser<'t> {
         self.expr();
         if self.eat(Kind::Semi) {
             self.expr();
-            self.expect(Kind::RBracket, "expected `]`");
+            self.expect(Kind::RBracket, Problem::MissingRBracket);
             self.finish(m, Kind::ArrayRepeatExpr);
             return;
         }
@@ -705,7 +760,7 @@ impl<'t> Parser<'t> {
             }
             self.expr();
         }
-        self.expect(Kind::RBracket, "expected `,` or `]`");
+        self.expect(Kind::RBracket, Problem::MissingCommaOrRBracket);
         self.finish(m, Kind::ArrayExpr);
     }
 
@@ -713,7 +768,7 @@ impl<'t> Parser<'t> {
     fn struct_expr(&mut self) {
         let m = self.start();
         self.bump();
-        self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_init, "expected a field");
+        self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_init, Problem::ExpectedField);
         self.finish(m, Kind::StructExpr);
     }
 
@@ -727,10 +782,10 @@ impl<'t> Parser<'t> {
     }
 }
 
-fn close_message(close: Kind) -> &'static str {
+fn missing_close(close: Kind) -> Problem {
     match close {
-        Kind::RParen => "expected `)`",
-        Kind::RBracket => "expected `]`",
-        _ => "expected `}`",
+        Kind::RParen => Problem::MissingRParen,
+        Kind::RBracket => Problem::MissingRBracket,
+        _ => Problem::MissingRBrace,
     }
 }

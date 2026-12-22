@@ -82,6 +82,23 @@ under 1% at the median.
 Tried and dropped: joining on every thread instead of the caller's, which took 0.24 to 0.29 ms instead of 0.43 to
 0.50 for arrays of this size, but needs memory filled with zeros first, and so nodes and spans stored as bare numbers.
 
+### After an edit
+
+`Tree::update` makes the tree of a text the tree of the edited text ([../docs/syntax.md](../docs/syntax.md), "One item
+again"), which the benchmark compares with a full parse. The edit is in one function of the same program: the 2nd
+item, the 5,001st or the 10,001st of about 10,500. 2026-12-22, 00:27 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS,
+1-minute load 5.6 to 5.8, rustc 1.100.1, `cargo bench --bench parse`, three runs, medians of 200 updates:
+
+| Edit | Near the start | In the middle | Near the end |
+|---|---|---|---|
+| A digit for another | 49 to 53 µs | 47 to 51 µs | 43 to 50 µs |
+| A digit more: every span after it moves | 145 to 158 µs | 98 to 111 µs | 50 to 59 µs |
+| Two tokens more: tokens and nodes move too | 618 to 678 µs | 344 to 383 µs | 73 to 81 µs |
+
+A full parse took 4.40 to 4.43 ms in the same runs. What is left when nothing moves is mostly comparing the two
+texts, 2.2 MB each, to find the edit. An edit that opens a block comment and doesn't close it still parses the rest
+of the file.
+
 ## Format
 
 The same run of `parse.rs` then times `rok fmt` (#26, [docs/fmt.md](../docs/fmt.md)) on the tree of that

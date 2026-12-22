@@ -1,0 +1,177 @@
+//! Every error of the lexer and the parser: one table of codes, titles and messages.
+
+macro_rules! errors {
+    ($($(#[$doc:meta])* $code:ident = $number:literal, $title:literal { $($problem:ident: $message:literal,)* })*) => {
+        /// Every syntax error, `R0001` to `R0099`. A code keeps its meaning for ever: a new error gets a new
+        /// one, and one that goes away leaves its number unused.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Code {
+            $($(#[$doc])* $code,)*
+        }
+
+        impl Code {
+            pub const ALL: &[Code] = &[$(Code::$code,)*];
+
+            /// As it is shown and searched for: `R0010`.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Code::$code => $number,)*
+                }
+            }
+
+            /// What is wrong, in general.
+            pub fn title(self) -> &'static str {
+                match self {
+                    $(Code::$code => $title,)*
+                }
+            }
+
+            /// Every message an error with this code can have.
+            pub fn messages(self) -> &'static [&'static str] {
+                match self {
+                    $(Code::$code => &[$($message,)*],)*
+                }
+            }
+        }
+
+        /// One way to be wrong: a message and its code. The lexer and the parser can only report one of
+        /// these, so an error can't be without a code.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Problem {
+            $($($problem,)*)*
+        }
+
+        impl Problem {
+            pub(super) const fn code(self) -> Code {
+                match self {
+                    $($(Problem::$problem => Code::$code,)*)*
+                }
+            }
+
+            pub(super) const fn message(self) -> &'static str {
+                match self {
+                    $($(Problem::$problem => $message,)*)*
+                }
+            }
+        }
+    };
+}
+
+errors! {
+    // The file and its characters.
+    NotUtf8 = "R0001", "a file isn't UTF-8 text" {
+        NotUtf8: "not UTF-8 text",
+    }
+    ByteOrderMark = "R0002", "a file starts with a byte-order mark" {
+        ByteOrderMark: "byte-order mark: save the file as UTF-8 without one",
+    }
+    UnexpectedCharacter = "R0003", "a character that no token has" {
+        UnexpectedCharacter: "unexpected character",
+    }
+    TextDirection = "R0004", "an invisible character changes the direction of text" {
+        DirectionInString: "invisible text-direction character: write it as `\\u{…}`",
+        DirectionInComment: "invisible text-direction character",
+    }
+    OpenComment = "R0005", "a block comment isn't closed" {
+        OpenComment: "unterminated block comment",
+    }
+    // Strings.
+    OpenString = "R0010", "a string isn't closed on its line" {
+        OpenString: "unterminated string",
+    }
+    ReservedPrefix = "R0011", "a string with something before its quote" {
+        ReservedPrefix: "reserved string prefix",
+    }
+    UnknownEscape = "R0012", "a `\\` with something after it that is no escape" {
+        UnknownEscape: "unknown escape",
+    }
+    MalformedEscape = "R0013", "an escape by number isn't written as rok reads it" {
+        TwoHexDigits: "expected two hex digits after `\\x`",
+        BraceAfterU: "expected `{` after `\\u`",
+        OpenBraces: "expected hex digits and a `}` after `\\u{`",
+        SixHexDigits: "`\\u{…}` takes one to six hex digits",
+    }
+    NoSuchCharacter = "R0014", "an escape's number is no character it can stand for" {
+        AboveAscii: "`\\x` goes up to 7F: use `\\u{…}`",
+        Surrogate: "a surrogate, D800 to DFFF, is not a character",
+        AboveUnicode: "`\\u{…}` goes up to 10FFFF",
+    }
+    // Something else is where a part of the program should be.
+    ExpectedItem = "R0020", "something between items that isn't one" {
+        ExpectedItem: "expected an item: `fn` or `struct`",
+    }
+    ExpectedName = "R0021", "a name is missing" {
+        FunctionName: "expected a function name",
+        ParameterName: "expected a parameter name",
+        StructName: "expected a struct name",
+        VariableName: "expected a name",
+        FieldName: "expected a field name",
+    }
+    ExpectedType = "R0022", "a type is missing" {
+        ExpectedType: "expected a type",
+    }
+    ExpectedStatement = "R0023", "something in a block that starts no statement" {
+        ExpectedStatement: "expected a statement",
+    }
+    ExpectedExpression = "R0024", "an expression is missing" {
+        ExpectedExpression: "expected an expression",
+    }
+    ExpectedElement = "R0025", "something in a list that can't be in it" {
+        ExpectedParameter: "expected a parameter",
+        ExpectedField: "expected a field",
+        ExpectedArgument: "expected an argument",
+    }
+    // Punctuation.
+    MissingSemicolon = "R0030", "a statement doesn't end with `;`" {
+        MissingSemicolon: "expected `;`",
+    }
+    MissingComma = "R0031", "no `,` between two elements of a list" {
+        MissingComma: "expected `,`",
+    }
+    MissingColon = "R0032", "no `:` between a name and its type" {
+        MissingColon: "expected `:`",
+    }
+    MissingOpen = "R0033", "a list or a block doesn't start with its bracket" {
+        MissingLParen: "expected `(`",
+        MissingLBrace: "expected `{`",
+        MissingBody: "expected a function body",
+    }
+    MissingClose = "R0034", "a bracket isn't closed" {
+        MissingRParen: "expected `)`",
+        MissingRBracket: "expected `]`",
+        MissingRBrace: "expected `}`",
+        MissingCommaOrRBracket: "expected `,` or `]`",
+        MissingRBracketOrSemi: "expected `]` or `;`",
+    }
+    // Code that rok can't read as it is.
+    BareStructLiteral = "R0040", "a struct literal in a condition without parentheses" {
+        BareStructLiteral: "a struct literal in a condition needs parentheses around it: `{` starts the body",
+    }
+    TooDeep = "R0041", "code is nested more than 256 levels deep" {
+        TooDeep: "nested too deeply",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Code;
+
+    #[test]
+    fn a_code_is_used_once_and_they_are_in_order() {
+        let codes: Vec<_> = Code::ALL.iter().map(|c| c.as_str()).collect();
+        assert!(codes.is_sorted_by(|a, b| a < b), "{codes:?}");
+        assert!(codes.iter().all(|c| c.len() == 5 && ("R0001"..="R0099").contains(c)), "{codes:?}");
+        assert!(Code::ALL.iter().all(|c| !c.title().is_empty()));
+    }
+
+    /// A message names its error, so that one without its code can still be looked up.
+    #[test]
+    fn a_message_has_one_code() {
+        let mut messages: Vec<_> = Code::ALL.iter().flat_map(|c| c.messages()).collect();
+        let all = messages.len();
+        messages.sort();
+        messages.dedup();
+        assert_eq!(messages.len(), all);
+        assert!(messages.iter().all(|m| !m.is_empty()));
+    }
+}

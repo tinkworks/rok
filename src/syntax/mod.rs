@@ -4,6 +4,9 @@
 // Offsets and lengths come from the text: checked math only.
 #![deny(clippy::arithmetic_side_effects)]
 
+mod code;
+mod decode;
+mod edit;
 mod kind;
 mod lexer;
 mod parser;
@@ -13,11 +16,13 @@ mod tree;
 
 use std::fmt;
 
+pub use code::Code;
+pub use decode::{NotUtf8, decode};
 pub use kind::Kind;
 pub use lexer::{Tokens, lex, trivia};
 pub use pieces::parse_on;
 pub use string::unescape;
-pub use tree::{Event, NodeId, Tree};
+pub use tree::{Event, MAX_DIAGNOSTICS, NodeId, Tree};
 
 /// A byte range in the text, `start..end`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -29,8 +34,15 @@ pub struct Span {
 /// What was wrong, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
+    pub code: Code,
     pub span: Span,
     pub message: &'static str,
+}
+
+impl Diagnostic {
+    fn new(span: Span, problem: code::Problem) -> Self {
+        Diagnostic { code: problem.code(), span, message: problem.message() }
+    }
 }
 
 /// The text is 4 GiB or more: offsets are `u32`.
@@ -230,7 +242,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
             let t = tree(&text);
             assert_eq!(t.items().iter().map(|&n| t.kind(n)).collect::<Vec<_>>(), [Kind::Fn, Kind::Fn]);
             let at = u32::try_from(text.find('"').unwrap()).unwrap();
-            let first = Diagnostic { span: Span { start: at, end: at.saturating_add(3) }, message: "unterminated string" };
+            let first = Diagnostic::new(Span { start: at, end: at.saturating_add(3) }, code::Problem::OpenString);
             assert_eq!(t.diagnostics().first(), Some(&first));
             assert_eq!(messages(&text), ["unterminated string"]);
             assert_eq!(t.dump(&text).matches("LetStmt").count(), 2);
@@ -288,7 +300,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
         }
         assert_eq!(messages("fn f() {\n    let a = [\"abc];\n];\n}"), [first, "expected a statement"]);
         // Without a missing quote nothing is dropped.
-        assert_eq!(messages("fn f() { print(\"abc\"\n let y = \"a\"\n g(); }").len(), 4);
+        assert_eq!(messages("fn f() { print(\"abc\"\n let y = \"a\"\n g(); }"), ["expected `)`", "expected `;`"]);
     }
 
     #[test]
@@ -310,7 +322,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
         assert_eq!(messages("fn f() { let f\"a\" = 1; }"), reserved);
         let text = "fn f() { print(f\"a\", 1); }";
         let t = tree(text);
-        assert_eq!(t.diagnostics(), [Diagnostic { span: Span { start: 15, end: 16 }, message: reserved[0] }]);
+        assert_eq!(t.diagnostics(), [Diagnostic::new(Span { start: 15, end: 16 }, code::Problem::ReservedPrefix)]);
         assert!(t.dump(text).contains("Str \"f\\\"a\\\"\"\n"), "{}", t.dump(text));
         // With a space it is what it was: a name, then a string.
         assert_eq!(messages("fn f() { print(f \"a\"); }"), ["expected `,`"]);
@@ -321,6 +333,98 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     #[test]
     fn a_bad_escape_is_the_only_error() {
         assert_eq!(messages(r#"fn f() { print("a\qb"); g(); }"#), ["unknown escape"]);
+    }
+
+    #[test]
+    fn one_mistake_is_one_error() {
+        for (text, error) in [
+            // Every bracket still open where the item ends.
+            ("fn f() { if a { while b { x;\nfn g() {}", "expected `}`"),
+            ("fn f() { g(S { a: [1, (2\nfn g() {}", "expected `)`"),
+            ("fn f() { loop {", "expected `}`"),
+            ("fn f(", "expected `)`"),
+            ("fn f() -> ", "expected a type"),
+            // A character no token has, wherever it is.
+            ("fn f() { let x = 1 @ 2; }", "unexpected character"),
+            ("fn f() { g(1 ? 2, 3); g(?1); }", "unexpected character"),
+            ("fn f(a: ~i64) {}", "unexpected character"),
+            ("fn f() { let x = ?1 + ?-y; if ? { a } }", "unexpected character"),
+            ("é fn f() {}", "unexpected character"),
+            ("fn f() { return#\"a\"#; }", "reserved string prefix"),
+            ("fn f() { g(1, #\"a\"#); }", "reserved string prefix"),
+        ] {
+            let mut found = messages(text);
+            // One for each of the characters.
+            found.dedup();
+            assert_eq!(found, [error], "{text}");
+        }
+        // Two mistakes are still two.
+        assert_eq!(messages("fn f() { g(1; h(2; }"), ["expected `)`", "expected `)`"]);
+        assert_eq!(messages("fn f() { let = 1; let = 2;"), ["expected a name", "expected a name", "expected `}`"]);
+    }
+
+    #[test]
+    fn a_struct_literal_in_a_condition_says_to_put_parentheses_around_it() {
+        let bare = "a struct literal in a condition needs parentheses around it: `{` starts the body";
+        for text in [
+            "fn f() { if x == S { a: 1 } { g(); } }",
+            "fn f() { while S { a: 1, b: y }.b < 2 { g(); } }",
+            "fn f() { if a { } else if x == S { a: T { b: 1 } } { g(); } else { } h(); }",
+        ] {
+            assert_eq!(messages(text), [bare], "{text}");
+            assert!(tree(text).dump(text).contains("StructExpr"), "{text}");
+        }
+        let t = tree("fn f() { if x == S { a: 1 } {} }");
+        assert_eq!(t.diagnostics(), [Diagnostic::new(Span { start: 17, end: 18 }, code::Problem::BareStructLiteral)]);
+        // What may be a body is one.
+        clean("fn f() { if x { a } while y { a = 1; } if z {} if w { a } { b } }");
+        // The end of a piece may be anywhere in it.
+        for text in ["fn f() { if S", "fn f() { if S {", "fn f() { if S { a", "fn f() { if S { a:"] {
+            tree(text);
+            tree(&format!("{text}\nfn g() {{}}"));
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_one_error_of_its_own() {
+        for rest in ["", "fn f() {}", "\n// c\nstruct S {}\n"] {
+            let text = format!("\u{FEFF}{rest}");
+            let t = tree(&text);
+            assert_eq!(t.diagnostics(), [Diagnostic::new(Span { start: 0, end: 3 }, code::Problem::ByteOrderMark)], "{text:?}");
+        }
+        // Anywhere else it is a character like any other that no token has.
+        assert_eq!(messages("fn f() {}\u{FEFF}"), ["unexpected character"]);
+    }
+
+    #[test]
+    fn a_tree_keeps_the_first_errors_and_counts_the_rest() {
+        let item = "\nfn f() { é let = 1; }";
+        for extra in [0, 1, 700] {
+            let errors = MAX_DIAGNOSTICS.saturating_add(extra);
+            let text = item.repeat(errors / 2) + if extra % 2 == 1 { "\nfn g() { é }" } else { "" };
+            let t = parse(&text).unwrap();
+            assert_eq!((t.diagnostics().len(), t.omitted()), (MAX_DIAGNOSTICS, extra));
+            assert!(t.diagnostics().is_sorted_by_key(|d| d.span.start));
+            // The same ones in pieces, some of which have few errors and some too many.
+            for cuts in [vec![item.len() * 10], vec![item.len() * 10, item.len() * 5001, item.len() * 5002], vec![text.len() - item.len()]]
+            {
+                let cuts: Vec<usize> = cuts.iter().map(|&c| c.saturating_add(1)).filter(|&c| c < text.len()).collect();
+                assert!(pieces::parse_cut(&text, &cuts, &mut 0).unwrap() == t, "{extra}, cut at {cuts:?}");
+            }
+            // And after an edit from fewer, more or as many.
+            for before in [text.replacen("é let = 1;", "", 20), text.replacen("fn f() { ", "fn f() { é", 30), format!("{text}{item}")] {
+                let mut edited = parse(&before).unwrap();
+                edited.update(&before, &text).unwrap();
+                assert!(edited == t, "{extra}");
+                edited.update(&text, &before).unwrap();
+                assert!(edited == parse(&before).unwrap(), "{extra}");
+            }
+        }
+        // An edit of a file at the limit, in which the piece alone has too many.
+        let many = format!("fn a() {{}}\nfn f() {{ {} }}\nfn b() {{ é }}", "é ".repeat(MAX_DIAGNOSTICS + 5));
+        let mut t = parse("fn a() {}\nfn f() { }\nfn b() { é }").unwrap();
+        t.update("fn a() {}\nfn f() { }\nfn b() { é }", &many).unwrap();
+        assert!(t == parse(&many).unwrap() && t.omitted() == 6);
     }
 
     #[test]
@@ -361,8 +465,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     #[test]
     fn a_node_that_consumed_nothing_stays_inside_its_parent() {
         // `-> ` with no type: RetType holds only the arrow, and every node is inside the root.
-        let t = tree("fn f() -> ");
-        assert_eq!(t.diagnostics().len(), 2);
+        assert_eq!(messages("fn f() -> "), ["expected a type"]);
     }
 
     #[test]
@@ -490,10 +593,11 @@ mod props {
                 let s = t.token_text(&text, i);
                 if t.tokens().kind(i) == Kind::Str && !s.starts_with('"') {
                     let start = t.tokens().span(i).start;
-                    let quote = s.find(['"', '#']).unwrap();
+                    // The name before the quote or the `#`, or the `#`s if there is none.
+                    let quote = s.find(['"', '#']).filter(|&n| n > 0).or(s.find('"')).unwrap();
                     let end = start.saturating_add(u32::try_from(quote).unwrap());
-                    let rest = Span { start: end, end: t.tokens().span(i).end };
-                    if s[quote..].starts_with('"') && t.diagnostics().contains(&Diagnostic { span: rest, message: "unterminated string" }) {
+                    let rest = Diagnostic::new(Span { start: end, end: t.tokens().span(i).end }, code::Problem::OpenString);
+                    if !s.starts_with('#') && s[quote..].starts_with('"') && t.diagnostics().contains(&rest) {
                         continue;
                     }
                     assert_eq!(reserved.next(), Some(Span { start, end }), "{text:?}");
@@ -637,16 +741,13 @@ mod props {
         out
     }
 
-    /// The tree of a program, of a damaged one, of random pieces and of random bytes, cut into up to 1, 2,
-    /// 3, 8 and 16 pieces, is the tree of one piece. Returns the number of cases, and in how many of them
-    /// pieces were joined and were parsed again.
-    fn cut_anywhere(seed: u64) -> [usize; 3] {
-        let mut rng = Rng(seed);
+    /// A program, a damaged one, random pieces and random bytes, with items at the starts of lines.
+    fn texts(rng: &mut Rng) -> [String; 4] {
         let mut text = String::new();
         for _ in 0..=rng.below(3) {
             text.push_str(&program(rng.next(), false));
         }
-        let damaged = with_cuts(&mut rng, &text);
+        let damaged = with_cuts(rng, &text);
         let mut pieces = String::new();
         let mut bytes = Vec::new();
         for _ in 0..rng.below(100) {
@@ -656,10 +757,20 @@ mod props {
             bytes.extend_from_slice(rng.pick(&["", "\nfn", "\nstruct", "/*", "*/"]).as_bytes());
         }
         let clean = text.replace("fn ", "\nfn ").replace("struct ", "\nstruct ");
+        [clean, damaged, pieces, String::from_utf8_lossy(&bytes).into_owned()]
+    }
+
+    /// The tree of a program, of a damaged one, of random pieces and of random bytes, cut into up to 1, 2,
+    /// 3, 8 and 16 pieces, is the tree of one piece. Returns the number of cases, and in how many of them
+    /// pieces were joined and were parsed again.
+    fn cut_anywhere(seed: u64) -> [usize; 3] {
+        let mut rng = Rng(seed);
         let mut count = [0usize; 3];
-        for text in [clean, damaged, pieces, String::from_utf8_lossy(&bytes).into_owned()] {
+        for text in texts(&mut rng) {
             let one = round_trip(&text);
             let good: Vec<usize> = (0..text.len()).filter(|&at| pieces::item_keyword(text.as_bytes(), at).is_some()).collect();
+            // Nothing is wrong with the tree that no error tells of.
+            assert!(!one.nodes.iter().any(|n| n.kind == Kind::Error) || !one.diagnostics().is_empty(), "{text:?}");
             for threads in [1usize, 2, 3, 8, 16] {
                 // Mostly where a cut can be, and anywhere else too.
                 let mut cuts: Vec<usize> = (1..threads)
@@ -708,6 +819,111 @@ mod props {
         let [cases, joined, again] = cut_many(1_000_000..1_060_000);
         println!("{cases} cases, {joined} with pieces to join, {again} with pieces parsed again");
         assert!(cases >= 1_000_000);
+    }
+
+    /// Edits `text` in one place: a few bytes or some lines replaced by a piece of the language, by trouble, by
+    /// other lines of it or by nothing. Half are close to where an item starts.
+    fn edited(rng: &mut Rng, text: &str) -> String {
+        let lines: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i.saturating_add(1))).collect();
+        let items: Vec<usize> = lines.iter().copied().filter(|&i| pieces::item_keyword(text.as_bytes(), i).is_some()).collect();
+        let char_at = |i: usize| (0..=i.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        let line = |rng: &mut Rng| lines[rng.below(lines.len())];
+        let at = match items.get(rng.below(items.len())) {
+            Some(&at) if rng.chance(50) => at.saturating_add(rng.below(9)).saturating_sub(3),
+            _ => rng.below(text.len().saturating_add(1)),
+        };
+        let at = char_at(at);
+        let (at, to) = match rng.below(10) {
+            0..5 => (at, at),
+            5..9 => (at, char_at(at.saturating_add(rng.below(12))).max(at)),
+            _ => {
+                let (a, b) = (line(rng), line(rng));
+                (a.min(b), a.max(b))
+            }
+        };
+        let new = match rng.below(12) {
+            0..5 => rng.pick(PIECES).to_string(),
+            5 => trouble(rng),
+            6 => rng.pick(&["\n", "\nfn ", "\nstruct ", "fn", "\n\n", "*/\n", "/*\n", "\u{FEFF}"]).to_string(),
+            7 => {
+                let (a, b) = (line(rng), line(rng));
+                text[a.min(b)..a.max(b)].to_string()
+            }
+            8 => program(rng.next(), false),
+            _ => String::new(),
+        };
+        format!("{}{new}{}", &text[..at], &text[to..])
+    }
+
+    /// A tree brought up to date after each of some edits in a row is the tree of the new text. Returns the
+    /// number of edits, and in how many of them part of the old tree was kept and a piece was parsed again.
+    fn edit_anywhere(seed: u64) -> [usize; 3] {
+        let mut rng = Rng(seed);
+        let mut count = [0usize; 3];
+        for mut text in texts(&mut rng) {
+            let mut tree = parse(&text).unwrap();
+            for _ in 0..5 {
+                let new = edited(&mut rng, &text);
+                // There, and sometimes back, as with undo.
+                let back = rng.chance(20).then(|| text.clone());
+                for new in std::iter::once(new).chain(back) {
+                    let mut work = 0;
+                    tree.update_counting(&text, &new, &mut work).unwrap();
+                    assert!(tree == parse(&new).unwrap(), "seed {seed}: from {text:?}\nto {new:?}");
+                    assert!(work <= new.len().saturating_mul(4), "seed {seed}: {work} for {}", new.len());
+                    // Read twice, a comment's end or a piece: more than the text or not, it isn't told apart here.
+                    for (n, yes) in count.iter_mut().zip([true, work < new.len(), work > new.len()]) {
+                        *n = n.saturating_add(usize::from(yes));
+                    }
+                    text = new;
+                }
+            }
+            tree.check().unwrap();
+        }
+        count
+    }
+
+    fn edit_many(seeds: std::ops::Range<u64>) -> [usize; 3] {
+        let mut sum = [0usize; 3];
+        for seed in seeds {
+            for (total, n) in sum.iter_mut().zip(edit_anywhere(seed)) {
+                *total = total.saturating_add(n);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn any_edit_gives_the_tree_of_a_full_parse() {
+        let [edits, kept, again] = edit_many(0..500);
+        assert!(edits >= 10_000 && kept >= 5000 && again >= 100, "{edits} edits, {kept} kept a part, {again} read more than the text");
+    }
+
+    /// `cargo test --release a_million -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a million edits: by hand, after a change to the parser or to how a tree is updated"]
+    fn a_million_edits_give_the_tree_of_a_full_parse() {
+        let [edits, kept, again] = edit_many(1_000_000..1_050_000);
+        println!("{edits} edits, {kept} kept a part of the tree, {again} read more bytes than the text has");
+        assert!(edits >= 1_000_000);
+    }
+
+    /// Text typed and deleted a character at a time: every prefix of it.
+    #[test]
+    fn typing_a_program_gives_the_tree_of_each_prefix() {
+        let mut rng = Rng(0x7E47);
+        for seed in 0..10 {
+            for text in [with_cuts(&mut rng, &program(seed, false)), damaged(seed, &mut rng)] {
+                let mut tree = parse("").unwrap();
+                let mut before = "";
+                let ends = || text.char_indices().map(|(i, c)| i.saturating_add(c.len_utf8()));
+                for end in ends().chain(ends().rev()) {
+                    tree.update(before, &text[..end]).unwrap();
+                    before = &text[..end];
+                    assert!(tree == parse(before).unwrap(), "{before:?}");
+                }
+            }
+        }
     }
 
     /// The same through `parse_on`, which chooses the cuts, on files large enough for 16 threads.

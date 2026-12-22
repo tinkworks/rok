@@ -13,10 +13,11 @@
 use std::num::NonZeroUsize;
 use std::thread::{self, ScopedJoinHandle};
 
+use super::code::Code;
 use super::lexer::{self, IDENT};
 use super::parser::Parser;
 use super::tree::Node;
-use super::{Diagnostic, Kind, Span, Tokens, TooLarge, Tree, lex};
+use super::{Diagnostic, Kind, MAX_DIAGNOSTICS, Span, Tokens, TooLarge, Tree, lex};
 
 /// The least text worth a thread. A second one gains from about 48 KiB in all, measured
 /// (bench/README.md), so it starts at 64.
@@ -150,21 +151,23 @@ pub(super) fn parse_cut(text: &str, cuts: &[usize], work: &mut usize) -> Result<
 
 /// Part of a text, lexed and parsed alone. Its offsets and indexes count from its own start.
 #[derive(Default)]
-struct Piece {
+pub(super) struct Piece {
     /// The last token is `Eof` if the text ends here, else the keyword that starts the next piece.
-    tokens: Tokens,
+    pub(super) tokens: Tokens,
     /// Without the `File` node.
-    nodes: Vec<Node>,
-    /// The lexer's and the parser's.
-    diagnostics: Vec<Diagnostic>,
+    pub(super) nodes: Vec<Node>,
+    /// The lexer's and the parser's, the first `MAX_DIAGNOSTICS`.
+    pub(super) diagnostics: Vec<Diagnostic>,
+    /// How many more there were.
+    pub(super) omitted: usize,
     /// Where in the whole text a comment starts that this piece doesn't close.
-    open: Option<usize>,
+    pub(super) open: Option<usize>,
     /// The parser took the next piece's keyword as part of an item of this one.
-    overran: bool,
+    pub(super) overran: bool,
 }
 
 impl Piece {
-    fn parse(text: &str, from: usize, to: usize) -> Result<Self, TooLarge> {
+    pub(super) fn parse(text: &str, from: usize, to: usize) -> Result<Self, TooLarge> {
         let own = text.get(from..to).unwrap_or_default();
         let mut tokens = lex(own)?;
         if let (Some((kind, len)), Some(last), Some(span)) =
@@ -174,7 +177,7 @@ impl Piece {
             span.end = span.end.saturating_add(len);
         }
         // An open comment runs to the end, so its error is the last.
-        let open = tokens.errors.last().filter(|e| e.message == lexer::UNTERMINATED);
+        let open = tokens.errors.last().filter(|e| e.code == Code::OpenComment);
         let open = open.map(|e| from.saturating_add(e.span.start as usize));
         let mut p = Parser::new(&tokens, own);
         p.items();
@@ -184,16 +187,17 @@ impl Piece {
         let mut diagnostics = std::mem::take(&mut tokens.errors);
         diagnostics.extend(parsed);
         diagnostics.sort_by_key(|d| d.span.start);
-        Ok(Piece { tokens, nodes, diagnostics, open, overran })
+        let omitted = limit(&mut diagnostics);
+        Ok(Piece { tokens, nodes, diagnostics, omitted, open, overran })
     }
 
     /// The tree of a piece that is a whole text.
-    fn into_tree(mut self) -> Result<Tree, TooLarge> {
+    pub(super) fn into_tree(mut self) -> Result<Tree, TooLarge> {
         let (Ok(end), Ok(_)) = (u32::try_from(self.tokens.kinds.len()), u32::try_from(self.nodes.len())) else {
             return Err(TooLarge);
         };
         self.nodes.push(Node { kind: Kind::File, start: 0, end, first: 0 });
-        Ok(Tree { tokens: self.tokens, nodes: self.nodes, diagnostics: self.diagnostics })
+        Ok(Tree { tokens: self.tokens, nodes: self.nodes, diagnostics: self.diagnostics, omitted: self.omitted })
     }
 
     /// Empty, with room for a text of `len` bytes: at most a token a byte, and Eof. Only address space
@@ -227,8 +231,20 @@ impl Piece {
             first: n.first.wrapping_add(node),
         }));
         // In order as they are: only the last errors of a piece can be at its end, on the keyword.
-        self.diagnostics.extend(next.diagnostics.iter().map(|d| Diagnostic { span: moved(d.span), message: d.message }));
+        self.diagnostics.extend(next.diagnostics.iter().map(|d| Diagnostic { span: moved(d.span), ..*d }));
+        // A piece that left some out is full by itself, so none after it is kept.
+        self.omitted = self.omitted.saturating_add(next.omitted).saturating_add(limit(&mut self.diagnostics));
     }
+}
+
+/// Keeps the first `MAX_DIAGNOSTICS`, and says how many it dropped.
+pub(super) fn limit(diagnostics: &mut Vec<Diagnostic>) -> usize {
+    let omitted = diagnostics.len().saturating_sub(MAX_DIAGNOSTICS);
+    if omitted > 0 {
+        diagnostics.truncate(MAX_DIAGNOSTICS);
+        diagnostics.shrink_to_fit();
+    }
+    omitted
 }
 
 #[cfg(test)]
