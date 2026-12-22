@@ -70,7 +70,18 @@ impl Expanded {
     }
 }
 
-pub(super) fn finish(run: &Run, s: &Syntax, errors: Vec<Error>) -> Result<Expanded, Error> {
+pub(super) fn finish(run: &Run, s: &Syntax) -> Result<Expanded, Error> {
+    let (Out { text, tokens, nodes }, tree) = written(run, s)?;
+    let nodes = nodes.iter().map(|n| n.origin).collect();
+    Ok(Expanded { text, tree, errors: Vec::new(), tokens, nodes, sites: run.sites.clone() })
+}
+
+/// What is wrong with an expansion, if [`finish`] refuses it.
+pub(super) fn fault(run: &Run, s: &Syntax) -> Option<Error> {
+    written(run, s).err()
+}
+
+fn written(run: &Run, s: &Syntax) -> Result<(Out, Tree), Error> {
     let mut names = HashMap::new();
     let mut items: Vec<u32> = s.children_rev(s.root()).collect();
     items.reverse();
@@ -79,9 +90,10 @@ pub(super) fn finish(run: &Run, s: &Syntax, errors: Vec<Error>) -> Result<Expand
     }
     let mut w = Writer { run, s, names: &names, out: Out::default() };
     w.write()?;
-    let Out { text, tokens, nodes } = w.out;
+    let out = w.out;
+    let Out { text, tokens, nodes } = &out;
     let whole = s.node(s.root()).origin;
-    let tree = parse(&text).map_err(|e| run.error(whole, e.to_string()))?;
+    let tree = parse(text).map_err(|e| run.error(whole, e.to_string()))?;
     if let Some(d) = tree.diagnostics().first() {
         let at = (0..tree.tokens().len()).find(|&t| tree.tokens().span(t) == d.span);
         let at = at.and_then(|t| tokens.get(t).copied()).unwrap_or(whole);
@@ -96,7 +108,7 @@ pub(super) fn finish(run: &Run, s: &Syntax, errors: Vec<Error>) -> Result<Expand
     if !same {
         return Err(run.error(whole, "a fault in the macro engine: the expansion reads back as another tree".to_string()));
     }
-    Ok(Expanded { text, tree, errors, tokens, nodes: nodes.iter().map(|n| n.origin).collect(), sites: run.sites.clone() })
+    Ok((out, tree))
 }
 
 // Names.

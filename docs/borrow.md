@@ -128,7 +128,8 @@ Any other excludes other uses from its own turn on: one that a function returned
 
   A tool can apply it. It is offered only if what the statement does before that argument can't notice that the argument now runs first: constants, variables that aren't
   `mut`, and references to a variable or a field. So not after a `s` that is read before, an index, or another call, nor in the condition of a
-  `while` or on the right of `&&`.
+  `while` or on the right of `&&`. If an argument before it would notice, the message doesn't advise the move either. A function whose errors would copy
+  megabytes of arguments into their fixes gets the fix for the first of them.
 - **Leave.** After `break`, `continue` or `return` in an argument there is no call: `add(&mut x, if x > 5 { break } else { x })` is right.
 - **Give the variable another reference:** `add(r, { r = other; *r })` changes what `r` referred to first. That `&mut` then waits no longer, and excludes
   other uses from there on.
@@ -391,7 +392,13 @@ to the end, that is quadratic. A loop that passes *n* references round, each to 
 about the cube of *n*.
 
 So **the work for one function has a limit,** counted in references and places that are compared, whether anything is found or not, and never in time, so that the answer is the same everywhere. Past it the
-error is `R0309`: split the function. The limit is about half a second. 300 references passed round one loop, or 4,000 all needed at once, are below it.
+error is `R0309`: split the function. 300 references passed round one loop, or 4,000 all needed at once, are below it. The
+`&mut`s of one call are told apart all at once, by the places that they refer to, so a call may have 20,000 of them to different places. That stops after a
+number of steps, too: after it, each argument is compared with the others by itself.
+
+How long the limit is depends on what is compared. 600 references passed round one loop reach it after 0.45 s. The slowest shape known is one call with a chain
+of references, each made from the one before: 3,500 are below the limit and take 1.1 s, and 4,000 reach it after 1.7 s, with parsing and types (Apple M3 Max, 2026-12-22,
+a release build of `Db::borrow_check` on one thread, load average 15).
 
 ## How it is tested
 

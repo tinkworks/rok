@@ -308,6 +308,17 @@ fn troubles(seeds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, String, P
     })
 }
 
+/// A stop names a node, so each line that has one has its own: its number, from 0, which the generator keeps count of.
+#[test]
+fn every_line_of_a_troubled_program_has_its_own_node() {
+    for seed in 0..300 {
+        let text = trouble::program(&mut Rng(seed), 40);
+        let nodes = text.lines().map(|l| l.rsplit_once(" @").map(|(_, node)| node.parse::<usize>().unwrap()));
+        let wrong = nodes.enumerate().find(|(i, node)| node.is_some_and(|n| n != *i));
+        assert_eq!(wrong, None, "seed {seed}:\n{text}");
+    }
+}
+
 /// How many programs it makes, 1,500 or `ROK_TROUBLE`: for a longer search, `ROK_TROUBLE=100000 cargo test --release
 /// --test quick trouble_do_the_same_in`.
 ///

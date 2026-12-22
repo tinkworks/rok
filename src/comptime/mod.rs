@@ -16,6 +16,7 @@ use crate::syntax::NodeId;
 use crate::target::Target;
 
 pub(crate) use persist::{decode, encode, encode_call};
+use value::MAX_PARTS;
 pub use value::{Kind, Part, Shape, Value};
 
 /// What a call may use.
@@ -61,6 +62,8 @@ pub enum Cause {
     Argument(u64),
     /// It returns nothing, a reference, or something else that is no value.
     NoValue,
+    /// It takes or returns a type of more parts than a value may have.
+    TooManyParts,
     /// The compiler is wrong, and not the program.
     Internal(&'static str),
 }
@@ -100,6 +103,10 @@ impl Failure {
             Cause::NoValue => {
                 "this function returns nothing that can be kept: it has to be a number, a `bool`, or a struct or array of them".into()
             }
+            Cause::TooManyParts => format!(
+                "this function takes or returns a type of more than {MAX_PARTS} parts, the most that a value may have while compiling: \
+                 each field is one, and so is each field of that"
+            ),
             Cause::Internal(what) => format!("the compiler made a mistake while it computed this: {what}"),
         }
     }
@@ -195,11 +202,16 @@ pub fn run(code: &dyn Code, call: &Call) -> Ran {
         return early(Cause::Arguments { takes: body.params.into() });
     }
     for (i, (arg, param)) in call.args.iter().zip(&body.locals).enumerate() {
-        if Shape::of(body, param.ty).as_ref() != Some(arg.shape()) {
-            return early(Cause::Argument(i as u64));
+        match Shape::of(body, param.ty) {
+            Ok(shape) if shape == *arg.shape() => {}
+            Err(Cause::TooManyParts) => return early(Cause::TooManyParts),
+            _ => return early(Cause::Argument(i as u64)),
         }
     }
-    let Some(shape) = Shape::of(body, body.ret) else { return early(Cause::NoValue) };
+    let shape = match Shape::of(body, body.ret) {
+        Ok(shape) => shape,
+        Err(why) => return early(why),
+    };
     let args: Vec<_> = call.args.iter().map(Value::bytes).collect();
     let Limits { steps: most, memory, depth } = call.limits;
     let ran = run_within(&pure, &call.target, mir::Limits { steps: most, memory }, depth, call.def, &args);

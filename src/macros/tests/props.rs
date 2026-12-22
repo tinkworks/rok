@@ -206,10 +206,11 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
         if !called_tree.diagnostics().is_empty() || before != after {
             continue;
         }
+        // The template and the program are cut anywhere, so also between a loop and its `break`.
+        let unlucky = |e: &Error| e.message.contains("can't leave each other's loops") || e.message.contains("hides it");
         let e = match all.expand(&called_tree, &called, &called_tree.items(), None) {
+            Ok(Some(e)) if e.errors.iter().any(unlucky) => continue,
             Ok(e) => e.expect("a call"),
-            // The template and the program are cut anywhere, so also between a loop and its `break`.
-            Err(e) if e.message.contains("can't leave each other's loops") || e.message.contains("hides it") => continue,
             Err(e) => panic!("{e}\n{called}\n{template}"),
         };
         if !in_body(&t, at) {
@@ -537,10 +538,8 @@ fn names_mean_what_they_meant_where_they_were_written() {
             }
             let text = program.replace('@', prefixes[0]);
             match all.expand(&tree(&text), &text, &tree(&text).items(), None) {
-                Err(e) => {
-                    assert!(e.message.contains("whose parameter `a` hides it"), "{e}");
-                    None
-                }
+                Err(e) => panic!("{e}"),
+                Ok(Some(e)) if e.errors.iter().any(|e| e.message.contains("whose parameter `a` hides it")) => None,
                 Ok(Some(e)) => {
                     assert_eq!(e.errors, [], "{text}\n{templates:#?}");
                     Some(e.text)
