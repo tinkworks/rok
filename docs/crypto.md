@@ -15,17 +15,19 @@ and not legal advice. Choices marked *ours* are proposals; the owner decides the
 - **For arm64, SHA-256, HMAC, HKDF and ChaCha20-Poly1305 are proved only above the machine.** HACL\* [N8] proves them in F\* and extracts
   C from that. On x86-64, Vale [N8] also proves SHA-256 and Poly1305 in assembly.
 - **A proof covers the code that was proved.** Two kinds of proven code keep their proof when rok uses them:
-  - **s2n-bignum's machine code:** its proofs are about exact instruction words. If rok's bytes equal those words, the whole proof holds,
-    and rok can check that word by word.
+  - **s2n-bignum's machine code:** its proofs are about exact instruction words. If rok's bytes equal those words, the proof is about rok's bytes,
+    and rok can check that word by word. It still assumes a right call and more (way 2, "What stays trusted").
   - **fiat-crypto's generated arithmetic [N1]:** the proof of the arithmetic holds through a rok printer of fiat-crypto's own. The printer
     is trusted, as fiat-crypto's printers are today.
 - **Our recommendation** (*ours*):
   1. Test vectors and differential tests first.
-  2. Then X25519 from s2n-bignum on arm64. Its `curve25519_x25519_byte_alt` is 3,940 instruction words with no vector instruction. It is
+  2. Then X25519 from s2n-bignum on arm64. Its `curve25519_x25519_byte_alt` is 3,941 instruction words with no vector instruction. It is
      proved to compute RFC 7748's function, with the same instructions and addresses for every secret, and to stay within its memory.
   3. Then the rest of s2n-bignum.
   4. Everything that no proven arm64 code covers is rok's own code, checked by vectors and differential tests.
-- **Every way but rok's own code needs a rule of inspiration.md changed.** That is the owner's choice (the last section).
+- **Taking proven code into a rok program needs a rule of inspiration.md changed, and s2n-bignum's also an exception from frame
+  pointers in every function** (design.md, goal 5). That is the owner's choice (the last section). A crate that only the compiler or its
+  tests use needs neither.
 
 ## What exists
 
@@ -42,7 +44,7 @@ instructions and addresses don't depend on secrets. *Source* means the property 
 | N9 libcrux | [the commit of 2026-12-17](https://github.com/celabshq/libcrux/tree/ba253df469d83ff57f7bf2b94a17547fbb49f862) | HACL\*'s, then a C-to-Rust translation (arXiv 2412.15042) | As HACL\*, plus that translation and rustc. Its Readme says compiled code is not verified to be side-channel resistant | Apache-2.0 (`Cargo.toml`) | Yes; pre-release, every crate below 0.1 |
 | N10 Jasmin | [`f7560ed`](https://github.com/jasmin-lang/jasmin/tree/f7560ed59e7dd87ba4832e37db5bcb0990997d03), 2026-12-17 | Rocq for the compiler, EasyCrypt for programs | The compiler's front end and its printer, and the assembler | MIT (`LICENSE`) | Yes. An arm64 back end since 2026.09.0 (`CHANGELOG.md`), with no vector instructions (`proofs/compiler/armv8a_instr_decl.v`) |
 | N11 formosa-libjade | [`c9d8d29`](https://github.com/formosa-crypto/formosa-libjade/tree/c9d8d2900b3c9fde6b343d297aa939cad3fa618f), 2026-12-17 | EasyCrypt | Per `docs/assurance.md`: the specifications, the assembler, and constant time through the compiler, which is not machine-checked for the current version | `CC0-1.0 OR Apache-2.0` | Yes. Only ML-KEM, ML-DSA and SHA-3, only x86-64 with AVX2. The old libjade, `89c3860`, is archived |
-| N13, N14 AWS-LC and its SAW proofs | [`c222231`](https://github.com/aws/aws-lc/tree/c2222315da04a0be70efeed844768699db0005bd); aws-lc-verification [`7973024`](https://github.com/awslabs/aws-lc-verification/tree/797302470c1703cbb1a3a6fa98daffef0bfd3d80) | SAW, Cryptol | Clang 10 or 14 output, SAW's LLVM and machine models, and many listed limits | AWS-LC: per part, new code `Apache-2.0 OR ISC`. Proofs: Apache-2.0 | The proof repository says its future work is s2n-bignum and CBMC (README) |
+| N13, N14 AWS-LC and its SAW proofs | [`c222231`](https://github.com/aws/aws-lc/tree/c2222315da04a0be70efeed844768699db0005bd); aws-lc-verification [`7973024`](https://github.com/awslabs/aws-lc-verification/tree/797302470c1703cbb1a3a6fa98daffef0bfd3d80) | SAW with Cryptol; NSym for arm64 assembly | Clang 10 or 14 output, both tools' models, that the two fit together, and many listed limits | AWS-LC: per part, new code `Apache-2.0 OR ISC`. Proofs: Apache-2.0 | The proof repository says its future work is s2n-bignum and CBMC (README) |
 
 ### Algorithm by algorithm
 
@@ -69,7 +71,7 @@ instructions; it is not a routine.
 
 | Project | Form, processors | Proved |
 |---|---|---|
-| s2n-bignum | arm64 with AES and PMULL, and SHA-3 for the `_alt` forms: AES-128 and AES-256, whole 16-byte blocks only. Associated data, the last partial block and the tag are left to the caller (README, "AES code") | Result; memory and time (`_SAFE` theorems in each `arm/proofs/aes*_gcm_*.ml`) |
+| s2n-bignum | arm64 with AES and PMULL, and SHA-3 for the `_alt` forms: AES-128 and AES-256, whole 16-byte blocks only. The round keys, the table of powers of the hash key, associated data, the last partial block and the tag are left to the caller (README, "AES code") | Result; memory and time (`_SAFE` theorems in each `arm/proofs/aes*_gcm_*.ml`) |
 | Vale, in HACL\* | x86-64 with AES-NI and CLMUL | Result, memory, time (of the assembly) |
 | AWS-LC | AES-256-GCM, x86-64 without AVX-512 | Result, for lengths that are multiples of 16, with no associated data, a 12-byte IV and a 16-byte tag |
 
@@ -80,7 +82,7 @@ doesn't have them.
 |---|---|---|
 | HACL\* | Portable C; 128-bit vector C, which its docs say runs on Neon too; 256-bit for AVX2. Poly1305 also as Vale assembly for x86-64 | Result, memory, time (source). One `assume val` in `Hacl.Impl.Chacha20Poly1305.fst` |
 | libcrux-chacha20poly1305 0.0.12 | Rust from HACL\*'s portable C | As HACL\* |
-| fiat-crypto | Poly1305's field, 2^130 - 5, only | Result of the arithmetic |
+| fiat-crypto | Poly1305's field, 2^130 - 5; in Bedrock2 also a ChaCha20 block (`src/Bedrock/End2End/RupicolaCrypto/ChaCha20.v`) | Result. No whole cipher |
 
 **X25519.**
 
@@ -95,7 +97,7 @@ doesn't have them.
 
 | Project | Form, processors | Proved |
 |---|---|---|
-| s2n-bignum | arm64 and x86-64: the field, the scalars modulo n, the inverse, point addition and doubling, scalar multiplication. No ECDSA, and no double scalar multiplication for P-256 | Result. Memory and time for `p256_montjscalarmul`, `p256_montjadd` and `bignum_montinv_p256`; we found none for `p256_scalarmul` and `p256_scalarmulbase` |
+| s2n-bignum | arm64 and x86-64: the field, the scalars modulo n, the inverse, point addition and doubling, scalar multiplication. No ECDSA, and no double scalar multiplication for P-256 | Result. On arm64, memory and time for `p256_montjscalarmul`, `p256_montjadd`, `p256_montjdouble` and `bignum_montinv_p256`; we found none for `p256_scalarmul`, `p256_scalarmulbase` and the field's own routines, such as `bignum_montmul_p256`, which ECDH also needs |
 | HACL\* | Portable C, ECDH and ECDSA | Result, memory, time (source). Admitted lemmas, restricted in its PR #1080 |
 | fiat-crypto | The field and the scalar field; point code in Bedrock2 (`src/Bedrock/P256/`) | Result |
 | libcrux-p256, libcrux-ecdsa 0.0.11, 0.0.12 | Rust from HACL\* | As HACL\* |
@@ -129,7 +131,7 @@ inspiration.md has three rules that matter here:
 | Way | Costs | What stays proved | Rules |
 |---|---|---|---|
 | 1. A rok back end for fiat-crypto | A printer in Rocq, in their repository, maintained by us | The arithmetic, with the printer and rok's compiler trusted | Generated code isn't ours: an exception |
-| 2. s2n-bignum's machine code | An encoder for its instructions; the check against the proofs | The whole proof, if the words match | Not ours: an exception. "No binaries" holds if the source text or a hash is committed, not the words |
+| 2. s2n-bignum's machine code | Reading its `.S` files (C preprocessor, macros, about 40 kinds of instruction), or taking the words from the proof file; the check against the proofs | The routine's proof, if the words match and rok calls it as the proof assumes | Not ours: an exception. "No binaries" holds if the source text or a hash is committed, not the words |
 | 3. A crate | One dependency, maybe a license in `deny.toml` | Only inside the compiler or its tests | Allowed today |
 | 4. rok's own code | Writing and testing it; proofs much later | Nothing until a proof is made | Allowed today |
 
@@ -150,27 +152,44 @@ inspiration.md has three rules that matter here:
 ### 2. s2n-bignum's machine code
 
 - **What is proved.** Each proof file lists the instruction words it proves, read from the object file of s2n-bignum's own build. For
-  example, `arm/proofs/curve25519_x25519_byte_alt.ml` lists 3,940. Its `SOUNDNESS.md` says that a project that assembles the `.S` files
+  example, `arm/proofs/curve25519_x25519_byte_alt.ml` lists 3,941. Its `SOUNDNESS.md` says that a project that assembles the `.S` files
   again has no systematic check today that its bytes are the proved ones.
-- **The check that keeps the proof** (*ours*). rok encodes each routine itself and compares the words with the proved list at the same
-  commit. A difference fails the build of the library. Then the proof is about rok's bytes, and rok's encoder isn't trusted.
-  - To leave the words out of the repository, a hash of the list can be committed instead. A CI job that fetches the pinned proof files
-    computes it again.
+- **The check that keeps the proof** (*ours*). Whichever way the code gets in (choice 2), the words that rok puts into a program are compared
+  with the proved list at the same commit. A difference fails the build of the library. Then the proof is about rok's bytes, and rok's
+  encoder, if it has one, isn't trusted. Best is to compare once more in the linked program, so that the linker isn't trusted for them either.
+  - A CI job fetches the pinned proof files and compares the committed list, or a hash of it, with theirs.
   - graviola [N12] takes s2n-bignum's routines into Rust's inline assembly with a script that runs `cpp`, `as` and `objdump`
     (`admin/parse-asm/`). We found no such check there.
+- **What stays trusted,** also when every word matches:
+  - **rok's call.** For `curve25519_x25519_byte_alt` the proof assumes: the three addresses in x0 to x2; a stack pointer that is a multiple
+    of 16; 368 bytes free below it that overlap neither the code nor the three buffers; a result that doesn't overlap the code; and memory
+    that may be read and written. The compiler has to count those 368 bytes when it works out a task's stack.
+  - **Everything between the check and the processor:** the comparing tool, the linker, the signature, the system's loader, and that nothing
+    changes the code afterwards.
+  - **The proof itself:** HOL Light, s2n-bignum's model of the processor, its specification, and that its own CI ran the proof at the pinned
+    commit. rok compares words and doesn't run the proof again.
+  - **What the model leaves out** (`SOUNDNESS.md`): what a processor does after guessing a branch wrong, how long an instruction takes, and
+    whether a routine uses memory below its stack pointer.
 - **How the code gets into a program.** The routines can be artifacts of rok's, as the runtime's functions are. For one that refers to no
   data, as `curve25519_x25519_byte_alt` doesn't, the linker needs nothing new. The other way is a library of object code linked from outside, which isn't possible today:
   - The linker reads no outside object file, and imports only from dynamic libraries (docs/link.md).
   - A dynamic library built on the user's machine is a binary that no proof check sees.
   - design.md, under "Designed in now for later goals", allows inline assembly only in modules that a project lists as trusted. The
     library's module for these routines would be one.
+- **Frame pointers.** link.md (rule 6) gives every function a frame, without exception. These routines set up none, and a prologue would
+  change the proved words. x29 stays the caller's, so a stack sampled inside one lacks the function that called it, unless the sampler
+  also looks at x30.
 - **`secret`.** For rok the routines are declared as `extern` functions with secret parameters, which secrets.md (rule 10) allows only in
   the library.
-  - The `_SAFE` theorems prove what secrets.md asks of a back end, for the routines that have them.
-  - We found nothing in the proofs about what is left in registers or on the stack afterwards. So rok's wrapper clears x0 to x17 and the
-    routine's frame, as rule 13 asks.
+  - The `_SAFE` theorems prove that the instructions run and the addresses used are the same for every secret, for the routines that have
+    them. That each instruction takes the same time is assumed, not proved. So rok still checks each one against Arm's list for DIT, and
+    DIT has to be on.
+  - We found nothing in the proofs about what is left in registers or on the stack afterwards. So rok's wrapper clears x0 to x17,
+    the flags and the stack that the routine used (368 bytes for X25519), as rule 13 asks.
   - The hardware's part is DIT, which rok's start function sets (secrets.md, step 6). On Apple's M1 and M2, the prefetcher that
     secrets.md names stays: s2n-bignum keeps secrets out of addresses, but a secret value stored in memory may still look like one.
+  - The routine doesn't check for a result of all zeros, which TLS 1.3 must refuse (RFC 8446, 7.4.2). rok's wrapper does that, in the
+    same time for every value. The routine ignores the top bit of the point and fixes the scalar's bits itself, as RFC 7748 asks.
 - **Systems and processors.**
   - macOS and Linux on arm64 take the same code; s2n-bignum's headers change only symbol names and visibility for macOS. On arm64,
     `curve25519_x25519_byte`, `_byte_alt`, `p256_montjscalarmul` and `bignum_modexp` don't use x18, which macOS keeps for itself.
@@ -278,11 +297,11 @@ A test that finds no vector file fails; it doesn't pass with nothing checked (AG
 | | What | Needs from rok that doesn't exist yet |
 |---|---|---|
 | 1 | Vectors and a differential harness: a rok function on bytes, run in the emulator, against a crate | The owner's choices 3 and 4; a test that calls a rok function with bytes and reads bytes back |
-| 2 | **X25519 from s2n-bignum's `curve25519_x25519_byte_alt`, arm64, macOS** | Choices 1 and 2. An artifact from outside words, or an encoder for its instructions, with the word check. An `extern` with secrets in `std`, and a wrapper that wipes. DIT at the start, and the emulator's marks (secrets.md steps 1 to 6) |
-| 3 | SHA-256, SHA-384, SHA-512, HMAC, HKDF in rok | `+%` and rotations (#40); `secret` (secrets.md steps 2 to 4) |
+| 2 | **X25519 from s2n-bignum's `curve25519_x25519_byte_alt`, arm64, macOS** | Choices 1 and 2. An artifact from the proof's words, or a reader for the `.S` file, with the word check. An `extern` with secrets in `std`, and a wrapper that wipes. DIT at the start, and the emulator's marks (secrets.md steps 1 to 6) |
+| 3 | SHA-256, SHA-384, SHA-512, HMAC, HKDF in rok. AWS-LC's proof of SHA-384 and SHA-512 is for a Linux build on two server processors, with listed gaps | `+%` and rotations (#40); `secret` (secrets.md steps 2 to 4) |
 | 4 | ChaCha20-Poly1305 in rok | As 3, and a multiplication that gives both halves, for Poly1305 |
-| 5 | P-256, Ed25519's arithmetic and RSA's `bignum_modexp` from s2n-bignum. ECDSA, Ed25519's encoding and RSA's padding in rok | As 2; the hashes of step 3 |
-| 6 | AES-GCM's inner loops from s2n-bignum; GCM's tag, associated data and last block in rok | Vector, AES and PMULL instructions in the encoder and the emulator |
+| 5 | P-256, which TLS 1.3 requires (RFC 8446, 9.1), Ed25519's arithmetic and RSA's `bignum_modexp` from s2n-bignum. ECDSA, Ed25519's encoding and RSA's padding in rok | As 2; the hashes of step 3 |
+| 6 | AES-128-GCM with SHA-256, the suite that TLS 1.3 requires, and AES-256-GCM: the inner loops from s2n-bignum; AES's key expansion, the hash key's table, GCM's tag, associated data and last block in rok, all unproven and most on secrets | Vector, AES and PMULL instructions in the encoder and the emulator |
 | 7 | A fiat-crypto back end, if Poly1305's field or x86-64 needs proven arithmetic | Choice 1; both halves of a multiplication, or 32-bit limbs |
 | 8 | x86-64 | An x86-64 encoder for s2n-bignum's x86 code, and a way to hold Cranelift to secrets |
 | 9 | An outside security review before anyone relies on it | Steps 1 to 6 here, and secrets.md steps 1 to 7 |
@@ -293,18 +312,22 @@ None is settled here. Changing a rule of inspiration.md is always the owner's ch
 
 1. **Proven code that isn't ours.**
    - (a) Keep "ideas, not code". Only rok's own code goes in, and nothing in a program is proven.
-   - (b) An exception for s2n-bignum's routines, checked word by word against their proofs.
+   - (b) An exception for s2n-bignum's routines, checked word by word against their proofs. They have no frame pointer, so it is an
+     exception from goal 5 too.
    - (c) As (b), and fiat-crypto's generated arithmetic too.
 
    Costs: (a) keeps the algorithms of goal 16, but no proof covers rok's code; (b) brings in an encoder and a check; (c) adds a Rocq printer to maintain.
    *We recommend (b) now and (c) when step 7 needs it.*
-2. **How s2n-bignum's source gets in.**
-   - (a) Its `.S` files for the routines used are committed under `std/`, with a hash of each proved word list. A CI job compares the hash
-     with the proof files at the pinned commit.
-   - (b) The build fetches them at a pinned commit, which needs the network.
-   - (c) The user's C tools build an object library, which the linker would have to read, and which no proof check sees.
+2. **How s2n-bignum's code gets in.**
+   - (a) The list of words from the proof file, committed as text with each instruction's name beside it, as it stands there. A CI job compares
+     it with the proof file at the pinned commit. It needs no encoder, but the words are what an assembler made, so "no binaries" needs an
+     exception too.
+   - (b) Its `.S` files, committed under `std/`, with a hash of each proved word list. rok then needs a reader for them: the C preprocessor's
+     macros and an assembler for the instructions used.
+   - (c) The build fetches either at a pinned commit, which needs the network.
+   - (d) The user's C tools build an object library, which the linker would have to read, and which no proof check sees.
 
-   *We recommend (a)*: it keeps checks offline and fast, and commits text, not binaries.
+   *We recommend (a)*: it is the least new code, works offline, and is the very list that the proof is about.
 3. **Test vectors.**
    - (a) Copy the RFC vectors and the 18 Wycheproof files (3.9 MB) into a folder of their own, with their licenses.
    - (b) Fetch all of them at a pinned commit.
@@ -321,16 +344,12 @@ None is settled here. Changing a rule of inspiration.md is always the owner's ch
    - (a) rok's own code, checked by Wycheproof.
    - (b) Refuse such certificates.
 
-   Costs: (b) fails with servers whose certificate chain is signed that way. *We recommend (a)*: it compares public bytes.
-6. **Processors.**
-   - (a) arm64 on macOS first, where `quick` and the emulator are.
-   - (b) x86-64 at the same time.
-
-   *We recommend (a).*
+   Costs: (a) is unproven code that decides whom to trust; (b) fails with servers whose certificate chain is signed that way, and leaves
+   out what RFC 8446 (9.1) requires. *We recommend (a)*: it compares public bytes.
 
 ## What we couldn't check
 
-- Whether fiat-crypto's Bedrock2 ChaCha20 and Poly1305 are complete.
+- What fiat-crypto's ChaCha20 block in Bedrock2 assumes, and whether its Poly1305 goes beyond the field.
 - The exact statement of each s2n-bignum theorem: we read the X25519 ones, and found the `_SAFE` theorems by name.
 - Which lemmas HACL\*'s proofs of P-256 and Ed25519 still admit, beyond the files named.
 - Whether the Trust's "tables of values" covers RFC test vectors.
