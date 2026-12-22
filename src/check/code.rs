@@ -57,8 +57,11 @@ codes! {
     ArrayLength = "R0214", "an array's length isn't an integer literal";
     MissingField = "R0215", "a struct literal leaves out a field";
     NotAssignable = "R0216", "only a variable, or a part of one, can be assigned to";
-    OutsideLoop = "R0217", "`break` or `continue` outside a loop";
+    OutsideLoop = "R0217", "`break` or `continue` outside a loop's body";
     BreakValue = "R0218", "only `loop` gives the value of a `break`";
+    MainSignature = "R0219", "`main` takes no parameters, and returns nothing or an `i64`";
+    // The compiler's own.
+    Internal = "R0901", "a mistake in the compiler, not in the program";
 }
 
 /// Which tokens of a node are meant.

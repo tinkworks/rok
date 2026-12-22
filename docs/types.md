@@ -14,18 +14,20 @@ Each rule below is marked:
 
 ## Rules
 
-1. **Overflow** always stops the program, the same in every build. So do dividing by zero, dividing the least `i64`
-   by -1, and shifting by 64 or more. Wrapping will have an operator of its own later, such as `+%`. *Settled
-   2026-12-21; for the back end (#6) to do.*
+1. **Overflow** always stops the program, the same in every build. Wrapping will have an operator of its own later, such
+   as `+%`. *Settled 2026-12-21; for the back end (#6) to do.* So do dividing by zero, dividing the least `i64` by
+   -1, and shifting by 64 or more. *Proposed, as following from it; put to the owner.*
 2. **Conversions.** rok converts by itself only when no value can be lost, as from 32 to 64 bits. Any other
    conversion is written out and says what happens to a value that doesn't fit: stop, wrap or clamp. With only `i64`
    and `u64` none is lossless, so mixing them is an error. `i64(x)` and `u64(x)` convert, and stop the program if
    the value doesn't fit. A literal that doesn't fit, as in `u64(-1)`, is an error at once. *Settled 2026-12-21;
    that they are written as calls is proposed, since the grammar has no `as`.*
 3. **Integer literals** take the type that their place, or the other operand, needs. If nothing says, it is `i64`. A
-   `let` settles its variable's type on its own line: `let x = 0;` is an `i64` whatever is done with `x` later. An
-   error that comes of this points at the `let` too and has the fix, `0u64`. *Settled 2026-12-21.* A literal
-   that doesn't fit its type is an error. *Proposed.*
+   `let` settles its variable's type on its own line: `let x = 0;` is an `i64` whatever is done with `x` later. *Settled
+   2026-12-21, for now.* An error that comes of this points at the `let` too and has the fix, `0u64`, where the
+   two types meet in an operator, an assignment, or a place whose type is written, such as an argument. It doesn't yet
+   between the elements of an array, the branches of an `if` or the `break`s of a loop, nor through a reference
+   (`g(&x)`). A literal that doesn't fit its type is an error. *Proposed.*
 4. **Shadowing.** A later `let` hides an earlier one, and a variable hides a function. *Settled 2026-12-21.* Two
    parameters or two fields with one name are an error. *Refusal.*
 5. **One set of names for all files** in milestone 1: there are no modules. *Settled 2026-12-21.* A function and a
@@ -59,9 +61,21 @@ Each rule below is marked:
 15. **An array type's length** and that of `[x; n]` is an integer literal: there are no constants yet. *Refusal.*
 16. **Functions aren't values**: one can only be called. *Refusal.*
 17. **Blocks.** An `if` without `else`, a loop's body, and an `if` or block that is a statement without `;` are `()`.
-    Only `loop` gives a value, by `break`. Code after a `return` is checked and allowed. *Proposed.*
+    Only `loop` gives a value, by `break`. Code after a `return` is checked and allowed. *Proposed.* A `break` or
+    `continue` that would leave or repeat a `while` can't be in its condition; one of a loop inside the condition can.
+    *Refusal.*
 18. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
     how large one is depends on the target, so whether it is too large is for the back end to say. *Proposed.*
+    One made only of numbers and other simple data is copied when it is used; one that owns memory will be moved.
+    *Settled 2026-12-21; for the borrow checker to do.*
+19. **What never gives a value**, such as `return x`, `break` or `loop {}`, fits in every place that wants one, an
+    operand included: `1 + return` is right. The end of a block, or of the function, isn't reached if something in it
+    that always runs never ends, so no value is needed there. *Proposed.* There is nothing in it to look at: `*`, `&`,
+    `.x`, `[i]` and a call of it are errors. *Refusal.*
+20. **A part of a value that no variable holds** can be assigned to through a reference, as in `*&mut 1 = n;`. What is
+    assigned says of which type it is, if it doesn't itself. *Proposed.*
+21. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. *That it is
+    the program's number was settled 2026-12-21; the rest is a refusal.*
 
 A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may
 get another meaning.
@@ -108,14 +122,25 @@ written by its definition's name.
   at a place. A place is a node and which part of it, never an offset, so an edit elsewhere and formatting
   leave the result as it is; `View::show` finds the places in the files as they are now. In another definition a
   place is its name or a node of its header, whose number its body can't change.
-- **`broken`**: it has an error here or a syntax error. `Checked::body` gives nothing then, so no code is made of it.
+- **`broken`**: it has an error here or a syntax error, or something it uses does where its users can see it: in the
+  signature of a function it calls, or in a struct or what that holds. That is reported there and not again here.
+  `Checked::body` gives nothing then, so no code is made of it. An error inside the body of a function it calls
+  doesn't count.
+
+**What a later stage can rely on.** In a body from `Checked::body` every type is settled, there is no error, every
+value has a size (a slice is only indexed or referred to), what has the type `!` never comes to its end, and the
+function's end isn't reached without its value. `src/check/flaw.rs` looks for all of this in each finished body,
+sharing no rule with the checker. In a debug build a flaw is a panic; in a release build it is the error `R0901`, a
+mistake in the compiler, and the body isn't handed on. A part of an expression can have the type `!` whatever the
+expression's own is. How large a type is isn't checked: `Layout::of` gives `None` for one that is too large.
 
 **One mistake is one error.** What is wrong gets the error type, which fits everywhere, and a name that isn't defined
 is reported the first time in a definition. `one_word_changed_is_one_error_in_that_definition` changes thousands
 of words in right programs to check it.
 
 **"Did you mean"** is worked out when an error is shown. A definition with an unknown name depends on that name
-only, not on all the names there are.
+only, not on all the names there are. After 50 errors in the names of one definition, its own variables aren't
+looked at.
 
 **With syntax errors** a definition is checked too. A statement with one in it says nothing else, nor does the
 header, a missing value at the end isn't reported, and no name is unknown if a `let` lost its own.
