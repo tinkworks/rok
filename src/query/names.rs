@@ -67,6 +67,11 @@ impl Names {
         id
     }
 
+    /// How many names have a row, or get one at the next sync.
+    pub(super) fn count(&self) -> usize {
+        self.rows.len() + self.count.load(Ordering::Relaxed) as usize
+    }
+
     pub(super) fn name(&self, id: u32) -> &str {
         let id = id as usize;
         self.rows.get(id).map_or_else(|| self.asked_for.get(id - self.rows.len()), |r| &r.name)

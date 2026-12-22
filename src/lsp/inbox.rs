@@ -2,6 +2,7 @@
 //! to send an edit, and a request can be cancelled while it runs.
 
 use std::io::{self, BufRead};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::wire::{self, Cancel, Message};
@@ -19,6 +20,8 @@ pub(super) enum Incoming {
 pub(super) struct Inbox {
     state: Mutex<State>,
     ready: Condvar,
+    /// The queue isn't empty. For those who ask often: they need no lock, and may hear of it a moment late.
+    waiting: AtomicBool,
 }
 
 #[derive(Default)]
@@ -68,6 +71,7 @@ impl Inbox {
             _ => {}
         }
         state.queue.push(incoming);
+        self.waiting.store(true, Ordering::Relaxed);
         self.ready.notify_one();
     }
 
@@ -75,7 +79,13 @@ impl Inbox {
     pub(super) fn take(&self, wait: bool) -> Vec<Incoming> {
         let state = self.lock();
         let mut state = self.ready.wait_while(state, |s| wait && s.queue.is_empty()).unwrap_or_else(PoisonError::into_inner);
+        self.waiting.store(false, Ordering::Relaxed);
         std::mem::take(&mut state.queue)
+    }
+
+    /// Whether something has come that nobody took.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
     }
 
     /// The request has its answer.

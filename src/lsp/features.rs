@@ -1,38 +1,59 @@
 //! What the server can do for a document. A new feature is a file with its [`Feature`] and a line in
-//! [`FEATURES`]; a new source of diagnostics is a line in [`CHECKS`].
+//! [`FEATURES`].
 
 use std::borrow::Cow;
 
 use super::position::{Encoding, Lines, Locator};
 use super::wire::Cancel;
-use super::{buffer, wire};
+use super::{actions, buffer, wire};
 use crate::cli::json::Json;
 use crate::fmt;
-use crate::query::{FileId, View};
-use crate::syntax::{self, MAX_DIAGNOSTICS, Span, TooLarge};
+use crate::query::{Db, FileId};
+use crate::syntax::TooLarge;
 
 /// The requests answered, each about one document.
-pub(super) static FEATURES: &[Feature] = &[FORMATTING];
-
-/// What finds the errors in a file, in the order they are listed.
-static CHECKS: &[fn(View<'_>, FileId, &mut Vec<Problem>)] = &[syntax_errors];
+pub(super) static FEATURES: &[Feature] = &[actions::ACTIONS, FORMATTING];
 
 /// A request whose `params` name one `textDocument`.
 pub(super) struct Feature {
     pub(super) method: &'static str,
     /// The field of the server's capabilities that offers it.
     pub(super) capability: &'static str,
-    pub(super) options: fn() -> Json,
-    pub(super) run: fn(&Document<'_>, &Json) -> Result<Json, Failure>,
+    /// What it offers to this client, if anything.
+    pub(super) options: fn(Client) -> Option<Json>,
+    pub(super) run: fn(&mut Document<'_>, &Json) -> Result<Json, Failure>,
+}
+
+/// What the client said it can do.
+#[expect(clippy::struct_excessive_bools, reason = "each is a capability of the protocol, and any may be there without the others")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Client {
+    /// Takes the version of the document that diagnostics are about.
+    pub(super) versions: bool,
+    /// Shows other places that explain a diagnostic.
+    pub(super) related: bool,
+    /// Takes quick fixes as edits, not only as names of commands.
+    pub(super) actions: bool,
+    /// Takes edits with the version of the document that they are for.
+    pub(super) versioned_edits: bool,
 }
 
 /// An open document and its program, as of the last edit before the request.
 pub(super) struct Document<'a> {
-    pub(super) view: View<'a>,
+    /// With the edits before the request. A feature leaves every text in it as it was.
+    pub(super) db: &'a mut Db,
     pub(super) file: FileId,
+    pub(super) uri: &'a str,
+    /// As the client counts, or null.
+    pub(super) version: &'a Json,
+    /// Every file of the program could be read, so names in it can be checked.
+    pub(super) whole: bool,
+    /// The program was checked since its last edit.
+    pub(super) checked: bool,
     pub(super) text: &'a str,
     pub(super) lines: &'a Lines,
     pub(super) encoding: Encoding,
+    pub(super) client: Client,
     /// To look at between steps that take long.
     pub(super) cancel: &'a Cancel,
 }
@@ -54,59 +75,12 @@ impl Failure {
     }
 }
 
-/// Something wrong with a file, as the compiler says it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Problem {
-    /// As `rok check` prints it. What is about no place in the code has none.
-    pub(super) code: Option<&'static str>,
-    pub(super) span: Span,
-    pub(super) message: Cow<'static, str>,
-}
-
-impl Problem {
-    /// About the whole file, and shown at its start.
-    pub(super) fn whole(message: impl Into<Cow<'static, str>>) -> Problem {
-        Problem { code: None, span: Span::default(), message: message.into() }
-    }
-}
-
-impl From<&syntax::Diagnostic> for Problem {
-    fn from(d: &syntax::Diagnostic) -> Problem {
-        Problem { code: Some(d.code.as_str()), span: d.span, message: d.message.into() }
-    }
-}
-
-/// Everything wrong with a file.
-pub(super) fn problems(view: View<'_>, file: FileId) -> Vec<Problem> {
-    let mut out = Vec::new();
-    for check in CHECKS {
-        check(view, file, &mut out);
-    }
-    out
-}
-
-fn syntax_errors(view: View<'_>, file: FileId, out: &mut Vec<Problem>) {
-    let Some(parsed) = view.parse_file(file) else { return };
-    let Some(tree) = &parsed.tree else {
-        out.push(Problem::whole(TooLarge.to_string()));
-        return;
-    };
-    out.extend(tree.diagnostics().iter().map(Problem::from));
-    // By place, as `rok check` lists them.
-    out.sort_by_key(|p| p.span.start);
-    if tree.omitted() > 0 {
-        let message = format!("{} more not shown: rok keeps only the first {MAX_DIAGNOSTICS} syntax errors of a file", tree.omitted());
-        let span = out.last().map_or(Span::default(), |p| p.span);
-        out.push(Problem { code: None, span, message: message.into() });
-    }
-}
-
 const FORMATTING: Feature =
-    Feature { method: "textDocument/formatting", capability: "documentFormattingProvider", options: || true.into(), run: format };
+    Feature { method: "textDocument/formatting", capability: "documentFormattingProvider", options: |_| Some(true.into()), run: format };
 
 /// The client's options, such as the width of a tab, change nothing: rok has one layout (docs/fmt.md).
-fn format(document: &Document<'_>, _: &Json) -> Result<Json, Failure> {
-    let tree = document.view.parse_file(document.file).and_then(|p| p.tree.as_ref());
+fn format(document: &mut Document<'_>, _: &Json) -> Result<Json, Failure> {
+    let tree = document.db.sync().parse_file(document.file).and_then(|p| p.tree.as_ref());
     let tree = tree.ok_or_else(|| Failure::new(wire::REQUEST_FAILED, TooLarge.to_string()))?;
     let new = match fmt::format_tree(tree, document.text) {
         Ok(new) => new,

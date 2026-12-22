@@ -3,6 +3,8 @@
 //! A line ends in `\n`, `\r\n` or a `\r` alone, as the protocol says. The compiler's own messages count only
 //! `\n`, so a line number here is not always theirs; the byte offset both are made from is.
 
+use std::borrow::Cow;
+
 use crate::cli::json::Json;
 
 /// What a column counts.
@@ -136,11 +138,11 @@ impl Lines {
     }
 }
 
-/// Finds the positions of offsets in one text. Those that come in order take one pass over a line, however
-/// many are on it.
+/// Finds the positions of offsets in one text. Each is counted from the last one found or from its line's start, whichever
+/// is nearer, so many that are close to each other on one long line take one pass over it.
 pub(super) struct Locator<'a> {
     text: &'a str,
-    lines: &'a Lines,
+    lines: Cow<'a, Lines>,
     encoding: Encoding,
     /// The last offset found, and where it is.
     last: (usize, Position),
@@ -148,18 +150,27 @@ pub(super) struct Locator<'a> {
 
 impl<'a> Locator<'a> {
     pub(super) fn new(text: &'a str, lines: &'a Lines, encoding: Encoding) -> Locator<'a> {
-        Locator { text, lines, encoding, last: (0, Position::default()) }
+        Locator { text, lines: Cow::Borrowed(lines), encoding, last: (0, Position::default()) }
+    }
+
+    /// Of a text whose lines nobody has found yet.
+    pub(super) fn of(text: &'a str, encoding: Encoding) -> Locator<'a> {
+        Locator { text, lines: Cow::Owned(Lines::new(text)), encoding, last: (0, Position::default()) }
     }
 
     pub(super) fn position(&mut self, offset: usize) -> Position {
         let offset = self.text.floor_char_boundary(offset);
         // The first line starts at 0, so there is always one before.
         let line = self.lines.0.partition_point(|&start| start <= offset).saturating_sub(1);
-        let (from, column) = match self.last {
-            (at, position) if position.line == line && at <= offset => (at, position.column),
-            _ => (self.lines.0.get(line).copied().unwrap_or(0), 0),
+        let start = self.lines.0.get(line).copied().unwrap_or(0);
+        let length = |from: usize, to: usize| self.encoding.length(self.text.get(from..to).unwrap_or_default());
+        let column = match self.last {
+            (at, last) if last.line == line && at <= offset => last.column.saturating_add(length(at, offset)),
+            (at, last) if last.line == line && at.saturating_sub(offset) < offset.saturating_sub(start) => {
+                last.column.saturating_sub(length(offset, at))
+            }
+            _ => length(start, offset),
         };
-        let column = column.saturating_add(self.encoding.length(self.text.get(from..offset).unwrap_or_default()));
         self.last = (offset, Position { line, column });
         self.last.1
     }
@@ -195,6 +206,19 @@ mod tests {
             ] {
                 assert_eq!(places.position(offset), position, "{encoding:?}");
                 assert_eq!(lines.find(TEXT, position, encoding), Found { offset, split: false });
+            }
+        }
+    }
+
+    #[test]
+    fn positions_in_any_order_are_those_counted_from_the_start() {
+        let mut rng = Rng(0x0010_CA70);
+        for encoding in [Encoding::Utf8, Encoding::Utf16] {
+            let text = TEXT.repeat(3) + &"é😀x".repeat(9);
+            let mut places = Locator::of(&text, encoding);
+            for _ in 0..500 {
+                let offset = rng.below(text.len() + 2);
+                assert_eq!(places.position(offset), Locator::of(&text, encoding).position(offset), "{offset}");
             }
         }
     }

@@ -38,28 +38,43 @@ impl std::hash::Hasher for NameHasher {
     }
 }
 
+/// The last three rows of a [`distance`], kept for their room.
+type Rows = [Vec<usize>; 3];
+
 /// How many letters put in, left out, changed or swapped with the next make `a` of `b`; `None` if more
 /// than `limit`.
-fn distance(a: &[u8], b: &[u8], limit: usize) -> Option<usize> {
+fn distance(a: &[u8], b: &[u8], limit: usize, [before, last, row]: &mut Rows) -> Option<usize> {
     if a.len().abs_diff(b.len()) > limit {
         return None;
     }
-    let mut before: Vec<usize> = Vec::new();
-    let mut last: Vec<usize> = (0..=b.len()).collect();
+    last.clear();
+    last.extend(0..=b.len());
+    for other in [&mut *before, &mut *row] {
+        other.clear();
+        other.resize(b.len() + 1, limit + 1);
+    }
     for i in 1..=a.len() {
-        let mut row = Vec::with_capacity(last.len());
-        row.push(i);
-        for j in 1..=b.len() {
+        // Further from the diagonal than the limit, all is more than it.
+        let (from, to) = (i.saturating_sub(limit).max(1), (i + limit).min(b.len()));
+        row[from - 1] = if from == 1 { i } else { limit + 1 };
+        let mut lowest = row[from - 1];
+        for j in from..=to {
             let mut d = (last[j - 1] + usize::from(a[i - 1] != b[j - 1])).min(last[j] + 1).min(row[j - 1] + 1);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 d = d.min(before[j - 2] + 1);
             }
-            row.push(d);
+            row[j] = d;
+            lowest = lowest.min(d);
         }
-        if row.iter().all(|&d| d > limit) {
+        if let Some(next) = row.get_mut(to + 1) {
+            *next = limit + 1;
+        }
+        if lowest > limit {
             return None;
         }
-        before = std::mem::replace(&mut last, row);
+        // The oldest one's room is for the next.
+        std::mem::swap(before, last);
+        std::mem::swap(last, row);
     }
     last.last().copied().filter(|&d| d <= limit)
 }
@@ -67,14 +82,28 @@ fn distance(a: &[u8], b: &[u8], limit: usize) -> Option<usize> {
 /// The known name closest to `word`, if one is close enough to be meant: the first by name of several,
 /// whatever order they come in.
 pub(crate) fn closest<'n>(word: &str, known: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
-    let limit = match word.len() {
+    let mut limit = match word.len() {
         0 | 1 => return None,
         2..=5 => 1,
         6..=8 => 2,
         _ => 3,
     };
-    let near = |k: &'n str| distance(word.as_bytes(), k.as_bytes(), limit).map(|d| (d, k));
-    known.into_iter().filter(|k| !k.is_empty() && *k != word).filter_map(near).min().map(|(_, k)| k)
+    let bytes = |name: &str| name.bytes().fold(0u64, |all, b| all | 1 << (b & 63));
+    let (own, mut rows, mut best) = (bytes(word), Rows::default(), None);
+    for name in known {
+        // Each step of a distance puts at most one byte in and takes one out, so names that differ in more bytes than that
+        // are far apart.
+        let is_far = || name.len().abs_diff(word.len()) > limit || (bytes(name) ^ own).count_ones() as usize > 2 * limit;
+        if name.is_empty() || name == word || is_far() {
+            continue;
+        }
+        if let Some(d) = distance(word.as_bytes(), name.as_bytes(), limit, &mut rows) {
+            // One that is further is of no use from here on.
+            limit = d;
+            best = Some(best.map_or((d, name), |b| (d, name).min(b)));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 #[cfg(test)]
@@ -98,7 +127,32 @@ mod tests {
         }
         assert_eq!(closest("ab", ["ad", "ac"]), Some("ac"), "a tie goes by name");
         assert_eq!(closest("count", ["count"]), None, "itself says nothing");
-        assert_eq!(distance(b"abcdef", b"badcfe", 3), Some(3));
-        assert_eq!(distance(b"abc", b"xyz", 2), None);
+        let rows = &mut Rows::default();
+        assert_eq!(distance(b"abcdef", b"badcfe", 3, rows), Some(3));
+        assert_eq!(distance(b"abc", b"xyz", 2, rows), None);
+    }
+
+    /// Against all of the table, and every known name.
+    #[test]
+    fn what_a_limit_leaves_out_changes_nothing() {
+        let mut rng = crate::testgen::Rng(0x2545_F491_4F6C_DD1D);
+        let mut word = || (0..rng.below(9)).map(|_| rng.pick(&["a", "b", "c", "\u{e9}"])).collect::<String>();
+        let (mut rows, mut found) = (Rows::default(), 0);
+        for _ in 0..10_000 {
+            let (a, known) = (word(), [word(), word(), word(), word()]);
+            let full = known.each_ref().map(|b| distance(a.as_bytes(), b.as_bytes(), 30, &mut rows).unwrap());
+            for (b, &full) in known.iter().zip(&full) {
+                for limit in 0..5 {
+                    let near = distance(a.as_bytes(), b.as_bytes(), limit, &mut rows);
+                    assert_eq!(near, Some(full).filter(|&d| d <= limit), "{a} {b} {limit}");
+                }
+            }
+            let limit = [0, 0, 1, 1, 1, 1, 2, 2, 2].get(a.len()).copied().unwrap_or(3);
+            let near = known.iter().zip(full).filter(|(b, d)| !b.is_empty() && **b != a && *d <= limit);
+            let want = near.map(|(b, d)| (d, b.as_str())).min().map(|(_, b)| b);
+            found += usize::from(want.is_some());
+            assert_eq!(closest(&a, known.iter().map(String::as_str)), want, "{a} {known:?}");
+        }
+        assert!(found > 300, "{found}");
     }
 }
