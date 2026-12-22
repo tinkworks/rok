@@ -205,7 +205,8 @@ name 0 was the alternative: it grows with every variant, and two writers must me
 - A result that holds a `DefId` must write the key's name, so `Persist` gets the `Db`.
 - **The compiler's build** is a hash of its own executable, because the version is the same for every
   development build. The file is opened when the first `Db` is made and read when a name is first asked for,
-  so the edit loop doesn't pay for it. If it can't be read, `content_key` is an error and nothing is shared.
+  so the edit loop doesn't pay for it. If it can't be read, or is another build that took the place of the running one
+  ([cache.md](cache.md), "Which compiler"), `content_key` is an error and nothing is shared.
 - **A front-end result** (resolve, type check) is named only by what it reads, so all targets share
   it. One that does read something of the target has that as a dependency, like a file's text.
 - **An artifact** (machine code, GPU code, debug data) will also be named by what it is made for. This is the
@@ -239,5 +240,3 @@ measured in bench/README.md.
 
 - **Depth.** A query that reads another runs it on the same stack, 8 MiB on every thread the engine starts. A chain
   of fused callees thousands deep would overflow it; a limit belongs in the query that follows such a chain.
-- **An executable overwritten in place** while it runs changes the compiler's build. Before #13, compare the
-  file's length and time after reading it.
