@@ -1,6 +1,6 @@
 //! Runs a typed body as it is written, to test lowering and the interpreter against: a walk over the tree with
-//! values that are trees too. It shares nothing with either but the types. What it says about when a variable or a
-//! temporary ends is docs/mir.md's, so a reference that outlives one ends both.
+//! values that are trees too. It shares no rule with lowering, but asks it which functions have MIR. Nothing it makes
+//! ever ends, so storage that ends too early is a difference.
 
 use crate::check::{BinOp, Body, Builtin, Expr, ExprId, ExprKind, List, Sig, SigKind, Ty, TypeKind, Types, UnOp};
 use crate::mir::Why;
@@ -31,8 +31,6 @@ pub(super) struct Place {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum End {
     Stop(Why, DefId, NodeId),
-    /// A reference outlived what it refers to.
-    Gone,
     /// It called a function that has no MIR.
     NoBody(DefId),
     /// It took too long, or too much.
@@ -50,7 +48,7 @@ type Do<T> = Result<T, Way>;
 
 pub(super) struct Eval<'v> {
     view: View<'v>,
-    cells: Vec<Option<V>>,
+    cells: Vec<V>,
     pub(super) output: String,
     fuel: u32,
     depth: u32,
@@ -60,8 +58,6 @@ struct Frame<'v> {
     def: DefId,
     body: &'v Body,
     vars: Vec<usize>,
-    /// Cells that end with a statement or a block, the last first.
-    live: Vec<usize>,
 }
 
 const LARGEST: u64 = 1 << 12;
@@ -122,14 +118,8 @@ impl<'v> Eval<'v> {
     }
 
     fn cell(&mut self, v: V) -> usize {
-        self.cells.push(Some(v));
+        self.cells.push(v);
         self.cells.len() - 1
-    }
-
-    fn end(&mut self, f: &mut Frame<'v>, keep: usize) {
-        for c in f.live.drain(keep..) {
-            self.cells[c] = None;
-        }
     }
 
     fn call(&mut self, def: DefId, args: Vec<V>) -> Do<V> {
@@ -140,25 +130,16 @@ impl<'v> Eval<'v> {
             return end(End::Limit);
         }
         let body = self.view.type_check(def).unwrap().body().unwrap();
-        let vars: Vec<usize> = args.into_iter().map(|a| self.cell(a)).collect();
-        let mut f = Frame { def, body, live: vars.clone(), vars };
+        let vars = args.into_iter().map(|a| self.cell(a)).collect();
+        let mut f = Frame { def, body, vars };
         f.vars.resize(body.locals.len(), usize::MAX);
         self.depth += 1;
         let result = self.eval(&mut f, body.root);
         self.depth -= 1;
-        self.end(&mut f, 0);
         match result {
             Err(Way::Return(v)) => Ok(v),
             other => other,
         }
-    }
-
-    /// Runs something, and ends what began in it however it is left.
-    fn scope<T>(&mut self, f: &mut Frame<'v>, run: impl FnOnce(&mut Self, &mut Frame<'v>) -> Do<T>) -> Do<T> {
-        let keep = f.live.len();
-        let result = run(self, f);
-        self.end(f, keep);
-        result
     }
 
     fn bits(&mut self, f: &mut Frame<'v>, e: ExprId) -> Do<u64> {
@@ -178,16 +159,13 @@ impl<'v> Eval<'v> {
         for &s in body.list(stmts) {
             if let ExprKind::Let { local, init } = body.expr(s).kind {
                 let v = match init {
-                    Some(init) => self.scope(f, |it, f| it.eval(f, init))?,
+                    Some(init) => self.eval(f, init)?,
                     None => V::Unit,
                 };
                 let cell = self.cell(v);
                 f.vars[local.0 as usize] = cell;
-                f.live.push(cell);
-            } else if let TypeKind::Slice { .. } = body.types.kind(body.expr(s).ty) {
-                self.scope(f, |it, f| it.place(f, s))?;
             } else {
-                self.scope(f, |it, f| it.eval(f, s))?;
+                self.eval(f, s)?;
             }
         }
         value.map_or(Ok(V::Unit), |v| self.eval(f, v))
@@ -195,15 +173,12 @@ impl<'v> Eval<'v> {
 
     fn turns(&mut self, f: &mut Frame<'v>, cond: Option<ExprId>, body: ExprId) -> Do<V> {
         loop {
-            let turn = self.scope(f, |it, f| {
-                if let Some(cond) = cond
-                    && it.bits(f, cond)? == 0
-                {
-                    return Err(Way::Break(V::Unit));
-                }
-                it.eval(f, body)
-            });
-            match turn {
+            if let Some(cond) = cond
+                && self.bits(f, cond)? == 0
+            {
+                return Ok(V::Unit);
+            }
+            match self.eval(f, body) {
                 Ok(_) | Err(Way::Continue) => {}
                 Err(Way::Break(v)) => return Ok(v),
                 Err(way) => return Err(way),
@@ -225,7 +200,7 @@ impl<'v> Eval<'v> {
             ExprKind::Str(i) => V::Text(body.string(i).to_string()),
             ExprKind::Local(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) => {
                 let p = self.place(f, e)?;
-                self.at(&p)?.clone()
+                self.at(&p).clone()
             }
             ExprKind::Ref { to, .. } => V::Ref(self.place(f, to)?),
             ExprKind::Coerce(of) => {
@@ -261,15 +236,15 @@ impl<'v> Eval<'v> {
                 // A whole variable is found without running anything.
                 let p = self.place(f, to)?;
                 let v = self.eval(f, value)?;
-                *self.at(&p)? = v;
+                *self.at(&p) = v;
                 V::Unit
             }
             ExprKind::AssignOp { op, to, value } => {
                 let p = self.place(f, to)?;
-                let V::Bits(old) = *self.at(&p)? else { panic!("no number is changed") };
+                let V::Bits(old) = *self.at(&p) else { panic!("no number is changed") };
                 let by = self.bits(f, value)?;
                 let new = operate(op, is(to), old, is(value), by).map_err(stop)?;
-                *self.at(&p)? = V::Bits(new);
+                *self.at(&p) = V::Bits(new);
                 V::Unit
             }
             ExprKind::Call { def, args } => {
@@ -316,10 +291,10 @@ impl<'v> Eval<'v> {
                 }
                 V::Parts((0..len).map(|_| v.clone()).collect())
             }
-            ExprKind::Block { stmts, value } => self.scope(f, |it, f| it.block(f, stmts, value))?,
+            ExprKind::Block { stmts, value } => self.block(f, stmts, value)?,
             ExprKind::Let { .. } => panic!("a `let` outside a block"),
             ExprKind::If { cond, then, other } => {
-                if self.scope(f, |it, f| it.bits(f, cond))? == 1 {
+                if self.bits(f, cond)? == 1 {
                     self.eval(f, then)?
                 } else {
                     other.map_or(Ok(V::Unit), |o| self.eval(f, o))?
@@ -359,19 +334,18 @@ impl<'v> Eval<'v> {
             _ => {
                 let v = self.eval(f, e)?;
                 let cell = self.cell(v);
-                f.live.push(cell);
                 Place { cell, way: Vec::new(), len: 0 }
             }
         })
     }
 
-    fn at(&mut self, p: &Place) -> Do<&mut V> {
-        let Some(mut v) = self.cells[p.cell].as_mut() else { return end(End::Gone) };
+    fn at(&mut self, p: &Place) -> &mut V {
+        let mut v = &mut self.cells[p.cell];
         for &i in &p.way {
             let V::Parts(parts) = v else { panic!("{v:?} has no parts") };
             v = &mut parts[i];
         }
-        Ok(v)
+        v
     }
 }
 

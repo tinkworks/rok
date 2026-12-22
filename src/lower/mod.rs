@@ -5,6 +5,7 @@
 mod eval;
 mod function;
 mod scan;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod uses;
@@ -17,22 +18,25 @@ use crate::syntax::NodeId;
 /// Why a definition has no MIR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// It is no function with a body, or type checking found an error in it.
+    /// It is no function with a body, or it or something it uses has an error.
     NoBody,
-    /// It uses this definition, which has an error where its users see it: a type that isn't known, or a
-    /// struct that has no size.
-    Uses(DefId),
-    /// This struct holds others deeper than [`MAX_NESTING`].
+    /// A type is deeper than [`MAX_NESTING`]: this struct's, or one that this definition writes.
     TooDeep(DefId),
-    /// An expression has no type although nothing is reported, such as `(return).x`.
-    NoType(NodeId),
+    /// So is the type that this expression or variable has.
+    TooDeepHere(NodeId),
+    /// The body has more in it than a debug build can check.
+    TooLarge,
     /// A variable is read here and may have no value yet. Borrow checking will report it.
     Unset(NodeId),
     /// What is behind a `&` is written to here, or borrowed as `&mut`. Borrow checking will report it.
     Shared(NodeId),
+    /// This reference is kept where it may outlive what it refers to, as in `r = &5`. Borrow checking will report it,
+    /// and only if it is used after that.
+    Outlives(NodeId),
 }
 
-/// How deep structs may hold each other, since types are made by recursion. As deep as the parser lets types nest.
+/// How deep a type may be, counting arrays, references and the structs in structs, so that a later stage may recurse
+/// over one. As deep as the parser lets a written type nest.
 pub const MAX_NESTING: u32 = 256;
 
 /// What lowering a definition gives.

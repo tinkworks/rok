@@ -9,6 +9,7 @@ use std::cell::Cell;
 
 use super::Refused;
 use super::scan::scan;
+use super::storage::{extended, outlived};
 use super::uses::Sigs;
 use crate::check::{self, BinOp, Body, Expr, ExprId, ExprKind, List, Ty, TypeKind, UnOp};
 use crate::mir::{self, Arg, Builder, CmpOp, Defs as _, Fit, Label, LocalId, Overflow, Proj};
@@ -31,8 +32,13 @@ struct Room {
     path: Vec<Proj>,
     chain: Vec<ExprId>,
     loops: Vec<Turn>,
-    /// Variables that may have no value here. Empty but after a `let` without one.
+    /// Variables that may have no value here, in order. Empty but after a `let` without one.
     unset: Vec<LocalId>,
+    /// Values that live as long as the variable whose `let` is being made, in order, and their locals.
+    extended: Vec<ExprId>,
+    kept: Vec<(ExprId, LocalId)>,
+    /// Where in `kept` those of the innermost `let` start.
+    kept_from: usize,
 }
 
 thread_local! {
@@ -82,21 +88,27 @@ struct Lower<'t> {
 
 pub(super) fn lower(body: &Body, def: DefId, sigs: &Sigs<'_>) -> Result<mir::Body, Refused> {
     let mut r = ROOM.take().unwrap_or_default();
-    scan(body, &mut r.writes, &mut r.changed)?;
+    if scan(body, &mut r.writes, &mut r.changed)
+        && let Some(node) = outlived(body)
+    {
+        return Err(Refused::Outlives(node));
+    }
     r.homes.clear();
     r.homes.resize(body.locals.len(), NO_HOME);
     r.changes.clear();
     r.live.clear();
     r.unset.clear();
+    r.kept.clear();
+    r.kept_from = 0;
     let mut it = Lower { body, sigs, ret: sigs.ret(def), refused: None, r };
     it.function(def);
     let Lower { refused, mut r, .. } = it;
     if let Some(why) = refused {
         return Err(why);
     }
-    let made = r.b.finish();
+    let made = r.b.try_finish().map_err(|_| Refused::TooLarge);
     ROOM.set(Some(r));
-    Ok(made)
+    made
 }
 
 fn compare_op(op: BinOp) -> Option<CmpOp> {
@@ -190,20 +202,29 @@ impl Lower<'_> {
             && let Some(l) = self.r.live.pop()
         {
             self.r.b.dead(l);
+            // Variables end the last first, and nothing asks about one that has.
+            while self.r.unset.last().is_some_and(|&u| u >= l) {
+                self.r.unset.pop();
+            }
         }
     }
 
-    /// A whole local as an operand. **The one place that says whether a value is copied or moved.** Any type is
-    /// copied for now: no struct can own memory, so nothing can tell (docs/mir.md). What lowering made for one
-    /// use is moved.
-    fn whole(&self, l: LocalId, made: bool) -> Arg {
-        if made && !self.r.b.is_value(self.r.b.arg_ty(Arg::Copy(l))) { Arg::Move(l) } else { Arg::Copy(l) }
+    /// Whether a value of this type is copied when a variable is used, and not moved out of it. **The one place that
+    /// says so**, for `borrow::copied` to answer. For now any is: no struct can own memory (docs/mir.md).
+    #[expect(clippy::unused_self, reason = "what a type holds will decide")]
+    fn is_copied(&self, _ty: Ty) -> bool {
+        true
+    }
+
+    /// A local that lowering made for one use, as its operand.
+    fn made_whole(&self, l: LocalId) -> Arg {
+        if self.r.b.is_value(self.r.b.arg_ty(Arg::Copy(l))) { Arg::Copy(l) } else { Arg::Move(l) }
     }
 
     /// A variable's local, which has a value.
     fn home(&mut self, l: check::LocalId, node: NodeId) -> LocalId {
         let home = self.r.homes[l.0 as usize];
-        if self.r.unset.contains(&home) {
+        if self.r.unset.binary_search(&home).is_ok() {
             self.refuse(Refused::Unset(node));
         }
         home
@@ -221,7 +242,7 @@ impl Lower<'_> {
         }
         let copy = self.begin(ty, 0);
         self.r.b.set(copy, arg);
-        self.whole(copy, true)
+        self.made_whole(copy)
     }
 
     /// Ends the locals after `keep`, one of which may be this operand. It fits in registers.
@@ -239,7 +260,7 @@ impl Lower<'_> {
 
     /// Runs an expression and brings its value where it is wanted.
     fn run(&mut self, e: ExprId, want: Want) {
-        let Expr { node, ty, kind } = self.body.expr(e);
+        let Expr { node, kind, .. } = self.body.expr(e);
         match kind {
             ExprKind::Block { stmts, value } => {
                 let keep = self.r.live.len();
@@ -281,7 +302,7 @@ impl Lower<'_> {
                 }
             }
             _ => match want {
-                Want::Nothing => self.discard(e, ty, kind),
+                Want::Nothing => self.discard(e, kind),
                 Want::Into { to, fresh } => self.into(e, to, fresh),
                 Want::Return => {
                     let value = self.operand(e);
@@ -305,14 +326,9 @@ impl Lower<'_> {
     }
 
     /// Runs an expression whose value nobody wants.
-    fn discard(&mut self, e: ExprId, ty: Ty, kind: ExprKind) {
+    fn discard(&mut self, e: ExprId, kind: ExprKind) {
         match kind {
             ExprKind::Int { .. } | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Local(_) => {}
-            // It has no value, and neither its reference nor an index waits to be used.
-            _ if matches!(self.body.types.kind(ty), TypeKind::Slice { .. }) => {
-                let p = self.place(e);
-                self.r.path.truncate(p.from);
-            }
             _ => {
                 let value = self.operand(e);
                 self.r.b.discard(value);
@@ -323,6 +339,10 @@ impl Lower<'_> {
     fn let_(&mut self, node: NodeId, local: check::LocalId, init: Option<ExprId>) {
         let ty = self.body.locals[local.0 as usize].ty;
         let changes = self.r.changed[local.0 as usize];
+        let around = std::mem::replace(&mut self.r.kept_from, self.r.kept.len());
+        if let Some(init) = init {
+            self.keep(init);
+        }
         let home = if Self::is_nothing(ty) {
             let keep = self.r.live.len();
             if let Some(init) = init {
@@ -353,7 +373,33 @@ impl Lower<'_> {
             }
             home
         };
+        self.r.kept.truncate(self.r.kept_from);
+        self.r.kept_from = around;
         self.r.homes[local.0 as usize] = home;
+    }
+
+    /// Begins the locals of what a `let` borrows and keeps: before the variable, since they end after it, and
+    /// outside any branch that gives them their value.
+    fn keep(&mut self, init: ExprId) {
+        let mut values = std::mem::take(&mut self.r.extended);
+        extended(self.body, init, &mut values);
+        for e in values.drain(..) {
+            let Expr { node, ty, .. } = self.body.expr(e);
+            self.at(node);
+            let ty = self.ty(ty);
+            let l = self.begin(ty, 0);
+            self.r.kept.push((e, l));
+        }
+        self.r.extended = values;
+    }
+
+    /// The local of a value that is in no place, for a reference to it or a part of it.
+    fn temporary(&mut self, e: ExprId, ty: Ty) -> LocalId {
+        let kept = &self.r.kept[self.r.kept_from..];
+        let Ok(i) = kept.binary_search_by_key(&e, |k| k.0) else { return self.made(e, ty) };
+        let to = kept[i].1;
+        self.run(e, Want::Into { to, fresh: true });
+        to
     }
 
     /// Whether an expression's value is made in the local it goes to.
@@ -483,6 +529,7 @@ impl Lower<'_> {
     fn turns(&mut self, node: NodeId, cond: Option<ExprId>, body: ExprId, want: Want) {
         self.at(node);
         let label = self.r.b.begin_loop();
+        let begun = self.r.changes.len();
         self.r.loops.push(Turn { label, want, unset: Vec::new() });
         if let Some(cond) = cond {
             let cond = self.condition(cond);
@@ -494,6 +541,8 @@ impl Lower<'_> {
         self.r.b.end();
         if let Some(turn) = self.r.loops.pop() {
             self.r.unset = turn.unset;
+            // It may have been left from a block whose variables have ended.
+            self.r.unset.retain(|u| u.index() < begun);
         }
     }
 
@@ -510,7 +559,7 @@ impl Lower<'_> {
             ExprKind::Local(_) if Self::is_nothing(ty) => Arg::Unreachable,
             ExprKind::Local(l) => {
                 let home = self.home(l, node);
-                self.whole(home, false)
+                if self.is_copied(ty) { Arg::Copy(home) } else { Arg::Move(home) }
             }
             ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) => self.read(e, ty),
             ExprKind::Ref { mutable, to } => {
@@ -564,7 +613,7 @@ impl Lower<'_> {
                 if !Self::is_nothing(ty) =>
             {
                 let made = self.made(e, ty);
-                self.whole(made, true)
+                self.made_whole(made)
             }
             ExprKind::Error => Arg::Unreachable,
             _ => {
@@ -700,7 +749,7 @@ impl Lower<'_> {
                 self.begin(ty, 0)
             });
             self.r.b.call_into(to, def, self.sigs, &self.r.args[first..]);
-            self.whole(to, true)
+            self.made_whole(to)
         } else {
             self.r.b.call(def, self.sigs, &self.r.args[first..]).unwrap_or(Arg::Unreachable)
         };
@@ -726,42 +775,58 @@ impl Lower<'_> {
 
     // Places.
 
-    /// Finds a place, from the left to the right: each index runs and is checked before what comes after it. A value
-    /// that is in no place gets a local, which lives as long as the statement.
+    /// Finds a place, from the left to the right: each index runs and is checked before what comes after it. A chain of
+    /// fields and indexes may be longer than expressions nest, so it is a loop.
     fn place(&mut self, e: ExprId) -> Place {
+        let first = self.r.chain.len();
+        let mut at = e;
+        while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = self.body.expr(at).kind {
+            self.r.chain.push(at);
+            at = base;
+        }
+        let mut p = self.start(at);
+        while self.r.chain.len() > first
+            && let Some(at) = self.r.chain.pop()
+        {
+            let Expr { node, kind, .. } = self.body.expr(at);
+            let step = match kind {
+                ExprKind::Field { index, .. } => Proj::Field(index),
+                ExprKind::Index { base, index } => Proj::Index(self.index(&mut p, node, self.body.expr(base).ty, index)),
+                _ => unreachable!("only these are on the chain"),
+            };
+            self.r.path.push(step);
+        }
+        p
+    }
+
+    /// An index of something of type `of` at `p`, that is in bounds.
+    fn index(&mut self, p: &mut Place, node: NodeId, of: Ty, index: ExprId) -> Arg {
+        let len = match self.body.types.kind(of) {
+            TypeKind::Array { len, .. } => Some(len),
+            _ => None,
+        };
+        if let ExprKind::Int { value, negative: false } = self.body.expr(index).kind
+            && len.is_some_and(|n| value < n)
+        {
+            return Arg::u64(value);
+        }
+        self.hold_place(p, self.r.writes[index.index()]);
+        let index = self.operand(index);
+        self.at(node);
+        // A slice is always behind a reference, which has its length.
+        let len = match len {
+            Some(n) => Arg::u64(n),
+            None => self.r.b.len(Arg::Copy(p.local)),
+        };
+        self.r.b.bounds(index, len)
+    }
+
+    /// What a place starts at: a variable, what a reference refers to, or a value that is in no place.
+    fn start(&mut self, e: ExprId) -> Place {
         let Expr { node, ty, kind } = self.body.expr(e);
         let from = self.r.path.len();
         match kind {
             ExprKind::Local(l) => Place { local: self.home(l, node), from, shared: false },
-            ExprKind::Field { base, index } => {
-                let p = self.place(base);
-                self.r.path.push(Proj::Field(index));
-                p
-            }
-            ExprKind::Index { base, index } => {
-                let mut p = self.place(base);
-                let len = match self.body.types.kind(self.body.expr(base).ty) {
-                    TypeKind::Array { len, .. } => Some(len),
-                    _ => None,
-                };
-                let index = match self.body.expr(index).kind {
-                    // Known to be in bounds.
-                    ExprKind::Int { value, negative: false } if len.is_some_and(|n| value < n) => Arg::u64(value),
-                    _ => {
-                        self.hold_place(&mut p, self.r.writes[index.index()]);
-                        let index = self.operand(index);
-                        self.at(node);
-                        // A slice is always behind a reference, which has its length.
-                        let len = match len {
-                            Some(n) => Arg::u64(n),
-                            None => self.r.b.len(Arg::Copy(p.local)),
-                        };
-                        self.r.b.bounds(index, len)
-                    }
-                };
-                self.r.path.push(Proj::Index(index));
-                p
-            }
             ExprKind::Deref(of) => {
                 let reference = self.body.expr(of).ty;
                 let shared = matches!(self.body.types.kind(reference), TypeKind::Ref { mutable: false, .. });
@@ -778,7 +843,7 @@ impl Lower<'_> {
                 self.r.path.push(Proj::Deref);
                 Place { local, from, shared }
             }
-            _ => Place { local: self.made(e, ty), from, shared: false },
+            _ => Place { local: self.temporary(e, ty), from, shared: false },
         }
     }
 
@@ -805,7 +870,7 @@ impl Lower<'_> {
             let ty = self.ty(ty);
             let to = self.begin(ty, 0);
             self.copy_out(e, to);
-            return self.whole(to, true);
+            return self.made_whole(to);
         }
         let p = self.place(e);
         self.at(self.body.expr(e).node);
@@ -823,11 +888,13 @@ impl Lower<'_> {
     }
 }
 
-/// Adds what isn't there yet.
+/// Adds what isn't there yet. Both are in order.
 fn add(to: &mut Vec<LocalId>, more: &[LocalId]) {
-    for l in more {
-        if !to.contains(l) {
-            to.push(*l);
-        }
+    if to.is_empty() {
+        to.extend_from_slice(more);
+    } else if to != more && more.iter().any(|l| to.binary_search(l).is_err()) {
+        to.extend_from_slice(more);
+        to.sort_unstable();
+        to.dedup();
     }
 }

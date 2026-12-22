@@ -32,11 +32,12 @@ impl Value for Lowered {
         let (why, def, node) = match &self.0 {
             Ok(body) => return body.fingerprint(db),
             Err(Refused::NoBody) => (0, None, 0),
-            Err(Refused::Uses(def)) => (1, Some(*def), 0),
-            Err(Refused::TooDeep(def)) => (2, Some(*def), 0),
-            Err(Refused::NoType(node)) => (3, None, node.0),
-            Err(Refused::Unset(node)) => (4, None, node.0),
-            Err(Refused::Shared(node)) => (5, None, node.0),
+            Err(Refused::TooDeep(def)) => (1, Some(*def), 0),
+            Err(Refused::Unset(node)) => (2, None, node.0),
+            Err(Refused::Shared(node)) => (3, None, node.0),
+            Err(Refused::Outlives(node)) => (4, None, node.0),
+            Err(Refused::TooDeepHere(node)) => (5, None, node.0),
+            Err(Refused::TooLarge) => (6, None, 0),
         };
         let mut bytes = vec![why];
         bytes.extend_from_slice(&node.to_le_bytes());
