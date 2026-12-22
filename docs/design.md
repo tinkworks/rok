@@ -231,9 +231,11 @@ Once SIMD and the GPU layer work, machine learning comes before games and render
 
 - **Tensors on rok's own small IR,** which fuses and plans memory with rok's cache and debugger. MLIR isn't linked
   in. An export to StableHLO [N7], for accelerators that need it, comes later.
-- **An access out of bounds in a kernel is always checked,** in release builds too: the program stops after the kernel
-  and names the line. On one Mac this cost 0 to 3% in six kernels, and more in loops that can't be checked as a whole
-  (#144). Other checks in kernels, such as division by zero, are for dev builds only.
+- **An access out of bounds in a kernel is always checked,** in release builds too: the program stops and names the
+  line, in a release build when it next waits for the GPU. On an M3 Max this cost 0 to 3% in six kernels. Loops that
+  can't be checked as a whole cost more: 52% in a plain matrix multiply, and up to 4.4 times with positions over two
+  billion ([gpu.md](gpu.md)). Other checks in kernels are for dev builds only: in a release build a division by zero
+  gives 0, and a conversion that doesn't fit the nearest number. The same `kernel fn` called on the CPU stops.
 - **Safe, portable SIMD types and intrinsics for everyone; inline assembly only in modules the project lists as
   trusted,** since rok can't check it.
 
@@ -280,11 +282,12 @@ logging rules; and testing `secret` code for timing on the machine code.
     Nor may one appear in a literal or a compile-time function, since the shared cache or `--json` would keep it.
 18. **Logging that hides by default.** Fixed text shows, and every logged value is hidden unless its type or the log
     line marks it public. That is stricter than Swift's unified logging [N4], which hides strings and objects by
-    default but shows numbers. As with Rust's secrecy crate [N5], a type can carry the rule, so it holds wherever
-    the value goes. A hidden value can show as a code that is stable for one run, made with a random key for that
-    run, so two lines can be matched and the value can't be guessed from it. The debugger, `rok top`, crash reports
-    and the MCP tools follow the same rules, so an agent reading them sees no secret either. Logging needs a
-    capability, as waiting and starting a task do, so plugins and compile-time functions stay pure.
+    default but shows numbers. As with Rust's secrecy crate [N5], a type can carry the rule, so it holds wherever the
+    value goes. A hidden value shows as `<hidden>`; a line can ask for a code instead, made with a random key for that
+    run, so two lines can be matched and the value can't be guessed from it. The debugger shows its user ordinary
+    values. Agents, through the MCP tools, and logs while developing get them only with `--show-values`, and crash
+    reports hold none. Nobody sees a secret. Logging needs a capability, as waiting and starting a task do, so plugins
+    and compile-time functions stay pure.
 
 Not decided yet: how the sampler sees waiting tasks and stays off small task stacks, how Cranelift can be held to the
 rules for secrets, and where TLS's ciphers and hashes come from.
@@ -339,7 +342,8 @@ build scripts, full debuginfo, and an external linker.
   runtime. Sharing goes through `Rc`, `Arc` and arena indices. An `Arena` capability gives bump
   allocation with a lexical lifetime [B5].
 - **Bounds** are checked, and a check goes away when the type checker can prove the range. No SMT solver.
-- **Drop** happens at the end of scope. A panic aborts: there is no language unwinding [A3]. The back end
+- **Drop** happens at the end of scope. A value given away in only one branch is dropped at the end of the other.
+  A panic aborts: there is no language unwinding [A3]. The back end
   records each prologue, so a writer can emit the call-frame tables that crash reporters and system
   unwinders read, on targets that need them [T5].
 - Generational references stay a possible escape hatch for graph-shaped data, not the default: they
@@ -350,9 +354,9 @@ build scripts, full debuginfo, and an external linker.
 - Traits with at most one level of associated-type projection, no blanket impls over foreign traits,
   and an orphan rule, so resolving an impl is a table lookup on (trait, type), not a search.
 - **Generics compiled once for each shape of type in dev builds, and once for each type in release builds**,
-  as in Swift and Rattle [A3, A4, O7]. Monomorphization leaves the edit loop.
-- **Capabilities:** `fn save(n: Note) needs Fs, Clock throws IoError`. They are passed as hidden
-  parameters in registers: no cost at run time and no continuations [B1, B2].
+  so a dev build makes few copies. Swift and Rattle go further, with one copy for all types [A3, A4, O7].
+- **Capabilities:** `fn save(n: Note) needs Fs, Clock throws IoError`. They are passed as hidden parameters in
+  registers, which costs little at run time (#140), with no continuations [B1, B2].
 
 ### Compiling
 
@@ -376,8 +380,8 @@ build scripts, full debuginfo, and an external linker.
 
 ## The language's rules so far
 
-The owner chose these on 2026-12-21, from options we proposed. The one marked **(for now)** may be relaxed later
-without breaking code. The subset under First milestone says what is built first; most of this comes later.
+The owner chose these on 2026-12-21 and 22, from options we proposed. The one marked **(for now)** may be relaxed
+later without breaking code. The subset under First milestone says what is built first; most of this comes later.
 
 **Numbers**
 
@@ -385,10 +389,10 @@ without breaking code. The subset under First milestone says what is built first
   interpreter always check. The owner first chose a stop in every build, and changed it on seeing the cost: on an M3
   Max, summing 4,096 `i64`s in Rust took 1,098 ns with a check on each step and 264 ns without
   ([bench](../bench/README.md#what-the-rules-cost)). `+%` wraps in both.
-- **What has no answer stops in every build:** dividing by zero, the smallest `i64` divided by -1, an index out of
-  bounds, and a conversion that doesn't fit. A shift by the type's width or more stops in dev builds. In a GPU kernel,
-  an index out of bounds is always checked, and the program stops after the kernel and names the line; the other
-  checks are for dev builds only, where the debugger can step through the failing item.
+- **On the CPU, what has no answer stops in every build:** dividing by zero, the smallest `i64` divided by -1, an
+  index out of bounds, and a conversion that doesn't fit. A shift by the type's width or more stops in dev builds. In
+  a GPU kernel only an index is checked in a release build; a dev build checks the rest too, and the debugger can step
+  through the failing item.
 - **Dividing a nonzero float by zero gives infinity,** and zero by zero NaN, as IEEE 754 says.
 - **Float arithmetic keeps its written order,** except in rok's own `sum`, `dot` and tensor operations. Those add in
   fixed groups, so the answer is the same on every run and machine, and a loop can opt in. A dot product of 4,096
@@ -409,11 +413,12 @@ without breaking code. The subset under First milestone says what is built first
   before it calls `v`.
 - **A name can be reused** in the same function, as in Rust.
 - **An ignored result is an error,** unless written `let _ = compute(x);`.
-- **An unused variable is an error.** The message shows everything else that has to change with it, with one fix. A
-  command also answers what would fail if a line or a variable were removed (#119).
+- **An unused variable is an error.** The message shows everything else that has to change with it, and the automatic
+  fix removes the whole chain but keeps the calls. A command also answers what would fail if a line or a variable were
+  removed (#119).
 - **`items.len()`** is the length of an array or a slice.
-- **`for user in users { … }` means `users.each(|user| { … })`,** and `for i in 0..10` counts. `rok fmt` turns neither
-  into the other.
+- **`for user in users { … }` means `users.each(|user| { … })`,** and `for i in 0..10` counts from 0 to 9. `break`,
+  `continue`, `return` and `?` work as in any loop.
 - **Values go into text with `f"Hello, {name}"`.** In a plain string, braces are plain characters. Formatting is
   ordinary functions: `{price.fixed(2)}`. One character is `'a'`.
 
@@ -439,17 +444,20 @@ without breaking code. The subset under First milestone says what is built first
 
 - **An enum's cases are named with it,** `Payment.Cash`; inside `when` the short name is enough. Cases begin with a
   capital letter and names with a small one, so a mistyped case is an error and never a new name. The parts of a case
-  have names: `Card(number: i64, bank: Bank)`.
+  have names: `Card(number: i64, bank: Bank)` is made as `Payment.Card(number: 42, bank: home)`, and `when` takes them
+  by position.
 - **A struct of simple data is copied if it is small,** up to 64 bytes. A larger one is moved, borrowed, or copied on
   purpose with `.copy()`. One that owns memory, or holds a secret, is never copied by itself. In Rust, passing a 64 KB
   struct took 606 ns copied and under 1 ns borrowed ([bench](../bench/README.md#what-the-rules-cost)).
-- **A struct may hold a reference for a short time:** never longer than the function that made the data runs, so no
-  lifetime appears in a signature. The checking cost is to be measured.
-- **Structs and enums get `==`, printing and use as a map key by themselves** if every part has them.
-- **Generics are written as in Rust:** `fn largest<T: Ordered>(items: &[T]) -> &T?`. A function that copies a `T` says
-  so, `T: Ordered + Copy`. A type at a call is `parse<u64>(text)`, and a parameter that takes a function is `test:
-  fn(User) -> bool`.
-- **A trait is implemented in the folder of the trait or of the type.** Its methods need no import.
+- **A struct that holds a reference is a `view struct`,** and lives no longer than the function that made the data
+  runs, so no lifetime appears in a signature. The checking cost is to be measured.
+- **Structs and enums get `==`, printing and use as a map key by themselves** if every part has them, and `Pair<A, B>`
+  if `A` and `B` do.
+- **Generics are written as in Rust:** `fn largest<T: Ordered>(items: &[T]) -> &T?`, which gives a `&T` that may be
+  missing. A function that copies a `T` says so, `T: Ordered + Copy`. A type at a call is `parse<u64>(text)`, and a
+  parameter that takes a function is `test: fn(User) -> bool`.
+- **A trait is implemented in the folder of the trait or of the type,** where the type of `Vec<User>` is `Vec`. Its
+  methods need no import.
 - **Closures are written as in Rust:** `users.filter(|u| u.age > 18)`. In one passed to `each`, `continue` goes to the
   next item and `return` leaves the enclosing function.
 - **Iterators with `next()`** cover what `each` can't, such as merging two sorted files. The short form stays the
@@ -457,10 +465,9 @@ without breaking code. The subset under First milestone says what is built first
 - **A reference to a temporary value keeps it alive,** as in Rust: after `let r = &5;` the value lives as long as `r`
   is used.
 - **Methods** are written in `impl User { }` blocks.
-- **A call shows what may change:** `sort(&mut items)`. A method call doesn't: `items.push(5)`, where `items` is
-  declared `let mut` or is an `&mut` parameter.
-- **Arguments can be named, and parameters can have defaults** (#118): `connect(host, timeout: 30)`. Names are part of
-  the signature's hash; defaults have a query of their own, so a changed one recompiles only the calls that use it.
+- **A call shows what may change:** `sort(&mut items)`, or `sort(items)` where `items` is a `&mut` already. A method
+  call doesn't: `items.push(5)`, where `items` is declared `let mut` or is an `&mut` parameter.
+- **Arguments can be named, and parameters can have defaults** (#118): `connect(host, timeout: 30)`.
 - **A `Map` has no fixed order.**
 - **`text.len()` counts bytes,** as in Rust; characters, and what a person sees as one, have functions with other
   names. A cut inside a character stops the program, and a second function gives `none` instead.
@@ -473,8 +480,9 @@ without breaking code. The subset under First milestone says what is built first
 - **`throws` and `throw`, with `?` at the call.** A function's first line lists the enums of errors it can throw,
   `throws LoadError, NetError`, and `throw LoadError.NotFound` does it. A call that can throw is either marked with
   `?`, which passes the error on, or handled on the spot, so every exit is visible. It is an ordinary return, with no
-  unwinding. An error that leaves `main` is printed, and the program exits with 1. It isn't in milestone 1; the MIR
-  leaves room for a function with two ways out.
+  unwinding. An error that leaves `main` is printed, and the program exits with 1. Where two enums have a case of one
+  name, `when load(path)` names the enum too, `IoError.NotFound`. Errors aren't in milestone 1; the MIR leaves room for a
+  function with two ways out.
 - **An error can be handled on the spot:** `load(path) else default_config()`, or `when load(path) { ok(c) -> c … }`
   to treat each kind on its own. Every kind has to be covered.
 - **`User?` is a value that may be missing,** and `none` is the missing one. `let user = find(id) else return` and `if
@@ -514,8 +522,8 @@ without breaking code. The subset under First milestone says what is built first
   the functions called. Your own project may do this, and a library only if your `rok.toml` names it.
 - **A macro looks like a function over pieces of code** (#30): `macro assert(cond: expr) -> stmts { … }`, called as
   `assert!(total == 10)`.
-- **Each item of a GPU kernel writes only its own part of the result.** Starting a kernel reads like a call, and the
-  program waits when it uses the result.
+- **Each item of a GPU kernel writes only its own part of the result.** A kernel is given buffers, not the program's
+  own slices. Starting one reads like a call, and the program waits when it uses the result.
 - **A secret becomes an ordinary value only through `reveal(key, "why")`.** In a log, `{public(ms)}` shows a value and
   the others are `<hidden>`. The debugger shows you ordinary values; agents and dev logs see them only with
   `--show-values`, and nobody sees a secret.
@@ -528,7 +536,8 @@ without breaking code. The subset under First milestone says what is built first
 
 - **Exit codes are the same for every command:** 0 done, 1 the answer is no, 2 wrong usage, 3 the code has errors, 4 a
   file couldn't be read or written. `rok run` gives the program's own code once it runs, and `--json` tells the two
-  apart.
+  apart. A `main` that returns 256 or more stops with an error.
+- **A byte-order mark at the start of a file is accepted,** and `rok fmt` removes it.
 - **A column counts characters.** `--json` also has byte offsets, and the language server converts for editors.
 - **`rok build` puts the finished program in a build folder,** or where `-o` says. Apart from a `.gitignore`, nothing
   else goes there: the cache is per user (goal 1).
@@ -542,19 +551,31 @@ Not decided by the owner, but taken as usual unless they object:
 - `_name` is for a variable that is unused on purpose;
 - `else` is for the rest in `when`, and `_` for an ignored part. A case ends at a line break, unless the line is
   inside brackets or the next one starts with a binary operator or `.`; so a case can't start with one of those, and a
-  pattern or condition that would is put in parentheses. A bare name such as `Cash` is always a case, never a new
-  variable;
+  pattern or condition that would is put in parentheses. `|` may stand inside a part, `Paid(Cash | Voucher)`;
 - a name that touches a quote is an error, so that string prefixes can be added;
-- the words these rules use are to be reserved before milestone 1 ends: `when`, `impl`, `pub`, `throws`, `throw`,
-  `needs`, `requires`, `ensures`, `property`, `model`, `none`, `macro`, `extern`, `kernel`, `view`, `for`, `in`,
-  `use`, `where`, `self`, `Self`, `move`, `type`, `trait`, `dyn` and `with`; `result`, `old` and `ok` are special only
-  in their place;
+- the words of the language. Reserved, beside those the lexer has (`break`, `continue`, `else`, `false`, `fn`, `if`,
+  `let`, `loop`, `mut`, `return`, `struct`, `true`, `while`), and all in one change before milestone 1 ends: `const`,
+  `dyn`, `enum`, `extern`, `for`, `impl`, `in`, `move`, `none`, `pub`, `self`, `Self`, `throw`, `throws`, `trait`,
+  `type`, `use`, `when`, `where` and `with`. Special only in their place, and free as names elsewhere: `as`,
+  `ensures`, `framework`, `kernel`, `macro`, `model`, `needs`, `ok`, `old`, `property`, `requires`, `result`, `secret`
+  and `view`;
+- `rok fmt` turns neither `for` nor `each` into the other, and the body of a `for` is checked as a loop's body, so a
+  view of something made in one turn can't outlive it;
+- a parameter's name is part of the signature's hash; defaults have a query of their own, so a changed one recompiles
+  only the calls that use it;
+- a negative number from `main` stops with an error too;
+- a value given away in only one branch is dropped at the end of the other;
+- a folder without `rok.toml` needs no `src/`;
+- a field that is a `secret` takes away `==`, printing and use as a map key. Two secrets are compared by themselves,
+  which gives a secret answer. `debug` shows such a struct, with `<secret>` for the field;
+- an error that leaves a `property` fails it and is printed, as for `main`;
+- a map with a fixed order may come later, as a type of its own;
 - all files share one set of names in milestone 1;
 - a path is text, and a file name on Linux that isn't valid text is listed and marked;
 - a type can write its own `==` or printing, which then wins; an error about a missing one names the part that lacks
   it;
-- a `Map` keeps the same order on every run in tests, plugins and compile-time functions, and differs between runs of
-  a program;
+- a `Map`'s order is the same on every run in tests, plugins and compile-time functions. In a program it is drawn once
+  for each run, so a function without `needs` that goes through a `Map` can differ between runs, never within one;
 - a line from `debug` may not appear when rok reuses a result;
 - a closure that is stored or handed to a task can't `return` from the function around it;
 - the command that answers what a removal would break is called `rok whatif`;
@@ -565,8 +586,10 @@ Not decided by the owner, but taken as usual unless they object:
 - the build folder is `build/` where `rok build` runs.
 
 Not decided yet: whether `debug` works in a `kernel fn`, which capability a call to an `extern framework` needs,
-whether `f64(i)` stops when a large `i64` isn't exact, whether `round` gives an integer or a float, how a private
-value behaves in `f"…"` (#65), and how a loop opts in to grouped float sums.
+whether `f64(i)` stops when a large `i64` isn't exact, whether `round` gives an integer or a float, whether printing
+shows a struct's private fields in another folder (#65), how `for` changes the items it goes through, which names of
+the library need no `use`, how a stopped program avoids macOS's crash report, and how a loop opts in to grouped float
+sums.
 
 ## Benchmarks
 
