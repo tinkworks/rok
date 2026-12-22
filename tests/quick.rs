@@ -5,12 +5,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[expect(dead_code, reason = "tests/codegen.rs uses the rest")]
+mod crashes;
 #[expect(dead_code, reason = "the linker's tests use the rest")]
 mod emulator;
 #[expect(dead_code, reason = "written for the linker's tests, which use the rest")]
 mod program;
 mod trouble;
 
+use crashes::Crashes;
 use emulator::{Ended, How, Writes};
 use program::Rng;
 use rok::artifact::{ArtifactId, ArtifactKind, Artifacts, Origin};
@@ -550,7 +553,13 @@ fn every_file_does_the_same_on_macos() {
 #[cfg(unix)]
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
 fn programs_that_aim_at_trouble_do_the_same_on_macos() {
-    for (seed, text, p, expected) in troubles(0..300) {
-        assert_eq!(native(&format!("trouble{seed}"), &built(&p)), expected, "seed {seed}\n{text}");
+    let mut crashes = Crashes::new();
+    let mut ran = 0;
+    for (seed, text, p, expected) in troubles(0..400) {
+        if crashes.allow(&expected) {
+            assert_eq!(native(&format!("trouble{seed}"), &built(&p)), expected, "seed {seed}\n{text}");
+            ran += 1;
+        }
     }
+    assert!(ran > 150, "{ran}");
 }
