@@ -30,7 +30,7 @@ fn ends_in_a_loop(x: i64) -> i64 {
 
 fn after(x: i64) -> i64 {
     return x;
-    let y = x;
+    let _y = x;
 }
 
 fn searches(xs: &[i64], n: i64) -> i64 {
@@ -57,7 +57,7 @@ fn searches(xs: &[i64], n: i64) -> i64 {
         }
     }
     let both = if found < 0 || i > 2 { true } else { false } & (found != 3);
-    let nothing = {};
+    let _nothing = {};
     let never: bool = if both { false } else { return 3 };
     if never {
         i = 1
