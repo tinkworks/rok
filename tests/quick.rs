@@ -18,8 +18,8 @@ use rok::codegen::arm64::reg::{X19, X20};
 use rok::codegen::arm64::runtime::{self, Rt};
 use rok::codegen::quick::{Error, Home, Quick};
 use rok::link::{DEFAULT_SPARE, Image, Options};
-use rok::mir::{Limits, Program, Stop, Why, parse, run};
-use rok::query::DefId;
+use rok::mir::{Code as _, Limits, Program, Stop, Why, parse, run};
+use rok::query::{Db, DefId};
 use rok::target::Target;
 
 /// What the runtime says for a reason to stop.
@@ -27,6 +27,7 @@ fn said(why: Why) -> &'static str {
     match why {
         Why::Overflow => "integer overflow",
         Why::DivideByZero => "division by zero",
+        Why::DivideOverflow => "smallest number divided by -1",
         Why::Shift => "shift by too many bits",
         Why::Conversion => "number doesn't fit the type it is converted to",
         Why::Bounds { .. } => "index out of bounds",
@@ -93,6 +94,102 @@ fn files() -> Vec<(String, Program)> {
     all.sort();
     let name = |p: &PathBuf| p.file_stem().unwrap().to_str().unwrap().to_owned();
     all.iter().map(|p| (name(p), parse(&fs::read_to_string(p).unwrap()).unwrap())).collect()
+}
+
+/// The MIR of a program that has no error, from its text.
+fn lowered(text: &str) -> Program {
+    let mut db = Db::new();
+    db.set_source("main.rok", text.to_string()).unwrap();
+    let view = db.sync();
+    let defs: Vec<DefId> = view.files().iter().flat_map(|&f| view.items(f).defs.iter().copied()).collect();
+    for &def in &defs {
+        assert_eq!(view.type_check(def).unwrap().diagnostics, [], "{text}");
+    }
+    let bodies: Vec<_> = defs.iter().filter_map(|&d| Some((d, view.body(d)?))).collect();
+    parse(&rok::mir::print(&bodies, &|d| view.def_key(d).name.to_string())).unwrap()
+}
+
+const LEN: &str = "fn sum(xs: &[i64]) -> i64 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < xs.len() {
+        total += xs[i];
+        i += 1;
+    }
+    total
+}
+fn main() {
+    let a = [1, 2, 3, 4];
+    let b: &mut [i64] = alloc_array(a.len() * 2);
+    b[b.len() - 1] = 5;
+    print_i64(sum(&a) * 100 + sum(b));
+    let _ = sum(b);
+    print_i64([a, a].len());
+}
+";
+
+const COPY: &str = "struct S { a: [i64; 20], b: i64 }
+fn change(s: &mut S) -> S {
+    let before = s.copy();
+    s.a[19] = 7;
+    s.b = s.b.copy() + 1;
+    before
+}
+fn main() {
+    let mut s = S { a: [3; 20], b: 1 };
+    let row = s.a.copy();
+    let before = change(&mut s);
+    print_i64(row[19] * 100 + before.a[19] * 10 + s.a[19]);
+    print_i64(before.b * 10 + s.b);
+    let _ = change(&mut s);
+    print_i64(s.copy().b);
+}
+";
+
+/// `.len()`, `.copy()` and `let _ = …`, from their text.
+#[test]
+fn len_and_copy_do_the_same_in_the_emulator() {
+    for (text, output) in [(LEN, "1005\n2\n"), (COPY, "337\n12\n3\n")] {
+        let p = lowered(text);
+        let expected = Ended { output: output.into(), errors: Vec::new(), how: How::Exit(0) };
+        assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
+    }
+}
+
+/// The smallest number of each signed width divided by -1: checked, it stops with a reason of its own, not as an
+/// overflow, both when the -1 is an argument and when it is written in the operation; wrapping, it gives the bits.
+#[test]
+fn the_smallest_number_divided_by_minus_one_stops_in_the_emulator() {
+    let mut stops = 0;
+    for bits in [8, 16, 32, 64] {
+        let least = -(1i128 << (bits - 1));
+        for (how, op, right) in ["checked", "wrapping"]
+            .into_iter()
+            .flat_map(|how| ["div", "rem"].map(|op| (how, op)))
+            .flat_map(|(how, op)| [(how, op, "_1".to_owned()), (how, op, format!("-1i{bits}"))])
+        {
+            let (widen, result) = if bits < 64 { ("%1 = wrapping_convert %0 to i64\n", "%1") } else { ("", "%0") };
+            let text = format!(
+                "fn f(_0: i{bits}, _1: i{bits}) -> i64 {{\n%0 = {how}_{op} _0, {right} @5\n{widen}return {result}\n}}\n\
+                 fn main() {{\n%0 = call f({least}i{bits}, -1i{bits}) @3\nprint_i64 %0\nreturn\n}}\n"
+            );
+            let p = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            let ended = interpreted(&p).unwrap();
+            let expected = if how == "checked" {
+                stops += 1;
+                Ended { output: Vec::new(), errors: b"panic: smallest number divided by -1 at node 5 of f\n".to_vec(), how: How::Trap(1) }
+            } else {
+                let wrapped = if op == "div" { least } else { 0 };
+                Ended { output: format!("{wrapped}\n").into(), errors: Vec::new(), how: How::Exit(0) }
+            };
+            assert_eq!((&ended, &emulated(&built(&p))), (&expected, &expected), "{text}");
+        }
+    }
+    assert_eq!(stops, 16);
+    // An overflow still says so.
+    let p = parse("fn main() {\n%0 = checked_add 9223372036854775807i64, 1i64 @4\ndiscard %0\nreturn\n}\n").unwrap();
+    let expected = Ended { output: Vec::new(), errors: b"panic: integer overflow at node 4 of main\n".to_vec(), how: How::Trap(1) };
+    assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
 }
 
 #[test]
@@ -428,6 +525,16 @@ fn hello_world_from_mir_runs_on_macos() {
     let (_, hello) = files().into_iter().find(|f| f.0 == "hello").unwrap();
     let ended = native("hello-world", &built(&hello));
     assert_eq!(ended, Ended { output: b"Hello, world!\n".into(), errors: Vec::new(), how: How::Exit(0) });
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
+fn len_and_copy_do_the_same_on_macos() {
+    for (name, text) in [("len", LEN), ("copy", COPY)] {
+        let p = lowered(text);
+        assert_eq!(native(name, &built(&p)), interpreted(&p).unwrap(), "{name}");
+    }
 }
 
 #[test]

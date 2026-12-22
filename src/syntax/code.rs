@@ -109,12 +109,14 @@ errors! {
     }
     ExpectedType = "R0022", "a type is missing" {
         ExpectedType: "expected a type",
+        TypeBeforeContract: "expected a type between `->` and the contract",
     }
     ExpectedStatement = "R0023", "something in a block that starts no statement" {
         ExpectedStatement: "expected a statement",
     }
     ExpectedExpression = "R0024", "an expression is missing" {
         ExpectedExpression: "expected an expression",
+        ExpectedCondition: "expected a condition",
     }
     ExpectedElement = "R0025", "something in a list that can't be in it" {
         ExpectedParameter: "expected a parameter",
@@ -149,6 +151,18 @@ errors! {
     }
     TooDeep = "R0041", "code is nested more than 256 levels deep" {
         TooDeep: "nested too deeply",
+    }
+    // Contracts.
+    MisplacedClause = "R0050", "a `requires` or `ensures` that isn't between a function's signature and its body" {
+        MisplacedClause: "`requires` and `ensures` go between a function's signature and its body",
+    }
+    SignatureOrder = "R0051", "the return type, `requires` and `ensures` are in another order" {
+        RequiresAfterEnsures: "`requires` goes before `ensures`",
+        ReturnTypeAfterClause: "the return type goes before `requires` and `ensures`",
+    }
+    NoClause = "R0052", "something in a contract that belongs to no clause" {
+        ConditionWithoutClause: "each condition needs its own `requires` or `ensures`",
+        ExpectedClause: "expected `requires`, `ensures` or the function's body",
     }
 }
 

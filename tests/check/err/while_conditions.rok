@@ -4,8 +4,8 @@ fn ends() -> i64 {
 }
 
 fn block(c: bool) {
-    let x: i64 = { while break {}; };
-//                       ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    let _x: i64 = { while break {}; };
+//                        ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
     while { break; true } {};
 //          ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
     while { if c { break; } else { break; } } {};

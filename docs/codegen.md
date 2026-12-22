@@ -144,9 +144,9 @@ caller's sp ->  +------------------------+
 
 ## Checks
 
-A check that fails stops the program. The owner's decisions of 2026-12-21 say in which builds: overflow, in `add`, `sub`, `mul`, `neg` and
-shifts, only in dev builds, which are all that `quick` makes; a division by zero or of the least number by -1, a conversion, an
-index and an array's memory in every build. `Asm` has one function for each:
+A check that fails stops the program ([design.md](design.md)). Overflow, in `add`, `sub`, `mul`, `neg` and shifts, is checked only
+in dev builds, which are all that `quick` makes; a division by zero or of the least number by -1, a conversion, an index and an
+array's memory in every build. `Asm` has one function for each:
 
 | Function | Stops at |
 |---|---|
@@ -192,7 +192,7 @@ half a cycle, since a cycle has room for only so many branches.
 
 | Symbol | Given | Does |
 |---|---|---|
-| `rok.rt.start` | | the entry: calls the program's `main`, returns 0. Made for each program, since it names `main` |
+| `rok.rt.start` | | the entry: calls the program's `main`, returns 0, or the number that `main` returns, which stops the program if it isn't from 0 to 255. Made for each program, since it names `main` |
 | `rok.rt.print` | x0, x1: a string's address and length | writes it and a newline to the output |
 | `rok.rt.print_i64` | x0: a number | writes it in decimal and a newline |
 | `rok.rt.alloc_array` | x0, x1: a count and an element's size | gives the address of that many zeros, or 0 without memory. Call it through `Asm::alloc_array`, which checks |

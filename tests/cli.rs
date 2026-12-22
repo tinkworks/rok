@@ -858,6 +858,10 @@ fn main() {
         for (name, text, output, code) in all() {
             assert_eq!(emulated(&text), ended(&output, "", How::Exit(code)), "{name}");
         }
+        for n in ["256", "-1", "9223372036854775807"] {
+            let ended = emulated(&format!("fn main() -> i64 {{ {n} }}"));
+            assert!(ended.how == How::Trap(1) && ended.errors.starts_with(b"panic: `main` returned a number that is no"), "{ended:?}");
+        }
         let numbers = "7\n".repeat(10);
         assert_eq!(emulated(BOUNDS).output, numbers.as_bytes());
         assert_eq!(emulated(BOUNDS).how, How::Trap(1));
@@ -940,7 +944,10 @@ fn main() {
             assert_eq!((code, stdout.as_str()), (Some(3), ""), "{stderr}");
             assert!(stderr.starts_with("bad.rok:1:13: error[R0101]: "), "{stderr}");
             assert_eq!(run(&[command, "missing.rok"]).0, Some(4));
-            if !ON_A_MAC {
+            if ON_A_MAC {
+                let says = format!("rok {command}: none.rok: there is no function `main` here to start in\n");
+                assert_eq!(run(&[command, "none.rok"]), (Some(3), String::new(), says));
+            } else {
                 let says = format!("rok {command}: rok can't build programs on this system yet, only on macOS on Apple silicon\n");
                 assert_eq!(run(&[command, "ok.rok"]), (Some(5), String::new(), says));
             }
@@ -951,25 +958,29 @@ fn main() {
 
     #[cfg(unix)]
     mod mac {
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
         use std::fs::{self, Permissions};
         use std::io::{BufRead as _, BufReader, Read as _, Write as _};
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
-        use std::os::unix::process::ExitStatusExt as _;
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         use std::path::{Path, PathBuf};
-        use std::process::{Command, Output, Stdio};
+        use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+        use std::time::{Duration, Instant};
 
         use super::{BOUNDS, OVERFLOW, all, dir};
 
         const TRAPPED: Option<i32> = Some(128 + 5);
 
         /// A folder with files, and an empty one for what `rok run` needs in passing.
-        struct Folder(PathBuf);
+        /// And the programs that `running` saw.
+        struct Folder(PathBuf, RefCell<BTreeSet<u32>>);
 
         impl Folder {
             fn new(name: &str, files: &[(&str, &str)]) -> Folder {
                 let d = dir(name, files);
                 fs::create_dir(d.join("tmp")).unwrap();
-                Folder(d)
+                Folder(d, RefCell::default())
             }
 
             fn command(&self, program: impl AsRef<Path>) -> Command {
@@ -1074,6 +1085,97 @@ fn main() {
             assert_eq!((line.as_str(), said(&run.wait_with_output().unwrap())), ("y\n", (Some(128 + 13), String::new(), String::new())));
         }
 
+        /// Ends a process even if a test fails: a program that loops would go on for ever, and hold the test's own output open.
+        struct Guard(Child);
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        impl Guard {
+            /// How it ended. With a limit: a test that hangs is killed from outside, and then no guard ends anything.
+            fn ended(&mut self) -> ExitStatus {
+                let mut status = None;
+                until("the process ends", || {
+                    status = self.0.try_wait().unwrap();
+                    status.is_some()
+                });
+                status.unwrap()
+            }
+        }
+
+        /// If a test fails before rok has ended its program, nobody else would: it would go on for ever, and the next run of the
+        /// test would take it for its own. Only those are killed that the test saw and that are still its own.
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let seen = self.1.take();
+                if seen.is_empty() {
+                    return;
+                }
+                for (id, _) in self.programs().into_iter().filter(|p| seen.contains(&p.0)) {
+                    let _ = Command::new("/bin/kill").args(["-9", &id.to_string()]).status();
+                }
+            }
+        }
+
+        /// Waits for something that another process does.
+        fn until(what: &str, mut so: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !so() {
+                assert!(start.elapsed() < Duration::from_secs(20), "waited too long until {what}");
+            }
+        }
+
+        const LOOPS: &str = "fn main() { print(\"up\"); loop {} }";
+
+        impl Folder {
+            /// The process groups of the programs of this test that `rok run` started.
+            fn running(&self) -> Vec<u32> {
+                let programs = self.programs();
+                self.1.borrow_mut().extend(programs.iter().map(|p| p.0));
+                programs.iter().map(|p| p.1).collect()
+            }
+
+            /// Their process ids and groups.
+            fn programs(&self) -> Vec<(u32, u32)> {
+                let out = Command::new("ps").args(["-axww", "-o", "pid=,pgid=,command="]).output().unwrap();
+                let list = String::from_utf8_lossy(&out.stdout).into_owned();
+                // The rest of the path is the folder that rok makes.
+                let path = self.0.join("tmp/rok-run-").to_str().unwrap().to_owned();
+                let ours = list.lines().filter(|line| line.contains(&path)).map(|line| {
+                    let mut words = line.split_whitespace();
+                    [(); 2].map(|()| words.next().unwrap().parse().unwrap())
+                });
+                ours.map(|[id, group]| (id, group)).collect()
+            }
+
+            fn until_running(&self) {
+                until("the program runs", || !self.running().is_empty());
+            }
+
+            /// A server with a call of `run` on `loops.rok`, whose program runs.
+            fn server(&self) -> (Guard, ChildStdin, BufReader<ChildStdout>) {
+                let mut server = self.command(env!("CARGO_BIN_EXE_rok"));
+                let mut server = Guard(server.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+                let mut input = server.0.stdin.take().unwrap();
+                let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+                writeln!(input, "{hello}\n{}", run_call(1, "loops.rok")).unwrap();
+                let mut output = BufReader::new(server.0.stdout.take().unwrap());
+                output.read_line(&mut String::new()).unwrap();
+                self.until_running();
+                (server, input, output)
+            }
+        }
+
+        fn run_call(id: usize, file: &str) -> String {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"run","arguments":{{"paths":["{file}"],"timeout":600}}}}}}"#
+            )
+        }
+
         /// The call never ends by itself, and its answer is never sent.
         #[test]
         #[cfg_attr(
@@ -1081,32 +1183,120 @@ fn main() {
             ignore = "needs macOS on Apple silicon: it runs the linked file"
         )]
         fn a_cancelled_call_ends_its_program_on_macos() {
-            let d = Folder::new(
-                "mac-cancel",
-                &[("forever.rok", "fn main() { loop { print(\"y\"); } }"), ("one.rok", "fn main() { print(\"1\"); }")],
-            );
-            let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
-            let call = |id: usize, file: &str| {
-                format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"run","arguments":{{"paths":["{file}"]}}}}}}"#
-                )
-            };
-            let mut server = d.command(env!("CARGO_BIN_EXE_rok"));
-            let mut server = server.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-            let mut input = server.stdin.take().unwrap();
-            writeln!(input, "{hello}\n{}\n{}", call(1, "one.rok"), call(2, "forever.rok")).unwrap();
-            let mut output = BufReader::new(server.stdout.take().unwrap());
-            let mut lines = String::new();
+            let d = Folder::new("mac-cancel", &[("loops.rok", LOOPS), ("one.rok", "fn main() { print(\"1\"); }")]);
+            let (mut server, mut input, mut output) = d.server();
+            let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
+            writeln!(input, "{cancel}\n{}", run_call(2, "one.rok")).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
             // What the program wrote is in the answer, and not among the server's own messages.
-            (0..2).for_each(|_| assert!(output.read_line(&mut lines).unwrap() > 0));
-            assert!(lines.contains(r#""program_exit":0,"stdout":"1\n""#), "{lines}");
-            let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#;
-            writeln!(input, "{cancel}\n{}", call(3, "one.rok")).unwrap();
+            assert!(line.contains(r#""id":2,"#) && line.contains(r#""program_exit":0,"stdout":"1\n""#), "{line}");
+            assert_eq!(d.running(), []);
+            drop(input);
+            assert!(server.ended().success());
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn the_end_of_the_input_ends_a_program_on_macos() {
+            let d = Folder::new("mac-gone", &[("loops.rok", LOOPS)]);
+            let (mut server, mut input, mut output) = d.server();
+            // Read before the end, and never started.
+            writeln!(input, "{}", run_call(2, "loops.rok")).unwrap();
             drop(input);
             let mut rest = String::new();
             output.read_to_string(&mut rest).unwrap();
-            assert!(rest.lines().count() == 1 && rest.contains(r#""id":3"#), "{rest}");
-            assert!(server.wait().unwrap().success());
+            assert!(server.ended().success());
+            assert_eq!(d.running(), []);
+            let lines: Vec<_> = rest.lines().collect();
+            assert_eq!(lines.len(), 2, "{rest}");
+            assert!(lines[0].contains("stopped, as the client has gone") && lines[0].contains(r#""timed_out":false"#), "{rest}");
+            assert!(lines[1].contains("the client has gone, so the program isn't started"), "{rest}");
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_program_ends_at_its_time_limit_on_macos() {
+            let d = Folder::new("mac-limit", &[("loops.rok", LOOPS)]);
+            let json = said(&d.rok(&["run", "--json", "--timeout", "1", "loops.rok"])).1;
+            for part in [r#""exit":137,"#, r#""program_exit":137,"stdout":"up\n""#, r#""timed_out":true"#, "still ran after 1 s"] {
+                assert!(json.contains(part), "{part} is not in {json}");
+            }
+            assert_eq!(d.running(), []);
+            let text = said(&d.rok(&["run", "--timeout", "1", "loops.rok"]));
+            let says = "rok run: the program was stopped, as it still ran after 1 s: `timeout` gives it longer\n";
+            assert_eq!(text, (Some(137), "up\n".into(), says.into()));
+            assert_eq!(d.running(), []);
+            // Without being asked for, there is one only where nobody can press Ctrl-C.
+            assert!(said(&d.rok(&["help", "run"])).1.contains("By default 30 with `--json`"));
+        }
+
+        /// To rok's own process, as a client or `kill` does. Rok ends as if it had never caught the signal.
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_signal_that_ends_rok_ends_the_program_on_macos() {
+            let d = Folder::new("mac-passed-on", &[("loops.rok", LOOPS)]);
+            let send = |signal: i32, to: &Guard| {
+                let sent = Command::new("/bin/kill").args([format!("-{signal}"), to.0.id().to_string()]).status().unwrap();
+                assert!(sent.success());
+            };
+            for signal in [1, 2, 3, 15] {
+                for json in [false, true] {
+                    let mut run = d.command(env!("CARGO_BIN_EXE_rok"));
+                    run.args(["run", "loops.rok"]).args(json.then_some("--json")).stdout(Stdio::null()).stderr(Stdio::null());
+                    // A group of its own, as a terminal gives a command.
+                    let mut run = Guard(run.process_group(0).spawn().unwrap());
+                    d.until_running();
+                    // Ctrl-C and the terminal's input are for one group: the program is in it if it has the terminal.
+                    assert_eq!(d.running() == [run.0.id()], !json);
+                    send(signal, &run);
+                    assert_eq!(run.ended().signal(), Some(signal), "json: {json}");
+                    assert_eq!(d.running(), [], "{signal}, json: {json}");
+                }
+                let (mut server, _input, _output) = d.server();
+                send(signal, &server);
+                assert_eq!(server.ended().signal(), Some(signal));
+                assert_eq!(d.running(), [], "{signal}, mcp");
+            }
+            // Between two calls, too.
+            fs::write(d.0.join("loops.rok"), "fn main() {}").unwrap();
+            let mut server = d.command(env!("CARGO_BIN_EXE_rok"));
+            let mut server = Guard(server.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+            let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+            writeln!(server.0.stdin.as_mut().unwrap(), "{hello}\n{}", run_call(1, "loops.rok")).unwrap();
+            let mut output = BufReader::new(server.0.stdout.take().unwrap());
+            (0..2).for_each(|_| _ = output.read_line(&mut String::new()).unwrap());
+            send(15, &server);
+            assert_eq!(server.ended().signal(), Some(15));
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_number_that_is_no_exit_code_stops_the_program_on_macos() {
+            let text = |n: &str| format!("fn main() -> i64 {{\n    print(\"a\");\n    {n}\n}}\n");
+            for n in ["256", "-1", "9223372036854775807"] {
+                let d = Folder::new("mac-number", &[("n.rok", &text(n))]);
+                let (code, stdout, stderr) = said(&d.rok(&["run", "n.rok"]));
+                assert_eq!((code, stdout.as_str()), (TRAPPED, "a\n"), "{n}");
+                let says = "n.rok:1:4: error: the program stopped in `main`: `main` returned a number that is no exit code (0 to 255)\n";
+                assert!(stderr.starts_with(says), "{stderr}");
+                let alone = d.command(d.built("n")).output().unwrap();
+                assert_eq!((alone.status.signal(), alone.stdout.as_slice()), (Some(5), &b"a\n"[..]));
+                let stderr = String::from_utf8(alone.stderr).unwrap();
+                assert!(stderr.starts_with("panic: `main` returned a number that is no exit code (0 to 255) at node "), "{stderr}");
+            }
         }
 
         #[test]
@@ -1119,15 +1309,14 @@ fn main() {
             let d = Folder::new("mac-replace", &[("a.rok", old), ("precious", "precious"), ("..rok", "fn main() {}")]);
             let path = d.built("a");
             // It is replaced while it runs, and goes on.
-            let mut running = d.command(&path).stdout(Stdio::piped()).spawn().unwrap();
+            let mut running = Guard(d.command(&path).stdout(Stdio::piped()).spawn().unwrap());
             let mut line = String::new();
-            BufReader::new(running.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(running.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
             fs::write(d.0.join("a.rok"), "fn main() { print(\"new\"); }").unwrap();
             d.built("a");
             let new = said(&d.command(&path).output().unwrap());
-            assert_eq!(running.try_wait().unwrap(), None, "the old program still runs");
-            running.kill().unwrap();
-            running.wait().unwrap();
+            assert_eq!(running.0.try_wait().unwrap(), None, "the old program still runs");
+            drop(running);
             assert_eq!((line.as_str(), new), ("old\n", (Some(0), "new\n".into(), String::new())));
 
             // A symlink is replaced, whether it leads to a file, to nothing or to the same program.
@@ -1153,6 +1342,15 @@ fn main() {
                 assert!(code == Some(2) && stderr.contains("is a file of the program"), "{stderr}");
             }
             assert_eq!(fs::read_to_string(d.0.join("a.rok")).unwrap(), "fn main() {}");
+
+            // Nor any other rok file, there or not.
+            for output in ["other.rok", "none.ROK"] {
+                fs::write(d.0.join("other.rok"), "mine").unwrap();
+                let (code, _, stderr) = said(&d.rok(&["build", "a.rok", "-o", output]));
+                assert!(code == Some(2) && stderr.contains("can't have the name of a rok file"), "{stderr}");
+            }
+            assert_eq!(fs::read_to_string(d.0.join("other.rok")).unwrap(), "mine");
+            assert!(!d.0.join("none.ROK").exists());
 
             // A path that gives no name: `run` needs none.
             let (code, _, stderr) = said(&d.rok(&["build", "..rok"]));

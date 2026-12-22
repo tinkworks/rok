@@ -1,5 +1,70 @@
 # Benchmarks
 
+## Cache
+
+`cache.rs` times the shared cache (#13, [../docs/cache.md](../docs/cache.md)) on this machine's disk with the results the
+engine stores today, `resolve` and `type_check` of each definition: the 100,000-line program's 21,052, and one
+function's two. Each run opens the cache and a database anew, as a process does.
+
+2026-12-22, 02:54 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, APFS, 1-minute load 7.8 to 9.0 (other builds
+running), rustc 1.100.1, `cargo bench --bench cache` (the release profile). Medians of 31 runs, over three
+runs of the benchmark. The files were in the system's memory, not read from the disk itself:
+
+| 100,000 lines | 1 thread | 16 threads |
+|---|---|---|
+| Check without a cache | 33.7 to 35.6 ms | 15.1 to 15.7 ms |
+| Check with an empty cache, and write it | 115.7 to 117.4 ms | 33.9 to 36.8 ms |
+| Check with everything in the cache | 116.5 to 118.8 ms | 26.3 to 28.2 ms |
+
+| Each kind alone, 10,526 results, 1 thread | `resolve` | `type_check` |
+|---|---|---|
+| Make them, without a cache | 4.8 to 4.9 ms | 12.6 to 13.0 ms |
+| Make them and put them in an empty cache, in memory | 33.2 to 33.9 ms | 60.1 to 60.9 ms |
+| Find them in the cache | 39.0 to 40.0 ms | 66.0 to 66.9 ms |
+| Size of an entry | 402 bytes | 1,183 bytes |
+
+| The store alone, 21,052 results of 200 bytes, 1 thread | |
+|---|---|
+| Put them, in memory | 1.5 ms |
+| Write them: one pack | 3.4 to 3.6 ms |
+| Open the cache | 39 to 42 µs |
+| Get them all | 2.9 to 3.0 ms |
+
+| One function | |
+|---|---|
+| Check without a cache | 3 µs |
+| With an empty cache: open, check, write | 0.25 to 0.52 ms |
+| With its results in the cache: open, check | 38 to 79 µs |
+| The same, beside the 100,000 lines' results | 47 to 57 µs |
+| One lookup there, in a pack not read yet | 0.9 µs |
+| Hashing an executable of 1.05 MB to name the compiler | 1.1 ms |
+
+**With today's queries the cache makes a check slower**, and for both kinds of result: finding one takes about 3.8 µs for
+`resolve` and 6.3 µs for `type_check`, and making one 0.5 and 1.2 µs. The store's own share is small: getting 21,052
+results of 200 bytes takes 3 ms. The rest is the engine naming results, checking entries and reading them.
+A result has to cost more than that to make before storing it pays.
+
+**For a tiny program** the cache takes 0.04 to 0.08 ms of hello world's 8 ms when its results are there, and 0.5 ms at
+most when they aren't. Naming the compiler takes more, 1.1 ms, and twice that while the engine hashes the executable
+too. It grows with the executable.
+
+**In a large cache** a run pays for what it looks up. One compiler's packs of 2 GiB together, the same day at 02:55 UTC,
+load 8.0 to 9.1, two runs each of `/usr/bin/time -l <the benchmark's executable> lookups <bytes a result> <misses> <hits>`. The
+peak memory is the whole process's, 2.2 MB without a lookup:
+
+| Lookups | Results of 16 KiB | | Results of 200 bytes | |
+|---|---|---|---|---|
+| 30 misses | 0.26 ms | 2.9 MB | 1.0 to 1.2 ms | 2.7 MB |
+| 40 misses | 0.26 ms | 2.9 MB | 11.0 to 11.4 ms | 37 MB |
+| 1,000 misses | 1.3 ms | 2.9 MB | 14.3 to 15.0 ms | 38 MB |
+| 21,052 misses | 23.5 ms | 3.6 MB | 60 ms | 38 MB |
+| 34 hits | 0.44 ms | 2.9 MB | 1.2 to 1.3 ms | 4.5 MB |
+| 1,000 hits | 6.6 to 6.9 ms | 3.0 MB | 14.3 to 14.5 ms | 37 MB |
+| 21,052 hits, spread over all packs | 133 ms | 3.6 MB | 63 to 67 ms | 38 MB |
+
+Before, every pack was read whole after 32 lookups: 40 misses among results of 16 KiB took 193 ms and 2,157 MB
+(2026-12-21, the same machine).
+
 ## Parse
 
 `parse.rs` times rok's lexer and parser (#3) on a generated program of exactly 100,000 lines: small
@@ -224,6 +289,34 @@ help less and less; what they wait for has not been measured.
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
 
+## Monitoring
+
+`monitor.rs` measures what monitoring costs (#15, [../docs/monitor.md](../docs/monitor.md)): a cold check of the same
+100k-line program on one thread, with nothing on, nothing again, one query run in 64 timed, the build's record as
+well, and all of it with the live view. A round has all five, in an order in which each comes as often after every
+other. It prints, for each, the median of the differences to "nothing" in the same round, and a 95% interval by rank.
+
+One check takes about 35 ms, and a build under 50 ms never publishes. So a second build does the check ten times, in
+about 350 ms: it makes its file, publishes four times or so, and removes it.
+
+2026-12-22, 02:35 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 8 to 10 (other
+builds were running), rustc 1.100.1, `cargo bench --bench monitor`, three runs. The intervals span all three:
+
+| On | One check, 600 rounds: median | 95% intervals | Ten checks, 100 rounds: median | 95% intervals |
+|---|---|---|---|---|
+| Nothing again | −0.02% to +0.23% | −0.24% to +0.37% | −0.17% to +0.38% | −0.69% to +0.73% |
+| One run in 64 timed | +0.15% to +0.50% | −0.05% to +0.71% | +0.02% to +0.34% | −0.32% to +0.52% |
+| And the record | +0.15% to +0.45% | −0.05% to +0.68% | +0.03% to +0.38% | −0.44% to +0.64% |
+| And the live view | +0.31% to +0.36% | +0.05% to +0.53% | +0.10% to +0.53% | −0.24% to +1.03% |
+
+**A build that doesn't publish pays under 1%.** For one that does, every median is under 0.6%, but "nothing again" differs
+nearly as much, and one of the three intervals reaches 1.03%. So under 1% is likely there, not shown.
+
+For a program of one function (2,000 rounds) all of it adds 9.4 to 10.9 µs, nearly all for starting the thread: about 0.1%
+of the 8 ms goal for `fib`. Making the file, publishing once and removing it takes 89 to 142 µs, publishing 40 counters
+2.6 to 2.8 µs, both on the live view's own thread, and listing one process 24 to 28 µs (medians). Several
+threads were not measured, nor the queries' counters, which can't be switched off.
+
 ## Code generation
 
 `codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. The
@@ -335,22 +428,27 @@ running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), thre
 From rok files to a program that runs (#28, #76, [../docs/cli.md](../docs/cli.md)). All on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2,
 2026-12-22, rustc 1.100.1, release profile.
 
-**Whole processes**, 300 runs of each after 20 to warm up, three times (40 runs for the 100k lines; 10 for rustc, once). 01:59 to 02:00 UTC,
-1-minute load 1.3 to 2.2, medians:
+**A cold `rok build` of hello world takes 1.9 ms on a quiet machine (1-minute load 1.3 to 2.2), and 2.3 to 2.5 ms beside other builds
+(load 9.4 to 12.5).** The goal of 8 ms is met. Most of it is starting a process: `rok --version` and `/usr/bin/true` are below.
 
-| Command | Median |
-|---|---|
-| **`rok build hello.rok`, with no `build/` yet** | **1.88 to 1.89 ms** |
-| The same again: the program is there | 1.59 to 1.61 ms |
-| `rok run hello.rok`: built, checked by macOS as a new file, run | 2.91 to 2.98 ms |
-| `rok check hello.rok` | 1.51 to 1.53 ms |
-| `build/hello` alone, a later run | 1.03 to 1.05 ms |
-| `rok build` of the 100k-line program with a `main` | 27.9 to 28.1 ms |
-| `rustc -C opt-level=0` of hello world in Rust, and running it | 68.9 ms, 1.27 ms |
-| `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms |
+Whole processes, medians of 300 runs of each after 20 to warm up, three times (40 runs for the 100k lines; 10 for rustc, once). Quiet: 01:59 to 02:00
+UTC. Beside other builds: 03:31 to 03:33 UTC, with the program's time limit and the signals that `rok run` passes on, which the first
+don't have:
 
-**The goal of 8 ms for a cold build of hello world is met.** Most of it is starting a process: `rok --version` alone takes 1.5 ms, and
-`/usr/bin/true` 0.9 ms. The program has 33,554 bytes, and rustc's 471,736 to 472,264.
+| Command | Quiet | Beside other builds |
+|---|---|---|
+| **`rok build hello.rok`, with no `build/` yet** | **1.88 to 1.89 ms** | **2.27 to 2.49 ms** |
+| The same again: the program is there | 1.59 to 1.61 ms | 2.04 to 2.18 ms |
+| `rok run hello.rok`: built, checked by macOS as a new file, run | 2.91 to 2.98 ms | 3.63 to 3.88 ms |
+| `rok check hello.rok` | 1.51 to 1.53 ms | 1.95 to 2.00 ms |
+| `rok --version` | 1.45 to 1.46 ms | 1.82 to 1.89 ms |
+| `/usr/bin/true` | 0.88 to 0.89 ms | 1.07 to 1.16 ms |
+| `build/hello` alone, a later run | 1.03 to 1.05 ms | 1.25 to 1.42 ms |
+| `rok build` of the 100k-line program with a `main` | 27.9 to 28.1 ms | 28.7 to 29.6 ms |
+| `rustc -C opt-level=0` of hello world in Rust, and running it | 68.9 ms, 1.27 ms | 75.8 ms, 1.63 ms |
+| `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms | 81.2 ms, 1.58 ms |
+
+The program has 33,554 bytes, and rustc's 471,736 to 472,264.
 
 ```bash
 cd "$(mktemp -d)" && cp ~/rok/tests/fixtures/hello.rok . # rok is ~/rok/target/release/rok
@@ -423,6 +521,11 @@ link's and hashing only those that changed.
 one first, as an earlier version did, took 1.0 to 1.1 ms (22:26 UTC, load 7.5 to 9.4). The ids that make this safe name
 their store, which made relocations 4 bytes larger: a link from one store took 0.78 to 0.79 ms in memory before.
 
+**The table of system libraries costs a program that doesn't need it nothing** (#41). 2026-12-22, 00:25 UTC, the same Mac,
+1-minute load 12 to 15, this bench built before and after the change and run in turn, three runs each, medians on 8 threads
+from one store: 0.79 to 0.88 ms before and 0.79 to 0.95 ms after, in memory. Relocations, the part it changed, took 183 to 184 µs
+before and 179 to 181 µs after. The program's only imports are `_write` and `_exit`.
+
 The first patch of an image takes 0.41 to 0.43 ms in memory, because it indexes the names. A process that starts from the
 file reads and parses it first, in 0.13 to 0.14 ms. In a folder that holds 10,000 other files, writing the output takes
 0.44 to 0.47 ms, as in an empty one.
@@ -442,3 +545,19 @@ the tree, since only the faster way was kept:
 | 31 MB: edit to output | 62 to 65 ms | 26 to 28 ms |
 
 A second run took the same time either way: about 2 ms, and 17 ms for the larger file.
+
+## What the rules cost
+
+`rules/cost.rs` times, in Rust, what some of the language's rules cost: a check on every addition, float sums in strict
+order, and passing a large struct by copy. The owner chose after seeing these numbers (docs/design.md, "The language's
+rules so far"). Best of 15, each the mean of 2,000 calls, 2026-12-21, on an Apple M3 Max with rustc 1.100.1:
+
+```bash
+rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /tmp/cost
+```
+
+| What | One way | The other |
+|---|---|---|
+| Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
+| Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
+| Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |

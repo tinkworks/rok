@@ -85,7 +85,8 @@ for nothing.
 ```text
 file       = item*
 item       = fn | struct
-fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? block
+fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? contract block
+contract   = ('requires' cond)* ('ensures' cond)*       names anywhere else (contracts.md)
 param      = 'mut'? ident ':' type
 struct     = 'struct' ident '{' (field (',' field)* ','?)? '}'
 field      = ident ':' type
@@ -129,7 +130,8 @@ atom       = int | float | string | 'true' | 'false'
 if         = 'if' cond block ('else' (if | block))?
 while      = 'while' cond block
 loop       = 'loop' block
-cond       = expr, without a struct literal outside parentheses: `if x {` opens the body
+cond       = expr, without a struct literal outside parentheses: `if x {` opens the body;
+             in a contract it doesn't start with `{` either
 ```
 
 Left-associative operators chain in a loop, not by recursion, and so does `else if`: a long chain
@@ -149,6 +151,7 @@ The type checker's codes start at `R0101`.
 | `R0020` to `R0025` | an item, a name, a type, a statement, an expression or a list's element is expected |
 | `R0030` to `R0034` | punctuation that is missing |
 | `R0040`, `R0041` | a struct literal in a condition; code nested too deeply |
+| `R0050` to `R0052` | contracts |
 
 The parser never stops. At an error it records a diagnostic and goes on:
 
@@ -173,6 +176,8 @@ The parser never stops. At an error it records a diagnostic and goes on:
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
   to the next `fn` or `struct` is one `Error` node.
 - A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.
+- In a contract, tokens that belong to no clause go into one `Error` node, up to the body, a `->` or the next item.
+  A `requires` after an `ensures`, or a `->` after a clause, is one error and is parsed all the same.
 - Lists stop at a token that belongs to their parent: a parameter list at `{`, `}` or `;`.
 
 So every token is in the tree whatever the input, and printing the tree gives the text back.
@@ -267,6 +272,8 @@ What the grammar must keep for this is what the pieces need, above. How long it 
 
 - `src/syntax/mod.rs` `tests`: precedence, associativity, struct literals in conditions, `else if`,
   recovery, spans, nesting of 100,000 levels and chains of 100,000 links.
+- `src/syntax/mod.rs` `contracts`: clauses, their words as names, each misplaced clause as one error, and the
+  examples of [contracts.md](contracts.md). The generated programs of `props` have contracts too.
 - `src/syntax/string.rs` `tests`: each rule and error of strings with its span, and every short literal,
   damaged ones included, against a second reading of the rules that shares no code.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset

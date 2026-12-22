@@ -115,6 +115,11 @@ fn recovers(kind: Kind) -> bool {
         || matches!(kind, Kind::Eof | Kind::Semi | Kind::Comma | Kind::RParen | Kind::RBracket | Kind::RBrace | Kind::LBrace | Kind::Eq)
 }
 
+/// What an error in a contract doesn't skip: the body, the return type and whatever ends the item.
+fn ends_clause(kind: Kind) -> bool {
+    starts_item(kind) || matches!(kind, Kind::LBrace | Kind::Arrow | Kind::Eof)
+}
+
 impl<'t> Parser<'t> {
     pub(super) fn new(tokens: &'t Tokens, text: &'t str) -> Self {
         let eof = tokens.kinds.len().saturating_sub(1);
@@ -144,6 +149,7 @@ impl<'t> Parser<'t> {
             match self.current() {
                 Kind::FnKw => self.fn_item(),
                 Kind::StructKw => self.struct_item(),
+                _ if self.clause_word().is_some() => self.error_until(starts_item, Problem::MisplacedClause),
                 _ => self.error_until(starts_item, Problem::ExpectedItem),
             }
         }
@@ -398,17 +404,111 @@ impl<'t> Parser<'t> {
             self.error(Problem::MissingLParen);
         }
         if self.at(Kind::Arrow) {
-            let r = self.start();
-            self.bump();
-            self.ty();
-            self.finish(r, Kind::RetType);
+            self.ret_type();
         }
         if self.at(Kind::LBrace) {
             self.block();
+        } else if self.clause_word().is_some() {
+            self.contract();
+            if self.at(Kind::LBrace) {
+                self.block();
+            } else {
+                self.missing(Problem::MissingBody);
+            }
+        } else if self.kinds.get(self.pos.wrapping_sub(2)) == Some(&Kind::Arrow) && self.clause_word_at(self.pos.wrapping_sub(1)).is_some()
+        {
+            // `-> requires a > 0 {`: the clause's word was read as the type.
+            self.skip_in_contract(Problem::TypeBeforeContract);
+            if self.at(Kind::LBrace) {
+                self.block();
+            }
         } else {
             self.error(Problem::MissingBody);
         }
         self.finish(m, Kind::Fn);
+    }
+
+    fn ret_type(&mut self) {
+        let m = self.start();
+        self.bump();
+        self.ty();
+        self.finish(m, Kind::RetType);
+    }
+
+    // Contracts.
+
+    /// The clause that the current token starts, if a clause may start here. The words aren't keywords: the
+    /// lexer gives a name, and only where no name can follow is it asked whether it is one of them.
+    fn clause_word(&self) -> Option<Kind> {
+        self.clause_word_at(self.pos)
+    }
+
+    fn clause_word_at(&self, token: usize) -> Option<Kind> {
+        if self.kinds.get(token) != Some(&Kind::Ident) {
+            return None;
+        }
+        let span = self.tokens.span(token);
+        match self.text.get(span.start as usize..span.end as usize)? {
+            b"requires" => Some(Kind::Requires),
+            b"ensures" => Some(Kind::Ensures),
+            _ => None,
+        }
+    }
+
+    /// The clauses after a signature, up to the body. A name can't go on with a condition, so the word of
+    /// the next clause ends this one. Kept out of `fn_item`: most functions have none.
+    #[inline(never)]
+    fn contract(&mut self) {
+        let mut ensured = false;
+        loop {
+            if let Some(kind) = self.clause_word() {
+                if ensured && kind == Kind::Requires {
+                    self.error(Problem::RequiresAfterEnsures);
+                }
+                ensured |= kind == Kind::Ensures;
+                let m = self.start();
+                self.bump();
+                // A `{` here is the body's.
+                if starts_expr(self.current()) && !self.at(Kind::LBrace) {
+                    self.condition();
+                } else {
+                    self.skip_in_contract(Problem::ExpectedCondition);
+                }
+                self.finish(m, kind);
+            } else if self.at(Kind::Arrow) {
+                self.error(Problem::ReturnTypeAfterClause);
+                self.ret_type();
+            } else if self.at_struct_fields() {
+                self.error(Problem::BareStructLiteral);
+                let m = self.start();
+                self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_init, Problem::ExpectedField);
+                self.finish(m, Kind::Error);
+            } else if ends_clause(self.current()) || self.unfinished_string().is_some() {
+                return;
+            } else if self.at(Kind::Comma) {
+                self.skip_in_contract(Problem::ConditionWithoutClause);
+            } else {
+                self.skip_in_contract(Problem::ExpectedClause);
+            }
+        }
+    }
+
+    /// `{ x:` after a name, which no body starts with: the fields of a struct literal. A token that isn't a
+    /// piece's last has one after it, so this doesn't look past the end.
+    fn at_struct_fields(&self) -> bool {
+        self.at(Kind::LBrace)
+            && self.kinds.get(self.pos.wrapping_sub(1)) == Some(&Kind::Ident)
+            && self.nth(1) == Kind::Ident
+            && self.nth(2) == Kind::Colon
+    }
+
+    /// Records an error and skips to what may follow a contract.
+    fn skip_in_contract(&mut self, problem: Problem) {
+        if ends_clause(self.current()) {
+            self.missing(problem);
+        } else {
+            self.error_until(ends_clause, problem);
+        }
     }
 
     fn param(&mut self) {
@@ -543,7 +643,12 @@ impl<'t> Parser<'t> {
         if self.eat(Kind::Semi) {
             self.finish(m, Kind::ExprStmt);
         } else if !self.at(Kind::RBrace) {
-            self.missing(Problem::MissingSemicolon);
+            // `requires a > 0;` in a body: the word was read as a name. With a line break after it, it is one.
+            let gap = self.tokens.trivia_before(self.pos);
+            let clause = self.pos == m.token.saturating_add(1)
+                && self.clause_word_at(m.token).is_some()
+                && self.text.get(gap.start as usize..gap.end as usize).is_some_and(|gap| !gap.contains(&b'\n'));
+            self.missing(if clause { Problem::MisplacedClause } else { Problem::MissingSemicolon });
             self.finish(m, Kind::ExprStmt);
         }
     }

@@ -18,7 +18,7 @@ fn f(p: &mut P) {
     2 += 1;
 //  ^ R0216 this is a value, not a variable or a part of one: it can't be assigned to
     (p.x) = 3;
-    let a = p.x = 4;
+    let _a = p.x = 4;
     let b: i64 = p.x = 4;
 //         --- expected because of this type
 //               ^^^^^^^ R0201 expected `i64`, found `()`

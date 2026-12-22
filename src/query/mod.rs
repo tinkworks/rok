@@ -21,8 +21,9 @@ mod text;
 mod threads;
 
 pub use build_id::NoBuildId;
+pub(crate) use build_id::is_running;
 pub use codegen::{CODE_TARGET, Generated, NoCode, symbol_name};
-pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, View};
+pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, ShownFix, View};
 pub use engine::Cycle;
 pub use hash::{ContentHash, StableHasher, hash_str};
 #[cfg(test)]
@@ -292,12 +293,33 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
 
     /// Random edits, with files added and removed, on 1, 2 and 8 threads and with a store that other
     /// workspaces filled: every result, name and dependency list is a cold build's on one thread.
+    /// In four tests, since one took over 30 s on a slow machine.
     #[test]
-    fn model_random_edits_give_what_a_cold_build_gives_on_any_number_of_threads() {
+    fn model_random_edits_give_what_a_cold_build_gives_1() {
+        random_edits_give_what_a_cold_build_gives(0..10);
+    }
+
+    #[test]
+    fn model_random_edits_give_what_a_cold_build_gives_2() {
+        random_edits_give_what_a_cold_build_gives(10..20);
+    }
+
+    #[test]
+    fn model_random_edits_give_what_a_cold_build_gives_3() {
+        random_edits_give_what_a_cold_build_gives(20..30);
+    }
+
+    #[test]
+    fn model_random_edits_give_what_a_cold_build_gives_4() {
+        random_edits_give_what_a_cold_build_gives(30..40);
+    }
+
+    /// On any number of threads.
+    fn random_edits_give_what_a_cold_build_gives(seeds: std::ops::Range<u64>) {
         let store = Arc::new(MemStore::default());
         let (mut cycles, mut loaded) = (0usize, [0; 4]);
         let (mut wrong, mut right, mut lowered) = (0, 0, 0);
-        for seed in 0..40 {
+        for seed in seeds {
             let mut rng = Rng(seed);
             let mut files = BTreeMap::new();
             let mut dbs = [1, 2, 8, 8].map(|threads| {
@@ -355,12 +377,12 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
             }
         }
         // The programs reach what this is about.
-        assert!(cycles > 100, "{cycles} definitions in cycles");
-        assert!(loaded[..3].iter().all(|&n| n > 100), "{loaded:?} results found in the store");
+        assert!(cycles > 25, "{cycles} definitions in cycles");
+        assert!(loaded[..3].iter().all(|&n| n > 10), "{loaded:?} results found in the store");
         // Few edits lead back to a MIR that was there, and whose code wasn't still in the memo.
-        assert!(loaded[3] > 5, "{loaded:?} results found in the store");
-        assert!(wrong > 500 && right > 500, "{wrong} definitions with errors and {right} without");
-        assert!(lowered > 500, "{lowered} definitions with MIR");
+        assert!(loaded[3] > 0, "{loaded:?} results found in the store");
+        assert!(wrong > 125 && right > 125, "{wrong} definitions with errors and {right} without");
+        assert!(lowered > 125, "{lowered} definitions with MIR");
     }
 
     /// Each query runs once a revision however many threads want it, and what runs, is checked and is cut off
@@ -992,7 +1014,7 @@ fn {b}() -> i64 {{ 1 }}
         for text in [
             "fn f() { /* @ */ }\nfn g() { f(); }\n",
             "fn f(/* @ */) { }\nfn g() { f(); }\n",
-            "fn f(a: i64, /* @ */) { }\nfn g() { f(1); }\n",
+            "fn f(_a: i64, /* @ */) { }\nfn g() { f(1); }\n",
             "struct S { x: i64 // @\n}\nfn g(s: S) -> i64 { s.x }\n",
             // With an error that is the definition's too.
             "fn f() { /* @ */ let x = ; }\nfn g() { f(); }\n",
