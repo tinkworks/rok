@@ -6,6 +6,7 @@ pub mod cache;
 pub mod check;
 pub mod cli;
 pub mod codegen;
+pub mod comptime;
 pub mod debug;
 pub mod explain;
 pub mod files;

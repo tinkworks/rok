@@ -208,9 +208,10 @@ the result's bytes, what was printed and the number of steps. A back end is righ
   that is held and not by what is in use: buffers, frames, output, and what is worked out about each function. While
   something grows, its old and its new room both count, and the program stops when it can't grow by an eighth. Only 32
   KB of freed buffers, kept for the next ones, come on top. A deep recursion reaches the memory limit and not the end
-  of the compiler's stack.
+  of the compiler's stack; `run_within` also limits how many functions are inside each other.
 - **It says why it stopped:** the program stopped itself, for a reason (`Why`) and at a node of a definition; a limit was
   reached; or the MIR did something that no MIR may do, such as an index that nobody checked, which is a bug in the compiler.
+  With that come the calls that hadn't returned (`Run::calls`).
   It finds a reference to a local that is `dead`, but not one to a local that was moved: that reads the old value.
 - **What an exit of the first function carried** is in `Run::carried`.
 
