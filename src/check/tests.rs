@@ -446,6 +446,11 @@ fn what_uses_something_wrong_has_no_body() {
         let syntax = |d: DefId| !view.def_syntax(d).unwrap().0.as_ref().unwrap().tree.diagnostics().is_empty();
         assert!(!errors(view).is_empty() || defs(view).any(syntax), "{wrong} says nothing");
     }
+    // Nor is a struct right that holds a wrong one.
+    let mut holds = db(&["struct B { a: [A; 2] }", "struct A { a: Foo }"]);
+    let view = holds.sync();
+    let b = view.type_check(defs(view).next().unwrap()).unwrap();
+    assert_eq!((b.diagnostics.len(), b.broken), (0, true));
     // What is wrong inside a body is no concern of its callers, and neither is a struct found twice.
     for (other, f) in [
         ("fn g() -> i64 { true }", "fn f() { let _ = g(); }"),
@@ -463,6 +468,37 @@ fn last_of(body: &Body) -> usize {
 }
 
 type Break<'b> = &'b dyn Fn(&mut Body);
+
+thread_local! {
+    static SPOIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes a mistake in the checker's place, if this thread asked for it.
+pub(super) fn spoil(body: &mut Option<Body>) {
+    if SPOIL.get()
+        && let Some(e) = body.as_mut().and_then(|b| b.exprs.last_mut())
+    {
+        e.ty = infer::INT;
+    }
+}
+
+/// A body with a flaw is never handed on: a debug build stops, and any other says so.
+#[test]
+fn a_mistake_of_the_checker_gives_no_body() {
+    let mut db = db(&["fn f() {}"]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    SPOIL.set(true);
+    let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let checked = view.type_check(def).unwrap();
+        assert!(checked.broken && checked.body().is_none());
+        checked.diagnostics[0].message.clone()
+    }));
+    SPOIL.set(false);
+    assert_eq!(said.is_err(), cfg!(debug_assertions));
+    let said = said.unwrap_or_else(|panic| *panic.downcast::<String>().unwrap());
+    assert!(said.contains("never settled"), "{said}");
+}
 
 /// The last look at a body finds what the checker should never leave in one.
 #[test]

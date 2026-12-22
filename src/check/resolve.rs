@@ -302,12 +302,8 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
 /// a `let` or parameter lost its own. What is left is as wrong as in a definition without syntax errors.
 pub(super) fn without_consequences(ast: Ast<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let tokens = ast.tree.tokens();
-    let bad: Vec<usize> = ast
-        .tree
-        .diagnostics()
-        .iter()
-        .map(|d| (0..tokens.len()).rev().find(|&t| tokens.span(t).start <= d.span.start).unwrap_or(0))
-        .collect();
+    let bad: Vec<usize> =
+        ast.errors().map(|d| (0..tokens.len()).rev().find(|&t| tokens.span(t).start <= d.span.start).unwrap_or(0)).collect();
     let nodes = || (0..index(ast.tree.len())).map(NodeId);
     let binds = |n: &NodeId| matches!(ast.kind(*n), Kind::LetStmt | Kind::Param);
     let unnamed = nodes().filter(binds).any(|n| ast.name(n).is_none());
