@@ -153,9 +153,7 @@ const TABLE: [u64; 256] = checksums();
 - **The limits are the same for everyone, and a constant that needs more says so where it is written** (**owner**). So a slow build has a visible reason.
 - **`debug(x)` is let through** (**owner**): it is a note of the build that runs the call. A build that finds the value saved doesn't run it and shows
   nothing, unless a compiler option asks for the lines in every build. `print` stays refused.
-- **Timing** (**owner**): code can open a named span, `span("parse table")` for example. The compiler measures it and keeps the time beside the result, never in it,
-  and the code can't read it. So a value stays the same in every build. The compiler's own phases, what the cache answered and what each function cost
-  are recorded too.
+- **Timing** (**owner**): the compiler can measure how long code takes while compiling, and that code can't read the time, so a value stays the same in every build.
 
 **A constant that needs itself,** directly or through a function, such as `const N: i64 = f();` where `f` uses `N`, has no
 value: the query engine finds the circle on any number of threads, and the error names each constant and function in it.
@@ -165,7 +163,7 @@ Not chosen: only functions marked `const fn`, as in Rust, where every helper nee
 
 ## Open
 
-- How a constant writes a higher limit, what the option for `debug` is called, and how a span is written.
+- How a constant writes a higher limit, and what the option for `debug` is called.
 
 Later:
 
