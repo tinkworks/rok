@@ -21,6 +21,7 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [The arm64 machine layer](docs/codegen.md)
 - [Release builds through Cranelift](docs/cranelift.md)
 - [The linker](docs/link.md)
+- [Numbers](docs/numbers.md)
 - [Property and model tests](docs/testing.md)
 - [The debugger](docs/debug.md)
 - [Monitoring](docs/monitor.md)
