@@ -2,10 +2,13 @@
 
 pub mod artifact;
 pub mod cache;
+pub mod check;
 pub mod cli;
+pub mod codegen;
 pub mod files;
 pub mod fmt;
 pub mod link;
+pub mod mir;
 pub mod query;
 pub mod syntax;
 pub mod target;

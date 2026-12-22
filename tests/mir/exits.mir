@@ -1,0 +1,66 @@
+// What `each` will become where it isn't inlined: `find` returns from inside the closure (exit 2, with what it returns),
+// and breaks out of it at a zero (exit 1, with nothing).
+fn closure(_0: i64, _1: i64) exits (_, i64) {
+  %0 = eq _0, 0i64
+  if %0 {
+    exit 1
+  }
+  %1 = gt _0, _1
+  if %1 {
+    exit 2, _0
+  }
+  return
+}
+
+fn each(_0: &[i64], _1: i64) exits (_, i64) {
+  live _2: u64
+  _2 = 0u64
+  loop '0 {
+    %0 = len _0
+    %1 = lt _2, %0
+    break '0 unless %1
+    %2 = len _0
+    %3 = bounds _2, %2
+    %4 = load _0.*[%3]
+    call closure(%4, _1)
+    on_exit 1 {
+      exit 1
+    }
+    on_exit 2, _3: i64 {
+      exit 2, _3
+    }
+    %5 = checked_add _2, 1u64
+    _2 = %5
+  }
+  dead _2
+  return
+}
+
+// The first number above `_1` that comes before a zero, or -1.
+fn find(_0: &[i64], _1: i64) -> i64 {
+  loop '0 {
+    call each(_0, _1)
+    on_exit 1 {
+      break '0
+    }
+    on_exit 2, _2: i64 {
+      return _2
+    }
+    break '0
+  }
+  return -1i64
+}
+
+fn main() {
+  live _0: [i64; 4]
+  _0 = make(3i64, 8i64, 0i64, 20i64)
+  %0 = ref _0
+  %1 = coerce %0 to &[i64]
+  %2 = call find(%1, 5i64)
+  print_i64 %2
+  %3 = ref _0
+  %4 = coerce %3 to &[i64]
+  %5 = call find(%4, 10i64)
+  print_i64 %5
+  return
+}
