@@ -331,6 +331,14 @@ struct Repr {
     x: i64,
 }
 
+struct Signs {
+    i64: i64,
+    Task: i64,
+    _sizeOf_1: i64,
+    _hyg: i64,
+    of: Task,
+}
+
 fn id(until: i64) -> i64 {
     let elab = until;
     let initialize = elab;
@@ -345,8 +353,30 @@ fn cast(l: List, o: Option, s: String, t: Task, st: Stream, r: Repr) -> i64 {
     l.repeat + o.matches + s.using + t.meta + st.public + r.x
 }
 
+fn instReprTask(x: i64) -> i64 {
+    x * 2
+}
+
 fn flip(x: i64) -> i64 {
-    id(x) * 2
+    instReprTask(id(x))
+}
+
+// `r` is `let mut` around a loop that returns.
+fn _unsafe_rec(n: i64) -> i64 {
+    let mut r = 0;
+    while r < n {
+        if r == 5 {
+            return 1;
+        }
+        r += 1;
+    }
+    r
+}
+
+fn _root_(_hyg: i64) -> i64 {
+    let s = Signs { i64: _hyg, Task: 1, _sizeOf_1: 2, _hyg: 3, of: Task { meta: 4 } };
+    let _unsafe_rec_too = _unsafe_rec(s.i64) + s._sizeOf_1;
+    _unsafe_rec_too * 10 + s._hyg + s.of.meta + s.Task
 }
 
 fn guard(x: i64) -> bool {
@@ -361,7 +391,7 @@ fn modify(x: i64) -> i64 {
 }
 
 fn main() -> i64 {
-    modify(3) + modify(0 - 5)
+    modify(3) + modify(0 - 5) + _root_(4) * 100 + _root_(9) * 100000
 }
 ";
 
@@ -372,7 +402,7 @@ fn names_that_lean_has_already_are_the_models_own() {
     if let Some(lean) = lean() {
         let runs = "import Model\nopen Rok\n\n#eval IO.println (report Model.main)\n";
         let got = check(&lean, "names", &[("Model", &text), ("Runs", runs)]);
-        assert_eq!(got, "ok 17\n");
+        assert_eq!(got, "ok 3806817\n");
     }
     for want in [
         "\nnamespace Model\n",
@@ -404,6 +434,29 @@ fn f(a: i64) -> i64 {
     let Some(lean) = lean() else { return };
     let runs = "import Model\nopen Rok\n\n#eval IO.println (report (Model.f 100))\n";
     assert_eq!(check(&lean, "numbered", &[("Model", &text), ("Runs", runs)]), "ok 105\n", "{text}");
+}
+
+/// A function whose name is written `«by»` is as much taken as another, so a variable `by` can't hide it.
+#[test]
+fn a_variable_called_like_a_function_has_a_number() {
+    let program = "
+fn by(x: i64) -> i64 { x * 2 }
+fn plain(x: i64) -> i64 { x * 3 }
+fn f(a: i64) -> i64 {
+    let twice = by(a);
+    let by = twice + 1;
+    let plain = plain(by);
+    plain + by
+}
+";
+    let mut db = database(program);
+    let text = model(db.sync());
+    for want in ["let twice : i64 ← «by» a\n", "let «by₁» : i64 ← twice.add 1\n", "let plain₁ : i64 ← plain «by₁»\n"] {
+        assert!(text.contains(want), "{want}\n\n{text}");
+    }
+    let Some(lean) = lean() else { return };
+    let runs = "import Model\nopen Rok\n\n#eval IO.println (report (Model.f 4))\n";
+    assert_eq!(check(&lean, "hides", &[("Model", &text), ("Runs", runs)]), "ok 36\n", "{text}");
 }
 
 /// Prints each word that Lean reads as a keyword in a file that imports the prelude, as an exported one does.
@@ -493,6 +546,93 @@ fn oftenN(a: i64) -> i64 { let mut W = a; while W < 9 { W += 1; } W = W * a; W }
 ",
     ),
 ];
+
+/// Names that Lean, the prelude or the export gives a meaning, that they use for something of their own, or that a type has.
+const AWKWARD: &str = "r out e v x n s f0 result carried state loop brk cont ret exit1 Out loop0 loop1 _0 _2 _9 _3x i8 i64 u8 u64 bool Bool \
+    Unit Nat Int Vector Array Word Flow M Rok Model Stop Elems default pure throw load store len alloc report unreachable val ge lt add sub \
+    bounds convert wrap toArray size get set mk rec recOn casesOn below noConfusion ctorIdx toCtorIdx sizeOf injEq _root_ _hyg _hygCtx \
+    _unsafe_rec _private _impl _uniq _x _x_1 _f _f_1 _a _y _alt _jp _lam_0 _lam _boxed _spec _redArg _unary _mutual _eq_1 _inst _main __do_jp \
+    __do_lift __r __s __x __ ___ _override _sunfold _init_ _closed_0 _sizeOf_1 _elam _cstage1 _cstage2 _rarg _inaccessible _match_1 match_1 \
+    eq_1 eq_def fix_eq induct partial_correctness if by end do let rec assert theorem at from show fun match with return mut true false \
+    decide instRepr instReprPoint Repr Inhabited DecidableEq not and or xor id main Eq List String Option some none";
+
+/// How many programs get names from it.
+const PROGRAMS: usize = 25;
+
+/// One program with every name that a program can choose, `w0` to `w21`, and `entry`, which calls the others.
+const NAMED: &str = "
+struct w0 { w1: i64, w2: bool, w3: i64 }
+struct w4 { w5: i64, w6: w0, w7: [i64; 2], w8: w0 }
+
+fn w9(w10: i64) -> i64 {
+    let mut w11 = 0;
+    while w11 < w10 {
+        if w11 == 5 { return 0 - 1; }
+        w11 += 1;
+    }
+    w11 * 3
+}
+
+fn w12(w13: &mut w4, w14: i64) -> i64 {
+    let mut w15 = 0;
+    loop {
+        if w15 == w14 { return w13.w5; }
+        if w15 > 3 { break; }
+        let mut w16 = w15;
+        while w16 < 6 {
+            if w16 == 4 { w13.w8.w1 += 1; break; }
+            if w14 == 9 { return w16; }
+            w16 += 1;
+        }
+        w13.w7[w15 & 1] += w14;
+        w15 += 1;
+    }
+    w13.w6.w3 -= w14;
+    if w13.w6.w2 { w13.w5 = w9(w14) + 2; }
+    w15 + w13.w7[0]
+}
+
+fn entry(w17: i64, w18: i64) -> i64 {
+    let w19 = w0 { w1: w17, w2: w17 > w18, w3: w18 };
+    let mut w20 = w4 { w5: 7, w6: w19, w7: [w17, w18], w8: w0 { w1: 1, w2: true, w3: 2 } };
+    let w21 = w12(&mut w20, w18);
+    w9(w17) * 1000 + w21 * 100 + w20.w5 * 10 + w20.w6.w3 + w20.w7[1] - w20.w8.w1
+}
+";
+
+/// One program under random names, the same word for several of them too: Lean accepts each model, and it gives what the program
+/// does, so no name hides another.
+#[test]
+fn programs_with_awkward_names_run_in_lean_as_in_the_interpreter() {
+    let mut rng = Rng(173);
+    let mut db = database(NAMED);
+    let view = db.sync();
+    let entry = functions(view).into_iter().find(|(name, _)| name == "entry").unwrap().1;
+    let inputs: Vec<[i64; 2]> = (0..12).map(|_| [(rng.next() % 9).cast_signed() - 1, (rng.next() % 11).cast_signed() - 1]).collect();
+    let want: Vec<String> = inputs.iter().map(|args| interpreted(&view, entry, args)).collect();
+    assert!(want.iter().collect::<BTreeSet<_>>().len() > 6, "{want:?}");
+    let all: Vec<String> = AWKWARD.split_whitespace().map(str::to_owned).collect();
+    let (mut text, mut runs) = (String::new(), String::from("import Model\nopen Rok\n"));
+    for nth in 0..PROGRAMS {
+        let words = (0..22).map(|_| &all[usize::try_from(rng.next()).unwrap() % all.len()]).collect();
+        let one = model_with(view, &Words { source: SourceNames { view }, words });
+        let (head, model) = one.split_once("\nnamespace Model\n").unwrap();
+        if nth == 0 {
+            text += head;
+        }
+        write!(text, "\nnamespace P{nth}\n{}end P{nth}\n", model.strip_suffix("end Model\n").unwrap()).unwrap();
+        // Each by itself: Lean limits how long one may take.
+        writeln!(runs, "\n#eval do\n  for args in ({inputs:?} : List (List Int)) do").unwrap();
+        writeln!(runs, "    IO.println (report (P{nth}.entry (Word.wrap args[0]!) (Word.wrap args[1]!)))").unwrap();
+    }
+    let Some(lean) = lean() else { return };
+    let got = check(&lean, "awkward", &[("Model", &text), ("Runs", &runs)]);
+    let got: Vec<&str> = got.lines().collect();
+    assert_eq!(got.len(), want.len() * PROGRAMS);
+    for (nth, got) in got.chunks(want.len()).enumerate() {
+        assert_eq!(got, want, "program {nth} of {text}");
+    }
+}
 
 /// Whichever words the next version of Lean adds, this fails and names them.
 #[test]

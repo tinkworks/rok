@@ -191,6 +191,12 @@ fn a_file_that_a_killed_run_left_is_removed_and_never_read() {
     let folder = Folder::open(&project).unwrap();
     assert_eq!(folder.unused(&["bank::a"]), [""; 0], "the project's own files are its own");
     assert_eq!(files(&project), ["README.md", names[0].as_str(), "ours.tmp"]);
+    // From the future, as when the clock was set back while a run saves: how old it is can't be told, so it stays.
+    fs::write(dir.join(&new), "rok saved fai").unwrap();
+    let then = SystemTime::now() + Duration::from_hours(1);
+    fs::File::options().write(true).open(dir.join(&new)).unwrap().set_modified(then).unwrap();
+    assert_eq!(load(&project, "bank::a").unwrap().entries, [failure(1)]);
+    assert_eq!(files(&project), ["README.md", names[0].as_str(), new.as_str(), "ours.tmp"]);
 }
 
 #[test]
@@ -264,6 +270,27 @@ fn a_property_with_a_long_name_has_files_of_its_own() {
     assert!(files(&project).iter().all(|name| name.len() <= 171), "{:?}", files(&project));
 }
 
+/// Before long names were cut, a file had all of the property's name. What it says is still whose failure it is.
+#[test]
+fn a_file_of_a_long_name_from_before_is_an_error_of_its_property() {
+    let project = fresh_dir("long-before");
+    let [property, other] = ["x".repeat(151), "x".repeat(152)];
+    save(&project, &property, &failure(1)).unwrap();
+    let dir = project.join(DIR);
+    let now = files(&project).remove(0);
+    let before = format!("{property}.{}", now.rsplitn(3, '.').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("."));
+    fs::rename(dir.join(&now), dir.join(&before)).unwrap();
+    let folder = Folder::open(&project).unwrap();
+    let error = folder.of(&property).unwrap_err().to_string();
+    let start = now.split('.').next().unwrap();
+    assert!(error.contains(&before) && error.contains(&format!("its name has to start with `{start}.`")), "{error}");
+    assert_eq!(folder.unused(&[&property, &other]), [""; 0], "it is the property's");
+    assert_eq!(folder.of(&other).unwrap().entries, []);
+    // With the name that the error asks for, it runs.
+    fs::rename(dir.join(&before), dir.join(format!("{start}.2.txt"))).unwrap();
+    assert_eq!(load(&project, &property).unwrap().entries, [failure(1)]);
+}
+
 #[test]
 fn a_failure_is_not_called_saved_when_its_file_has_something_else() {
     let project = fresh_dir("taken");
@@ -290,6 +317,12 @@ fn a_link_to_nothing_is_an_error_and_a_deleted_file_is_not() {
     std::os::unix::fs::symlink("nowhere", &path).unwrap();
     assert!(folder.of("p").is_err());
     assert!(save(&project, "p", &failure(1)).is_err());
+    // So is the folder as one, as when it is on a disk that isn't there; no folder is no error.
+    let dir = project.join(DIR);
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(load(&project, "p").unwrap().entries, []);
+    std::os::unix::fs::symlink("nowhere", &dir).unwrap();
+    assert!(load(&project, "p").unwrap_err().to_string().contains(DIR));
 }
 
 #[test]

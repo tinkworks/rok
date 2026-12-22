@@ -24,8 +24,11 @@ home="$tools/lean-$want"
 if [[ ! -x "$home/bin/lean" ]]; then
   tmp=$(mktemp -d "$tools/lean.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
+  # A folder without the program is damaged. It goes now, not after the download: by then another run may have put a whole one there.
+  if [[ -e "$home" || -L "$home" ]]; then mv "$home" "$tmp/damaged" || true; fi
   archive="lean-$version-$name.tar.zst"
-  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-max-time 240 --connect-timeout 5 --max-time 180 -o "$tmp/$archive" \
+  # All errors, because a download that was cut isn't among those that `--retry` alone tries again.
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-all-errors --retry-max-time 240 --connect-timeout 5 --max-time 180 -o "$tmp/$archive" \
     "https://github.com/leanprover/lean4/releases/download/v$version/$archive" >&2
   got=$(sum "$tmp/$archive" | cut -d' ' -f1)
   [[ "$got" == "$want" ]] || { echo "$archive: SHA-256 $got, expected $want" >&2; exit 1; }
@@ -34,5 +37,6 @@ if [[ ! -x "$home/bin/lean" ]]; then
   tar -xf "$tmp/$archive" -C "$tmp/home" --strip-components=1 --exclude='*.a'
   # Another run may have been first: then its folder stays, and this one goes with the temporary one.
   [[ -x "$home/bin/lean" ]] || mv "$tmp/home" "$home"
+  [[ -x "$home/bin/lean" ]] || { echo "$archive: no bin/lean in $home" >&2; exit 1; }
 fi
 echo "$home/bin/lean"

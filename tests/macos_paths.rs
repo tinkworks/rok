@@ -39,11 +39,33 @@ fn every_file_that_names_the_elf_writer_runs_its_check() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let listed = listed(&read(&root.join("ci-verdict.toml")), "elf");
     let all = ["bench", "src", "tests"].iter().flat_map(|folder| files(&root.join(folder)));
-    let naming: Vec<_> = all.filter(|file| words(&read(file)).windows(3).any(|three| three == ["link", "::", "elf"])).collect();
+    // This one only has such paths as text.
+    let all = all.filter(|file| *file != root.join("tests/macos_paths.rs"));
+    let naming: Vec<_> = all.filter(|file| names_the_elf_writer(&read(file))).collect();
     assert!(naming.contains(&root.join("tests/elf.rs")), "{naming:?}");
     for file in naming {
         let name = file.strip_prefix(root).expect("a file of this repository").to_str().expect("UTF-8").replace('\\', "/");
         assert!(covers(&listed, &name), "{name} uses the ELF writer: add it to [check.elf] in ci-verdict.toml");
+    }
+}
+
+#[test]
+fn the_elf_writer_is_found_in_every_form_of_its_path() {
+    for text in [
+        "use rok::link::elf::{X86_64_LINUX, link};",
+        "use rok::link::{LinkError, elf::{AARCH64_LINUX, link}};",
+        "use rok::{artifact::Artifacts, link::{self, elf}};",
+        "use crate::{link::{elf as writer}};",
+        "use rok :: { link :: { Image, elf } };",
+        "let made = rok::link::elf::link(&stores);",
+        "use super::{\n    // The linker.\n    link::{\n        Image, elf,\n    },\n};",
+        // Whatever it takes from there may be the writer.
+        "use rok::link::*;",
+    ] {
+        assert!(names_the_elf_writer(text), "{text}");
+    }
+    for text in ["use rok::link::{Image, macho};", "use rok::{link::Image, elf::X};", "// link::elf", "fn link() { elf(); }"] {
+        assert!(!names_the_elf_writer(text), "{text}");
     }
 }
 
@@ -83,12 +105,22 @@ fn covers(listed: &[String], path: &str) -> bool {
 
 /// What follows each `crate::` outside line comments, with groups written out.
 fn uses(text: &str) -> Vec<Vec<String>> {
+    after(text, "crate")
+}
+
+/// Whether a file has `link::elf` in a path, in a group or not, or all that `link` has.
+fn names_the_elf_writer(text: &str) -> bool {
+    after(text, "link").iter().any(|path| matches!(path[0].as_str(), "elf" | "*"))
+}
+
+/// What follows each `name::`, as `uses` has it for `crate`.
+fn after(text: &str, name: &str) -> Vec<Vec<String>> {
     let code: String =
         text.lines().map(|line| line.split("//").next().unwrap_or_default()).fold(String::new(), |code, line| code + line + "\n");
     let words = words(&code);
     let mut found = Vec::new();
     for (at, pair) in words.windows(2).enumerate() {
-        if pair == ["crate", "::"] {
+        if pair == [name, "::"] {
             expand(&words, at + 2, &[], &mut found);
         }
     }

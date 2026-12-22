@@ -950,6 +950,21 @@ fn {b}() -> i64 {{ 1 }}
     }
 
     #[test]
+    fn the_second_of_a_name_goes_when_one_of_them_is_removed() {
+        for one in ["fn a() {}\n", "fn a() { 1 }\n"] {
+            let (mut db, defs) = one_file("fn a() {}\nfn a() { 1 }\n");
+            db.sync().check();
+            assert!(db.memos.count(defs[1]) > 0);
+            check(&mut db, one);
+            assert_eq!(db.memos.count(defs[1]), 0);
+            let view = db.sync();
+            assert_eq!(*view.items(FileId(0)).defs, defs[..1]);
+            assert_eq!(&*view.def_syntax(defs[0]).unwrap().0.as_ref().unwrap().text, one.trim_end());
+            assert!(view.def_syntax(defs[1]).unwrap().0.is_none());
+        }
+    }
+
+    #[test]
     fn regression_a_panic_leaves_no_other_waiter_asleep() {
         let (mut db, defs) = one_file("fn a() {}\n");
         let (a, runs) = (defs[0], std::sync::atomic::AtomicUsize::new(0));
