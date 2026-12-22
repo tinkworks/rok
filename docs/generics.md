@@ -174,8 +174,9 @@ fn first_adult(users: &[User]) -> i64? {
    twice(|give| { buf = Vec.new(); buf.push(1); give(&buf[0]); });     // else: frees what `a` refers to
    ```
 
-   It can be passed on and kept in a view, never stored elsewhere. What is stored or given to a task is an owned closure, `Box<fn(i64) -> i64>`: it takes what
-   it uses with it, and can't leave the function around it (*the last is settled in design.md*). It comes after #111.
+   It can be passed on and kept in a view, never stored elsewhere. What is stored is an owned closure, `Box<fn(i64) -> i64>`: it takes what
+   it uses with it, and can't leave the function around it (*the last is settled in design.md*). It comes after #111. A task's closure may borrow until its
+   scope ends ([tasks.md](tasks.md)).
 4. **What a closure uses is borrowed,** `&` if it reads and `&mut` if it changes, from where it is made to its last use. A reference it uses is lent on: what
    it refers to is borrowed, not the variable. It may run any number of times, so it is checked as the body of a loop is. It can't move a variable out. **A
    reference that it is given ends with its call** if the `fn` type writes the `&`, as in `fn(&T)`. A `T` it may keep, as `find` does, so a closure that calls

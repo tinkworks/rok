@@ -204,7 +204,8 @@ literal    = ident ('.' ident)* '{' … '}'          still not in a condition: `
 
 ### The keys of definitions
 
-Today a definition is named by its file, so moving it makes everything again. The key becomes
+A definition is named by its folder and not by its file (built in #161, with all files as one folder), so moving it makes nothing again. With folders and
+methods the key becomes
 
 ```text
 project, folder, type, trait, namespace, name, nth, part
@@ -360,7 +361,7 @@ document and what they wait for. Inside a lane, steps go one after the other.
 | A3 | `use`, `pub`, and the items of the other designs; cuts | `syntax/parser/items.rs`, `syntax/pieces.rs`, `fmt/items.rs` | A2 |
 | A4, A5, A6 | Defaults on the first line; dotted types; named arguments | `syntax/parser/{first_line,types,exprs}.rs`, `fmt/` | A2 |
 | C1 | A reader for `rok.toml`; finding the project, `src/` and `src/bin/` | `project.rs` (new) | |
-| C2 | Keys without files and with the trait, all in one folder for now: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
+| C2 | Keys with the trait. Without files, and all in one folder for now, they are built: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
 | B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `query/{db,names,queries}.rs` | A3, A5, C2, B2 (the checker split) |
 | C4 | The commands: programs, reading by `use`, `build/` in the project | `cli/{program,input,output}.rs` | B3, C1 |
 | C5 | Symbols with folders, and code that doesn't hold its own name | `query/codegen.rs`, `codegen/quick/object.rs` | C3 (methods as definitions) |
