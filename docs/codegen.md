@@ -144,9 +144,9 @@ caller's sp ->  +------------------------+
 
 ## Checks
 
-A check that fails stops the program. The owner's decisions of 2026-12-21 say in which builds: overflow, in `add`, `sub`, `mul`, `neg` and
-shifts, only in dev builds, which are all that `quick` makes; a division by zero or of the least number by -1, a conversion, an
-index and an array's memory in every build. `Asm` has one function for each:
+A check that fails stops the program ([design.md](design.md)). Overflow, in `add`, `sub`, `mul`, `neg` and shifts, is checked only
+in dev builds, which are all that `quick` makes; a division by zero or of the least number by -1, a conversion, an index and an
+array's memory in every build. `Asm` has one function for each:
 
 | Function | Stops at |
 |---|---|

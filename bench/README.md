@@ -422,3 +422,19 @@ the tree, since only the faster way was kept:
 | 31 MB: edit to output | 62 to 65 ms | 26 to 28 ms |
 
 A second run took the same time either way: about 2 ms, and 17 ms for the larger file.
+
+## What the rules cost
+
+`rules/cost.rs` times, in Rust, what some of the language's rules cost: a check on every addition, float sums in strict
+order, and passing a large struct by copy. The owner chose after seeing these numbers (docs/design.md, "The language's
+rules so far"). Best of 15, each the mean of 2,000 calls, 2026-12-21, on an Apple M3 Max with rustc 1.100.1:
+
+```bash
+rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /tmp/cost
+```
+
+| What | One way | The other |
+|---|---|---|
+| Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
+| Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
+| Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |
