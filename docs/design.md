@@ -419,7 +419,10 @@ later without breaking code. The subset under First milestone says what is built
   removed (#119).
 - **`items.len()`** is the length of an array or a slice.
 - **`for user in users { … }` means `users.each(|user| { … })`,** and `for i in 0..10` counts from 0 to 9. `break`,
-  `continue`, `return` and `?` work as in any loop.
+  `continue`, `return` and `?` work as in any loop. `for user in &mut users` changes the items, and without `&mut` it
+  only reads them.
+- **`xs.swap(i, j)` trades two elements,** and a second function lends two at once and stops the program if they are
+  the same.
 - **Values go into text with `f"Hello, {name}"`.** In a plain string, braces are plain characters. Formatting is
   ordinary functions: `{price.fixed(2)}`. One character is `'a'`.
 
@@ -530,6 +533,8 @@ later without breaking code. The subset under First milestone says what is built
   `--show-values`, and nobody sees a secret.
 - **Dev builds can optimize the parts you pick:** libraries, and the modules a project lists, are compiled with
   optimizations and kept in the shared cache, so the code being edited still compiles at once.
+- **Lists, maps, text, the basic traits and the capabilities need no `use`.** Everything else in the library does:
+  `use std.json;` ([library.md](library.md)).
 - **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder
   without one, still builds.
 
@@ -588,8 +593,8 @@ Not decided by the owner, but taken as usual unless they object:
 
 Not decided yet: whether `debug` works in a `kernel fn`, which capability a call to an `extern framework` needs,
 whether `f64(i)` stops when a large `i64` isn't exact, whether `round` gives an integer or a float, whether printing
-shows a struct's private fields in another folder (#65), how `for` changes the items it goes through, which names of
-the library need no `use`, how a stopped program avoids macOS's crash report, and how a loop opts in to grouped float
+shows a struct's private fields in another folder (#65), what a call's arguments may read of a value that the call
+changes, how a stopped program avoids macOS's crash report, and how a loop opts in to grouped float
 sums.
 
 ## Benchmarks
