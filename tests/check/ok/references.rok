@@ -31,7 +31,8 @@ fn main() {
     let mut p = Point { x: 1, tags: [true; 2] };
     change(&mut p, &2);
     let r = &mut p;
-    change(r, &r.x);
+    let by = r.x;
+    change(r, &by);
     print_i64(read(r) + read(&Point { x: 3, tags: [false, true] }));
     let mut xs = [1, 2, 3];
     let s = &mut xs;

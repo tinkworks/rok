@@ -5,13 +5,14 @@
 //! is shared: while one exists no input changes, so queries can run on any number of threads and read
 //! inputs without a lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::build_id::{BuildId, NoBuildId};
+use super::codegen::{self, Codegen, Generated};
 use super::comptime::{CallId, Calls, Comptime};
 use super::engine::{Cx, Cycle, Key, Memos, Of, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
@@ -19,11 +20,14 @@ use super::mir::Mir;
 use super::names::Names;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, Stage, TypeCheck};
+#[cfg(test)]
+use super::queries::Stage;
+use super::queries::{BorrowCheck, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
+use crate::artifact::{ArtifactError, Artifacts, SymbolId};
 use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
 use crate::lower::Lowered;
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
@@ -37,8 +41,8 @@ pub struct Revision(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u32);
 
-/// A definition: a top-level item, by its file, namespace, name and how many items of that name came
-/// before it there. An index into this database's definition table, like [`FileId`].
+/// A definition: a top-level item, by its folder, namespace, name and how many items of that name came
+/// before it there, by path and then by order. Not by its file, so it can move to another. An index into this database's definition table, like [`FileId`].
 ///
 /// An index is never given to another definition, even when its own is gone: memos hold indices and
 /// compare them ([`Items`]), so one that changed its meaning would pass for unchanged.
@@ -69,9 +73,11 @@ pub enum QueryKind {
     Resolve,
     /// Its typed body and everything that is wrong with it.
     TypeCheck,
+    /// What is wrong with how it uses values and references.
+    BorrowCheck,
     /// Its MIR, if nothing is wrong with it.
     Mir,
-    /// Placeholder until code generation exists (#6).
+    /// Its machine code, if it has MIR.
     Codegen,
     /// What a call gives that runs while compiling.
     Comptime,
@@ -94,6 +100,7 @@ impl QueryKind {
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::BorrowCheck,
         QueryKind::Mir,
         QueryKind::Codegen,
         QueryKind::Comptime,
@@ -116,6 +123,7 @@ impl QueryKind {
             QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
+            QueryKind::BorrowCheck => "borrow_check",
             QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
             QueryKind::Comptime => "comptime",
@@ -151,12 +159,18 @@ impl Namespace {
     }
 }
 
-/// A definition's key, to show or compare.
+/// The folder of every file, until folders are modules (docs/modules.md).
+const FOLDER: &str = "";
+
+/// A definition's key, to show or compare. In the order of keys, definitions don't change places when one moves to
+/// another file. A method's will also have a type and a trait (docs/generics.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefKey<'a> {
-    pub file: &'a str,
+    /// Its folder's path: empty for now, as all files are one folder.
+    pub folder: &'a str,
     pub ns: Namespace,
     pub name: &'a str,
+    /// How many of this name come before it in the folder: 0 for all in a program without an error.
     pub nth: u32,
 }
 
@@ -208,27 +222,51 @@ struct File {
     parsed_at: Revision,
     items: Items,
     items_at: Revision,
-    /// Every definition ever found in the file, by name, in the order they were made.
-    by_name: HashMap<Box<str>, Vec<DefId>>,
-    defs: Vec<DefId>,
 }
 
 /// One row of the definition table.
 struct DefEntry {
-    file: FileId,
     ns: Namespace,
-    name: Box<str>,
+    name: Arc<str>,
     /// Its name's row in [`Names`].
     name_id: u32,
     nth: u32,
     /// The item's text; `None` when it is gone.
     text: Option<Text>,
     changed_at: Revision,
-    /// Where the item starts in its file. No query can read it, so moving an item changes none:
-    /// only [`View::node_span`] does, to show a place.
+    /// The item's file and where it starts there. No query can read them, so moving an item changes none, in its file
+    /// or to another: only [`View::node_span`] does, to show a place.
+    file: FileId,
     start: u32,
-    /// The last sync of its file that found it.
-    pass: u64,
+    /// Only within a sync: its file gave the row up, and no item has taken it yet.
+    vacant: bool,
+}
+
+/// In a file's list, the place of an item whose definition isn't known yet. Only within a sync.
+const NOBODY: DefId = DefId(u32::MAX);
+
+/// An item that isn't where one of its name was at the last sync, by its place in the list of one of the files.
+struct Item {
+    slot: (usize, usize),
+    ns: Namespace,
+    name_id: u32,
+    span: Span,
+}
+
+/// One of several definitions of a name, to be numbered.
+struct There {
+    file: FileId,
+    start: u32,
+    text: Text,
+    from: From,
+}
+
+/// Where a definition's place in a list is found.
+enum From {
+    /// Where this one is, which had the row until now.
+    Row(DefId),
+    /// An [`Item::slot`].
+    Item(usize, usize),
 }
 
 /// The hash of a definition's text, or of its absence.
@@ -238,7 +276,7 @@ fn text_hash(text: Option<&Text>) -> ContentHash {
 
 /// A result to name with [`View::content_key`]. These are the front end's: named by what they read and
 /// nothing else, so every target shares them. An artifact will be a variant of its own that can't be
-/// made without its back end, instance and target (docs/query.md); until then `codegen` has no name.
+/// made without its back end, instance and target (docs/query.md); until then only this crate names `codegen`'s.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKey {
@@ -258,7 +296,7 @@ impl fmt::Display for BadPath {
 
 impl std::error::Error for BadPath {}
 
-/// One spelling for each file, since the path is part of a result's name: `./src//a.rok` is `src/a.rok`.
+/// One spelling for each file, since definitions of one name are numbered by path: `./src//a.rok` is `src/a.rok`.
 fn normal_path(path: &str) -> Result<String, BadPath> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     // `C:/a.rok`, and `C:a.rok`, which is relative to that drive's own folder.
@@ -294,7 +332,6 @@ pub struct Db {
     defs: Vec<DefEntry>,
     pub(super) names: Names,
     pub(super) calls: Calls,
-    pass: u64,
     pub(super) memos: Memos,
     pub(super) waits: Waits,
     /// Names the next thread's claims.
@@ -329,7 +366,6 @@ impl Db {
             defs: Vec::new(),
             names: Names::default(),
             calls: Calls::default(),
-            pass: 0,
             memos: Memos::default(),
             waits: Waits::default(),
             next_worker: AtomicU64::new(1),
@@ -368,8 +404,7 @@ impl Db {
     }
 
     /// Sets a file's text, adding the file if it is new. `path` is relative to the workspace and
-    /// separated by `/` on every host, so that results made from it can be shared with another worktree
-    /// (#13); `.` and empty parts are dropped. Case, Unicode form and symbolic links are the caller's: pass
+    /// separated by `/` on every host, so that files have the same order in every worktree; `.` and empty parts are dropped. Case, Unicode form and symbolic links are the caller's: pass
     /// the name the directory lists. Queries see it after the next [`Db::sync`].
     pub fn set_source(&mut self, path: &str, text: String) -> Result<FileId, BadPath> {
         let path = normal_path(path)?;
@@ -384,8 +419,6 @@ impl Db {
                 parsed_at: Revision(0),
                 items: Items::new(Vec::new()),
                 items_at: Revision(0),
-                by_name: HashMap::new(),
-                defs: Vec::new(),
             });
             self.paths.insert(path.into(), id);
             id
@@ -409,7 +442,7 @@ impl Db {
     }
 
     /// Brings the inputs up to date with the edits since the last call: parses each changed file, on
-    /// several threads if there are several, and then updates the definition table file by file. A
+    /// several threads if there are several, and then updates the definition table for all of them at once. A
     /// new revision only if a text or the set of files changed.
     pub fn sync(&mut self) -> View<'_> {
         let mut dirty = std::mem::take(&mut self.dirty);
@@ -425,9 +458,7 @@ impl Db {
             self.names.settle();
             self.revision = Revision(self.revision.0.saturating_add(1));
             let parsed = self.parse(&dirty);
-            for (&file, parsed) in dirty.iter().zip(parsed) {
-                self.update_file(file, parsed);
-            }
+            self.update_files(&dirty, parsed);
             if self.present_at == self.revision {
                 self.present.sort_by_key(|f| &self.files[f.0 as usize].path);
             }
@@ -445,7 +476,15 @@ impl Db {
         }
     }
 
+    /// The files' trees for their texts of now. One that had a tree gets that one brought up to date, which reads
+    /// only the items that changed; a copy of it, if someone else still holds it.
     fn parse(&mut self, files: &[FileId]) -> Vec<Option<Parsed>> {
+        let before = files.iter().map(|f| {
+            let parsed = self.files[f.0 as usize].parsed.as_mut()?;
+            Some(Parsed { text: parsed.text.clone(), tree: Some(parsed.tree.take()?) })
+        });
+        // Each is taken once, by the thread that gets its index.
+        let before: Vec<Mutex<Option<Parsed>>> = before.map(Mutex::new).collect();
         let parsed: Vec<OnceLock<Parsed>> = files.iter().map(|_| OnceLock::new()).collect();
         let timed = AtomicU64::new(0);
         threads::each(
@@ -457,7 +496,10 @@ impl Db {
             |(), i| {
                 let Some(text) = &self.files[files[i].0 as usize].text else { return false };
                 let start = Instant::now();
-                let tree = parse(text).ok().map(Arc::new);
+                let tree = match lock(&before[i]).take() {
+                    Some(Parsed { text: old, tree: Some(mut tree) }) => Arc::make_mut(&mut tree).update(&old, text).ok().map(|()| tree),
+                    _ => parse(text).ok().map(Arc::new),
+                };
                 let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 timed.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
                 // Each index is given out once.
@@ -475,49 +517,223 @@ impl Db {
         parsed
     }
 
-    /// Cuts each `fn` and `struct` out of the file's tree by its span and updates its row. Error nodes
-    /// between items define nothing. `None` is a file that is gone.
-    fn update_file(&mut self, id: FileId, parsed: Option<Parsed>) {
+    /// Cuts each `fn` and `struct` out of the files' trees by its span and brings the rows up to date. Error nodes
+    /// between items define nothing. A tree that isn't there is a file that is gone.
+    ///
+    /// A row belongs to a folder and a name, so the files first give up the rows of the items that aren't where
+    /// they were, and then every item takes the one of its name, whichever file had it. So an item that moved to
+    /// another file has the row, and the memos, that it had.
+    fn update_files(&mut self, files: &[FileId], parsed: Vec<Option<Parsed>>) {
         let start = Instant::now();
-        let now = self.revision;
-        self.pass = self.pass.saturating_add(1);
-        let pass = self.pass;
+        let mut lists = Vec::with_capacity(files.len());
+        let (mut placed, mut left) = (Vec::new(), Vec::new());
+        for (i, (&file, parsed)) in files.iter().zip(&parsed).enumerate() {
+            lists.push(self.keep_in_step(i, file, parsed.as_ref(), &mut placed, &mut left));
+        }
+        // Each takes the row of its name, unless there is another definition of that name.
+        let (mut crowded, mut waiting) = (Vec::new(), Vec::new());
+        for item in placed {
+            let def = match (self.names.there(item.name_id, item.ns), self.names.def(item.name_id, item.ns, 0)) {
+                (0, None) => self.add_def(item.name_id, item.ns, 0),
+                (0, Some(def)) => def,
+                (1, Some(def)) if self.defs[def.0 as usize].vacant => def,
+                _ => {
+                    crowded.push((item.name_id, item.ns));
+                    waiting.push(item);
+                    continue;
+                }
+            };
+            let (list, at) = item.slot;
+            let text = parsed[list].as_ref().map_or("", |p| cut(&p.text, item.span));
+            self.set_row(def, files[list], item.span.start, text);
+            self.names.set_there(item.name_id, item.ns, 1, self.revision);
+            lists[list][at] = def;
+        }
+        for def in left {
+            let e = &self.defs[def.0 as usize];
+            let (id, ns) = (e.name_id, e.ns);
+            if !e.vacant {
+                continue;
+            }
+            if self.names.there(id, ns) > 1 {
+                crowded.push((id, ns));
+            } else {
+                self.names.set_there(id, ns, 0, self.revision);
+                self.drop_row(def);
+            }
+        }
+        if !crowded.is_empty() {
+            let waiting = waiting.into_iter().map(|w| {
+                let (list, at) = w.slot;
+                let text = parsed[list].as_ref().map_or("", |p| cut(&p.text, w.span));
+                let there = There { file: files[list], start: w.span.start, text: Text::new(text), from: From::Item(list, at) };
+                ((w.name_id, w.ns), there)
+            });
+            let waiting = waiting.collect();
+            self.number(crowded, waiting, files, &mut lists);
+        }
+        let n = u64::try_from(files.len()).unwrap_or(u64::MAX);
+        let mut same = 0;
+        for ((&file, parsed), list) in files.iter().zip(parsed).zip(lists) {
+            same += u64::from(!self.set_items(file, list));
+            self.set_parsed(file, parsed);
+        }
+        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let s = done.stats.kind(QueryKind::Items);
+        s.executed += n;
+        s.cut_off += same;
+        s.timed += n;
+        s.timed_nanos = s.timed_nanos.saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+
+    /// Updates the rows of a file's items up to the first that isn't the one that was in its place before, which after
+    /// an edit in a body are all. The items from there on go to `placed`, and the definitions that were there
+    /// before to `left`, their rows vacant. Returns the file's list, with [`NOBODY`] for each item placed.
+    fn keep_in_step(&mut self, i: usize, id: FileId, parsed: Option<&Parsed>, placed: &mut Vec<Item>, left: &mut Vec<DefId>) -> Vec<DefId> {
         let old = self.files[id.0 as usize].items.defs.clone();
-        let mut defs = Vec::with_capacity(old.len());
-        // Whether every item so far is the one that was in its place before, as after an edit in a body:
-        // then the next one probably is too, and needs no lookup by name.
-        let mut in_step = true;
-        if let Some(Parsed { tree: Some(tree), text }) = &parsed {
+        let mut list = Vec::with_capacity(old.len());
+        let mut in_step = 0;
+        if let Some(Parsed { tree: Some(tree), text }) = parsed {
             for item in tree.items() {
                 let ns = match tree.kind(item) {
                     Kind::Fn => Namespace::Value,
                     Kind::Struct => Namespace::Type,
                     _ => continue,
                 };
-                let name = item_name(tree, item, text);
-                let same = old.get(defs.len()).copied().filter(|d| {
+                let (name, span) = (item_name(tree, item, text), tree.span(item));
+                let same = old.get(in_step).copied().filter(|d| {
                     let e = &self.defs[d.0 as usize];
-                    in_step && e.ns == ns && *e.name == *name
+                    in_step == list.len() && e.ns == ns && *e.name == *name
                 });
-                in_step = same.is_some();
-                let def = same.unwrap_or_else(|| self.find_or_add(id, ns, name, pass));
-                self.update_row(def, text, tree.span(item), pass);
-                defs.push(def);
+                if let Some(def) = same {
+                    self.set_row(def, id, span.start, cut(text, span));
+                    in_step += 1;
+                } else {
+                    placed.push(Item { slot: (i, list.len()), ns, name_id: self.names.add(name), span });
+                }
+                list.push(same.unwrap_or(NOBODY));
             }
         }
+        for &def in &old[in_step..] {
+            self.defs[def.0 as usize].vacant = true;
+            left.push(def);
+        }
+        list
+    }
+
+    /// Numbers the definitions of each of these names again, by path and then by order: those that are there and those
+    /// `waiting`. Only a program that defines a name twice, or did, gets here. A row that gets another number's
+    /// text has changed, and a file that wasn't edited can have another list.
+    fn number(
+        &mut self,
+        mut names: Vec<(u32, Namespace)>,
+        mut waiting: Vec<((u32, Namespace), There)>,
+        files: &[FileId],
+        lists: &mut [Vec<DefId>],
+    ) {
+        names.sort_unstable();
+        names.dedup();
+        waiting.sort_by_key(|w| w.0);
+        let mut waiting = waiting.into_iter().peekable();
+        // What each definition that was in a list is now, and which files have one.
+        let mut now: HashMap<DefId, DefId> = HashMap::new();
+        let mut touched: HashSet<FileId> = HashSet::new();
+        let mut slots = Vec::new();
+        for name @ (id, ns) in names {
+            let before = self.names.there(id, ns);
+            let rows = (0..before).filter_map(|nth| self.names.def(id, ns, nth));
+            let rows = rows.map(|d| (d, &self.defs[d.0 as usize])).filter(|(_, e)| !e.vacant);
+            let mut all: Vec<There> =
+                rows.filter_map(|(d, e)| Some(There { file: e.file, start: e.start, text: e.text.clone()?, from: From::Row(d) })).collect();
+            all.extend(std::iter::from_fn(|| waiting.next_if(|w| w.0 == name)).map(|w| w.1));
+            all.sort_by_key(|t| (&self.files[t.file.0 as usize].path, t.start));
+            let mut nth = 0;
+            for There { file, start, text, from } in all {
+                let def = self.names.def(id, ns, nth).unwrap_or_else(|| self.add_def(id, ns, nth));
+                self.set_row(def, file, start, &text);
+                match from {
+                    From::Row(d) if d != def => {
+                        now.insert(d, def);
+                        touched.insert(file);
+                    }
+                    From::Row(_) => {}
+                    From::Item(list, at) => slots.push((list, at, def)),
+                }
+                nth += 1;
+            }
+            for nth in nth..before {
+                if let Some(def) = self.names.def(id, ns, nth) {
+                    self.drop_row(def);
+                }
+            }
+            self.names.set_there(id, ns, nth, self.revision);
+        }
+        let renumber = |list: &mut Vec<DefId>| list.iter_mut().for_each(|d| *d = now.get(d).copied().unwrap_or(*d));
+        for (file, list) in files.iter().zip(lists.iter_mut()) {
+            if touched.remove(file) {
+                renumber(list);
+            }
+        }
+        for file in touched {
+            let mut list = self.files[file.0 as usize].items.defs.to_vec();
+            renumber(&mut list);
+            self.set_items(file, list);
+        }
+        for (list, at, def) in slots {
+            lists[list][at] = def;
+        }
+    }
+
+    /// A new row, for the next `nth` of a name.
+    fn add_def(&mut self, name_id: u32, ns: Namespace, nth: u32) -> DefId {
+        let def = DefId(u32::try_from(self.defs.len()).ok().filter(|&d| d != NOBODY.0).expect("fewer than 2^32 definitions"));
+        let name = self.names.made(name_id, ns, def);
+        self.defs.push(DefEntry {
+            ns,
+            name,
+            name_id,
+            nth,
+            text: None,
+            changed_at: self.revision,
+            file: FileId(0),
+            start: 0,
+            vacant: false,
+        });
+        def
+    }
+
+    /// Says where a definition is and what its text is.
+    fn set_row(&mut self, def: DefId, file: FileId, start: u32, text: &str) {
+        let e = &mut self.defs[def.0 as usize];
+        (e.file, e.start, e.vacant) = (file, start, false);
+        if e.text.as_deref() != Some(text) {
+            e.text = Some(Text::new(text));
+            e.changed_at = self.revision;
+        }
+    }
+
+    /// A definition is gone. Whatever read it runs again: a query without a memo is one that changed.
+    fn drop_row(&mut self, def: DefId) {
+        let e = &mut self.defs[def.0 as usize];
+        (e.text, e.changed_at, e.vacant) = (None, self.revision, false);
+        self.memos.forget(def);
+    }
+
+    /// Sets a file's list. Whether it is another than before.
+    fn set_items(&mut self, id: FileId, list: Vec<DefId>) -> bool {
         let file = &mut self.files[id.0 as usize];
-        for &def in &file.defs {
-            let e = &mut self.defs[def.0 as usize];
-            if e.pass != pass && e.text.is_some() {
-                e.text = None;
-                e.changed_at = now;
-                self.names.remove(e.name_id, def, now);
-                // Whatever read them runs again: a query without a memo is one that changed.
-                self.memos.forget(def);
-            }
+        let changed = *file.items.defs != *list;
+        if changed {
+            file.items = Items::new(list);
+            file.items_at = self.revision;
         }
+        changed
+    }
+
+    fn set_parsed(&mut self, id: FileId, parsed: Option<Parsed>) {
+        let file = &mut self.files[id.0 as usize];
         if file.parsed.is_some() != parsed.is_some() {
-            self.present_at = now;
+            self.present_at = self.revision;
             if parsed.is_some() {
                 self.present.push(id);
             } else {
@@ -526,53 +742,7 @@ impl Db {
             }
         }
         file.parsed = parsed;
-        file.parsed_at = now;
-        let same = *file.items.defs == *defs;
-        if !same {
-            file.items = Items::new(defs);
-            file.items_at = now;
-        }
-        let done = self.done.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let s = done.stats.kind(QueryKind::Items);
-        s.executed += 1;
-        s.cut_off += u64::from(same);
-        s.timed += 1;
-        s.timed_nanos = s.timed_nanos.saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-    }
-
-    /// The row of the next item of this name: the first that this pass hasn't found, or a new one.
-    fn find_or_add(&mut self, file: FileId, ns: Namespace, name: &str, pass: u64) -> DefId {
-        let f = &mut self.files[file.0 as usize];
-        let defs = &mut self.defs;
-        let ids = f.by_name.get(name).map_or_default(Vec::as_slice);
-        let found = ids.iter().copied().find(|d| {
-            let e = &defs[d.0 as usize];
-            e.ns == ns && e.pass != pass
-        });
-        if let Some(def) = found {
-            return def;
-        }
-        let nth = u32::try_from(ids.iter().filter(|d| defs[d.0 as usize].ns == ns).count()).unwrap_or(u32::MAX);
-        let def = DefId(u32::try_from(defs.len()).expect("fewer than 2^32 definitions"));
-        let name_id = self.names.add(name);
-        defs.push(DefEntry { file, ns, name: name.into(), name_id, nth, text: None, changed_at: self.revision, start: 0, pass });
-        f.by_name.entry(name.into()).or_default().push(def);
-        f.defs.push(def);
-        def
-    }
-
-    fn update_row(&mut self, def: DefId, text: &str, span: Span, pass: u64) {
-        let text = text.get(span.start as usize..span.end as usize).unwrap_or_default();
-        let e = &mut self.defs[def.0 as usize];
-        e.pass = pass;
-        e.start = span.start;
-        if e.text.as_deref() != Some(text) {
-            if e.text.is_none() {
-                self.names.define(e.name_id, def, e.ns, self.revision);
-            }
-            e.text = Some(Text::new(text));
-            e.changed_at = self.revision;
-        }
+        file.parsed_at = self.revision;
     }
 
     // Read by queries, through `Cx`, which records them.
@@ -591,7 +761,7 @@ impl Db {
 
     pub(super) fn def_key(&self, def: DefId) -> DefKey<'_> {
         let e = &self.defs[def.0 as usize];
-        DefKey { file: &self.files[e.file.0 as usize].path, ns: e.ns, name: &e.name, nth: e.nth }
+        DefKey { folder: FOLDER, ns: e.ns, name: &e.name, nth: e.nth }
     }
 
     /// A definition's name.
@@ -607,9 +777,7 @@ impl Db {
 
     /// The definition that a name means, given the name's row: the first by path and then by order.
     pub(super) fn defined(&self, ns: Namespace, name: u32) -> Option<DefId> {
-        let mut of_ns = self.names.defs(name).filter(|d| d.1 == ns).map(|d| d.0);
-        let first = of_ns.next()?;
-        Some(of_ns.fold(first, |a, b| if self.def_key(b) < self.def_key(a) { b } else { a }))
+        self.names.def(name, ns, 0).filter(|_| self.names.there(name, ns) > 0)
     }
 
     /// The revision an input last changed in; `None` for a query.
@@ -640,14 +808,9 @@ impl Db {
             QueryKind::Items => self.files[i].items.fingerprint(self),
             QueryKind::DefEntry => text_hash(self.defs[i].text.as_ref()),
             QueryKind::Name => {
-                let mut keys: Vec<_> = self.names.defs(dep.index).map(|d| self.def_key(d.0)).collect();
-                keys.sort_unstable();
-                let mut h = StableHasher::new("name");
-                h.write_str(self.names.name(dep.index));
-                for k in keys {
-                    h.write_str(k.file).write_str(k.ns.name()).write_u64(u64::from(k.nth));
-                }
-                h.finish()
+                // Their keys follow from how many there are.
+                let [values, types] = [Namespace::Value, Namespace::Type].map(|ns| u64::from(self.names.there(dep.index, ns)));
+                StableHasher::new("name").write_str(self.names.name(dep.index)).write_u64(values).write_u64(types).finish()
             },
         )
     }
@@ -675,10 +838,8 @@ impl Db {
             KeyName::File(path) => self.paths.get(path).map(|f| f.0),
             KeyName::Name(name) => Some(self.names.id(name)),
             KeyName::Call(name) => self.calls.find(name).map(|c| c.0),
-            KeyName::Def(k) => {
-                let ids = self.files[self.paths.get(k.file)?.0 as usize].by_name.get(k.name)?;
-                ids.iter().map(|d| d.0).find(|&d| self.def_key(DefId(d)) == k)
-            }
+            KeyName::Def(k) if k.folder == FOLDER => self.names.def(self.names.find(k.name)?, k.ns, k.nth).map(|d| d.0),
+            KeyName::Def(_) => None,
         }
     }
 }
@@ -708,6 +869,10 @@ pub struct ShownFix {
     /// Each with the text to put in place of what is there as its message, in the order of the file, and none in
     /// another.
     pub edits: Vec<Note>,
+}
+
+fn cut(text: &str, span: Span) -> &str {
+    text.get(span.start as usize..span.end as usize).unwrap_or_default()
 }
 
 fn item_name<'a>(tree: &Tree, item: NodeId, text: &'a str) -> &'a str {
@@ -780,13 +945,25 @@ impl<'db> View<'db> {
         self.get::<TypeCheck>(def)
     }
 
+    /// What borrow checking says is wrong with it, without a body; nothing if type checking found something. A
+    /// function is compiled only if this isn't `broken`.
+    pub fn borrow_check(self, def: DefId) -> Result<&'db Checked, Cycle> {
+        self.get::<BorrowCheck>(def)
+    }
+
     /// Its MIR, or why it has none (docs/mir.md).
     pub fn mir(self, def: DefId) -> Result<&'db Lowered, Cycle> {
         self.get::<Mir>(def)
     }
 
-    pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
+    /// Its machine code for [`CODE_TARGET`](super::CODE_TARGET), or why it has none (docs/codegen.md).
+    pub fn codegen(self, def: DefId) -> Result<&'db Generated, Cycle> {
         self.get::<Codegen>(def)
+    }
+
+    /// Gives a definition's symbol in a store of artifacts, as its code names it.
+    pub fn symbol(self, store: &mut Artifacts, def: DefId) -> Result<SymbolId, ArtifactError> {
+        codegen::symbol(self.0, store, def)
     }
 
     /// Where a node of a definition's tree is in its file now. A result made from the definition's
@@ -809,7 +986,7 @@ impl<'db> View<'db> {
         (row.file, Span { start: at(span.start), end: at(span.end) })
     }
 
-    /// One of [`View::type_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
+    /// One of [`View::type_check`]'s or [`View::borrow_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
     /// the definition is gone.
     pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
@@ -837,7 +1014,7 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
-            let _ = cx.get::<TypeCheck>(def);
+            let _ = cx.get::<BorrowCheck>(def);
         });
         defs.len()
     }
@@ -848,6 +1025,16 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             let _ = cx.get::<Mir>(def);
+        });
+        defs.len()
+    }
+
+    /// Makes the code of every function of every file that has no error, on [`Db::set_threads`] threads. Returns how
+    /// many definitions there are.
+    pub fn generate(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            let _ = cx.get::<Codegen>(def);
         });
         defs.len()
     }
@@ -863,9 +1050,9 @@ impl<'db> View<'db> {
     }
 
     /// The name of a result in a store shared between worktrees (#13): the compiler's build, the kind,
-    /// the definition's key (its path, namespace, name and `nth`) and the fingerprint of everything the
-    /// query read, in order. No index or pointer goes in, so two databases with the same sources at the
-    /// same relative paths give the same names. An error when the compiler can't tell which build it is.
+    /// the definition's key (its folder, namespace, name and `nth`) and the fingerprint of everything the
+    /// query read, in order. No index or pointer goes in, so two databases with the same definitions
+    /// give the same names, whichever files they are in. An error when the compiler can't tell which build it is.
     pub fn content_key(self, result: &ResultKey) -> Result<ContentHash, NoBuildId> {
         match *result {
             ResultKey::Resolve(def) => self.result_name::<Resolve>(def),

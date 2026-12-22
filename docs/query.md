@@ -8,7 +8,7 @@ design [O1], our own implementation.
 
 Work alternates between two phases, and the borrow checker keeps them apart:
 
-1. **`Db::sync`** (`&mut Db`) takes the edits since the last one. It parses the changed files, on several
+1. **`Db::sync`** (`&mut Db`) takes the edits since the last one. It parses what changed in the files, on several
    threads if there are several, and updates the inputs below. If anything changed there is a new
    revision.
 2. **`View`** (shared, `Copy`) is what it returns. Queries are asked of it, from any number of threads. No
@@ -33,12 +33,23 @@ phase, and gives indices and results that don't depend on which thread came firs
   host, and removed by `Db::remove_source`. `./a.rok` and `a.rok` are one file; an absolute path, a `..`, a
   `\` or a drive is an error. Case, Unicode form and symbolic links are not resolved: the caller passes the
   name the directory lists. Setting the same text again is no edit, nor is one undone before the next sync.
-- **A definition** is a top-level `fn` or `struct`, named by its file, namespace (value or type), name and
-  `nth`, how many items of that name and namespace came before it in the file.
-- An edit in one body changes one `def_entry`, and moving an item changes none.
+- **A definition** is a top-level `fn` or `struct`, named by its folder, namespace (value or type), name and
+  `nth`, how many items of that name and namespace come before it in the folder, by path and then by order: 0 for all in
+  a program without an error. All files are one folder until folders are modules ([modules.md](modules.md)), and the folder in the
+  key is empty. A method's key will also have a type and a trait ([generics.md](generics.md)), as a kind of key of its own.
+- **Its file is no part of the key.** The definition's row knows the file and where the item starts there, and no
+  query can read either: only `View::node_span`, `View::place_span` and `View::show` do, to show a place.
+- An edit in one body changes one `def_entry`, and moving an item changes none, in its file or to another. So a file
+  renamed, split in two or merged into another runs no query, if one sync sees both sides of it
+  (`moving_definitions_between_files_runs_no_query_and_gives_the_same_bytes`). In a sync the files that changed first give up
+  the rows of items that aren't where they were, and then each item takes the row of its name. A move seen in two syncs, with the
+  definition gone in between, runs its queries again.
+- **Two definitions of one name** in two files are an error in the second by path, whatever the order the files came in.
+  When one comes or goes, those after it get other numbers, also in files that nobody edited.
 - **A name** has a row of its own (`src/query/names.rs`), which lists its definitions. So a query depends on the names
   it looks for, found or not, and on no others: a function added in one file runs only the definitions that
-  use its name (`a_function_added_elsewhere_runs_only_what_uses_its_name`). A name means the first of its definitions by
+  use its name (`a_function_added_elsewhere_runs_only_what_uses_its_name`). What the row says is how many definitions
+  there are, and the keys follow from that. A name means the first of its definitions by
   path and then by order. The row keeps its last change when its last definition goes.
 - **A name nobody defined** gets its row when a query first looks for it, the one key that isn't made in a sync. Its
   number depends on which thread was first, and stays inside the `Db`: a dependency is shown, hashed and stored
@@ -62,8 +73,9 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `signature` | definition | `def_form`, the `name`s of types in it | the types its users see |
 | `resolve` | definition | `def_form`, its own `name` and those it uses | what each name means |
 | `type_check` | definition | `def_form`, `signature`, `resolve`, and the `signature` of what it uses | the typed body and what is wrong ([types.md](types.md)) |
-| `mir` | definition | `type_check`, and the `signature` of what it calls and of the structs it uses | its MIR, or why it has none ([mir.md](mir.md)) |
-| `codegen` | definition | `type_check` | placeholder |
+| `borrow_check` | definition | `type_check`, the `signature` of the structs in it, and `def_form` to word an error | what is wrong with how it uses values and references ([borrow.md](borrow.md)) |
+| `mir` | definition | `borrow_check`, `type_check`, and the `signature` of what it calls and of the structs it uses | its MIR, or why it has none ([mir.md](mir.md)) |
+| `codegen` | definition | `mir` | its machine code, as an `Object` ([codegen.md](codegen.md)), or why it has none |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
 again (`an_edit_in_a_body_does_not_check_its_callers_again`). Type checking a body may read any
@@ -85,7 +97,7 @@ comment is left out with the comment) every comma counts, since `f(,)` is not `f
 
 | Reads the form | Reads the exact text (`def_parse`) |
 |---|---|
-| `signature`, `resolve`, `type_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
+| `signature`, `resolve`, `type_check`, `borrow_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
 
 **A result made from the form holds no byte offset.** `Form` doesn't offer one: the query wouldn't run
 again when it moved. A diagnostic points at a `NodeId` of the definition's own tree. Formatting leaves the
@@ -107,10 +119,10 @@ stopping at the first change never brings up to date something that the query wo
 Inside one process, results and texts are compared as values. A text or form is hashed at most once, and only
 when something asks for its name.
 
-So an edit inside one body parses its file, runs that definition's queries, and checks every other
+So an edit inside one body parses the items it touches, runs that definition's queries, and checks every other
 definition's memos without running them (`an_edit_in_one_body_runs_only_that_definitions_queries`). The
-whole file is parsed again, most of an edit's time (bench/README.md); reparsing one item alone is the next
-step if profiles call for it.
+file's tree is brought up to date by `Tree::update` ([syntax.md](syntax.md), "One item again"). It is changed in place, or in a
+copy if a caller still holds it.
 
 ## Threads
 
@@ -176,12 +188,14 @@ length, and each use has its own domain. The crate's `pure` feature needs no C c
 **A result's name** is a chain:
 
 ```text
-name 0     = hash(compiler's build, query kind, the key: path, namespace, name, nth)
+name 0     = hash(compiler's build, query kind, the key: folder, namespace, name, nth)
 name i + 1 = hash(name i, what was read: kind and key, the fingerprint of what it said)
 ```
 
-The name after the last read is the result's (`View::content_key`). No index, pointer or absolute path
-goes in, so two worktrees with the same sources name their results alike (tested).
+The name after the last read is the result's (`View::content_key`). No index, pointer or path of a file
+goes in, so two worktrees with the same definitions name their results alike, also if they have them in other files
+(`worktrees_with_other_files_share_results`). Results stored when keys had files can't be found: the name starts from the
+compiler's build.
 
 **Looking a result up before running its query.** Because what is read next follows from the answers so far, a
 name decides the read after it. An entry is stored under the name at which its lookup found nothing, and
@@ -200,12 +214,13 @@ name 0 was the alternative: it grows with every variant, and two writers must me
 - **`Store`** is the trait #13 implements: `get` and `put` of bytes by name. Only tests have one now, in memory.
 - **Entries** end with a hash of their name, kind and bytes: one that was cut short, added to, damaged, of
   another kind or put under another name is a miss, and the run after it writes it again.
-- **What is stored:** queries with a `Codec`, today `resolve` and `type_check`. A definition's form isn't: parsing
+- **What is stored:** queries with a `Codec`, today `resolve`, `type_check` and `codegen`. A definition's form isn't: parsing
   costs less than reading it. A member of a cycle isn't either.
 - A result that holds a `DefId` must write the key's name, so `Persist` gets the `Db`.
 - **The compiler's build** is a hash of its own executable, because the version is the same for every
   development build. The file is opened when the first `Db` is made and read when a name is first asked for,
-  so the edit loop doesn't pay for it. If it can't be read, `content_key` is an error and nothing is shared.
+  so the edit loop doesn't pay for it. If it can't be read, or is another build that took the place of the running one
+  ([cache.md](cache.md), "Which compiler"), `content_key` is an error and nothing is shared.
 - **A front-end result** (resolve, type check) is named only by what it reads, so all targets share
   it. One that does read something of the target has that as a dependency, like a file's text.
 - **An artifact** (machine code, GPU code, debug data) will also be named by what it is made for. This is the
@@ -219,8 +234,9 @@ name 0 was the alternative: it grows with every variant, and two writers must me
 
   These belong to the query's own key, not to an input of the whole `Db`: one build holds several targets at
   once, and switching between them must not run everything again. `content_key` takes a `ResultKey`, an enum
-  that may grow, so an artifact is a new variant that can't be made without these fields. Until then
-  `codegen`, a placeholder, can't be named or stored at all.
+  that may grow, so an artifact is a new variant that can't be made without these fields. Until then `codegen` makes
+  code for one target, `CODE_TARGET`, with one back end. Both are constants of the compiler, and so in the name by its build. A second
+  of either must come with the key.
 
 Options and plugin hashes join the name as inputs, like a file's text. Plugins and compile-time functions
 run in an interpreter of rok's MIR inside the compiler (docs/design.md): such a query reads the MIR of the
@@ -239,5 +255,3 @@ measured in bench/README.md.
 
 - **Depth.** A query that reads another runs it on the same stack, 8 MiB on every thread the engine starts. A chain
   of fused callees thousands deep would overflow it; a limit belongs in the query that follows such a chain.
-- **An executable overwritten in place** while it runs changes the compiler's build. Before #13, compare the
-  file's length and time after reading it.

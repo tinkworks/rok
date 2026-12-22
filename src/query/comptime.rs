@@ -6,12 +6,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use super::db::{Db, DefId, KeyName, Note, QueryKind, View};
+use super::db::{Db, DefId, Note, QueryKind, View};
 use super::engine::{Cx, Cycle, Key, Of, Query, Value};
 use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
-use super::queries::{Signature, known_def};
-use super::store::{Codec, Persist, put_key};
+use super::queries::Signature;
+use super::store::{Codec, Persist, put_def, take_def};
 use crate::check::Sig;
 use crate::comptime::{self, Call, Cause, Failure, decode, encode, encode_call, run};
 use crate::mir::{Body, Code};
@@ -48,10 +48,6 @@ impl Calls {
     pub(super) fn find(&self, name: ContentHash) -> Option<CallId> {
         self.by_name.get(&name).copied()
     }
-}
-
-fn put_def(db: &Db, def: DefId, out: &mut Vec<u8>) {
-    put_key(out, KeyName::Def(db.def_key(def)));
 }
 
 impl Db {
@@ -158,7 +154,7 @@ impl Persist for Computed {
     }
 
     fn read(db: &Db, bytes: &[u8]) -> Option<Self> {
-        decode(bytes, &|from| known_def(db, from)).map(|v| Computed(Ok(v)))
+        decode(bytes, &|from| take_def(db, from)).map(|v| Computed(Ok(v)))
     }
 }
 

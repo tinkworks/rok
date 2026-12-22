@@ -135,7 +135,8 @@ macro_rules! named {
 named! {
     /// What happens when a result doesn't fit its type. Neither is ever undefined.
     Overflow {
-        /// The program stops there, in the interpreter and in dev builds. A release build may wrap (docs/mir.md).
+        /// The program stops there, in the interpreter and in dev builds. A release build may wrap, as
+        /// [`BinOp::in_release`] says (docs/mir.md).
         Stops = "checked",
         /// The bits that fit are kept.
         Wraps = "wrapping",
@@ -190,6 +191,13 @@ named! {
 impl BinOp {
     pub fn can_overflow(self) -> bool {
         !matches!(self, BinOp::And | BinOp::Or | BinOp::Xor)
+    }
+
+    /// What the back end of a release build makes of the operation with `overflow`. Overflow is checked in dev builds
+    /// only, but `div` and `rem` stay checked: the smallest number divided by -1 stops in every build, as dividing by
+    /// zero does (the owner's decision, docs/design.md). `neg` may always wrap.
+    pub fn in_release(self, overflow: Overflow) -> Overflow {
+        if matches!(self, BinOp::Div | BinOp::Rem) { overflow } else { Overflow::Wraps }
     }
 
     pub fn is_shift(self) -> bool {

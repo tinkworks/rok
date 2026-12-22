@@ -7,13 +7,18 @@ yanked = "deny"
 [licenses]
 # The tool's own crates are FSL-1.1-ALv2 and `publish = false`: not checked.
 private = { ignore = true }
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "Unicode-3.0", "Zlib"]
 unused-allowed-license = "allow"
 
 [bans]
 # One version of every crate. Skip one only for a duplicate we can't control, with a reason.
 multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    # Cranelift (docs/cranelift.md): every version from 0.129 on needs gimli 0.33, which needs hashbrown 0.16, and
+    # regalloc2, which needs 0.17. The owner allowed it on 2026-12-22.
+    { crate = "hashbrown@0.16.1", reason = "gimli 0.33, which every Cranelift from 0.129 needs, holds hashbrown 0.16" },
+]
 
 [sources]
 unknown-registry = "deny"

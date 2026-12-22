@@ -12,7 +12,7 @@
 //! written, and one more for each read that says something else; and everything ever stored under one
 //! name is right, whoever wrote it last.
 
-use super::db::{Db, DefKey, Dep, KeyName, Namespace, QueryKind};
+use super::db::{Db, DefId, DefKey, Dep, KeyName, Namespace, QueryKind};
 use super::hash::{ContentHash, StableHasher};
 
 /// A store of entries by name. An entry that was lost or damaged is only a miss: each one is checked
@@ -83,8 +83,8 @@ fn put_dep(out: &mut Vec<u8>, kind: QueryKind, key: KeyName<'_>) {
     put_key(out, key);
 }
 
-/// A key by name, tagged with what it names.
-pub(super) fn put_key(out: &mut Vec<u8>, key: KeyName<'_>) {
+/// A key by name, tagged with what it names. A method's, which also has a type and perhaps a trait, will be a tag of its own.
+fn put_key(out: &mut Vec<u8>, key: KeyName<'_>) {
     match key {
         KeyName::Workspace => out.push(0),
         KeyName::File(path) => {
@@ -96,7 +96,7 @@ pub(super) fn put_key(out: &mut Vec<u8>, key: KeyName<'_>) {
                 Namespace::Value => 2,
                 Namespace::Type => 3,
             });
-            put_str(out, k.file);
+            put_str(out, k.folder);
             put_str(out, k.name);
             out.extend_from_slice(&k.nth.to_le_bytes());
         }
@@ -109,6 +109,19 @@ pub(super) fn put_key(out: &mut Vec<u8>, key: KeyName<'_>) {
             out.extend_from_slice(&name.0);
         }
     }
+}
+
+/// A definition in a result, by its key.
+pub(super) fn put_def(db: &Db, def: DefId, out: &mut Vec<u8>) {
+    put_key(out, KeyName::Def(db.def_key(def)));
+}
+
+/// Reads what [`put_def`] wrote, for a definition this database knows.
+pub(super) fn take_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
+    let mut rest = Bytes(from);
+    let key = rest.key().filter(|k| matches!(k, KeyName::Def(_)))?;
+    *from = rest.0;
+    db.find_key(key).map(DefId)
 }
 
 /// The hash an entry ends with: of its name and kind too, so one that was cut short, added to, damaged,
@@ -163,7 +176,7 @@ pub(super) fn open(name: ContentHash, kind: QueryKind, bytes: &[u8]) -> Option<E
 }
 
 /// Bytes not read yet.
-pub(super) struct Bytes<'a>(pub(super) &'a [u8]);
+struct Bytes<'a>(&'a [u8]);
 
 impl<'a> Bytes<'a> {
     fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -184,13 +197,13 @@ impl<'a> Bytes<'a> {
     }
 
     /// What [`put_key`] wrote.
-    pub(super) fn key(&mut self) -> Option<KeyName<'a>> {
+    fn key(&mut self) -> Option<KeyName<'a>> {
         Some(match self.array::<1>()? {
             [0] => KeyName::Workspace,
             [1] => KeyName::File(self.str()?),
             [tag @ (2 | 3)] => KeyName::Def(DefKey {
                 ns: if tag == 2 { Namespace::Value } else { Namespace::Type },
-                file: self.str()?,
+                folder: self.str()?,
                 name: self.str()?,
                 nth: u32::from_le_bytes(self.array()?),
             }),
@@ -244,7 +257,7 @@ pub(super) mod tests {
         let (name, bytes) = sealed(value);
         let entry = open(name, QueryKind::TypeCheck, &bytes).unwrap();
         assert_eq!(<Stage as Persist>::read(&Db::new(), entry.value), Some(value));
-        let key = KeyName::Def(DefKey { file: "a.rok", ns: Namespace::Value, name: "a", nth: 0 });
+        let key = KeyName::Def(DefKey { folder: "", ns: Namespace::Value, name: "a", nth: 0 });
         assert_eq!(entry.reads, [(QueryKind::DefEntry, key, crate::query::hash_str("fn a() {}"))]);
         assert!(open(name, QueryKind::Resolve, &bytes).is_none(), "another kind's");
         assert!(open(ContentHash([8; 32]), QueryKind::TypeCheck, &bytes).is_none(), "another name's");

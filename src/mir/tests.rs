@@ -657,8 +657,8 @@ mod arithmetic {
                             BinOp::Sub => (if $stops { a.checked_sub(b) } else { Some(a.wrapping_sub(b)) }, Why::Overflow),
                             BinOp::Mul => (if $stops { a.checked_mul(b) } else { Some(a.wrapping_mul(b)) }, Why::Overflow),
                             BinOp::Div | BinOp::Rem if b == 0 => (None, Why::DivideByZero),
-                            BinOp::Div => (if $stops { a.checked_div(b) } else { Some(a.wrapping_div(b)) }, Why::Overflow),
-                            BinOp::Rem => (if $stops { a.checked_rem(b) } else { Some(a.wrapping_rem(b)) }, Why::Overflow),
+                            BinOp::Div => (if $stops { a.checked_div(b) } else { Some(a.wrapping_div(b)) }, Why::DivideOverflow),
+                            BinOp::Rem => (if $stops { a.checked_rem(b) } else { Some(a.wrapping_rem(b)) }, Why::DivideOverflow),
                             // Every type here has a power of two of bits, so the low bits of the amount are its remainder.
                             BinOp::Shl => (if $stops { by.map(|n| a << n) } else { Some(a.wrapping_shl(b as u32)) }, Why::Shift),
                             BinOp::Shr => (if $stops { by.map(|n| a >> n) } else { Some(a.wrapping_shr(b as u32)) }, Why::Shift),
@@ -780,7 +780,7 @@ mod arithmetic {
                 }
             }
         }
-        assert!(returned > 5000 && stopped.len() == 4, "{returned} {stopped:?}");
+        assert!(returned > 5000 && stopped.len() == 5, "{returned} {stopped:?}");
     }
 }
 
@@ -797,13 +797,65 @@ fn a_stop_says_why_and_where() {
     };
     assert_eq!(stop("%0 = checked_add _0, -9223372036854775808i64 @7; discard %0"), (Why::Overflow, 0, 7));
     assert_eq!(stop("%0 = wrapping_div _0, 0i64 @8; discard %0"), (Why::DivideByZero, 0, 8));
-    assert_eq!(stop("%0 = checked_div -9223372036854775808i64, _0 @8; discard %0"), (Why::Overflow, 0, 8));
+    assert_eq!(stop("%0 = checked_div -9223372036854775808i64, _0 @8; discard %0"), (Why::DivideOverflow, 0, 8));
+    assert_eq!(stop("%0 = checked_rem -9223372036854775808i64, _0 @8; discard %0"), (Why::DivideOverflow, 0, 8));
     assert_eq!(stop("%0 = checked_shl 1i64, 64u64 @9; discard %0"), (Why::Shift, 0, 9));
     assert_eq!(stop("%0 = checked_shr 1i64, _0 @9; discard %0"), (Why::Shift, 0, 9));
     assert_eq!(stop("%0 = checked_convert _0 to u64 @10; discard %0"), (Why::Conversion, 0, 10));
     assert_eq!(stop("%0 = bounds _0, 5u64 @11; discard %0"), (Why::Bounds { index: u64::MAX, len: 5 }, 0, 11));
     assert_eq!(stop("%0 = alloc_array _0 to &mut [i64] @12; discard %0"), (Why::ArrayLength, 0, 12));
     assert_eq!(stop("%0 = alloc_array 4611686018427387904i64 to &mut [i64] @12; discard %0"), (Why::ArrayLength, 0, 12));
+}
+
+/// The smallest number of a signed type with `bits`, divided by -1 with `op` in the form `how`, given as arguments or,
+/// with `constant`, the -1 written in the operation. `main` prints the result as an `i64`.
+fn least_by_minus_one(bits: u16, how: Overflow, op: BinOp, constant: bool) -> String {
+    let least = -(1i128 << (bits - 1));
+    let right = if constant { format!("-1i{bits}") } else { "_1".to_owned() };
+    let (how, op) = (how.name(), op.name());
+    let (widen, result) = if bits < 64 { ("%1 = wrapping_convert %0 to i64\n", "%1") } else { ("", "%0") };
+    format!(
+        "fn f(_0: i{bits}, _1: i{bits}) -> i64 {{\n%0 = {how}_{op} _0, {right} @5\n{widen}return {result}\n}}\n\
+         fn main() {{\n%0 = call f({least}i{bits}, -1i{bits}) @3\nprint_i64 %0\nreturn\n}}\n"
+    )
+}
+
+/// It has no answer, so it stops in the checked form with a reason of its own, for every signed width, and wraps in the
+/// wrapping form. An addition that doesn't fit still says `Overflow`.
+#[test]
+fn the_smallest_number_divided_by_minus_one_stops_with_its_own_reason() {
+    for bits in [8, 16, 32, 64] {
+        for (op, constant) in [BinOp::Div, BinOp::Rem].into_iter().flat_map(|op| [(op, false), (op, true)]) {
+            let text = least_by_minus_one(bits, Overflow::Stops, op, constant);
+            let p = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            let stop = Stop::Panic { why: Why::DivideOverflow, def: p.def("f").unwrap(), node: NodeId(5) };
+            assert_eq!(main_of(&p, small()).result, Err(stop), "{text}");
+            let wrapped = if op == BinOp::Div { -(1i128 << (bits - 1)) } else { 0 };
+            assert_eq!(output(&least_by_minus_one(bits, Overflow::Wraps, op, constant)), format!("{wrapped}\n"), "{text}");
+        }
+    }
+    let add = "fn main() {\n%0 = checked_add 9223372036854775807i64, 1i64 @4\ndiscard %0\nreturn\n}\n";
+    let p = parse(add).unwrap();
+    assert!(matches!(main_of(&p, small()).result, Err(Stop::Panic { why: Why::Overflow, .. })));
+    assert_eq!(Why::DivideOverflow.message(), "the smallest number of its type is divided by -1");
+}
+
+/// A release build wraps on overflow, but `div` and `rem` stay checked: what they stop at has no answer. A back end that
+/// made them wrapping would break this.
+#[test]
+fn a_release_build_keeps_div_and_rem_checked() {
+    for &op in BinOp::ALL {
+        let stays = matches!(op, BinOp::Div | BinOp::Rem);
+        assert_eq!(op.in_release(Overflow::Stops), if stays { Overflow::Stops } else { Overflow::Wraps }, "{}", op.name());
+        assert_eq!(op.in_release(Overflow::Wraps), Overflow::Wraps, "{}", op.name());
+    }
+    // What a release build makes of the operation still stops, for every signed width.
+    for op in [BinOp::Div, BinOp::Rem] {
+        for bits in [8, 16, 32, 64] {
+            let p = parse(&least_by_minus_one(bits, op.in_release(Overflow::Stops), op, false)).unwrap();
+            assert!(matches!(main_of(&p, small()).result, Err(Stop::Panic { why: Why::DivideOverflow, .. })), "{bits}");
+        }
+    }
 }
 
 #[test]

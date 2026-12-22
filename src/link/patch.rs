@@ -119,7 +119,7 @@ impl Changes {
         index: u32,
         find: impl Fn(SymbolId) -> Option<u32>,
     ) -> Result<(), PatchError> {
-        let name = |id| store.name(id).to_string();
+        let name = |id| store.text(id);
         if a.align > image.target.page_size {
             return Err(PatchError::Link(LinkError::Alignment(name(a.symbol))));
         }
@@ -128,15 +128,16 @@ impl Changes {
         }
         let plan = self.choose(image, image.map.entry(&image.bytes, index).ok_or(BROKEN)?, a)?;
         let failed = |e| match e {
-            Failed::Undefined(id) => PatchError::Relink(Relink::NewSymbol(name(id))),
+            Failed::Undefined(_, id) | Failed::NoPointer(_, id) if find(id).is_none() => PatchError::Relink(Relink::NewSymbol(name(id))),
             Failed::At(_, Refused::Far(_)) => PatchError::Relink(Relink::TooFar(name(a.symbol))),
-            Failed::At(..) => PatchError::Link(explain(e, store, name(a.symbol))),
+            e => PatchError::Link(explain(e, store, name(a.symbol))),
         };
 
         // The whole place: what is left of an older, longer function becomes zeros, which trap.
         let mut code = a.bytes.to_vec();
         let address = |id| image.map.address(&image.bytes, find(id)?);
-        relocate(&mut code, plan.place.start, a.relocs, image.map.data(), address).map_err(failed)?;
+        let pointer = |id| image.map.pointer(find(id)?);
+        relocate(&mut code, plan.place.start, a.relocs, image.map.data(), address, pointer).map_err(failed)?;
         code.resize(plan.place.len(), 0);
         self.writes.push((plan.place.start, code));
         if plan.place != plan.entry.home {
@@ -163,9 +164,9 @@ pub(super) fn patch(image: &mut Image, stores: &[&Artifacts], ids: &[ArtifactId]
         image.names = Some(image.map.names(&image.bytes).map_err(PatchError::Malformed)?);
     }
     let find = |store: &Artifacts, id: SymbolId| {
-        let name = store.name(id).as_bytes();
-        let i = image.names.as_ref()?.find(hash_name(name), |i| image.map.name(&image.bytes, i) == Some(name))?;
-        (store.symbols().origin(u32::try_from(id.index()).ok()?) == Some(image.map.origin(i))).then_some(i)
+        let key = store.key(id)?;
+        let i = image.names.as_ref()?.find(hash_name(key), |i| image.map.key(&image.bytes, i).as_deref() == Some(key))?;
+        (store.origin(id) == Some(image.map.origin(i))).then_some(i)
     };
     let mut changes = Changes { writes: Vec::new(), free: image.map.free, moved: 0 };
     let mut seen: HashMap<u32, Artifact<'_>> = HashMap::new();
@@ -173,7 +174,7 @@ pub(super) fn patch(image: &mut Image, stores: &[&Artifacts], ids: &[ArtifactId]
         let store = stores.iter().find(|store| store.number() == id.store());
         let found = store.and_then(|store| Some((*store, store.get(*id)?)));
         let (store, a) = found.ok_or(PatchError::Link(LinkError::NoArtifact))?;
-        let name = || store.name(a.symbol).to_string();
+        let name = || store.text(a.symbol);
         let index = find(store, a.symbol).ok_or_else(|| PatchError::Relink(Relink::NewSymbol(name())))?;
         if let Some(before) = seen.insert(index, a) {
             // A constant may come up twice, as in a link.

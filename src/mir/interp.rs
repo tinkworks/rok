@@ -44,8 +44,12 @@ impl Default for Limits {
 /// Why a program stopped itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
+    /// A result that doesn't fit its type, which a release build may wrap instead (docs/mir.md).
     Overflow,
     DivideByZero,
+    /// The smallest number of a signed type divided by -1, by `div` or `rem`. Unlike [`Why::Overflow`], it stops in
+    /// every build.
+    DivideOverflow,
     /// A shift by less than nothing, or by as many bits as there are or more.
     Shift,
     Conversion,
@@ -63,6 +67,7 @@ impl Why {
         match self {
             Why::Overflow => "a number doesn't fit its type",
             Why::DivideByZero => "a number is divided by zero",
+            Why::DivideOverflow => "the smallest number of its type is divided by -1",
             Why::Shift => "a number is shifted by more bits than it has",
             Why::Conversion => "a number doesn't fit the type it is converted to",
             Why::Bounds { .. } => "an index is out of bounds",
@@ -712,7 +717,8 @@ impl<'c> Interp<'c> {
                         return fits(overflow, of.shift(op, x, int(by).read(y)), Why::Shift);
                     }
                     let result = of.binary(op, x, y).ok_or(Halt::Panic(Why::DivideByZero))?;
-                    fits(overflow, result, Why::Overflow)
+                    let why = if matches!(op, BinOp::Div | BinOp::Rem) { Why::DivideOverflow } else { Why::Overflow };
+                    fits(overflow, result, why)
                 })
             }
             Op::Compare { op, left, right, .. } => {
