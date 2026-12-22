@@ -4,6 +4,7 @@
 //! counted, and sampled for time, as it runs (#15). The design is in docs/query.md.
 
 mod build_id;
+mod codegen;
 mod db;
 mod engine;
 mod hash;
@@ -21,7 +22,7 @@ mod threads;
 
 pub use build_id::NoBuildId;
 pub(crate) use build_id::is_running;
-pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, View};
+pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, ShownFix, View};
 pub use engine::Cycle;
 pub use hash::{ContentHash, StableHasher, hash_str};
 pub use queries::{DefSyntax, DefSyntaxData, Form, Parsed, Stage};
@@ -167,12 +168,13 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     type DefRow = (String, Option<String>, Vec<String>);
     type Snapshot = BTreeMap<String, (Option<Tree>, Vec<DefRow>)>;
 
-    const PER_DEF: [QueryKind; 7] = [
+    const PER_DEF: [QueryKind; 8] = [
         QueryKind::DefForm,
         QueryKind::DefParse,
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::Mir,
         QueryKind::Codegen,
         QueryKind::Uses,
     ];
@@ -198,6 +200,8 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                     // First, so that what it reads is brought up to date through it.
                     show(view, view.uses(def)),
                     show(view, view.codegen(def)),
+                    view.mir(def).unwrap().body().map_or("no MIR", |_| "MIR").into(),
+                    view.said(QueryKind::Mir, def).to_string(),
                     view.said(QueryKind::TypeCheck, def).to_string(),
                     view.said(QueryKind::Resolve, def).to_string(),
                     view.said(QueryKind::Signature, def).to_string(),
@@ -244,6 +248,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                         // Ends in a cycle for some.
                         let _ = view.uses(def);
                         view.codegen(def).unwrap();
+                        view.mir(def).unwrap();
                     }
                 });
             }
@@ -288,7 +293,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     fn model_random_edits_give_what_a_cold_build_gives_on_any_number_of_threads() {
         let store = Arc::new(MemStore::default());
         let (mut cycles, mut loaded) = (0usize, [0; 3]);
-        let (mut wrong, mut right) = (0, 0);
+        let (mut wrong, mut right, mut lowered) = (0, 0, 0);
         for seed in 0..40 {
             let mut rng = Rng(seed);
             let mut files = BTreeMap::new();
@@ -328,12 +333,15 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 }
                 let want = snapshot(cold(&files).sync());
                 cycles += want.values().flat_map(|f| &f.1).filter(|r| r.2[0].starts_with("cycle")).count();
+                lowered += want.values().flat_map(|f| &f.1).filter(|r| r.2.iter().any(|s| s == "MIR")).count();
                 let defs = want.values().flat_map(|f| &f.1).filter(|r| r.1.is_some());
                 defs.for_each(|r| *if r.2.iter().any(|s| s.starts_with('R')) { &mut wrong } else { &mut right } += 1);
                 for (threads, db) in &mut dbs {
                     let view = db.sync();
-                    if rng.below(2) == 0 {
-                        view.check();
+                    match rng.below(4) {
+                        0 => drop(view.check()),
+                        1 => drop(view.lower()),
+                        _ => {}
                     }
                     ask_all(view, *threads, &mut rng);
                     assert!(snapshot(view) == want, "seed {seed} step {step} threads {threads}: {files:?}");
@@ -347,6 +355,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert!(cycles > 100, "{cycles} definitions in cycles");
         assert!(loaded.iter().all(|&n| n > 100), "{loaded:?} results found in the store");
         assert!(wrong > 500 && right > 500, "{wrong} definitions with errors and {right} without");
+        assert!(lowered > 500, "{lowered} definitions with MIR");
     }
 
     /// Each query runs once a revision however many threads want it, and what runs, is checked and is cut off
@@ -433,6 +442,27 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         db.set_source("a.rok", "struct S { y: i64 }\nfn g() { S { x: 1 }; }\n".to_string()).unwrap();
         db.sync().uses(defs[1]).unwrap();
         assert_eq!(delta(&db, &before, QueryKind::Uses).executed, 1);
+    }
+
+    /// A caller's MIR depends on the signature of what it calls and on the fields of structs, never on a body.
+    #[test]
+    fn mir_is_made_again_only_when_something_it_is_made_of_changed() {
+        let users = "fn f(s: S) -> i64 { g(s.x) }\nfn h() { print(\"h\"); }\n";
+        let (mut db, defs) = one_file(&format!("struct S {{ x: i64 }}\nfn g(a: i64) -> i64 {{ a }}\n{users}"));
+        assert_eq!(db.sync().lower(), 4);
+        let mut ran = |start: &str| {
+            db.set_source("a.rok", format!("{start}\n{users}")).unwrap();
+            let before = db.stats();
+            let view = db.sync();
+            view.lower();
+            let made = defs.iter().filter(|&&d| view.mir(d).unwrap().body().is_some()).count();
+            let ran = delta(&db, &before, QueryKind::Mir);
+            (ran.executed, ran.cut_off, made)
+        };
+        assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { b + 1 }"), (1, 0, 3), "`g` alone");
+        assert_eq!(ran("struct S { x: i64 }\n\n// a comment\nfn g(b: i64) -> i64 { b+1 }"), (0, 0, 3));
+        assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { true }"), (1, 0, 2), "`f` calls it, and that is not wrong");
+        assert_eq!(ran("struct S { x: i64, y: bool }\nfn g(b: i64) -> i64 { b + 1 }"), (2, 0, 3), "`f`, whose `S` is larger, and `g`");
     }
 
     #[test]
@@ -897,7 +927,7 @@ fn {b}() -> i64 {{ 1 }}
         for text in [
             "fn f() { /* @ */ }\nfn g() { f(); }\n",
             "fn f(/* @ */) { }\nfn g() { f(); }\n",
-            "fn f(a: i64, /* @ */) { }\nfn g() { f(1); }\n",
+            "fn f(_a: i64, /* @ */) { }\nfn g() { f(1); }\n",
             "struct S { x: i64 // @\n}\nfn g(s: S) -> i64 { s.x }\n",
             // With an error that is the definition's too.
             "fn f() { /* @ */ let x = ; }\nfn g() { f(); }\n",

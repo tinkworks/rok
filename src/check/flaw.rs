@@ -57,7 +57,7 @@ fn has_rule(kind: ExprKind) -> bool {
 }
 
 /// The first expression that is in this one. All between the two are in it too.
-fn first(body: &Body, of: usize) -> usize {
+pub(super) fn first(body: &Body, of: usize) -> usize {
     let mut at = of;
     loop {
         let mut least = at;
