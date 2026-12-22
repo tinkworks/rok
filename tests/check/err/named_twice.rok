@@ -1,0 +1,15 @@
+struct P {
+    x: i64,
+//  - the first is here
+    y: i64,
+    x: bool,
+//  ^ R0106 two fields are named `x`
+}
+
+fn f(a: i64, b: i64, a: bool) -> P {
+//   - the first is here
+//                   ^ R0106 two parameters are named `a`
+    P { x: a, y: 1, x: 2 }
+//      - the first is here
+//                  ^ R0106 the field `x` is given twice
+}

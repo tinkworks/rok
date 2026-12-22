@@ -1,0 +1,15 @@
+fn f(n: i64, xs: [i64; 1 + 2], ys: [i64; missing]) {
+//                     ^^^^^ R0214 an array's length must be an integer literal, such as `8`
+//                                       ^^^^^^^ R0214 an array's length must be an integer literal, such as `8`
+    let a = [0; n];
+//              ^ R0214 an array's length must be an integer literal, such as `8`
+    let b: [i64; n] = [0; 3];
+//               ^ R0214 an array's length must be an integer literal, such as `8`
+    let c = [0; missing];
+//              ^^^^^^^ R0214 an array's length must be an integer literal, such as `8`
+    let d: [bool; { let q = 1; break; q }] = [true; true];
+//                ^^^^^^^^^^^^^^^^^^^^^^^ R0214 an array's length must be an integer literal, such as `8`
+//                                                  ^^^^ R0214 an array's length must be an integer literal, such as `8`
+    let e = [0; (3)];
+//              ^^^ R0214 an array's length must be an integer literal, such as `8`
+}
