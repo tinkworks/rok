@@ -4,7 +4,7 @@ fn main() {
     let x = x + 1; // hides the one before
     {
         let x = true;
-        let y = !x;
+        let _y = !x;
     }
     print_i64(x);
     let area = area(Size { width: 2, height: 3 }); // a variable hides a function
