@@ -159,6 +159,9 @@ helper needs the mark too, and the promise that matters, no `needs`, will be in 
 But a value used twice is written twice or passed along, and a reader can't tell from the top of a file what is computed
 while compiling.
 
+**A constant that needs itself,** directly or through a function, such as `const N: i64 = f();` where `f` uses `N`, has no
+value: the query engine finds the circle on any number of threads, and the error names each constant and function in it.
+
 We propose A first, and C later as a block (`const { checksums() }`) if a value without a name turns out to be wanted often.
 
 ## Open
@@ -168,7 +171,9 @@ For the owner:
 1. The form of a constant, above.
 2. **The limits,** and who may raise them. Proposed: the numbers above for everyone, and later a higher limit written at the constant that
    needs it, so that a slow build has a visible reason; not in `rok.toml`, where it would hide it.
-3. **`debug(x)` while compiling,** once it exists. Proposed: let through, and shown as a note of the build. `print` stays refused.
+3. **`debug(x)` while compiling,** once it exists. Proposed: let through, and shown as a note of the build
+   that runs the call. A build that finds the value saved doesn't run it and shows nothing, unless we keep the lines with
+   the value. `print` stays refused.
 
 Later:
 
