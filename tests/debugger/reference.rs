@@ -183,6 +183,11 @@ impl<'a> Reference<'a> {
         Some(Found::Step)
     }
 
+    /// The process ran, whether or not this thread got anywhere: a breakpoint set where it stands counts from now on.
+    pub(crate) fn ran(&mut self) {
+        self.goal.as_mut().unwrap().moved = true;
+    }
+
     /// Forgets the action. The program goes on until something else stops it.
     pub(crate) fn forget(&mut self) {
         self.goal.as_mut().unwrap().action = Action::Continue;

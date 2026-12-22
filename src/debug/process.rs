@@ -89,8 +89,8 @@ impl std::error::Error for ProcessError {}
 
 /// Stops a running process from another thread than the one in `wait`.
 pub trait Pause: Send + Sync {
-    /// Makes `wait` return `Stop::Paused` soon, or the next `wait` if the process is stopped. Any number of calls
-    /// before that `wait` returns are one.
+    /// Makes `wait` return `Stop::Paused` soon, or, if the process is stopped, the `wait` after the next `run`. Any number
+    /// of calls before that `wait` returns are one. It works too when every thread waits in the system.
     fn pause(&self);
 }
 
@@ -120,21 +120,27 @@ pub trait Process {
     /// A stop at `at` that another thread has reached and `wait` hasn't returned yet is dropped.
     fn clear_breakpoint(&mut self, at: u64) -> Result<(), ProcessError>;
 
-    /// Lets every thread run. Any that stands at a breakpoint stops there at once, except those in `pass`: the user has
-    /// seen them there. Each of those runs the instruction at its pc first, whatever is set there, and has done so
-    /// when `wait` returns, even if another of them stops or a pause comes. Only the program's end comes before that.
-    /// A stop of theirs that `wait` hasn't returned yet is dropped.
+    /// Lets every thread run. Any that gets to a breakpoint, or stands at one, stops there, except those in `pass`: the
+    /// user has seen them where they stand. docs/debug.md has the reasons for each of these rules.
     ///
-    /// **After a `Trap` or a `Fault` the thread's exception is passed on to the program,** as if there were no
-    /// debugger: its own handler gets it, or it ends the program.
+    /// - A thread in `pass` that stands at a breakpoint which is set goes past it: it runs the instruction there first,
+    ///   and has done so when `wait` returns, even if another thread stops or a pause comes. Only the program's end
+    ///   comes before that.
+    /// - Any other thread in `pass` just runs, with no promise that it gets anywhere: it may be waiting in the system.
+    /// - A `Breakpoint` of a thread in `pass` that `wait` hasn't returned yet is dropped.
+    /// - A `Trap` or `Fault` that `wait` hasn't returned yet is never dropped, whether or not its thread is in `pass`. The
+    ///   thread stays where it is, and this `wait` or a later one returns it.
+    /// - A `Trap` or `Fault` that `wait` has returned is passed on to the program, as if there were no debugger: its own
+    ///   handler gets it, or it ends the program.
     fn run(&mut self, pass: &[ThreadId]) -> Result<(), ProcessError>;
 
     /// Lets one thread run the one instruction at its pc, whatever is set there. The others stay as they are. `wait` then
-    /// gives `Stepped`, `Trap`, `Fault` or `Exited`; a pause waits for the `wait` after it. After a `Trap` or a `Fault`
-    /// it passes the exception on, as `run` does.
+    /// gives `Stepped`, `Trap`, `Fault` or `Exited`; a pause waits for a `wait` after a later `run`. Stops that `wait` hasn't
+    /// returned yet, and those it has, are treated as by `run` with this thread in `pass`. The controller asks for it only in
+    /// rok's own code, where no instruction waits.
     fn step(&mut self, thread: ThreadId) -> Result<(), ProcessError>;
 
-    /// Blocks until something happens. When several threads stop at once, the others' stops come from later calls,
+    /// Blocks until something happens. Called only after `run` or `step`, once for each. When several threads stop at once, the others' stops come from later calls,
     /// each after another `run`. The program's end is one of the things: on macOS that is no exception, so it has to be
     /// asked for beside them.
     fn wait(&mut self) -> Result<Stop, ProcessError>;

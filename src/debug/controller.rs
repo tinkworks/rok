@@ -212,8 +212,13 @@ impl<P: Process> Controller<P> {
 
     /// Stops the process, whatever it was running for. False if it has ended.
     pub fn halt(&mut self) -> Result<bool, ProcessError> {
-        self.process.pauser().pause();
-        let there = !matches!(self.process.wait()?, Stop::Exited(_));
+        let there = if let Some(event) = self.ready.take() {
+            // The action was over before the process ran, so there is nothing to wait for.
+            !matches!(event, Event::Exited(_))
+        } else {
+            self.process.pauser().pause();
+            !matches!(self.process.wait()?, Stop::Exited(_))
+        };
         if !there {
             self.ended();
         }
@@ -323,7 +328,9 @@ impl<P: Process> Controller<P> {
         self.resume(Some(thread))
     }
 
-    /// Lets every thread run: past a breakpoint those that the user was shown there, and `also`.
+    /// Lets every thread run: past a breakpoint those that the user was shown there, and `also`. One that doesn't stand at
+    /// a breakpoint may not have moved when the next stop comes, and is forgotten all the same: if a breakpoint is set there
+    /// later, it stops at it.
     fn resume(&mut self, also: Option<ThreadId>) -> Result<(), ProcessError> {
         let mut pass = std::mem::take(&mut self.shown);
         pass.extend(also.filter(|t| !pass.contains(t)));

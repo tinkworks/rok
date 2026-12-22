@@ -172,6 +172,9 @@ fn stops_as_the_reference_says(seed: u64) -> BTreeMap<String, usize> {
                 let event = c.wait().unwrap();
                 let limit = (event == Event::Paused).then_some(c.process().executed(0));
                 let expected = r.finish(limit);
+                if event == Event::Paused {
+                    r.ran();
+                }
                 assert_eq!(found(&event), expected, "{action:?} with seed {seed}");
                 *ends.entry(format!("{action:?} {expected:?}").split('(').next().unwrap().to_string()).or_default() += 1;
                 match event {
@@ -254,6 +257,7 @@ fn threads_stop(rng: &mut Rng, linked: &Linked) -> (usize, usize) {
             refs[t].start(Action::Continue);
         }
         refs[index(acting)].start(action);
+        let runs = c.process().runs;
         c.start(acting, action).unwrap();
         let (stopped, reason) = match c.wait().unwrap() {
             Event::Stopped(t, reason) => (index(t), reason),
@@ -270,6 +274,9 @@ fn threads_stop(rng: &mut Rng, linked: &Linked) -> (usize, usize) {
             } else {
                 assert_eq!(r.finish(Some(executed)), Found::Limit, "thread {t} went past a stop");
                 r.forget();
+                if c.process().runs > runs {
+                    r.ran();
+                }
             }
             if let Ok(now) = c.process().registers(ThreadId(FIRST.0 + t as u64)) {
                 assert_eq!((now.pc, &now.x[19..29]), (r.pc(), &r.fake.registers(FIRST).unwrap().x[19..29]));
@@ -493,6 +500,78 @@ fn a_pause_shows_the_thread_that_was_stepping_out() {
     c.pauser().pause();
     assert_eq!(c.wait().unwrap(), Event::Paused);
     assert_eq!(c.stay().unwrap(), Some(second));
+}
+
+/// Threads that wait for a lock or for input can't run an instruction, whatever is asked (docs/debug.md).
+#[test]
+fn regression_threads_that_wait_in_the_system_do_not_hold_up_the_rest() {
+    let linked = with(|f| {
+        f.line_of("    v *= 3;", &TIMES_3);
+        f.end();
+    });
+    let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 2, |_| {}), linked.map());
+    c.set_breakpoints(0, &[line(&linked, "v *= 3")]).unwrap();
+    c.process().blocked = vec![0, 1];
+    for _ in 0..3 {
+        c.start(FIRST, Action::Continue).unwrap();
+        c.pauser().pause();
+        assert_eq!(c.wait().unwrap(), Event::Paused);
+        assert_eq!(c.stay().unwrap(), Some(FIRST));
+    }
+    // The other one still waits, and was shown.
+    c.start(ThreadId(FIRST.0 + 1), Action::Continue).unwrap();
+    c.pauser().pause();
+    c.wait().unwrap();
+    c.stay().unwrap();
+    c.process().blocked = vec![1];
+    c.start(FIRST, Action::Continue).unwrap();
+    assert!(matches!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Breakpoint(_))));
+    assert_eq!(step(&mut c, Action::Over), line(&linked, "v *= 3") + 1);
+}
+
+#[test]
+fn regression_a_panic_that_was_not_shown_yet_is_not_lost() {
+    // The second thread panics after the line where the first one stops.
+    let linked = with(|f| {
+        f.line_of("    v *= 3;", &TIMES_3);
+        f.call_line("    panic();", &[], FAIL, &[]);
+    });
+    let second = ThreadId(FIRST.0 + 1);
+    for (thread, action) in [(second, Action::Continue), (second, Action::Over), (FIRST, Action::Over), (FIRST, Action::Continue)] {
+        let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 2, |_| {}), linked.map());
+        c.set_breakpoints(0, &[line(&linked, "v *= 3")]).unwrap();
+        c.process().blocked = vec![1];
+        c.start(FIRST, Action::Continue).unwrap();
+        assert!(matches!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Breakpoint(_))));
+        c.set_breakpoints(0, &[]).unwrap();
+        c.process().blocked.clear();
+        c.process().stops_too(1);
+        c.start(thread, action).unwrap();
+        assert_eq!(c.wait().unwrap(), Event::Stopped(second, Reason::Trap), "{action:?} of {thread:?}");
+        // Now that it was shown, it is passed on.
+        c.start(second, Action::Continue).unwrap();
+        assert!(matches!(c.wait().unwrap(), Event::Exited(Exit::Signal(5)) | Event::Stopped(FIRST, Reason::Trap)));
+    }
+}
+
+/// Such a step ends without letting the program run, so there is nothing to wait for if the editor dies then.
+#[test]
+fn regression_a_halt_after_a_step_that_is_over_does_not_wait() {
+    let linked = with(Function::end);
+    let mut tried = 0;
+    for n in 1..length(&linked).unwrap().1 {
+        let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 1, |_| {}), linked.map());
+        c.process().pause_at = Some(n);
+        c.start(FIRST, Action::Continue).unwrap();
+        c.wait().unwrap();
+        c.stay().unwrap();
+        let runs = c.process().runs;
+        c.start(FIRST, Action::Over).unwrap();
+        tried += usize::from(c.process().runs == runs);
+        assert!(c.halt().unwrap(), "after {n}");
+        c.detach().unwrap();
+    }
+    assert!(tried >= 6, "{tried}");
 }
 
 #[test]

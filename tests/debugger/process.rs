@@ -59,6 +59,10 @@ pub(crate) struct Fake {
     pub(crate) stuck: usize,
     /// The most breakpoints there were at once.
     pub(crate) most: usize,
+    /// Threads, by index, that wait in the system: they run no instruction.
+    pub(crate) blocked: Vec<usize>,
+    /// How often `run` was called.
+    pub(crate) runs: usize,
     /// Set when it is let go.
     pub(crate) let_go: Arc<AtomicBool>,
 }
@@ -88,6 +92,8 @@ impl Fake {
             room: usize::MAX,
             stuck: 0,
             most: 0,
+            blocked: Vec::new(),
+            runs: 0,
             let_go: Arc::default(),
         }
     }
@@ -95,6 +101,19 @@ impl Fake {
     /// Makes the first thread's frame pointer lead nowhere.
     pub(crate) fn lose_frame(&mut self) {
         self.threads[0].cpu.x[29] = 8;
+    }
+
+    /// Lets one thread get to a stop at the moment another one's is shown: a later `wait` has to tell it.
+    pub(crate) fn stops_too(&mut self, i: usize) {
+        let stop = loop {
+            if self.breakpoints.contains(&self.threads[i].pc) {
+                break Stop::Breakpoint(id(i));
+            }
+            if let Some(stop) = self.execute(i) {
+                break stop;
+            }
+        };
+        self.stops.push_back(stop);
     }
 
     pub(crate) fn planted(&self) -> usize {
@@ -118,6 +137,7 @@ impl Fake {
 
     /// Runs one instruction of a thread, or one function of the system, and says why `wait` returns, if it does.
     fn execute(&mut self, i: usize) -> Option<Stop> {
+        assert!(!self.blocked.contains(&i), "thread {i} waits in the system, so this would hang");
         let word = self.word(i);
         let t = &mut self.threads[i];
         if let Some(signal) = t.signal {
@@ -176,17 +196,30 @@ impl Fake {
         assert_eq!(self.mode, Mode::Stopped, "a call while the process runs");
     }
 
+    fn drop_breakpoints(&mut self, of: &[ThreadId]) {
+        self.stops.retain(|stop| !matches!(stop, Stop::Breakpoint(t) if of.contains(t)));
+    }
+
     fn until_stop(&mut self) -> Stop {
         match self.mode.clone() {
             Mode::Stopped | Mode::Over => panic!("wait, but nothing runs"),
             Mode::Step(thread) => {
+                self.drop_breakpoints(&[thread]);
+                let own = |stop: &Stop| matches!(stop, Stop::Trap(t) | Stop::Fault(t, _) if *t == thread);
+                if let Some(at) = self.stops.iter().position(own) {
+                    return self.stops.remove(at).unwrap();
+                }
                 let i = self.index(thread).unwrap();
                 return self.execute(i).unwrap_or(Stop::Stepped(thread));
             }
             Mode::Run(pass) => {
-                self.stops.retain(|stop| !matches!(stop, Stop::Breakpoint(t) | Stop::Trap(t) | Stop::Fault(t, _) if pass.contains(t)));
+                self.drop_breakpoints(&pass);
                 for thread in pass {
                     let i = self.index(thread).unwrap();
+                    let waits = self.stops.iter().any(|stop| matches!(stop, Stop::Trap(t) | Stop::Fault(t, _) if *t == thread));
+                    if waits || !self.breakpoints.contains(&self.threads[i].pc) {
+                        continue;
+                    }
                     match self.execute(i) {
                         Some(stop @ Stop::Exited(_)) => return stop,
                         stop => self.stops.extend(stop),
@@ -207,11 +240,12 @@ impl Fake {
             }
             // Turns end where the program's values say, so the threads get out of step.
             let i = self.turn;
-            if self.threads[i].done || self.threads[i].cpu.x[19].is_multiple_of(3) {
+            if self.threads[i].done || self.blocked.contains(&i) || self.threads[i].cpu.x[19].is_multiple_of(3) {
                 self.turn = (i + 1) % self.threads.len();
             }
             let i = self.turn;
-            if self.threads[i].done {
+            if self.threads[i].done || self.blocked.contains(&i) {
+                std::thread::yield_now();
                 continue;
             }
             if self.breakpoints.contains(&self.threads[i].pc) {
@@ -292,6 +326,7 @@ impl Process for Fake {
             assert!(!pass[..i].contains(thread), "{thread:?} is named twice");
         }
         self.resumed += 1;
+        self.runs += 1;
         self.mode = Mode::Run(pass.to_vec());
         Ok(())
     }

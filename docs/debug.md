@@ -27,7 +27,7 @@ columns are from the systems' documentation and headers, and **nothing in them h
 | `write_code` and trap instructions | `mach_vm_protect` with `VM_PROT_COPY`, `mach_vm_write`, protect again | `/proc/PID/mem` or `PTRACE_POKETEXT` | `M`, `Z0`, `z0` |
 | a breakpoint register instead | `ARM_DEBUG_STATE64` of every thread | `NT_ARM_HW_BREAK` of every thread | `Z1`, `z1` |
 | `step` | the single-step bit in `ARM_DEBUG_STATE64`, the other threads suspended | `PTRACE_SINGLESTEP` for one thread | `vCont;s:THREAD` |
-| `run` past a breakpoint | step that thread alone, then `task_resume` | the same, then `PTRACE_CONT` for each | `vCont;c`; some stubs want the step first |
+| `run` past a breakpoint | step alone each thread in `pass` that stands at one, then `task_resume` | the same, then `PTRACE_CONT` for each | `vCont;c`; some stubs want the step first |
 | `wait` | `mach_msg` on a port set: the exception port, and a dead-name notification for the task's port, since a normal end is no exception | `waitpid(-1, __WALL)` | the next stop reply |
 | how it ended | `waitpid` if rok started it. If it was attached to, the system doesn't say: `Exit::Unknown` | the same `waitpid`, attached or not | in the stop reply |
 | an exception passed on | reply to its message with `KERN_FAILURE`: the system makes the signal of it | the signal's number in `PTRACE_CONT` | `vCont;C` with the signal |
@@ -38,12 +38,8 @@ What this asks of the trait:
 
 - **The process owns the way a breakpoint is made,** and hides it: `read` gives the program's own bytes. A trap
   instruction needs an instruction cache flush and a way past itself. A breakpoint register needs neither, but there are few.
-- **`run(pass)` names the threads that go past a breakpoint:** those whose stop was shown to the user, and the one that is
-  stepped. Only the controller knows them. Several can stand at breakpoints at once, so it is a list: with room for one, the thread shown first
-  would stop again at the same place whenever another is stepped. After a pause nobody is let past, so a breakpoint that was just reached
-  still counts. Each of them has run its instruction when `wait` returns.
-- **After a panic or a fault, going on passes it to the program,** which ends, or handles it, as it would alone. Other
-  signals never show. What `wait` returns is always something that a user may want to see.
+- **`run(pass)` names the threads that go past a breakpoint,** as the next section says exactly.
+- **What `wait` returns is always something that a user may want to see.** Signals that are no fault never show.
 - **`step` runs one thread alone,** so no other thread slips past a breakpoint that is out for a moment.
 - **`wait` returns one stop,** and drops one whose breakpoint has been cleared meanwhile.
 - **Clearing a breakpoint may fail, and then it is still there.** The controller remembers it, lets the program run past it, and
@@ -51,6 +47,44 @@ What this asks of the trait:
 - **A GPU** fits with more `Space`s, a `ThreadId` for each group of lanes, and `Unsupported` for what it can't do. A step then
   works with breakpoints alone, since it needs `step` only in a prologue and at a jump through a register. `Registers` is for
   aarch64 and would need a second form.
+
+### What `run` promises
+
+`pass` holds the threads that the user was shown where they stand, and the one that acts. Only the controller knows them. Several
+can stand at breakpoints at once, so it is a list: with room for one, the thread shown first would stop again at the same place
+whenever another is stepped. What happens to a thread depends on where it is when `run` is called:
+
+| The thread | In `pass` | Not in `pass` |
+|---|---|---|
+| stands at a breakpoint that is set | **runs that one instruction before anything else,** and has done so when `wait` returns | stops there, even if it was only paused there: the user hasn't been told |
+| stands anywhere else, or waits in the system | just runs. It may not have moved when `wait` returns | the same |
+| has a `Breakpoint` stop that `wait` hasn't returned | the stop is dropped, and the first row holds | a later `wait` returns it, if the breakpoint is still set |
+| has a `Trap` or `Fault` that `wait` hasn't returned | stays where it is, and a later `wait` returns it | the same |
+| has a `Trap` or `Fault` that `wait` has returned | runs, and the program gets the exception | the same |
+
+So an implementation, in this order:
+
+1. drops the `Breakpoint` stops of the threads in `pass` that it hasn't returned;
+2. if a `Trap` or `Fault` is left that it hasn't returned, keeps that thread as it is, for `wait`;
+3. **steps alone only the threads in `pass` whose pc is at a breakpoint that is set now.** What one of these steps ends in, a trap for example, is kept
+   for `wait`, and the others are still stepped. A pause has to wait for this;
+4. lets all the rest run, and passes on the exceptions that were returned.
+
+**Why not step every thread in `pass`?** A thread that waits in the system finishes no instruction. Tried on macOS on arm64, 2026-12-22, in one process: suspend
+a thread, set the single-step bit in `ARM_DEBUG_STATE64`, resume it, and wait 3 s for the exception. It came for a
+thread that was running. It didn't for one that waited for a mutex, nor for one that read a pipe. After a pause `pass` holds the
+threads that were shown, wherever they are. So a program that is paused at a prompt and continued would hang with the rest
+of its threads suspended, and for good if one of those holds the lock. On Linux a signal interrupts the system call, but the call is
+restarted, so the same is to be expected there. That wasn't tried.
+
+At a breakpoint this can't happen as long as the instruction there is no system call. The controller sets breakpoints in rok's code, which has none:
+the C library makes them. The one exception is where a call from C into rok returns to. An implementation that finds an `svc`
+under a breakpoint must not step it alone: it takes the breakpoint out while all threads run, and puts it back when the thread is past it.
+
+**Why never drop a panic?** Two threads can stop at the same moment, and `wait` returns one. If the user then goes on with the
+other, dropping its panic would pass it on, and the program would end without a word.
+
+`step` follows the same table with its one thread in `pass`, and the controller uses it only in rok's own code.
 
 ## How a step works
 
