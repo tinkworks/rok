@@ -113,7 +113,8 @@ What the reader of the file adds to this. *All of it ours:*
   it or below it. The files directly in `src/` can't be named there, and neither can `bin` or `std`. `native` may not name the project itself. That a library
   in it exists can't be checked before there are dependencies.
 - **A key given twice, or an entry twice in one list,** is an error.
-- **Writing:** a text is in `"`, on one line and without escapes. Quoted and dotted keys, texts in `'` or `"""`, and characters nobody can see are refused.
+- **Writing:** a text is in `"`, on one line and without escapes. Quoted and dotted keys, texts in `'` or `"""`, control characters, and
+  those that change the direction of text are refused. Others that nobody can see, such as U+200B, can stand only in a comment.
   There are no tables until `[dependencies]` comes.
 - **The file itself** has to be a file, not a symbolic link, of at most 64 KiB. If anything called `rok.toml` is wrong, that is an error: rok doesn't go on
   to a folder above.

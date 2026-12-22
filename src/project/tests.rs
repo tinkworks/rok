@@ -191,6 +191,7 @@ fn a_mistake_is_one_error_at_its_place() {
         ("name = \"\"\"\na\"\"\"\nversion = 1", &[("R1101", "\"\"\""), ("R1104", "1")], None),
         ("name = 'a'", &[("R1101", "'a'")], Some("name = \"a\"")),
         ("name = 'a", &[("R1101", "'a")], None),
+        ("name = '''a'''", &[("R1101", "'''")], None),
         ("name = \"a\" version = \"0.1.0\"", &[("R1101", "version = \"0.1.0\"")], None),
         ("name = \"a\u{202E}\"", &[("R1101", "\u{202E}")], None),
         ("# a\u{202E}b\rc\nname = \"a\"", &[("R1101", "\u{202E}")], None),

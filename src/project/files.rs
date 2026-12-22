@@ -45,7 +45,7 @@ pub enum Why {
     Project,
     /// A folder with `.git`: another repository, where [`find`](super::find) wouldn't get up to this project either.
     Repository,
-    /// A symlink with the name of a rok file or of a folder.
+    /// A symlink with the name of a rok file, or one that a folder with code can have. `src/my-tool` is not listed.
     Link,
 }
 

@@ -150,7 +150,7 @@ fn is_blank(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }
 
-/// Characters that nobody sees, or that change the order in which the others are shown.
+/// Control characters, and those that change the order in which the others are shown.
 fn is_unseen(c: char) -> bool {
     let direction = matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     direction || (c.is_control() && c != '\t')
@@ -340,12 +340,21 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Reads a text between two of `quotes`, of three signs each, and says that it's wrong.
+    fn three(&mut self, quotes: &str) -> bool {
+        let open = self.at;
+        let found = self.eat(quotes);
+        if found {
+            let rest = self.rest();
+            self.at = rest.find(quotes).map_or(self.text.len(), |i| self.at.saturating_add(i).saturating_add(3));
+            self.unreadable(span(open, open.saturating_add(3)), "a text has one `\"` on each side, and one line");
+        }
+        found
+    }
+
     fn string(&mut self) -> Value {
         let open = self.at;
-        if self.eat("\"\"\"") {
-            let rest = self.rest();
-            self.at = rest.find("\"\"\"").map_or(self.text.len(), |i| self.at.saturating_add(i).saturating_add(3));
-            self.unreadable(span(open, open.saturating_add(3)), "a text has one `\"` on each side, and one line");
+        if self.three("\"\"\"") {
             return Value::Broken;
         }
         self.eat("\"");
@@ -379,6 +388,9 @@ impl<'a> Reader<'a> {
     /// TOML has these, and rok has one way to write a text.
     fn single_quoted(&mut self) -> Value {
         let start = self.at;
+        if self.three("'''") {
+            return Value::Broken;
+        }
         self.eat("'");
         let inside = self.until(|c| c == '\'');
         self.at = self.at.saturating_add(inside.len());
