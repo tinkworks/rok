@@ -76,11 +76,13 @@ order of whatever can be seen: calls, prints and stops.
 
 - **The owner's rule is that overflow is checked in dev builds, the interpreter and `rok test`, and wraps in release builds**
   (2026-12-21). The MIR is the same for all of them: lowering emits the `checked_` forms, and the back end of a release build
-  makes `checked_` `add`, `sub`, `mul`, `div`, `rem`, `shl`, `shr` and `neg` as `wrapping_`. The wrapping forms are for a later
-  operator such as `+%`, and wrap in every build. Neither is undefined, ever.
-- **What stops in every build:** dividing by zero, `bounds`, and `checked_convert`.
-- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 overflows, for `rem`
-  as for `div`. A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
+  makes `checked_` `add`, `sub`, `mul`, `shl`, `shr` and `neg` as `wrapping_`, but never `checked_` `div` or `rem`. The wrapping
+  forms are for a later operator such as `+%`, and wrap in every build. Neither is undefined, ever.
+- **What stops in every build:** dividing by zero, the smallest number by -1, for `rem` as for `div`, `bounds`, and
+  `checked_convert`.
+- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 wraps in the wrapping form. The
+  reason a stop gives for it is `Why::Overflow`, the same as for an addition, which a release build doesn't stop at.
+- A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
 - **A bounds check is an operation of its own,** and a place's index is taken as checked. Where the compiler proves an
   index, it leaves the `bounds` out. A constant index past the end of a fixed array is refused: that proof is wrong.
 - Later, on `Op::Binary`, which has two bytes free: a flag that a float operation may be reordered. Fused multiply-add will be
@@ -109,7 +111,7 @@ bytes, and what it made comes back the same from the text form, but for marks on
 Another order of the types, structs or callees, or a constant that is there twice, is another body that does the same. `validate`
 takes it: only the builder's order is always the same.
 
-### Exits, and functions that fail
+### Exits, and functions that throw
 
 A function may have other ways to leave than returning, numbered from 1, and each may carry a value of one type:
 `fn each(…) exits (_, i64)` has two, and the first carries nothing. Where none does, `exits 2` says how many there are.
@@ -123,9 +125,9 @@ left. The call's own result isn't there in these regions.
 This is a closure's `break` and `return` from the function around it. `tests/mir/exits.mir` has both. Where the closure is
 inlined, an exit is a jump, and what it carries is written to a local first. Nothing unwinds.
 
-**`fails E`** fits the same shape, later:
+**`throws E`** fits the same shape, later ([cases.md](cases.md)):
 
-- the function has exit 1, which carries an `E`, and failing is `exit 1, x`;
+- the function has exit 1, which carries an `E`, and `throw x` is `exit 1, x`. A second enum in the list is exit 2;
 - `f()?` is the call and `on_exit 1, _4: E { … exit 1, _4 }`, after whatever has to be dropped;
 - a call that is matched goes on in one place or another: both inside a `loop` that each leaves by `break`.
 

@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use super::*;
+use crate::mir::Code as _;
 use crate::query::{Db, QueryKind, ShownFix, View};
 use crate::testgen::{Mistake, Rng, damaged, mixed, program, typed};
 
@@ -639,6 +640,81 @@ fn there_is_no_fix_where_something_else_is_wrong() {
             "{unused:?} in {body}"
         );
     }
+}
+
+/// What a program's functions are compiled to, and its errors, without the numbers of nodes.
+fn compiled(text: &str) -> (Vec<String>, String) {
+    let mut db = db(&[text]);
+    let view = db.sync();
+    let bodies: Vec<_> = defs(view).filter_map(|d| Some((d, view.body(d)?))).collect();
+    let mir = crate::mir::print(&bodies, &|d| view.def_key(d).name.to_string());
+    let mut parts = mir.split(" @");
+    let first = parts.next().unwrap().to_string();
+    let mir = parts.fold(first, |s, part| s + part.trim_start_matches(|c: char| c.is_ascii_digit()));
+    (errors(view).into_iter().map(|e| e.1).collect(), mir)
+}
+
+/// The text with a contract on each function.
+fn with_contracts(text: &str, contract: &str) -> String {
+    let tree = crate::syntax::parse(text).unwrap();
+    let mut out = text.to_string();
+    for item in tree.items().into_iter().rev() {
+        if let Some(body) = tree.children_rev(item).find(|&n| tree.kind(n) == crate::syntax::Kind::Block) {
+            out.insert_str(tree.span(body).start as usize, contract);
+        }
+    }
+    out
+}
+
+/// Clauses aren't checked yet, and whatever is in one, the function is what it is without it.
+#[test]
+fn a_contract_changes_no_body_and_no_error() {
+    // Names that are nowhere, a `let` and a block, what isn't a `bool`, and an assignment.
+    let contract = " requires amuont > 0 requires zz = 1 ensures result == old(zz.len()) \
+                    ensures ({ let zz: Zz = Zz { a: [result; 2] }; zz }) ensures \"\" ";
+    let (mut lines, mut wrong) = (0, 0);
+    for seed in 0..400 {
+        for text in [typed(seed).files.concat(), mixed(seed)] {
+            let with = with_contracts(&text, contract);
+            assert!(with.len() > text.len());
+            let (plain, contracted) = (compiled(&text), compiled(&with));
+            assert_eq!(plain, contracted, "seed {seed}:\n{with}");
+            lines += plain.1.lines().count();
+            wrong += plain.0.len();
+        }
+    }
+    assert!(lines > 5000 && wrong > 100, "{lines} lines of MIR, {wrong} errors");
+}
+
+#[test]
+fn the_contracts_of_the_document_leave_their_functions_right() {
+    let doc = include_str!("../../docs/contracts.md");
+    for text in doc.split("```rok\n").skip(1).filter_map(|rest| rest.split("```").next()) {
+        assert_eq!(compiled(text).0, Vec::<String>::new(), "{text}");
+    }
+}
+
+/// Taking such a parameter out, or naming it `_n` as the error would say, breaks the condition.
+#[test]
+fn a_parameter_that_only_a_contract_reads_is_used() {
+    let unused = "R0223 ";
+    for (text, errors) in [
+        ("fn f(n: i64) {}", 1),
+        ("fn f(n: i64) requires n > 0 {}", 0),
+        ("fn f(n: i64) ensures old(n) > 0 {}", 0),
+        ("fn f(n: i64, m: i64) requires n > 0 {}", 1),
+        ("fn f(n: i64) requires n > 0 { let a = n; }", 1),
+        ("fn requires(requires: i64) requires true {}", 1),
+    ] {
+        let found = compiled(text).0;
+        assert_eq!(found.len(), errors, "{found:?} in {text}");
+        assert!(found.iter().all(|e| e.starts_with(unused)), "{found:?} in {text}");
+    }
+    let mut db = db(&["fn f(n: i64) requires n > 0 { let a = n; }"]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    let d = &view.type_check(def).unwrap().diagnostics[0];
+    assert!(!d.related.iter().any(|r| r.message.starts_with("`n`")), "{d:?}");
 }
 
 /// What is read in a statement inside another is read once.

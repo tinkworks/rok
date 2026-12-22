@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod emulator;
+mod entitlements;
+mod imports;
+mod macho;
 mod program;
 
 use program::{MAIN, PANIC, Program, Rng, Step, data_name, function_name};

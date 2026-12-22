@@ -41,7 +41,7 @@ later without breaking a program). *(owner)* stands behind what design.md alread
    `Cash`, works only in a pattern of a `when`, where the parts go by position. A part without its name is an error with a fix. *Ours.*
 3. **Copied or moved** as a struct is (owner): copied by itself if simple and at most 64 bytes. An enum counts as its largest case, and `T?` as `T`:
    which case it is isn't counted, so `User?` is copied exactly when `User` is. *Ours.*
-4. `==` works on enums whose cases have no parts. Others wait for traits (#109). *Refusal.*
+4. **`==`, printing and use as a map key** an enum has by itself if every part of every case has them, as a struct does (*owner*). A `secret` part takes all three away, and a type's own `==` or printing wins. *Ours;* generics.md (#109) has the rule and its error. Cases are compared and printed as they are written, `Payment.Card(number: 42, bank: …)`.
 
 ### `when`
 
@@ -117,8 +117,7 @@ The words are those of exceptions, but **a `throw` only returns from its own fun
     `users.each(|u| save(u)?)` passes on `save`'s failure, and `each` needs no `throws`. A stored closure has a list of its own.
 24. **`main` may throw:** `fn main() needs Fs throws LoadError`. rok prints the failure and the program ends with exit code 1 (*owner*). What is printed is *ours*: one line to the error output,
     written as the code that makes the failure, with text in quotes and escaped, and an enum in an enum the same way: `error: LoadError.BadLine(line: 3)`,
-    `error: IoError.NotFound(path: "notes.txt")`, `error: AppError.Load(cause: LoadError.NotFound)`. `main`'s values are dropped first, and what `main` printed is written. A `secret` part shows as `[hidden]`, and other private values follow the rule of `f"…"` (#65). The compiler writes the text for the enums that `main`
-    lists, and for no others. For a better message, `main` can handle the failure, print, and return a number.
+    `error: IoError.NotFound(path: "notes.txt")`, `error: AppError.Load(cause: LoadError.NotFound)`. `main`'s values are dropped first, and what `main` printed is written. It is what `f"{failure}"` gives (rule 4), and an enum that can't be printed is shown as `debug` shows it, where a `secret` part reads `secret`. For a better message, write the enum's own `Show`, or handle the failure in `main`. **One that leaves a `property`** fails the property and is printed in the same way, so `?` can stand there. *Ours.*
 
 ### One into another
 
@@ -219,8 +218,8 @@ This is Maranget's usefulness check as a decision tree [C2]. The problem is NP-c
 switches [C4]. So **the bound is a number of steps, not a time:** a step is one arm looked at in one group, and at 100,000 the `when` is an error of its own (`R0406`): "too many combinations:
 split it into smaller ones". An `else` wouldn't help. It is the same on every machine, and it bounds the code that is made too, since the code follows the groups.
 
-A prototype, `bench/rules/cover.rs`, agrees with trying every value on 300,000 random `when`s, on what is missing and on which arms never run. Best of 50, same machine and
-day, load 10 to 12:
+A prototype, `bench/rules/cover.rs`, agrees with trying every value on 300,000 random `when`s, on what is missing and on which arms never run. That and the times are from
+before it took `|`; with `|` it has not been run yet. Best of 50, same machine and day, load 10 to 12:
 
 | `when` | Steps | Time |
 |---|---|---|
@@ -371,7 +370,7 @@ checking and lowering, E MIR, F `quick`, J tools. These are the ones this docume
 
 | | Pull request | Files | Waits for |
 |---|---|---|---|
-| A1 | The words and `?`, with those of the other designs | `syntax/{kind,lexer,string}.rs` | #126, #94 |
+| A1 | The words and `?`, with those of the other designs | `syntax/{kind,lexer,string}.rs` | #126 |
 | A3, A4, A5 | `enum`; `throws`; `T?` and `(T)` | `syntax/parser/` and `fmt/`: `items.rs`; `first_line.rs`; `types.rs` | A1, and A2, which splits the parser |
 | A6 | `else`, `throw`, `?` after a call | `parser/exprs.rs`, `fmt/exprs.rs` | A2 |
 | A7 | `when`, patterns, `if let`; where arms begin, in the form's hash | `parser/patterns.rs`, `fmt/patterns.rs`, `query/text.rs` | A2 |
@@ -381,7 +380,7 @@ checking and lowering, E MIR, F `quick`, J tools. These are the ones this docume
 | E2 | Enum types, `T?`, `case`, `make`, `@`, `switch`; layouts, interpreter, generator | `mir/` | E1 (type arguments) |
 | F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
 | F2 | `case`, `make`, `switch` by comparisons, search and table | `quick/cases.rs`, `arm64/asm.rs` | E2 |
-| D3 | Borrow checking of arms and conditions, lowering of `when`. **Enums run** (#104) | `borrow/`, `lower/when.rs` | B5, E2, F2 |
+| D3 | Borrow checking of arms and conditions, lowering of `when`. **Enums run** (#104) | `borrow/`, `lower/when.rs` | #123, B5, E2, F2 |
 | D5 | `else`, `if let`, `throw`, `?`. **Missing values and failures run** (#106, #107) | `lower/{missing,throws}.rs`, `borrow/` | D4 (drops), B6, F1 |
 | J6 | Fixes, language server, debugger | `lsp/`, `debug/` | what each shows |
 
