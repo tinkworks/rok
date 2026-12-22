@@ -115,11 +115,9 @@ pub(crate) fn resolve<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId) -> R
                 r.bind(p);
             }
         }
-        if let Some(body) = ast.part(Kind::Block) {
+        if let Some((first, body)) = ast.body() {
             r.body = body;
-            // The header's nodes come before the body's first.
-            let header = ast.part(Kind::RetType).or_else(|| ast.part(Kind::ParamList)).map_or(0, |n| n.0 + 1);
-            (header..body.0).for_each(|n| r.node(NodeId(n)));
+            (first..body.0).for_each(|n| r.node(NodeId(n)));
         }
     }
     let out = Resolved { refs: r.room.refs.as_slice().into(), diagnostics: r.wrong };

@@ -7,7 +7,8 @@
 //! - `Call` is the displacement of `call`, `jmp` or a conditional `jmp`, from the end of the instruction;
 //! - `PageOffset` is that of a RIP-relative operand, `[rip + disp32]`, which ends its instruction: there is no
 //!   immediate after it;
-//! - `Page` is refused, as x86-64 has no instruction that takes a page.
+//! - `Page` is refused, as x86-64 has no instruction that takes a page, and so are `PointerPage` and
+//!   `PointerPageOffset`, as a static executable imports nothing.
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use super::super::aarch64::{Failed, Refused};
@@ -27,7 +28,7 @@ pub(in crate::link) fn relocate(
     address: impl Fn(SymbolId) -> Option<u32>,
 ) -> Result<(), Failed> {
     for r in relocs {
-        let target = address(r.target).ok_or(Failed::Undefined(r.target))?;
+        let target = address(r.target).ok_or(Failed::Undefined(r.offset, r.target))?;
         let bad = |why| Failed::At(r.offset, Refused::Wrong(why));
         if r.addend != 0 && target < data {
             return Err(bad("only data takes an addend, not a function"));
@@ -39,6 +40,9 @@ pub(in crate::link) fn relocate(
             RelocKind::Call => matches!(before(1), Some(0xe8 | 0xe9)) || before(2) == Some(0x0f) && matches!(before(1), Some(0x80..=0x8f)),
             RelocKind::PageOffset => before(1).is_some_and(|modrm| modrm & 0xc7 == 0x05),
             RelocKind::Page => return Err(bad("x86-64 has no page: address data with `PageOffset`, RIP-relative")),
+            RelocKind::PointerPage | RelocKind::PointerPageOffset => {
+                return Err(bad("a Linux executable imports nothing, so it has no pointers"));
+            }
         };
         if !fits {
             return Err(bad(match r.kind {
@@ -103,12 +107,14 @@ mod tests {
         assert!(wrong(run(vec![0x90, 0, 0, 0, 0], reloc(RelocKind::Call, 1, 0), 0, Some(8))));
         assert!(wrong(run(call.clone(), reloc(RelocKind::Call, 0, 0), 0, Some(8))));
         assert!(wrong(run(call.clone(), reloc(RelocKind::Page, 1, 0), 0, Some(8))));
+        assert!(wrong(run(call.clone(), reloc(RelocKind::PointerPage, 1, 0), 0, Some(8))));
+        assert!(wrong(run(call.clone(), reloc(RelocKind::PointerPageOffset, 1, 0), 0, Some(8))));
         assert!(wrong(run(call.clone(), reloc(RelocKind::Call, 1, 4), 16, Some(8))));
         assert!(wrong(run(call.clone(), reloc(RelocKind::Call, 2, 0), 0, Some(8))));
         // A RIP-relative operand, and one that uses a register instead.
         assert_eq!(run(vec![0x48, 0x8d, 0x35, 0, 0, 0, 0], reloc(RelocKind::PageOffset, 3, 4), 0, Some(8)), Ok(()));
         assert!(wrong(run(vec![0x48, 0x8d, 0x36, 0, 0, 0, 0], reloc(RelocKind::PageOffset, 3, 0), 0, Some(8))));
         let r = reloc(RelocKind::Call, 1, 0);
-        assert_eq!(run(call, r, 0, None), Err(Failed::Undefined(r.target)));
+        assert_eq!(run(call, r, 0, None), Err(Failed::Undefined(1, r.target)));
     }
 }

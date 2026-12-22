@@ -431,7 +431,7 @@ fn the_bytes_are_those_this_version_of_rok_wrote_on_any_machine() {
     assert_eq!(
         hashes,
         [
-            "f87b1427caae596d8eacd052b89b00d3887d4973487856bf7d016c70127ef1b0",
+            "3629f6e25ad6a5ad875ce9f95e244245664cf1bde4c2410fe62e1c306e8fdb0e",
             "85939fb9a0b32cb3ec95de835d56d3f8e4d6ffb253e3e0f80f43891d5e188d3d"
         ]
     );
@@ -479,6 +479,43 @@ fn an_unknown_symbol_is_named_in_the_error() {
         let main = rok(&mut store, "main");
         let id = c.push(&mut store, main);
         assert_eq!(link(&[&store], &[id], &options(main)).unwrap_err(), LinkError::Undefined("write".to_string()));
+    }
+}
+
+#[test]
+fn an_x86_64_field_cut_short_is_refused() {
+    // `push rbp; mov rbp, rsp; call` with 1, 2 or 3 of its displacement's 4 bytes: the rest would be the padding.
+    for missing in 1..=3 {
+        let mut store = Artifacts::new(X86_64_LINUX);
+        let main = rok(&mut store, "main");
+        let mut c = Code::new(Arch::X86_64);
+        c.bytes.push(0xe8);
+        c.reloc(RelocKind::Call, main, 0);
+        c.bytes.truncate(c.bytes.len() - missing);
+        let id = c.push(&mut store, main);
+        assert_eq!(
+            link(&[&store], &[id], &options(main)).unwrap_err(),
+            LinkError::Relocation { of: "main".to_string(), offset: 5, why: "it is outside the code" },
+            "{missing} bytes missing"
+        );
+    }
+}
+
+#[test]
+fn between_functions_and_in_the_spare_room_code_that_runs_on_traps() {
+    for target in TARGETS {
+        let bytes = HELLO.link(target);
+        let text = read(&bytes).segments.into_iter().filter(|s| s.0 == 1).nth(1).unwrap();
+        let text = &bytes[usize::try_from(text.2).unwrap()..usize::try_from(text.2 + text.4).unwrap()];
+        // x86-64's `int3`; on arm64 zeros are `udf`.
+        let fill = if target.arch == Arch::X86_64 { 0xcc } else { 0 };
+        let spare = text.len() - usize::try_from(DEFAULT_SPARE).unwrap();
+        assert!(text[spare..].iter().all(|b| *b == fill), "{:?}: the spare room", target.arch);
+        // `start` ends with its trap, and `main` starts on the next 16 bytes.
+        let trap: &[u8] = if target.arch == Arch::X86_64 { &[0x0f, 0x0b] } else { &0xd420_0020u32.to_le_bytes() };
+        let end = text.windows(trap.len()).position(|w| w == trap).unwrap() + trap.len();
+        assert_ne!(end % 16, 0);
+        assert!(text[end..end.next_multiple_of(16)].iter().all(|b| *b == fill), "{:?}: after `start`", target.arch);
     }
 }
 

@@ -8,6 +8,7 @@ mod x86_64;
 use std::ops::Range;
 use std::time::Instant;
 
+use super::aarch64::Failed;
 use super::bytes::{put, round_up, slice_mut};
 use super::stores::Stores;
 use super::{LinkError, Options, Times, aarch64, macho};
@@ -78,6 +79,10 @@ const NOTE_OWNER: &[u8; 4] = b"GNU\0";
 const CHUNK: usize = 1 << 16;
 
 const LARGE: LinkError = LinkError::TooLarge;
+
+/// x86-64's `int3`, which fills the room between functions and the spare room, so that code which runs off its end
+/// stops: zeros there are `add [rax], al`. On arm64 zeros are `udf`, which traps.
+const INT3: u8 = 0xcc;
 
 fn check(target: &Target) -> Result<(), &'static str> {
     if target.format != ObjectFormat::Elf || target.os != Os::Linux || target.environment != Environment::Device {
@@ -390,6 +395,9 @@ pub fn link(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Re
 
     let p = &placed.plan;
     let mut out = vec![0; p.section_headers.end as usize];
+    if target.arch == Arch::X86_64 {
+        slice_mut(&mut out, p.text.start, len(&p.text)).ok_or(LARGE)?.fill(INT3);
+    }
     put(&mut out, 0, &headers(target, p).ok_or(LARGE)?).ok_or(LARGE)?;
     for part in &placed.parts {
         put(&mut out, part.place.start, part.store.bytes(part.id)).ok_or(LARGE)?;
@@ -400,17 +408,23 @@ pub fn link(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Re
     // Each store's symbols in turn, so that a relocation looks in one place.
     let addresses = placed.stores.global().iter().map(|i| placed.addresses.get(*i as usize).copied().flatten());
     let addresses: Vec<Option<u32>> = addresses.collect();
-    for Part { id, store, symbols, symbol, place, .. } in &placed.parts {
-        let code = slice_mut(&mut out, place.start, len(place)).ok_or(LARGE)?;
+    for Part { id, store, symbols, symbol, place, size, .. } in &placed.parts {
+        // Its own bytes only, so that a relocation can't reach into the padding after them.
+        let code = slice_mut(&mut out, place.start, *size).ok_or(LARGE)?;
         let own = addresses.get(*symbols..).unwrap_or(&[]);
         let address = |id: SymbolId| own.get(id.index()).copied().flatten();
         let relocs = store.relocs(*id);
         let data = p.constants.start;
         match target.arch {
-            Arch::Aarch64 => aarch64::relocate(code, place.start, relocs, data, address),
+            // A static executable imports nothing, so no symbol has a pointer.
+            Arch::Aarch64 => aarch64::relocate(code, place.start, relocs, data, address, |_| None),
             Arch::X86_64 => x86_64::relocate(code, place.start, relocs, data, address),
         }
-        .map_err(|e| macho::explain(e, store, placed.stores.text(*symbol)))?;
+        .map_err(|e| match e {
+            // `explain` takes a symbol of the system's for imported data, and here nothing is imported.
+            Failed::Undefined(_, id) => LinkError::Undefined(store.text(id)),
+            e => macho::explain(e, store, placed.stores.text(*symbol)),
+        })?;
     }
     lap(&mut times.relocations);
 
@@ -421,8 +435,8 @@ pub fn link(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Re
 }
 
 /// What names these bytes: BLAKE3 of each 64 KiB, on up to `threads` threads, then of those hashes. The number
-/// of threads doesn't change it. Nothing checks it, so it needn't be SHA-256, which is 5 to 10 times slower without
-/// the processor's SHA instructions.
+/// of threads doesn't change it. Nothing checks it, so it needn't be SHA-256, which took 13 times as long on a
+/// processor without SHA instructions (docs/link.md).
 fn build_id(bytes: &[u8], threads: usize) -> [u8; BUILD_ID as usize] {
     const HASH: usize = 32;
     let chunks = bytes.len().div_ceil(CHUNK);
