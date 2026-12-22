@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::build_id::{BuildId, NoBuildId};
-use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
+use super::comptime::{CallId, Calls, Comptime};
+use super::engine::{Cx, Cycle, Key, Memos, Of, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
 use super::names::Names;
@@ -72,6 +73,8 @@ pub enum QueryKind {
     Mir,
     /// Placeholder until code generation exists (#6).
     Codegen,
+    /// What a call gives that runs while compiling.
+    Comptime,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
     #[cfg(test)]
     Names,
@@ -93,6 +96,7 @@ impl QueryKind {
         QueryKind::TypeCheck,
         QueryKind::Mir,
         QueryKind::Codegen,
+        QueryKind::Comptime,
         #[cfg(test)]
         QueryKind::Names,
         #[cfg(test)]
@@ -114,6 +118,7 @@ impl QueryKind {
             QueryKind::TypeCheck => "type_check",
             QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
+            QueryKind::Comptime => "comptime",
             #[cfg(test)]
             QueryKind::Names => "names",
             #[cfg(test)]
@@ -163,6 +168,8 @@ pub enum KeyName<'a> {
     Def(DefKey<'a>),
     /// A name that a definition of any file may have.
     Name(&'a str),
+    /// A call that runs while compiling, by the hash of its function's key, its arguments, target and limits.
+    Call(ContentHash),
 }
 
 /// A file's definitions in source order. A reader sees their keys only, so an edit inside a body, or
@@ -286,6 +293,7 @@ pub struct Db {
     dirty: Vec<FileId>,
     defs: Vec<DefEntry>,
     pub(super) names: Names,
+    pub(super) calls: Calls,
     pass: u64,
     pub(super) memos: Memos,
     pub(super) waits: Waits,
@@ -320,6 +328,7 @@ impl Db {
             dirty: Vec::new(),
             defs: Vec::new(),
             names: Names::default(),
+            calls: Calls::default(),
             pass: 0,
             memos: Memos::default(),
             waits: Waits::default(),
@@ -422,7 +431,8 @@ impl Db {
             if self.present_at == self.revision {
                 self.present.sort_by_key(|f| &self.files[f.0 as usize].path);
             }
-            self.memos.grow(self.files.len(), self.defs.len());
+            self.memos.grow::<FileId>(self.files.len());
+            self.memos.grow::<DefId>(self.defs.len());
         }
         View(self)
     }
@@ -644,7 +654,11 @@ impl Db {
 
     pub(super) fn key_name(&self, dep: Dep) -> KeyName<'_> {
         fn name<K: Key>(db: &Db, index: u32) -> KeyName<'_> {
-            if K::IS_FILE { KeyName::File(&db.files[index as usize].path) } else { KeyName::Def(db.def_key(DefId(index))) }
+            match K::OF {
+                Of::File => KeyName::File(&db.files[index as usize].path),
+                Of::Def => KeyName::Def(db.def_key(DefId(index))),
+                Of::Call => KeyName::Call(db.calls.name(CallId(index))),
+            }
         }
         with_query!(dep.kind, Q => name::<<Q as Query>::Key>(self, dep.index);
             QueryKind::Files => KeyName::Workspace,
@@ -660,6 +674,7 @@ impl Db {
             KeyName::Workspace => Some(0),
             KeyName::File(path) => self.paths.get(path).map(|f| f.0),
             KeyName::Name(name) => Some(self.names.id(name)),
+            KeyName::Call(name) => self.calls.find(name).map(|c| c.0),
             KeyName::Def(k) => {
                 let ids = self.files[self.paths.get(k.file)?.0 as usize].by_name.get(k.name)?;
                 ids.iter().map(|d| d.0).find(|&d| self.def_key(DefId(d)) == k)

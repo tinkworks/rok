@@ -27,7 +27,7 @@ use crate::query::DefId;
 use crate::syntax::NodeId;
 
 pub use builder::{Arg, Builder, Defs, Label, Proj};
-pub use interp::{Code, Limits, Run, Stop, Why, run};
+pub use interp::{CallSite, Code, Given, Limits, MAX_CALLS, Run, Stop, Why, run, run_given};
 pub use layout::Layouts;
 pub use parse::{ParseError, Program, parse};
 pub use persist::{decode, encode};

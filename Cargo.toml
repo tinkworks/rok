@@ -19,6 +19,11 @@ path = "bench/codegen.rs"
 harness = false
 
 [[bench]]
+name = "comptime"
+path = "bench/comptime.rs"
+harness = false
+
+[[bench]]
 name = "link"
 path = "bench/link.rs"
 harness = false

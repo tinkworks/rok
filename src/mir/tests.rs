@@ -973,3 +973,45 @@ fn main() {
 fn a_body_is_small() {
     assert_eq!((size_of::<Op>(), size_of::<Inst>(), size_of::<Step>(), size_of::<Operand>()), (16, 20, 8, 4));
 }
+
+/// The calls that haven't returned come with a stop, those in the middle of a long list left out.
+#[test]
+fn a_stop_says_which_calls_led_to_it() {
+    let text = |call: &str| {
+        format!(
+            "fn main() {{\ncall a(0i64) @1\nreturn\n}}\nfn a(_0: i64) {{\n%0 = checked_add _0, 1i64\ncall {call}(%0) @2\nreturn\n}}\nfn b(_0: i64) {{\n%0 = lt _0, 1000i64\nif %0 {{\ncall a(_0) @3\n}}\n%1 = checked_div 1i64, 0i64 @4\nreturn\n}}\nfn c(i64);\n"
+        )
+    };
+    let calls = |r: &Run| r.calls.iter().map(|c| (c.def.0, c.node.0, c.times)).collect::<Vec<_>>();
+    // Two that call each other: 1 + 999 * 2 + 1 calls.
+    let r = main_of(&parse(&text("b")).unwrap(), Limits::default());
+    assert_eq!(r.result, Err(Stop::Panic { why: Why::DivideByZero, def: DefId(2), node: NodeId(4) }));
+    assert_eq!((r.calls.len(), r.calls_left_out), (MAX_CALLS, 2000 - 16));
+    assert_eq!(calls(&r)[..3], [(0, 1, 1), (1, 2, 1), (2, 3, 1)]);
+    assert_eq!(calls(&r)[14..], [(2, 3, 1), (1, 2, 1)]);
+    // One that calls itself is one entry.
+    let r = main_of(&parse(&text("a")).unwrap(), Limits { steps: 3000, ..Limits::default() });
+    assert!(matches!(r.result, Err(Stop::Steps { .. })));
+    assert!(calls(&r).len() == 2 && r.calls[1].times > 100 && r.calls_left_out == 0, "{:?}", r.calls);
+    // A call of what has no body is in the list.
+    let r = main_of(&parse(&text("c")).unwrap(), Limits::default());
+    assert_eq!((r.result.clone(), calls(&r)), (Err(Stop::NoBody(DefId(3))), vec![(0, 1, 1), (1, 2, 1)]));
+    assert_eq!(calls(&main_of(&parse("fn main() {\nreturn\n}\n").unwrap(), Limits::default())), []);
+}
+
+/// A text of an argument is its place in a list and its length, and so is one of a result. Any other is refused.
+#[test]
+fn text_comes_from_outside_and_goes_back() {
+    let p = parse("fn main(_0: [str; 2]) -> [str; 2] {\n%0 = load _0[1u64]\n%1 = load _0[0u64]\nlive _1: [str; 2]\n_1 = make(%0, %1)\nreturn _1\n}\n").unwrap();
+    let texts: [Box<str>; 2] = ["one".into(), "three".into()];
+    let go = |slots: [u64; 4]| {
+        let bytes: Vec<u8> = slots.iter().flat_map(|x| x.to_le_bytes()).collect();
+        run_given(&p, &Target::AARCH64_MACOS, Limits::default(), DefId(0), &[Given { bytes: &bytes, texts: &texts }])
+    };
+    let r = go([0, 3, 1, 5]);
+    assert_eq!(r.result.unwrap(), [0u64, 5, 1, 3].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+    assert_eq!(r.texts, ["three".into(), "one".into()] as [Box<str>; 2]);
+    for wrong in [[0, 3, 2, 5], [0, 4, 1, 5], [0, 3, 1, 0], [u64::MAX, 3, 1, 5]] {
+        assert!(matches!(go(wrong).result, Err(Stop::Wrong { .. })), "{wrong:?}");
+    }
+}

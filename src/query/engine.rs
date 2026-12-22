@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+use super::comptime::Comptime;
 use super::db::{Db, DefId, Dep, FileId, Items, KeyName, Namespace, QueryKind, Revision, View, lock};
 use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
@@ -36,16 +37,24 @@ pub(super) trait Value: Send + Sync {
     fn fingerprint(&self, db: &Db) -> ContentHash;
 }
 
-/// A key: a dense index of a file or a definition. New keys are made only by `Db::sync`, never while
+/// What a key is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Of {
+    File,
+    Def,
+    Call,
+}
+
+/// A key: a dense index of a file, a definition or a call. New keys are made only with `&mut Db`, never while
 /// queries run.
 pub(super) trait Key: Copy {
-    const IS_FILE: bool;
+    const OF: Of;
     fn index(self) -> u32;
     fn at(index: u32) -> Self;
 }
 
 impl Key for FileId {
-    const IS_FILE: bool = true;
+    const OF: Of = Of::File;
 
     fn index(self) -> u32 {
         self.0
@@ -57,7 +66,7 @@ impl Key for FileId {
 }
 
 impl Key for DefId {
-    const IS_FILE: bool = false;
+    const OF: Of = Of::Def;
 
     fn index(self) -> u32 {
         self.0
@@ -99,6 +108,7 @@ macro_rules! with_query {
             QueryKind::TypeCheck => { type $Q = TypeCheck; $e }
             QueryKind::Mir => { type $Q = Mir; $e }
             QueryKind::Codegen => { type $Q = Codegen; $e }
+            QueryKind::Comptime => { type $Q = Comptime; $e }
             #[cfg(test)]
             QueryKind::Names => { type $Q = FileNames; $e }
             #[cfg(test)]
@@ -139,6 +149,7 @@ memos! {
     type_check: TypeCheck -> crate::check::Checked,
     mir: Mir -> crate::lower::Lowered,
     codegen: Codegen -> super::queries::Stage,
+    comptime: Comptime -> super::comptime::Computed,
     #[cfg(test)]
     names: FileNames -> super::probe::NameList,
     #[cfg(test)]
@@ -151,12 +162,13 @@ impl Memos {
         Q::table(self).slots[index as usize].current()
     }
 
-    /// Makes room for every key there is.
-    pub(super) fn grow(&mut self, files: usize, defs: usize) {
+    /// Makes room for so many keys.
+    pub(super) fn grow<K: Key>(&mut self, n: usize) {
         for &kind in QueryKind::ALL {
             with_query!(kind, Q => {
-                let n = if <Q as Query>::Key::IS_FILE { files } else { defs };
-                Q::table_mut(self).slots.resize_with(n, Slot::default);
+                if <Q as Query>::Key::OF == K::OF {
+                    Q::table_mut(self).slots.resize_with(n, Slot::default);
+                }
             };
                 QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => {},
             );
@@ -167,7 +179,7 @@ impl Memos {
     pub(super) fn forget<K: Key>(&mut self, key: K) {
         for &kind in QueryKind::ALL {
             with_query!(kind, Q => {
-                if <Q as Query>::Key::IS_FILE == K::IS_FILE
+                if <Q as Query>::Key::OF == K::OF
                     && let Some(slot) = Q::table_mut(self).slots.get_mut(key.index() as usize)
                 {
                     *slot = Slot::default();
@@ -205,7 +217,7 @@ impl Memos {
     #[cfg(test)]
     pub(super) fn count<K: Key>(&self, key: K) -> usize {
         let has = |&&kind: &&QueryKind| {
-            with_query!(kind, Q => <Q as Query>::Key::IS_FILE == K::IS_FILE && {
+            with_query!(kind, Q => <Q as Query>::Key::OF == K::OF && {
                 let slot = &Q::table(self).slots[key.index() as usize];
                 slot.memo.is_some() || slot.new.get().is_some()
             };

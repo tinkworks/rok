@@ -192,7 +192,7 @@ fn bytes<V>(value: &V, db: &Db, encode: Encode<V>) -> Vec<u8> {
 }
 
 /// Reads a definition's key, for one this database knows.
-fn known_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
+pub(super) fn known_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
     let mut rest = store::Bytes(from);
     let key = rest.key().filter(|k| matches!(k, KeyName::Def(_)))?;
     *from = rest.0;
