@@ -60,15 +60,17 @@ Each rule below is marked:
      the order that this would come up: variables only used for it, what a call for its value returns, and what is only
      used for that call. That is at most eight places. What only several unused variables use together is told with
      the last of them.
-   - The fix removes it with all that is only for it, every edit at once. A call, or anything else that does more than
-     give a value, stays, as `let _ = …`, and so does what it needs. That it could have stopped the program is no reason
-     to keep the rest: arithmetic and shifts, `/` and `%`, an index, a conversion such as `u64(x)`, and `alloc_array(n)`
-     go, and so does the stop. Nothing else that the program does changes. Where that can't be written, as for `x += f()`,
-     the fix names it `_name` in each place.
+   - The fix removes it with all that is only for it, every edit at once, and `rok fix` makes it unasked (*settled
+     2026-12-22*). A call, or anything else that does more than give a value, stays, as `let _ = …`, and so does what it
+     needs. What could stop the program is such a thing: arithmetic and shifts, `/` and `%`, an index, a conversion such
+     as `u64(x)`, and `alloc_array(n)`, unless the numbers written there show that it can't, as in `60 * 60`, `n / 2` and
+     `xs[0]` of a fixed array. So the program does what it did, but may need less stack. Where that can't be written, as for `x += f()`
+     and `x += 1`, the fix names it `_name` in each place, and `rok fix` only shows that.
+   - Another variable that is unused then, but can't be removed so, stays with an error of its own. So does a parameter.
    - There is no fix if anything else is wrong in what it would take out or change: what that does isn't known.
    - The fixes of two errors can be about the same text, when one variable is in the value of another. Apply one and check
      again.
-   - A parameter is a variable too. The fix names it `_name`, so no caller changes.
+   - A parameter is a variable too. The fix of its own error names it `_name`, so no caller changes.
    - Giving a variable a value, or a part of it, isn't using it: neither is `x = 1`, `x += 1`, `p.x = 1` or `xs[i] = 1`.
      `x = x + 1` does read it, and so does writing through a reference: `r.x = 1` changes what `r` points to.
    - A use in code that never runs is a use, and `let _ = x;` is one.

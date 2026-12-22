@@ -16,7 +16,7 @@ pub(super) static COMMAND: Command = Command {
     name: "fix",
     summary: "Fixes errors in rok files, in place, where there is only one way to, and lists what it changed.",
     details: "Finds the errors that `rok check` does, and makes the changes they suggest that can only be what was meant. It shows the others and \
-              leaves them to you. The files make one program. Exits 0 when no error is left, 1 when `--check` or `--diff` found something to fix \
+              leaves them to you. A variable that nothing reads is removed, but not the calls that give it a value. The files make one program. Exits 0 when no error is left, 1 when `--check` or `--diff` found something to fix \
               and nothing else is wrong, 3 when errors are left and 4 when there is no input or a file can't be read or written. With \
               several, the highest. If a file can't be read, nothing is changed.",
     args: &[

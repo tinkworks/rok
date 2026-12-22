@@ -25,7 +25,7 @@ fn variables(n: i64, r: &mut P) -> i64 {
     let b = 3;
 //  ++++++++++
 //      - `b` is used only for that: it is unused too
-    let c = b + 1;
+    let c = b | 1;
 //  ++++++++++++++
 //      - `c` is used only for that: it is unused too
     if n > 0 {
@@ -33,12 +33,13 @@ fn variables(n: i64, r: &mut P) -> i64 {
 //      ++++++++++
 //          ^ R0223 `d` is never used: remove it, or name it `_d` if that is meant
         let mut e = 0;
-//      ++++++++++++++
 //              ^ R0223 `e` is given values, but nothing reads them: remove it, or name it `_e` if that is meant
+//              + _e
         while n > 1 {
             e += 1;
 //          ------ it is given a value here
-//          +++++++
+//          ------ this can stop the program, so no fix removes it
+//          + _e
         }
     }
     let mut p = P { x: 1 };
@@ -48,11 +49,12 @@ fn variables(n: i64, r: &mut P) -> i64 {
 //  ------- it is given a value here
 //  ++++++++
     let mut xs = [0; 3];
-//  ++++++++++++++++++++
 //          ^^ R0223 `xs` is given values, but nothing reads them: remove it, or name it `_xs` if that is meant
+//          ++ _xs
     xs[n] = n;
 //  --------- it is given a value here
-//  ++++++++++
+//  ----- this can stop the program: keep it with `let _ = …`, or remove it
+//  ++ _xs
     let q = r;
     q.x = 1;
     let _g = 1;
@@ -122,12 +124,12 @@ fn compute(n: i64) -> i64 {
 
 // All that follows from one line that is gone, in order. The fix keeps the call, and so what the call needs.
 fn chain(n: i64) {
-//       - `n` is used only for that: it is unused too
     let deep = compute(n);
 //      ---- `deep` is used only for that: it is unused too
-//             ---------- what `compute` returns is unused too: keep the call with `let _ = …`, or remove it
+//             ---------- what `compute` returns is unused too: keep the call with `let _ = …`, or remove it (and 1 more)
     let step = deep + 1;
 //      ---- `step` is used only there: it is unused if that goes too
+//             -------- this can stop the program: keep it with `let _ = …`, or remove it
     let mut sum = compute(step);
 //      +++++++ _
 //          --- `sum` is used only for that: it is unused too
@@ -155,7 +157,7 @@ fn more_than_a_value(c: bool) -> i64 {
             break 1;
         }
     };
-    x += 1;
+    x |= 1;
 //  ------ it is given a value here
 //  +++++++
     let y = compute(1) + { return 1; };
@@ -165,32 +167,48 @@ fn more_than_a_value(c: bool) -> i64 {
     2
 }
 
+// The fix keeps what can stop the program.
+fn a_stop(xs: &[i64], i: i64) {
+//                    - `i` is used only there: it is unused if that goes too
+    let x = xs[i];
+//      ^ R0223 `x` is never used: remove it, or name it `_x` if that is meant
+//      + _
+//          ----- this can stop the program: keep it with `let _ = …`, or remove it
+    let mut n = 0;
+//          ^ R0223 `n` is given values, but nothing reads them: remove it, or name it `_n` if that is meant
+//          + _n
+    n += 1;
+//  ------ it is given a value here
+//  ------ this can stop the program, so no fix removes it
+//  + _n
+    let seconds = 60 * 60 * 24;
+//  +++++++++++++++++++++++++++
+//      ^^^^^^^ R0223 `seconds` is never used: remove it, or name it `_seconds` if that is meant
+}
+
 fn shared(n: i64) {
-//        - `n` is used only by variables that are unused: it is unused without them
     let both = n + 1;
 //      ---- `both` is used only by variables that are unused: it is unused without them
     let one = both;
 //  +++++++++++++++
 //      ^^^ R0223 `one` is never used: remove it, or name it `_one` if that is meant
-    let two = both * 2;
+    let two = both | 2;
 //  +++++++++++++++++++
 //      ^^^ R0223 `two` is never used: remove it, or name it `_two` if that is meant
 }
 
 fn a_parameter_for_one(n: i64, _m: i64, m: i64) {
 //                     - `n` is used only for that: it is unused too
-//                     + _n
 //                                      - `m` is used only for that: it is unused too
     let a = n;
 //  ++++++++++
 //      ^ R0223 `a` is never used: remove it, or name it `_a` if that is meant
     let b = m;
+//  ++++++++++
 //      ^ R0223 `b` is never used: remove it, or name it `_b` if that is meant
-//      + _b
 }
 
 fn many(n: i64) {
-//      + _n
     let mut x = 0;
 //  ++++++++++++++
 //          ^ R0223 `x` is given values, but nothing reads them: remove it, or name it `_x` if that is meant
@@ -221,7 +239,7 @@ fn many(n: i64) {
 //  ++++++++++
     let e = 5;
 //  ++++++++++
-    let y = a + b + c + d + e + n;
+    let y = a | b | c | d | e | n;
 //  ++++++++++++++++++++++++++++++
 //      - `y` is used only for that: it is unused too
     x = y;
