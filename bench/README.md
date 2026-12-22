@@ -1,5 +1,46 @@
 # Benchmarks
 
+## Cache
+
+`cache.rs` times the shared cache (#13, [../docs/cache.md](../docs/cache.md)) on this machine's disk with the results the
+engine stores today, `resolve` and `type_check` of each definition: the 100,000-line program's 21,052, and one
+function's two. Each run opens the cache and a database anew, as a process does.
+
+2026-12-21, 23:59 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, APFS, 1-minute load 9.5 to 11.1 (other builds
+running), rustc 1.100.1, `cargo bench --bench cache` (the release profile). Medians of 31 runs, over three
+runs of the benchmark. The files were in the system's memory, not read from the disk itself:
+
+| 100,000 lines | 1 thread | 16 threads |
+|---|---|---|
+| Check without a cache | 24.6 to 25.4 ms | 12.3 to 13.3 ms |
+| Check with an empty cache, and write it | 52.2 to 52.7 ms | 20.6 to 21.0 ms |
+| Check with everything in the cache | 58.7 to 59.8 ms | 15.9 to 17.0 ms |
+
+| The store alone, 21,052 results of 200 bytes, 1 thread | |
+|---|---|
+| Put them, in memory | 1.6 to 1.7 ms |
+| Write them: one pack | 3.8 to 4.1 ms |
+| Open the cache | 47 to 54 µs |
+| Get them all | 3.1 to 3.2 ms |
+
+| One function | |
+|---|---|
+| Check without a cache | 3 µs |
+| With an empty cache: open, check, write | 0.24 to 0.39 ms |
+| With its results in the cache: open, check | 38 to 66 µs |
+| The same, beside the 100,000 lines' results | 50 to 54 µs |
+| One lookup there, in a pack not read yet | 0.9 to 1.0 µs |
+| Hashing an executable of 0.8 MB to name the compiler | 0.83 to 0.86 ms |
+
+**With today's queries the cache makes a check slower.** They are placeholders that cost less than finding their results.
+Of the 34 ms a full cache adds on one thread, the store's own share is about 3 ms; the rest is the engine naming results and
+checking entries, about 1.5 µs a result. Real type checking and code generation have to cost more than that for each
+result before storing it pays.
+
+**For a tiny program** the cache takes 0.05 ms of hello world's 8 ms when its results are there, and 0.4 ms at
+most when they aren't. Naming the compiler takes more, 0.8 ms, and twice that while the engine hashes the executable
+too. It grows with the executable.
+
 ## Parse
 
 `parse.rs` times rok's lexer and parser (#3) on a generated program of exactly 100,000 lines: small

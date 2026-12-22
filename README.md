@@ -6,5 +6,6 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
 - [Syntax of the first subset](docs/syntax.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
 - [The query core](docs/query.md)
+- [The shared cache](docs/cache.md)
 - [The linker](docs/link.md)
 - [Benchmarks and the rustc baseline](bench/README.md)
