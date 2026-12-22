@@ -111,6 +111,30 @@ tokens from a table of their kinds; runs of text that are formatted already copi
 included; comments found by a search for `//` and `/*` rather than gap by gap; and a line that fits as it is
 printed without looking for the lists and operators in it.
 
+## Macros
+
+`macros.rs` expands 10,000 macro calls in 2,500 functions, one function at a time, with the engine of
+[docs/macros.md](../docs/macros.md) (#30): an `assert`, a `swap` whose variable needs hygiene, a `max` and a loop over
+statements. No two calls are the same. 475,832 bytes and 195,001 tokens become 717,776 bytes and 275,000 tokens.
+
+2026-12-22, 00:46 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 11.0 to 11.7, rustc 1.100.1,
+`cargo bench --bench macros`, three runs of 100 each, on one thread:
+
+| Phase | Min | Median | Median for a call |
+|---|---|---|---|
+| Parse the program | 1.15 to 1.16 ms | 1.17 to 1.19 ms | 0.12 µs |
+| Replace the calls, no cache | 9.29 to 10.04 ms | 9.57 to 10.23 ms | 0.96 to 1.02 µs |
+| Replace the calls, cache empty at first | 13.58 to 14.65 ms | 14.94 to 15.50 ms | 1.49 to 1.55 µs |
+| Replace the calls, every one in the cache | 7.19 to 7.66 ms | 7.55 to 7.93 ms | 0.76 to 0.79 µs |
+| The whole expansion, no cache | 27.94 to 28.94 ms | 28.70 to 30.01 ms | 2.87 to 3.00 µs |
+| The whole expansion, every one in the cache | 26.61 to 27.58 ms | 27.21 to 28.12 ms | 2.72 to 2.81 µs |
+| Of that, parse the text it makes | 1.94 to 2.00 ms | 2.01 to 2.08 ms | 0.20 to 0.21 µs |
+
+**A cache of what each call became saves 0.2 µs of 2.9**, and costs 0.5 µs where it misses: hashing a call
+takes about as long as matching it. Not expanding a function that didn't change saves all of it. Two thirds of the time
+is after the calls are replaced: which names clash, where parentheses go, and writing the text. None of it has been
+tuned.
+
 ## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled
