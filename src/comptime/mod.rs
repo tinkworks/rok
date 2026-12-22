@@ -52,7 +52,7 @@ pub enum Cause {
     Memory(u64),
     /// It called more than this many functions inside each other.
     Depth(u64),
-    /// This function prints, which reaches outside. It is refused before it runs.
+    /// This function prints or has a `debug`, which reaches outside. It is refused before it runs.
     Prints(DefId),
     /// This function can't be compiled.
     NoBody(DefId),
@@ -161,7 +161,7 @@ pub struct Ran {
     pub steps: u64,
 }
 
-/// The functions that a call may use: no function that prints.
+/// The functions that a call may use: no function that prints or has a `debug`.
 struct Pure<'c> {
     code: &'c dyn Code,
     /// The function refused, and where it prints.
@@ -175,7 +175,7 @@ impl Code for Pure<'_> {
         // Every built-in is named, so that a new one has to say which it is.
         let prints = |op: &Op| match op {
             Op::CallBuiltin { which, .. } => match which {
-                Builtin::Print | Builtin::PrintI64 => true,
+                Builtin::Print | Builtin::PrintI64 | Builtin::Debug => true,
                 Builtin::AllocArray => false,
             },
             _ => false,

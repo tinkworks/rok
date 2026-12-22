@@ -14,7 +14,8 @@ use std::rc::Rc;
 use super::memory::{Addr, BufId, Memory, MemoryError, Val, size};
 use super::number::{Int, from_words, words};
 use super::{
-    ArgsId, BinOp, Body, Builtin, CalleeId, Fit, Inst, Layouts, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo, Step, Use, is_value,
+    ArgsId, BinOp, Body, Builtin, Called, CalleeId, Fit, Inst, Instance, Key, Layouts, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo,
+    Step, Use, is_value,
 };
 use crate::check::{Scalar, ScalarKind, Space, Ty, TypeKind};
 use crate::query::DefId;
@@ -25,6 +26,12 @@ use crate::target::Target;
 pub trait Code {
     /// A function's body, which has to be valid. `None` if it has none.
     fn body(&self, def: DefId) -> Option<&Body>;
+
+    /// The body of a function that is given types, with these filled in ([`super::fill`]), for one that is called so.
+    /// `None` if there is none.
+    fn instance(&self, _of: &Key) -> Option<&Body> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,12 +110,36 @@ pub struct Run {
     /// The bytes of what it carried, if it left by an exit.
     pub carried: Vec<u8>,
     pub output: Vec<u8>,
+    /// What `debug` showed, which is no part of the output.
+    pub debugged: Debugged,
     pub steps: u64,
     /// If it stopped itself or was stopped, the calls that it was in the middle of, the first first. Of more than
     /// [`MAX_CALLS`], only the first and the last ones.
     pub calls: Vec<CallSite>,
     /// How many calls are left out in the middle of those.
     pub calls_left_out: u64,
+}
+
+/// What each `debug` showed, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Debugged {
+    text: Vec<u8>,
+    /// Where each is, and where its text ends.
+    places: Vec<(DefId, NodeId, usize)>,
+}
+
+impl Debugged {
+    /// The lines that a compiled program writes to its error output for them. `name` is a definition's symbol.
+    pub fn lines<N: std::fmt::Display>(&self, name: impl Fn(DefId) -> N) -> Vec<u8> {
+        let (mut out, mut start) = (Vec::new(), 0);
+        for &(def, node, end) in &self.places {
+            out.extend_from_slice(format!("debug at node {} of {}: ", node.0, name(def)).as_bytes());
+            out.extend_from_slice(self.text.get(start..end).unwrap_or_default());
+            out.push(b'\n');
+            start = end;
+        }
+        out
+    }
 }
 
 /// A call that hasn't returned: a node of a definition.
@@ -155,7 +186,7 @@ pub fn run_within(code: &dyn Code, target: &Target, limits: Limits, depth: u64, 
             })
         }
     };
-    Run { result, carried, output: it.output, steps: limits.steps - it.steps, calls, calls_left_out }
+    Run { result, carried, output: it.output, debugged: it.debugged, steps: limits.steps - it.steps, calls, calls_left_out }
 }
 
 /// More than each entry of a body's tables takes in [`Loaded`].
@@ -244,6 +275,7 @@ struct Interp<'c> {
     target: &'c Target,
     loaded: Vec<Rc<Loaded<'c>>>,
     by_def: HashMap<DefId, u32>,
+    by_key: HashMap<Key, u32>,
     frames: Vec<Frame>,
     /// A place for the value of every operation of each frame.
     vals: Vec<Val>,
@@ -254,6 +286,7 @@ struct Interp<'c> {
     /// The most frames there may be.
     depth: u64,
     output: Vec<u8>,
+    debugged: Debugged,
     result: Vec<u8>,
 }
 
@@ -264,6 +297,7 @@ impl<'c> Interp<'c> {
             target,
             loaded: Vec::new(),
             by_def: HashMap::new(),
+            by_key: HashMap::new(),
             frames: Vec::new(),
             vals: Vec::new(),
             slots: Vec::new(),
@@ -271,6 +305,7 @@ impl<'c> Interp<'c> {
             steps: limits.steps,
             depth: u64::MAX,
             output: Vec::new(),
+            debugged: Debugged::default(),
             result: Vec::new(),
         }
     }
@@ -317,7 +352,29 @@ impl<'c> Interp<'c> {
         if let Some(&i) = self.by_def.get(&def) {
             return Ok(i);
         }
-        let body = self.code.body(def).ok_or(Halt::NoBody(def))?;
+        let i = self.load_body(def, self.code.body(def).ok_or(Halt::NoBody(def))?)?;
+        self.by_def.insert(def, i);
+        Ok(i)
+    }
+
+    /// The same for a function that `body` gives types.
+    fn load_instance(&mut self, body: &Body, of: Instance) -> Do<u32> {
+        self.work(body.structs.len() as u64 * 16)?;
+        let key = Key::of(body, of).map_err(|_| Halt::Wrong("a function is given types that it can't have"))?;
+        self.work(key.entries() as u64 * 16)?;
+        if let Some(&i) = self.by_key.get(&key) {
+            return Ok(i);
+        }
+        let i = self.load_body(of.def, self.code.instance(&key).ok_or(Halt::NoBody(of.def))?)?;
+        self.memory.charge(256 + key.entries() as u64 * PER_ENTRY)?;
+        self.by_key.insert(key, i);
+        Ok(i)
+    }
+
+    fn load_body(&mut self, def: DefId, body: &'c Body) -> Do<u32> {
+        if body.type_params > 0 {
+            return Err(Halt::Wrong("a function runs before its type parameters are filled in"));
+        }
         self.work(body.insts.len() as u64 * 16)?;
         let types = body.structs.len() + body.types.made().len() + body.tys.len();
         let entries = body.locals.len() + body.consts.len() + body.callees.len() + types;
@@ -343,7 +400,6 @@ impl<'c> Interp<'c> {
         let i = super::index(self.loaded.len());
         let callees = vec![Cell::new(None); body.callees.len()];
         self.loaded.push(Rc::new(Loaded { def, body, layouts, locals, consts, callees }));
-        self.by_def.insert(def, i);
         Ok(i)
     }
 
@@ -565,9 +621,16 @@ impl<'c> Interp<'c> {
                 return Ok(next);
             }
             Op::Copy { to, from } => {
-                let (to, size) = self.place_at(c, f, to)?;
-                let (from, _) = self.place_at(c, f, from)?;
-                self.write(to, size, Source::Bytes(from))?;
+                // Either may be a whole local that is kept as a value.
+                let (target, source) = (self.place(c, f, to)?, self.place(c, f, from)?);
+                let source = match source.at {
+                    Some(at) => Source::Bytes(at),
+                    None => Source::Val(*self.slot(f, c.body.places[from.index()].local)?),
+                };
+                match target.at {
+                    Some(at) => self.write(at, size(c.layouts.of(c.body, target.ty))?, source)?,
+                    None => self.set(c, f, c.body.places[to.index()].local, source)?,
+                }
                 return Ok(next);
             }
             Op::Make { to, parts } => {
@@ -580,7 +643,7 @@ impl<'c> Interp<'c> {
             }
             Op::Discard { .. } => return Ok(next),
             Op::Call { callee, args } | Op::CallInto { callee, args, .. } => return self.call(c, f, pc, callee, args),
-            Op::CallBuiltin { which, ty, args } => match self.builtin(c, f, which, ty, args)? {
+            Op::CallBuiltin { which, ty, args } => match self.builtin(c, f, inst.node, which, ty, args)? {
                 Some(v) => v,
                 None => return Ok(next),
             },
@@ -732,7 +795,7 @@ impl<'c> Interp<'c> {
         }
     }
 
-    fn builtin(&mut self, c: &Loaded<'_>, f: Frame, which: Builtin, ty: Ty, args: ArgsId) -> Do<Option<Val>> {
+    fn builtin(&mut self, c: &Loaded<'_>, f: Frame, node: NodeId, which: Builtin, ty: Ty, args: ArgsId) -> Do<Option<Val>> {
         let arg = *c.body.args(args, which.arity()).and_then(|a| a.first()).ok_or(INVALID)?;
         let v = self.val(c, f, arg)?;
         let (low, high) = words(v.bits);
@@ -750,6 +813,28 @@ impl<'c> Interp<'c> {
                 let text = format!("{}\n", low.cast_signed());
                 self.memory.reserve(&mut self.output, text.len())?;
                 self.output.extend_from_slice(text.as_bytes());
+                Ok(None)
+            }
+            Builtin::Debug => {
+                let ty = c.body.operand_ty(arg).ok_or(INVALID)?;
+                if ty == Ty::STR {
+                    self.work(high)?;
+                    let text = &mut self.debugged.text;
+                    self.memory.reserve(text, usize::try_from(high).map_err(|_| Halt::Memory)?)?;
+                    text.extend_from_slice(self.memory.bytes(Addr { buf: v.buf.ok_or(INVALID)?, at: low }, high)?);
+                } else {
+                    let shown = match ty {
+                        Ty::I64 => low.cast_signed().to_string(),
+                        Ty::BOOL => (low != 0).to_string(),
+                        _ => low.to_string(),
+                    };
+                    let text = &mut self.debugged.text;
+                    self.memory.reserve(text, shown.len())?;
+                    text.extend_from_slice(shown.as_bytes());
+                }
+                let end = self.debugged.text.len();
+                self.memory.reserve(&mut self.debugged.places, 1)?;
+                self.debugged.places.push((c.def, node, end));
                 Ok(None)
             }
             Builtin::AllocArray => {
@@ -805,7 +890,10 @@ impl<'c> Interp<'c> {
         let known = &c.callees[callee.index()];
         let code = match known.get() {
             Some(i) => i,
-            None => self.load(it.def().ok_or(INVALID)?)?,
+            None => match it.of {
+                Called::Fn(of) if of.args.is_none() => self.load(of.def)?,
+                Called::Fn(of) => self.load_instance(c.body, of)?,
+            },
         };
         known.set(Some(code));
         let l = Rc::clone(&self.loaded[code as usize]);
@@ -990,7 +1078,13 @@ mod tests {
         let p: Program = parse(text).unwrap();
         let mut it = Interp::new(&p, &Target::AARCH64_MACOS, limits);
         let end = it.start(p.def("main").unwrap(), &[]).and_then(|()| it.run());
-        let held = of(&it.frames) + of(&it.vals) + of(&it.slots) + of(&it.output) + it.memory.held();
+        let held = of(&it.frames)
+            + of(&it.vals)
+            + of(&it.slots)
+            + of(&it.output)
+            + of(&it.debugged.text)
+            + of(&it.debugged.places)
+            + it.memory.held();
         (end, held)
     }
 
@@ -1016,6 +1110,8 @@ mod tests {
             (main(deep), true),
             (main(&turns(5000, "print \"0123456789012345678901234567890123456789\"")), true),
             (main(&turns(1_000_000, "print \"0123456789012345678901234567890123456789\"")), false),
+            (main(&turns(5000, "debug \"0123456789012345678901234567890123456789\"")), true),
+            (main(&turns(1_000_000, "debug true")), false),
         ];
         for (text, returns) in programs {
             let (end, held) = held(&text, limits);

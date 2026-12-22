@@ -44,6 +44,7 @@ Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of the
 - `x.copy()`: a copy of a number, a `bool`, an array or a struct, not of a slice
 - `print("text")`: writes a string literal and a line break
 - `print_i64(x)`: writes an `i64` and a line break
+- `debug(x)`: writes an integer, a `bool` or a string and its place to the error output; not for release builds
 - `alloc_array(n)`: makes a `&mut [T]` of `n` elements, each 0 or `false`; `T` comes from the `let`'s type, else `i64`
 - `i64(x)`: converts a `u64`; the program stops if it doesn't fit
 - `u64(x)`: converts an `i64`; the program stops if it doesn't fit

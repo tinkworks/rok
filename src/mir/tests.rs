@@ -76,6 +76,20 @@ fn what_is_printed_reads_back_as_the_same_mir() {
     assert_eq!(seen.len(), 31, "the samples have every operation");
 }
 
+/// `debug` keeps the place, beside the output, of each value it shows, also in a program that stops later.
+#[test]
+fn debug_is_read_written_and_run() {
+    let text = "fn f(_0: str) {\n  debug _0 @3\n  return\n}\nfn main() {\n  debug 18446744073709551615u64 @1\n  call f(\"a\\nb\")\n  \
+                print \"out\"\n  debug -1i64\n  debug false @2\n  %0 = checked_neg -9223372036854775808i64\n  discard %0\n  return\n}\n";
+    let p = parse(text).unwrap();
+    assert_eq!(parse(&p.print()).unwrap().print(), p.print());
+    let ran = main_of(&p, Limits::default());
+    assert_eq!((ran.result.is_err(), ran.output.as_slice()), (true, &b"out\n"[..]));
+    let want = "debug at node 1 of main: 18446744073709551615\ndebug at node 3 of f: a\nb\n\
+                debug at node 0 of main: -1\ndebug at node 2 of main: false\n";
+    assert_eq!(String::from_utf8(ran.debugged.lines(|d| &p.names[d.0 as usize])).unwrap(), want);
+}
+
 #[test]
 fn a_mistake_in_a_text_is_found_on_its_line() {
     let body = |lines: &str| wrong(&format!("fn main() {{\n{lines}\n}}\n"));
@@ -85,6 +99,7 @@ fn a_mistake_in_a_text_is_found_on_its_line() {
     assert_eq!(body("  %0 = not 300u8\n  return"), "line 2: 300 doesn't fit");
     assert_eq!(body("  live _0: i64\n  print_i64 _0\n  return"), "line 3: _0 is read and may hold nothing");
     assert_eq!(body("  print true\n  return"), "line 2: bool where str is needed");
+    assert_eq!(body("  debug 1u8\n  return"), "line 2: u8 where i64 is needed");
     assert_eq!(body("  break '0"), "line 2: no loop around this is named '0");
     assert_eq!(body("  } else {\n  return"), "line 2: expected `fn` or `struct`, found `else`");
     assert_eq!(body("  print \"a\n  return"), "line 2: a string doesn't end");
@@ -231,7 +246,10 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
                 put(Op::CallInto { callee, args, to: LocalId(0) });
             }
             Op::CallInto { callee, args, to } => {
-                put(Op::Call { callee, args });
+                // What was generic may give a value, which a region that is left needn't use.
+                if !is_value(&b.types, b.callees[callee.index()].ret) {
+                    put(Op::Call { callee, args });
+                }
                 put(Op::CallInto { callee, args: ArgsId(nowhere), to });
             }
             Op::OnExit { exit, end, to } => {
@@ -288,7 +306,7 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
     }
     for i in 0..b.structs.len() {
         add(&mut all, b, &(i, "another struct"), |b| b.structs[i].of.def = DefId(nowhere));
-        add(&mut all, b, &(i, "a struct given types"), |b| b.structs[i].of.args.start = 1);
+        add(&mut all, b, &(i, "a struct given types"), |b| b.structs[i].of.args = Args::from_number(nowhere));
         add(&mut all, b, &(i, "fields more"), |b| b.structs[i].fields.len += 1);
     }
     add(&mut all, b, &"no operations", |b| b.insts.clear());
@@ -309,7 +327,8 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
 fn what_the_builder_makes_is_valid_and_any_one_change_to_it_is_refused() {
     let mut tried = 0;
     let files = FILES.iter().map(|(text, _)| parse(text).unwrap());
-    for p in (0..60).map(sample::program).chain(files) {
+    let generic = (0..60).map(sample::generic).flat_map(|(p, by_hand)| [p, by_hand]);
+    for p in (0..60).map(sample::program).chain(files).chain(generic) {
         for (_, body) in &p.bodies {
             assert_eq!(validate(body), Ok(()));
             assert_eq!(validate_calls(body, &|d| Code::body(&p, d)), Ok(()));
@@ -396,8 +415,8 @@ fn what_is_deep_or_long_is_no_trouble() {
     const N: u32 = 10_000;
     // Structs in each other, the outermost first, on a stack smaller than a worker's.
     let mut types = Types::default();
-    let outer = types.add_kind(TypeKind::Struct(DefId(0)));
-    let mut fields: Vec<Ty> = (1..N).map(|i| types.add_kind(TypeKind::Struct(DefId(i)))).collect();
+    let outer = types.add_kind(TypeKind::Struct(DefId(0).into()));
+    let mut fields: Vec<Ty> = (1..N).map(|i| types.add_kind(TypeKind::Struct(DefId(i).into()))).collect();
     fields.push(Ty::I64);
     let defs = Chain(fields, types.clone());
     let made = move || {

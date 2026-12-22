@@ -779,6 +779,7 @@ impl Lower<'_> {
         match which {
             check::Builtin::Print => self.r.b.print(arg),
             check::Builtin::PrintI64 => self.r.b.print_i64(arg),
+            check::Builtin::Debug => self.r.b.debug(arg),
             check::Builtin::AllocArray => {
                 let ty = self.ty(ty);
                 return self.r.b.alloc_array(arg, ty);

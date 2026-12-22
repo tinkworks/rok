@@ -59,7 +59,7 @@ fn verify(view: View<'_>, body: &Body) {
             ExprKind::Str(i) => e.ty == Ty::STR && body.string(i).len() < 1000,
             ExprKind::Local(l) => body.locals[l.0 as usize].ty == e.ty,
             ExprKind::Field { base, index } => match t.kind(ty(base)) {
-                TypeKind::Struct(def) => {
+                TypeKind::Struct(Instance { def, .. }) => {
                     let sig = view.signature(def).unwrap();
                     theirs(sig, sig.fields()[index as usize].ty) == shown(e.ty)
                 }
@@ -109,6 +109,7 @@ fn verify(view: View<'_>, body: &Body) {
                 match which {
                     Builtin::Print => fits(arg, Ty::STR) && e.ty == Ty::UNIT,
                     Builtin::PrintI64 => fits(arg, Ty::I64) && e.ty == Ty::UNIT,
+                    Builtin::Debug => [Ty::I64, Ty::U64, Ty::BOOL, Ty::STR, Ty::NEVER].contains(&ty(arg)) && e.ty == Ty::UNIT,
                     Builtin::AllocArray => (int(ty(arg)) || ty(arg) == Ty::NEVER) && shown(e.ty).starts_with("&mut ["),
                     Builtin::Len => {
                         let slice = |to| matches!(t.kind(to), TypeKind::Slice { .. });
@@ -122,7 +123,7 @@ fn verify(view: View<'_>, body: &Body) {
             }
             ExprKind::Convert { of, .. } => (int(ty(of)) || ty(of) == Ty::NEVER) && int(e.ty),
             ExprKind::Struct { inits } => {
-                let TypeKind::Struct(def) = t.kind(e.ty) else { panic!("a struct has a struct's type") };
+                let TypeKind::Struct(Instance { def, .. }) = t.kind(e.ty) else { panic!("a struct has a struct's type") };
                 let sig = view.signature(def).unwrap();
                 let mut given: Vec<u32> = body.inits(inits).iter().map(|i| i.field).collect();
                 given.sort_unstable();
@@ -595,6 +596,8 @@ fn a_fix_makes_the_error_go_away() {
             "fn f(p: i64, c: bool) {     if c { let _ = p; } else {  } }",
         ),
         ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x = g(); }", "fn g() -> i64 { 1 } fn f() {  let _ = g(); }"),
+        ("fn f() { let x = { print(\"a\"); 1 }; }", "fn f() { let _ = { print(\"a\"); 1 }; }"),
+        ("fn f() { let x = { debug(1); 1 }; }", "fn f() { let _ = { debug(1); 1 }; }"),
         // `n` is still read, though what is taken out reads it, and is in something else that is.
         (
             "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; last = if n > 1 { let d = last ^ n; n } else { 0 }; n }",

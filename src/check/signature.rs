@@ -78,7 +78,7 @@ impl Reader<'_, '_> {
             Kind::NameType => {
                 let Some(name) = self.ast.name(node) else { return Ty::ERROR };
                 builtin_type(name)
-                    .or_else(|| (self.named)(node, name).map(|def| self.types.intern(TypeKind::Struct(def))))
+                    .or_else(|| (self.named)(node, name).map(|def| self.types.intern(TypeKind::Struct(def.into()))))
                     .unwrap_or(Ty::ERROR)
             }
             Kind::ArrayType => {

@@ -4,7 +4,7 @@ use super::Checker;
 use crate::check::Env;
 use crate::check::body::{Builtin, ExprId, ExprKind, List};
 use crate::check::code::{Code, Diagnostic, Place};
-use crate::check::types::{Space, Ty, TypeKind, index};
+use crate::check::types::{Instance, Space, Ty, TypeKind, index};
 use crate::query::Cycle;
 use crate::syntax::NodeId;
 
@@ -67,7 +67,7 @@ impl<'a, E: Env<'a>> Checker<'_, 'a, E> {
             };
             return Ok(Diagnostic::new(Code::NotCopyable, at, format!("{shown} can't be copied: {why}")));
         }
-        if let TypeKind::Struct(def) = kind
+        if let TypeKind::Struct(Instance { def, .. }) = kind
             && self.signature(def)?.fields().iter().any(|f| *f.name == *name)
         {
             let message = format!("`{name}` is a field of {shown}, not a function: leave out the `()` to read it");

@@ -159,7 +159,7 @@ unless its own signature says so. (A function type that needs one has to say so 
 reads the callee's signature and never its body: an edit in a body can't make a contract ill-typed or impure. It can
 change what the contract says ([The hash](#the-hash-and-what-an-edit-costs)). A pure function may still have `mut`
 locals, stop or run for ever.
-Until capabilities exist, the built-in `print`, `print_i64` and `alloc_array` have to be listed as impure by
+Until capabilities exist, the built-in `print`, `print_i64`, `debug` and `alloc_array` have to be listed as impure by
 name, and whatever calls them found by reading bodies. So the first version of the check should allow only operators,
 `len`, `copy` and `old`.
 

@@ -52,6 +52,8 @@ pub enum Error {
     TooLarge,
     /// The locals kept in memory need more than a frame may hold: Cranelift's limit, 1 GiB on x86-64.
     FrameTooLarge,
+    /// It has a `debug`, which no release build may have (the owner's decision, docs/capabilities.md).
+    Debug,
     /// Cranelift refused what it was given: a mistake in this back end.
     Cranelift(String),
     Artifact(ArtifactError),
@@ -69,6 +71,7 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "the Cranelift back end can't make code for {what} yet"),
             Self::TooLarge => f.write_str("a type is too large for the address space"),
             Self::FrameTooLarge => f.write_str("a function's frame is too large: its locals need more than 1 GiB of stack"),
+            Self::Debug => f.write_str("a release build can't have a `debug`: remove it"),
             Self::Cranelift(e) => write!(f, "Cranelift refused the code made for it, which is a mistake in this back end: {e}"),
             Self::Artifact(e) => e.fmt(f),
         }
@@ -131,6 +134,9 @@ impl Cranelift {
     ///
     /// A source mark holds the number of a node of the definition's tree, as the MIR does.
     pub fn function(&mut self, store: &mut Artifacts, symbols: Symbols<'_>, def: DefId, body: &Body) -> Result<Made, Error> {
+        if body.type_params > 0 {
+            return Err(Error::Unsupported("a function whose type parameters aren't filled in"));
+        }
         shape::supported(&body.types)?;
         let layouts = Layouts::new(body, store.target()).ok_or(Error::TooLarge)?;
         let own = symbols(store, def)?;
@@ -141,8 +147,9 @@ impl Cranelift {
             UserFuncName::user(0, def.0),
             cranelift_codegen::ir::Signature::new(self.isa.default_call_conv()),
         );
-        let constants =
-            emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)?;
+        let constants = emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)
+            // What a function left halfway keeps in the builder would be the next one's.
+            .inspect_err(|_| self.builder = FunctionBuilderContext::new())?;
         let id = self.finish(store, own, &names)?;
         Ok(Made { id, constants })
     }

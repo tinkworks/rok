@@ -1,0 +1,25 @@
+struct P {
+    x: i64,
+}
+
+fn f(p: P, xs: &[i64], n: &u64) {
+    debug(p);
+//        ^ R0201 `debug` can show an integer, a `bool` or a string so far, found `P`: show its fields, each with a `debug` of its own
+    debug(xs);
+//        ^^ R0201 `debug` can show an integer, a `bool` or a string so far, found `&[i64]`: show a part of it
+    debug(n);
+//        ^ R0201 `debug` can show an integer, a `bool` or a string so far, found `&u64`: put `*` before it to read the value
+    debug(p.x);
+    debug([1, 2]);
+//        ^^^^^^ R0201 `debug` can show an integer, a `bool` or a string so far, found `[i64; 2]`: show a part of it
+    debug();
+//       ^^ R0204 `debug` takes 1 argument, found 0
+    debug(1, 2);
+//       ^^^^^^ R0204 `debug` takes 1 argument, found 2
+    debug(missing);
+//        ^^^^^^^ R0101 unknown name `missing`
+    let _ = debug(1) + 1;
+//          ^^^^^^^^ R0203 `+` takes integers, found `()`
+    let g = debug;
+//          ^^^^^ R0206 `debug` is a function, and functions aren't values yet: call it, `debug(…)`
+}
