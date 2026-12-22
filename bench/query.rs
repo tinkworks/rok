@@ -1,8 +1,8 @@
 //! Re-check time after an edit in one function body of the generated 100k-line program, through the
 //! query core (#4): `cargo bench --bench query`. See bench/README.md.
 //!
-//! A check asks every stage that exists (parse, items, each definition's parse, and the placeholder
-//! stages after it) for every definition, as a build would. Each run sets the file's new text and
+//! A check asks every stage that exists (parse, items, each definition's parse, its signature, its names and its
+//! types) for every definition, as a build would. Each run sets the file's new text and
 //! checks; the text is made before the clock starts. Prints the minimum and median.
 
 use std::hint::black_box;

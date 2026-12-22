@@ -1,0 +1,44 @@
+struct S {
+    a: &i64,
+//     ^^^^ R0213 a reference can't be stored in a struct, an array or a slice
+    b: [i64],
+//     ^^^^^ R0213 a slice has no size of its own: use an array, `[T; n]`
+    c: [&bool; 2],
+//      ^^^^^ R0213 a reference can't be stored in a struct, an array or a slice
+    d: [bool; 2],
+}
+
+fn f(a: [i64], b: &&i64, c: &[&i64], d: & &mut S) -> [bool] {
+//      ^^^^^ R0213 a slice has no size of its own: put `&` or `&mut` before it
+//                ^^^^^ R0213 a reference can't point to a reference
+//                            ^^^^ R0213 a reference can't be stored in a struct, an array or a slice
+//                                      ^^^^^^^^ R0213 a reference can't point to a reference
+//                                                   ^^^^^^ R0213 a slice has no size of its own: put `&` or `&mut` before it
+    let x: [i64] = 1;
+//         ^^^^^ R0213 a slice has no size of its own: put `&` or `&mut` before it
+    let y = &&a;
+    let z = &d;
+}
+
+fn g(xs: &mut [i64], n: &i64) {
+    let a = *xs;
+//          ^^^ R0213 a slice has no size of its own, so it can't be a value: put `&` or `&mut` before it
+    let b = &n;
+//          ^^ R0213 a reference can't point to a reference: leave out the `&`
+    let c = &&1;
+//          ^^^ R0213 a reference can't point to a reference: write one `&`
+    let d = [n, n];
+//           ^ R0213 an array can't hold `&i64`: its elements are numbers, `bool`s, structs and arrays
+//              ^ R0213 an array can't hold `&i64`: its elements are numbers, `bool`s, structs and arrays
+    let e = ["a"; 3];
+//           ^^^ R0213 an array can't hold a string literal: its elements are numbers, `bool`s, structs and arrays
+    let h = [print("a")];
+//           ^^^^^^^^^^ R0213 an array can't hold `()`: its elements are numbers, `bool`s, structs and arrays
+    let i = &"text";
+//          ^^^^^^^ R0213 a reference points to a number, a `bool`, a struct, an array or a slice
+    *xs = *xs;
+//  ^^^ R0213 a slice can't be assigned as a whole: assign to its elements
+    let j = { *xs };
+//            ^^^ R0213 a slice has no size of its own, so it can't be a value: put `&` or `&mut` before it
+    let k = &*xs;
+}

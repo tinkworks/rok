@@ -31,10 +31,9 @@ parameters; built-in `print_i64` and, for string literals only, `print` (#76); a
 as the only heap. No generics, traits, `String` or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
-aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write`, `exit` and `mmap` stubs
-(`alloc_array` never gives memory back in this milestone, #85). Borrow checking and building the MIR are #5's last
-step, so #6 starts from a finished MIR. Queries, the definition store and in-place patching are there from the start,
-however simple.
+aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write`, `exit` and, for
+`alloc_array`, `mmap` stubs. Borrow checking and building the MIR ([mir.md](mir.md)) are #5's last step, so #6 starts
+from a finished MIR. Queries, the definition store and in-place patching are there from the start, however simple.
 
 Programs: hello world, `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
 functions for throughput. The milestone is met when, on the same machine and harness as the baseline:
@@ -264,7 +263,9 @@ logging rules; and testing `secret` code for timing on the machine code.
     function checks nothing on entry, unless its frame is larger than the guard page: then it touches each page of
     the frame in order, so it can't step over the guard (#6). Before the design is final, a benchmark against
     tokio [N6] has to confirm it, on throughput, latency, and memory with 100,000 idle connections, naming the page
-    size: at one 16 KB page each, stacks alone would take 1.6 GB on Apple silicon.
+    size. A first prototype is as fast as tokio and holds 100,000 idle connections in 206 MB with small packed stacks,
+    1,574 MB with ordinary ones, and 163 MB in tokio (**measured**, #57). So a task gets a small stack where its size is
+    proved, and a larger one elsewhere; rok can say which tasks need a large one, and why.
 16. **Encryption from proven algorithms, and TLS in rok.** The core arithmetic uses algorithms from projects with
     machine-checked proofs, such as fiat-crypto and s2n-bignum [N1, N2]; we don't invent any. Their proofs cover
     their own code: fiat-crypto's generated arithmetic, and s2n-bignum's machine code. They don't cover code we
@@ -483,6 +484,13 @@ breaking code. The subset under First milestone says what is built first; most o
   
 - **A name is private to its module** unless marked `pub`.
 - **`main` lists what the program may touch:** `fn main() needs Fs, Net`. Anything else is refused.
+- **Printing needs `Out`,** which `main` always has, so hello world lists nothing. `debug(x)` works anywhere without it:
+  it writes to a separate stream, a release build refuses it, and it never shows a secret. A line from it may not appear
+  when rok reuses a result.
+- **A system library is declared where it is used** (#41): `extern framework "Metal" { fn … }` names the library and the
+  functions called.
+- **A macro looks like a function over pieces of code** (#30): `macro assert(cond: expr) -> stmts { … }`, called as
+  `assert!(total == 10)`.
 - **Dev builds can optimize the parts you pick:** libraries, and the modules a project lists, are compiled with
   optimizations and kept in the shared cache, so the code being edited still compiles at once.
 - **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder without
@@ -516,7 +524,7 @@ Not decided by the owner, but taken as usual unless they object:
 - modules that a dev build optimizes still check overflow, and their generics are specialized;
 - the build folder is `build/` where `rok build` runs.
 
-Not decided yet: whether `print` needs a capability, how a private value behaves in `f"…"` (#65), what overflow,
+Not decided yet: how a private value behaves in `f"…"` (#65), what overflow,
 division by zero and failed conversions do in a GPU kernel, how a loop opts in to grouped float sums, and whether
 "foreign" in the rule about traits means another module or another project.
 

@@ -1,0 +1,566 @@
+//! Bodies as they come out, and generated programs: right ones, ones with one mistake and nonsense.
+
+use std::fmt::Write as _;
+
+use super::*;
+use crate::query::{Db, QueryKind, View};
+use crate::testgen::{Mistake, Rng, damaged, mixed, program, typed};
+
+fn db(files: &[impl AsRef<str>]) -> Db {
+    let mut db = Db::new();
+    db.set_threads(1);
+    for (i, text) in files.iter().enumerate() {
+        db.set_source(&format!("m{i}.rok"), text.as_ref().to_string()).unwrap();
+    }
+    db
+}
+
+fn defs(view: View<'_>) -> impl Iterator<Item = DefId> {
+    view.files().iter().flat_map(move |&f| view.items(f).defs.iter().copied())
+}
+
+/// Every diagnostic: its definition's name, its code and its message.
+fn errors(view: View<'_>) -> Vec<(DefId, String)> {
+    let of = |def| {
+        let checked = view.type_check(def).unwrap();
+        checked.diagnostics.iter().map(move |d| {
+            let shown = view.show(def, d).unwrap();
+            (def, format!("{} {}", shown.code.as_str(), shown.main.message))
+        })
+    };
+    defs(view).flat_map(of).collect()
+}
+
+/// Reads a finished body with rules of its own: the types of an expression and its parts must agree, as the
+/// next stages take for granted. Shares nothing with the checker but the types.
+#[expect(clippy::too_many_lines, clippy::many_single_char_names, reason = "one rule for each kind of expression")]
+fn verify(view: View<'_>, body: &Body) {
+    let t = &body.types;
+    let ty = |e: ExprId| body.expr(e).ty;
+    let shown = |ty: Ty| t.show(ty, &|d| view.def_key(d).name);
+    // Of another definition's type, by its text.
+    let theirs = |sig: &Sig, ty: Ty| sig.types.show(ty, &|d| view.def_key(d).name);
+    let fits = |e: ExprId, want: Ty| ty(e) == want || ty(e) == Ty::NEVER;
+    let int = |ty: Ty| ty == Ty::I64 || ty == Ty::U64;
+    let mut uses = vec![0; body.exprs().len()];
+    for (i, e) in body.exprs().iter().enumerate() {
+        body.parts(e.kind, |p| {
+            assert!(p.index() < i, "a part comes before the whole");
+            uses[p.index()] += 1;
+        });
+        let ok = match e.kind {
+            ExprKind::Error => false,
+            ExprKind::Int { value, negative } => match e.ty {
+                Ty::I64 => i64::try_from(if negative { -i128::from(value) } else { i128::from(value) }).is_ok(),
+                _ => e.ty == Ty::U64 && !negative,
+            },
+            ExprKind::Bool(_) => e.ty == Ty::BOOL,
+            ExprKind::Str(i) => e.ty == Ty::STR && body.string(i).len() < 1000,
+            ExprKind::Local(l) => body.locals[l.0 as usize].ty == e.ty,
+            ExprKind::Field { base, index } => match t.kind(ty(base)) {
+                TypeKind::Struct(def) => {
+                    let sig = view.signature(def).unwrap();
+                    theirs(sig, sig.fields()[index as usize].ty) == shown(e.ty)
+                }
+                _ => false,
+            },
+            ExprKind::Index { base, index } => {
+                (int(ty(index)) || ty(index) == Ty::NEVER)
+                    && matches!(t.kind(ty(base)), TypeKind::Array { elem, .. } | TypeKind::Slice { elem } if elem == e.ty)
+            }
+            ExprKind::Deref(of) => matches!(t.kind(ty(of)), TypeKind::Ref { to, .. } if to == e.ty),
+            ExprKind::Ref { mutable, to } => matches!(t.kind(e.ty), TypeKind::Ref { mutable: m, to: x, .. } if m == mutable && x == ty(to)),
+            ExprKind::Coerce(of) => match (t.kind(ty(of)), t.kind(e.ty)) {
+                (TypeKind::Ref { mutable: m, to: a, .. }, TypeKind::Ref { mutable: n, to: b, .. }) => {
+                    let unsized_ =
+                        matches!((t.kind(a), t.kind(b)), (TypeKind::Array { elem: x, .. }, TypeKind::Slice { elem: y }) if x == y);
+                    m >= n && ty(of) != e.ty && (a == b || unsized_)
+                }
+                _ => false,
+            },
+            ExprKind::Unary { op, of } => {
+                fits(of, e.ty) && (e.ty == Ty::I64 || e.ty == Ty::NEVER || (op == UnOp::Not && (e.ty == Ty::U64 || e.ty == Ty::BOOL)))
+            }
+            ExprKind::Binary { op, left, right } => {
+                let (l, r) = (ty(left), ty(right));
+                let same = l == r || l == Ty::NEVER || r == Ty::NEVER;
+                match op {
+                    BinOp::And | BinOp::Or => fits(left, Ty::BOOL) && fits(right, Ty::BOOL) && e.ty == Ty::BOOL,
+                    BinOp::Shl | BinOp::Shr => fits(left, e.ty) && (int(r) || r == Ty::NEVER),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => same && e.ty == Ty::BOOL,
+                    _ => fits(left, e.ty) && fits(right, e.ty),
+                }
+            }
+            ExprKind::Assign { to, value } => (fits(value, ty(to)) || ty(to) == Ty::NEVER) && e.ty == Ty::UNIT,
+            ExprKind::AssignOp { op, to, value } => {
+                (fits(value, ty(to)) || ty(to) == Ty::NEVER || matches!(op, BinOp::Shl | BinOp::Shr) && int(ty(value))) && e.ty == Ty::UNIT
+            }
+            ExprKind::Call { def, args } => {
+                let sig = view.signature(def).unwrap();
+                let SigKind::Fn { params, ret } = &sig.kind else { panic!("a call of a struct") };
+                let args = body.list(args);
+                args.len() == params.len()
+                    && args.iter().zip(params).all(|(&a, p)| ty(a) == Ty::NEVER || shown(ty(a)) == theirs(sig, p.ty))
+                    && theirs(sig, *ret) == shown(e.ty)
+            }
+            ExprKind::CallBuiltin { which, args } => {
+                let &[arg] = body.list(args) else { panic!("one argument each") };
+                match which {
+                    Builtin::Print => fits(arg, Ty::STR) && e.ty == Ty::UNIT,
+                    Builtin::PrintI64 => fits(arg, Ty::I64) && e.ty == Ty::UNIT,
+                    Builtin::AllocArray => (int(ty(arg)) || ty(arg) == Ty::NEVER) && shown(e.ty).starts_with("&mut ["),
+                    Builtin::ToI64 | Builtin::ToU64 => false,
+                }
+            }
+            ExprKind::Convert { of, .. } => (int(ty(of)) || ty(of) == Ty::NEVER) && int(e.ty),
+            ExprKind::Struct { inits } => {
+                let TypeKind::Struct(def) = t.kind(e.ty) else { panic!("a struct has a struct's type") };
+                let sig = view.signature(def).unwrap();
+                let mut given: Vec<u32> = body.inits(inits).iter().map(|i| i.field).collect();
+                given.sort_unstable();
+                given.iter().map(|&i| i as usize).eq(0..sig.fields().len())
+                    && body
+                        .inits(inits)
+                        .iter()
+                        .all(|i| ty(i.value) == Ty::NEVER || shown(ty(i.value)) == theirs(sig, sig.fields()[i.field as usize].ty))
+            }
+            ExprKind::Array { elems } => {
+                matches!(t.kind(e.ty), TypeKind::Array { elem, len } if len == elems.len() as u64 && body.list(elems).iter().all(|&x| fits(x, elem)))
+            }
+            ExprKind::Repeat { value } => matches!(t.kind(e.ty), TypeKind::Array { elem, .. } if fits(value, elem)),
+            ExprKind::Block { value, .. } => value.map_or(e.ty == Ty::UNIT || e.ty == Ty::NEVER, |v| ty(v) == e.ty),
+            ExprKind::Let { local, init } => {
+                let l = body.locals[local.0 as usize];
+                e.ty == Ty::UNIT
+                    && l.node == e.node
+                    && init.is_none_or(|i| fits(i, l.ty))
+                    && !matches!(t.kind(l.ty), TypeKind::Slice { .. })
+            }
+            ExprKind::If { cond, then, other } => {
+                fits(cond, Ty::BOOL) && fits(then, e.ty) && other.map_or(e.ty == Ty::UNIT, |o| fits(o, e.ty))
+            }
+            ExprKind::While { cond, body } => fits(cond, Ty::BOOL) && fits(body, Ty::UNIT) && e.ty == Ty::UNIT,
+            ExprKind::Loop { body: inner, breaks } => {
+                fits(inner, Ty::UNIT)
+                    && (!breaks.is_empty() || e.ty == Ty::NEVER)
+                    && body.list(breaks).iter().all(|&b| match body.expr(b).kind {
+                        ExprKind::Break(None) => e.ty == Ty::UNIT,
+                        ExprKind::Break(Some(v)) => fits(v, e.ty),
+                        _ => false,
+                    })
+            }
+            ExprKind::Break(_) | ExprKind::Continue | ExprKind::Return(_) => e.ty == Ty::NEVER,
+        };
+        assert!(ok, "{i}: {e:?} of type {} in {body:?}", shown(e.ty));
+    }
+    // One tree, with nothing left over.
+    let root = uses.pop().unwrap();
+    assert_eq!((root, body.root.index()), (0, body.exprs().len() - 1));
+    assert!(uses.iter().all(|&n| n == 1), "{uses:?}");
+}
+
+/// A body on one line, with the type of each `let` and each conversion.
+fn dump(view: View<'_>, body: &Body, e: ExprId) -> String {
+    let d = |e: ExprId| dump(view, body, e);
+    let ty = |t: Ty| body.types.show(t, &|d| view.def_key(d).name);
+    let all = |l: List| body.list(l).iter().map(|&e| d(e)).collect::<Vec<_>>().join(", ");
+    let maybe = |e: Option<ExprId>| e.map_or_default(|e| format!(" {}", d(e)));
+    let Expr { kind, ty: of, .. } = body.expr(e);
+    match kind {
+        ExprKind::Int { value, negative } => format!("{}{value}{}", if negative { "-" } else { "" }, ty(of)),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Str(i) => format!("{:?}", body.string(i)),
+        ExprKind::Local(l) => format!("_{}", l.0),
+        ExprKind::Field { base, index } => format!("{}.{index}", d(base)),
+        ExprKind::Index { base, index } => format!("{}[{}]", d(base), d(index)),
+        ExprKind::Deref(x) => format!("(*{})", d(x)),
+        ExprKind::Ref { mutable, to } => format!("&{}{}", if mutable { "mut " } else { "" }, d(to)),
+        ExprKind::Coerce(x) => format!("<{}>{}", ty(of), d(x)),
+        ExprKind::Unary { op, of } => format!("{op:?}({})", d(of)),
+        ExprKind::Binary { op, left, right } => format!("{op:?}({}, {})", d(left), d(right)),
+        ExprKind::Assign { to, value } => format!("{} = {}", d(to), d(value)),
+        ExprKind::AssignOp { op, to, value } => format!("{} {op:?}= {}", d(to), d(value)),
+        ExprKind::Call { def, args } => format!("{}({})", view.def_key(def).name, all(args)),
+        ExprKind::CallBuiltin { which, args } => format!("{}!({})", which.name(), all(args)),
+        ExprKind::Convert { how, of: x } => format!("{}:{how:?}({})", ty(of), d(x)),
+        ExprKind::Struct { inits } => {
+            let inits = body.inits(inits).iter().map(|i| format!("{}: {}", i.field, d(i.value)));
+            format!("{}{{{}}}", ty(of), inits.collect::<Vec<_>>().join(", "))
+        }
+        ExprKind::Array { elems } => format!("[{}]", all(elems)),
+        ExprKind::Repeat { value } => format!("{}x{}", ty(of), d(value)),
+        ExprKind::Block { stmts, value } => {
+            let mut out = String::from("{");
+            body.list(stmts).iter().for_each(|&s| write!(out, "{}; ", d(s)).unwrap());
+            out + &value.map_or_default(d) + "}"
+        }
+        ExprKind::Let { local, init } => {
+            format!("_{}: {}{}", local.0, ty(body.locals[local.0 as usize].ty), init.map_or_default(|i| format!(" = {}", d(i))))
+        }
+        ExprKind::If { cond, then, other } => {
+            format!("if {} {}{}", d(cond), d(then), other.map_or_default(|o| format!(" else {}", d(o))))
+        }
+        ExprKind::While { cond, body } => format!("while {} {}", d(cond), d(body)),
+        ExprKind::Loop { body, breaks } => format!("loop/{} {}", breaks.len(), d(body)),
+        ExprKind::Break(v) => format!("break{}", maybe(v)),
+        ExprKind::Continue => "continue".into(),
+        ExprKind::Return(v) => format!("return{}", maybe(v)),
+        ExprKind::Error => "error".into(),
+    }
+}
+
+#[test]
+fn a_body_says_what_the_text_leaves_unsaid() {
+    let others = "struct P { x: i64, ok: bool }\nfn g(p: &P, xs: &[i64]) -> u64 { 0 }\n";
+    for (text, want) in [
+        ("fn f(p: &mut P, b: &mut [i64]) { p.x += b[1]; g(p, b); }", "{(*_0).0 Add= (*_1)[1i64]; g(<&P>_0, <&[i64]>_1); }"),
+        (
+            "fn f() { let a = [1, 2]; g(&P { ok: true, x: -(1) }, &a); }",
+            "{_0: [i64; 2] = [1i64, 2i64]; g(&P{1: true, 0: -1i64}, <&[i64]>&_0); }",
+        ),
+        ("fn f(u: u64) -> bool { 1 + 2 < u && (1 << 3) != u }", "{And(Lt(Add(1u64, 2u64), _0), Ne(Shl(1u64, 3i64), _0))}"),
+        (
+            "fn f() -> u64 { loop { if true { break 1 } break u64(2 + 3); } }",
+            "{loop/2 {if true {break 1u64}; break u64:Stop(Add(2i64, 3i64)); }}",
+        ),
+        (
+            "fn f() -> [u64; 2] { let x: [u64; 2] = [{ 7 }; 2]; if false { x } else { return [0, 1]; } }",
+            "{_0: [u64; 2] = [u64; 2]x{7u64}; if false {_0} else {return [0u64, 1u64]; }}",
+        ),
+        (
+            "fn f() { let x = 1; let x = !x; print(\"\\x41\"); let y: &[bool] = alloc_array(x); }",
+            "{_0: i64 = 1i64; _1: i64 = Not(_0); print!(\"A\"); _2: &[bool] = <&[bool]>alloc_array!(_1); }",
+        ),
+        ("fn f(mut a: P) { ; while a.ok { continue; } a = P { x: 1, ok: false } }", "{while _0.1 {continue; }; _0 = P{0: 1i64, 1: false}}"),
+    ] {
+        let mut db = db(&[text, others]);
+        let view = db.sync();
+        assert_eq!(errors(view), [], "{text}");
+        let body = view.type_check(defs(view).next().unwrap()).unwrap().body().unwrap();
+        verify(view, body);
+        assert_eq!(dump(view, body, body.root), want);
+    }
+}
+
+#[test]
+fn a_parameter_or_a_let_says_whether_it_is_mut() {
+    let mut db = db(&["fn f(a: i64, mut b: i64) { let c = 1; let mut d = 2; }"]);
+    let view = db.sync();
+    let body = view.type_check(defs(view).next().unwrap()).unwrap().body().unwrap();
+    assert_eq!(body.locals.iter().map(|l| l.mutable).collect::<Vec<_>>(), [false, true, false, true]);
+    assert_eq!(body.params, 2);
+}
+
+/// Bytes give the value back, in a database that numbers definitions otherwise, and no other bytes do.
+fn persists(files: &[String]) {
+    let mut one = db(files);
+    let mut other = db(&[] as &[&str]);
+    for (i, text) in files.iter().enumerate().rev() {
+        other.set_source(&format!("m{i}.rok"), text.clone()).unwrap();
+        other.sync();
+    }
+    let (one, other) = (one.sync(), other.sync());
+    for (&a, &b) in one.files().iter().zip(other.files()) {
+        for (&a, &b) in one.items(a).defs.iter().zip(other.items(b).defs.iter()) {
+            assert_eq!(one.def_key(a), other.def_key(b));
+            for kind in [QueryKind::Signature, QueryKind::Resolve, QueryKind::TypeCheck] {
+                assert_eq!(one.said(kind, a), other.said(kind, b), "{}", kind.name());
+            }
+            let write = |def: DefId, out: &mut Vec<u8>| out.extend_from_slice(&def.0.to_le_bytes());
+            let read = |from: &mut &[u8]| {
+                let (head, rest) = from.split_first_chunk()?;
+                *from = rest;
+                Some(DefId(u32::from_le_bytes(*head)))
+            };
+            let (checked, resolved) = (one.type_check(a).unwrap(), one.resolve(a).unwrap());
+            let bytes = encode_checked(checked, &write);
+            assert_eq!(decode_checked(&bytes, &read).as_ref(), Some(checked));
+            assert_eq!(decode_resolved(&encode_resolved(resolved, &write), &read).as_ref(), Some(resolved));
+            for cut in [0, bytes.len() / 2, bytes.len() - 1] {
+                assert_eq!(decode_checked(&bytes[..cut], &read), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_typed_programs_have_no_error_and_their_bodies_hold_together() {
+    let mut exprs = 0;
+    for seed in 0..1500 {
+        let p = typed(seed);
+        let mut db = db(&p.files);
+        let view = db.sync();
+        assert_eq!(errors(view), [], "seed {seed}:\n{}", p.files.join("//#\n"));
+        for def in defs(view) {
+            assert!(!view.type_check(def).unwrap().broken, "seed {seed}: a syntax error in\n{}", p.files.join("//#\n"));
+            if let Some(body) = view.type_check(def).unwrap().body() {
+                verify(view, body);
+                exprs += body.exprs().len();
+            }
+        }
+        if seed % 20 == 0 {
+            persists(&p.files);
+        }
+    }
+    assert!(exprs > 50_000, "{exprs} expressions");
+}
+
+#[test]
+fn one_word_changed_is_one_error_in_that_definition() {
+    let mut tried = 0;
+    for seed in 0..400 {
+        let p = typed(seed);
+        let mut db = db(&p.files);
+        for m in &p.mistakes {
+            let Mistake { file, start, end, word } = *m;
+            let path = format!("m{file}.rok");
+            let mut text = p.files[file].clone();
+            text.replace_range(start..end, word);
+            db.set_source(&path, text.clone()).unwrap();
+            let view = db.sync();
+            let found = errors(view);
+            assert_eq!(found.len(), 1, "seed {seed}, {word} at {start}: {found:?} in\n{text}");
+            let (at, span) = view
+                .node_span(found[0].0, crate::syntax::NodeId(view.def_syntax(found[0].0).unwrap().0.as_ref().unwrap().tree.root().0))
+                .unwrap();
+            assert_eq!(view.path(at), path);
+            assert!(span.start as usize <= start && start < span.end as usize, "seed {seed}: the error is in another definition");
+            db.set_source(&path, p.files[file].clone()).unwrap();
+            tried += 1;
+        }
+    }
+    assert!(tried > 2000, "{tried} mistakes");
+}
+
+#[test]
+fn nonsense_never_panics_and_is_never_let_through() {
+    let mut rng = Rng(7);
+    let (mut kept, mut whole) = (0, 0);
+    for seed in 0..3000 {
+        let texts = match seed % 3 {
+            0 => vec![program(seed, false)],
+            1 => vec![damaged(seed, &mut rng)],
+            // A typed program with a piece of it moved.
+            _ => {
+                let mut files = typed(seed).files;
+                let text = &mut files[0];
+                let [a, b, c] = [(); 3].map(|()| (0..=rng.below(text.len() + 1)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0));
+                let piece: String = text[a.min(b)..a.max(b)].chars().take(40).collect();
+                text.insert_str(c, &piece);
+                files
+            }
+        };
+        let mut db = db(&texts);
+        let view = db.sync();
+        errors(view);
+        for def in defs(view) {
+            let checked = view.type_check(def).unwrap();
+            let syntax = view.def_syntax(def).unwrap().0.as_ref().unwrap().tree.diagnostics().len();
+            assert!(syntax == 0 || checked.broken);
+            kept += usize::from(syntax > 0 && !checked.diagnostics.is_empty());
+            if let Some(body) = checked.body() {
+                verify(view, body);
+                whole += 1;
+            }
+        }
+        if seed % 50 == 0 {
+            persists(&texts);
+        }
+    }
+    assert!(kept > 50 && whole > 300, "{kept} definitions with both kinds of error, {whole} with none");
+}
+
+/// Every kind of expression in every place, whatever its type: what is let through holds together, and what isn't
+/// says why.
+#[test]
+fn expressions_put_together_blindly_are_right_or_reported() {
+    let mut whole = 0;
+    for seed in 0..40_000 {
+        let text = mixed(seed);
+        let mut db = db(&[&text]);
+        let view = db.sync();
+        let found = errors(view);
+        for def in defs(view) {
+            let checked = view.type_check(def).unwrap();
+            assert_eq!(view.def_syntax(def).unwrap().0.as_ref().unwrap().tree.diagnostics().len(), 0, "{text}");
+            assert_eq!(checked.broken, found.iter().any(|e| e.0 == def), "seed {seed}: {found:?} in {text}");
+            if view.def_key(def).name == "f"
+                && let Some(body) = checked.body()
+            {
+                verify(view, body);
+                whole += 1;
+            }
+        }
+    }
+    assert!(whole > 1500, "{whole} right");
+}
+
+/// A function that uses something wrong isn't compiled, and says nothing: the error is told where it is.
+#[test]
+fn what_uses_something_wrong_has_no_body() {
+    for (wrong, f) in [
+        ("fn g() -> Foo { 1 }", "fn f() { g(); }"),
+        ("fn g(x: Foo) {}", "fn f() { if true { g(1); } }"),
+        ("fn g() -> Foo { 1 }", "fn f() { let x = if true { g() } else { [1][0] }; }"),
+        ("fn g(x: i64 y: i64) {}", "fn f() { g(1, 2); }"),
+        ("struct A { a: A }", "fn f(a: A) {}"),
+        ("struct A { b: [B; 2] } struct B { a: A }", "fn f(b: &B) { let x = 1; }"),
+        ("struct A { a: A } struct B { a: A } struct C { b: [B; 1] }", "fn f(c: &[C]) {}"),
+        ("struct A { a: A } fn g(a: &A) {}", "fn f() { g(return); }"),
+        ("struct A { a: Foo } struct B { a: A }", "fn f(b: &B) {}"),
+        ("struct A { x: i64, x: i64 }", "fn f() { A { x: 1 }; }"),
+        ("struct A { x: i64 y: i64 }", "fn f(a: &A) -> i64 { a.x }"),
+    ] {
+        let mut db = db(&[f, wrong]);
+        let view = db.sync();
+        let checked = view.type_check(defs(view).next().unwrap()).unwrap();
+        assert_eq!((checked.diagnostics.len(), checked.broken, checked.body()), (0, true, None), "{f} with {wrong}");
+        let syntax = |d: DefId| !view.def_syntax(d).unwrap().0.as_ref().unwrap().tree.diagnostics().is_empty();
+        assert!(!errors(view).is_empty() || defs(view).any(syntax), "{wrong} says nothing");
+    }
+    // Nor is a struct right that holds a wrong one.
+    let mut holds = db(&["struct B { a: [A; 2] }", "struct A { a: Foo }"]);
+    let view = holds.sync();
+    let b = view.type_check(defs(view).next().unwrap()).unwrap();
+    assert_eq!((b.diagnostics.len(), b.broken), (0, true));
+    // What is wrong inside a body is no concern of its callers, and neither is a struct found twice.
+    for (other, f) in [
+        ("fn g() -> i64 { true }", "fn f() { g(); }"),
+        ("fn g() -> i64 { 1 + }", "fn f() { g(); }"),
+        ("struct A { x: i64 } struct B { a: A, b: [A; 2] } struct C { b: B, a: A }", "fn f(c: C) -> i64 { c.b.a.x }"),
+    ] {
+        let mut db = db(&[f, other]);
+        let view = db.sync();
+        assert!(view.type_check(defs(view).next().unwrap()).unwrap().body().is_some(), "{f} with {other}");
+    }
+}
+
+fn last_of(body: &Body) -> usize {
+    body.exprs.len() - 1
+}
+
+type Break<'b> = &'b dyn Fn(&mut Body);
+
+thread_local! {
+    static SPOIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes a mistake in the checker's place, if this thread asked for it.
+pub(super) fn spoil(body: &mut Option<Body>) {
+    if SPOIL.get()
+        && let Some(e) = body.as_mut().and_then(|b| b.exprs.last_mut())
+    {
+        e.ty = infer::INT;
+    }
+}
+
+/// A body with a flaw is never handed on: a debug build stops, and any other says so.
+#[test]
+fn a_mistake_of_the_checker_gives_no_body() {
+    let mut db = db(&["fn f() {}"]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    SPOIL.set(true);
+    let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let checked = view.type_check(def).unwrap();
+        assert!(checked.broken && checked.body().is_none());
+        checked.diagnostics[0].message.clone()
+    }));
+    SPOIL.set(false);
+    assert_eq!(said.is_err(), cfg!(debug_assertions));
+    let said = said.unwrap_or_else(|panic| *panic.downcast::<String>().unwrap());
+    assert!(said.contains("never settled"), "{said}");
+}
+
+/// The last look at a body finds what the checker should never leave in one.
+#[test]
+fn a_body_with_a_flaw_is_found() {
+    let mut db = db(&["fn f(s: &[i64]) -> i64 { let x = [1]; &*s; while true { break; } *&2 }"]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    let (sig, body) = (view.signature(def).unwrap(), view.type_check(def).unwrap().body().unwrap());
+    assert_eq!(flaw::flaw(body, sig), None);
+    let the = |is: &dyn Fn(ExprKind) -> bool| body.exprs.iter().position(|e| is(e.kind)).unwrap();
+    let broke = the(&|k| matches!(k, ExprKind::Break(_)));
+    let whiles = the(&|k| matches!(k, ExprKind::While { .. }));
+    let truth = the(&|k| matches!(k, ExprKind::Bool(_)));
+    let ExprKind::Block { stmts, .. } = body.exprs[last_of(body)].kind else { unreachable!() };
+    let last = last_of(body);
+    let slice = (7..100).map(Ty).find(|&t| matches!(body.types.kind(t), TypeKind::Slice { .. })).unwrap();
+    let deref = body.exprs.iter().position(|e| e.ty == slice).unwrap();
+    let make: &[(&str, Break<'_>)] = &[
+        ("never settled", &|b| b.exprs[last].ty = infer::INT),
+        ("never settled", &|b| b.locals[1].ty = infer::EMPTY),
+        ("never settled", &|b| b.types.more[0].kind = TypeKind::Slice { elem: infer::ALLOC }),
+        ("never reported", &|b| b.exprs[0].ty = Ty::ERROR),
+        ("never reported", &|b| b.exprs[0].kind = ExprKind::Error),
+        ("never reported", &|b| b.locals[0].ty = Ty::ERROR),
+        ("can't be stored", &|b| b.types.more.push(TypeData { kind: TypeKind::Array { elem: slice, len: 1 }, marks: Marks(0) })),
+        ("can't be stored", &|b| b.types.more.push(TypeData { kind: TypeKind::Slice { elem: Ty::NEVER }, marks: Marks(0) })),
+        ("no size", &|b| b.locals[1].ty = slice),
+        ("never given", &|b| b.exprs[last].ty = slice),
+        // The `&` around it is another expression.
+        ("no size", &|b| b.exprs[deref + 1].kind = ExprKind::Coerce(ExprId::new(deref))),
+        ("never given", &|b| b.exprs[last].kind = ExprKind::Block { stmts, value: None }),
+        ("never given", &|b| b.exprs[last] = Expr { ty: Ty::UNIT, kind: ExprKind::Block { stmts, value: None }, ..b.exprs[last] }),
+        ("never given", &|b| b.exprs[last] = Expr { ty: Ty::NEVER, kind: ExprKind::Block { stmts, value: None }, ..b.exprs[last] }),
+        ("never given", &|b| b.exprs[broke].kind = ExprKind::Return(None)),
+        // It would end only if nothing left it.
+        ("never given", &|b| (b.exprs[truth].kind, b.exprs[truth].ty, b.exprs[whiles].ty) = (ExprKind::Break(None), Ty::NEVER, Ty::NEVER)),
+        ("never given", &|b| b.locals[1].ty = Ty::NEVER),
+    ];
+    for (i, (want, make)) in make.iter().enumerate() {
+        let mut bad = body.clone();
+        make(&mut bad);
+        let d = flaw::flaw(&bad, sig).unwrap_or_else(|| panic!("{i} isn't found"));
+        assert!(d.code == Code::Internal && d.message.contains(want), "{i}: {}", d.message);
+    }
+}
+
+#[test]
+fn a_fix_makes_the_error_go_away() {
+    for (text, fixed) in [
+        ("fn f(n: u64) { let i = 0; while i < n {} }", "fn f(n: u64) { let i = 0u64; while i < n {} }"),
+        ("fn f(n: u64) { let i = (0x1_f); n == i * i + 1; i == n; }", "fn f(n: u64) { let i = (0x1_fu64); n == i * i + 1; i == n; }"),
+        (
+            "fn f(n: u64) -> u64 { let mut i = if n == 1 { 2 } else { 3 }; i = n; i }",
+            "fn f(n: u64) -> u64 { let mut i: u64 = if n == 1 { 2 } else { 3 }; i = n; i }",
+        ),
+    ] {
+        let mut db = db(&[text]);
+        let view = db.sync();
+        let def = defs(view).next().unwrap();
+        let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error in {text}") };
+        let fix = view.show(def, d).unwrap().fix.unwrap();
+        let mut after = text.to_string();
+        after.replace_range(fix.span.start as usize..fix.span.end as usize, &fix.message);
+        assert_eq!(after, fixed);
+        db.set_source("m0.rok", after).unwrap();
+        assert_eq!(errors(db.sync()), []);
+    }
+}
+
+/// Neither how long a chain is nor how deep the parser lets it nest may overflow the stack.
+#[test]
+fn long_chains_and_deep_nesting_are_checked() {
+    let n = 50_000;
+    let deep = |open: &str, x: &str, close: &str| format!("{}{x}{}", open.repeat(80), close.repeat(80));
+    for body in [
+        format!("x = 1{};", " + 1".repeat(n)),
+        format!("x = 1{} + x;", " + 1".repeat(n)),
+        format!("let y: u64 = 1{};", " + 1".repeat(n)),
+        format!("if x == 0 {{}}{}", " else if x == 1 {}".repeat(n)),
+        format!("x = if x == 0 {{ 1 }}{} else {{ 2 }};", " else if x == 1 { 3 }".repeat(n)),
+        "let x = x; ".repeat(n),
+        format!("x = {};", deep("(", "1", ")")),
+        format!("x = {};", deep("{ ", "1", " }")),
+        format!("let y = {};", deep("[", "1", "]")),
+        format!("let y: {} = y;", deep("[", "i64", "; 1]")),
+        format!("let y = [{}];", "1, ".repeat(n) + "x"),
+    ] {
+        let mut db = db(&[format!("fn f(mut x: i64) {{ {body} }}")]);
+        let view = db.sync();
+        let found = errors(view);
+        assert!(found.is_empty() || (found.len() == 1 && body.contains("= y")), "{:?} for {}", found, &body[..60]);
+    }
+}
