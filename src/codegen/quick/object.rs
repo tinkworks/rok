@@ -2,9 +2,11 @@
 //! string, and not a symbol, which means something in one store only. Its bytes are the same wherever it is made.
 
 use super::{Error, Quick, Symbols};
-use crate::artifact::{Artifact, ArtifactError, ArtifactId, ArtifactKind, Artifacts, Epilogue, Origin, Prologue, Reloc, RelocKind, SourceMark};
+use crate::artifact::{
+    Artifact, ArtifactError, ArtifactId, ArtifactKind, Artifacts, Epilogue, Origin, Prologue, Reloc, RelocKind, SourceMark,
+};
 use crate::codegen::arm64::runtime::Rt;
-use crate::mir::Body;
+use crate::mir::{Body, Callee};
 use crate::query::DefId;
 
 /// What a relocation refers to.
@@ -40,7 +42,7 @@ impl Object {
         for (i, text) in (0..).zip(&body.strings) {
             known.push((store.constant(text.as_bytes(), 1)?.0, Refers::Text(i)));
         }
-        for def in body.callees.iter().map(|c| c.def).chain([def]) {
+        for def in body.callees.iter().filter_map(Callee::def).chain([def]) {
             known.push((symbols(store, def)?, Refers::Def(def)));
         }
         for rt in Rt::ALL {
@@ -134,17 +136,19 @@ impl Object {
             }
         }
         len(&mut out, self.marks.len());
-        self.marks.iter().for_each(|m| {
+        for m in &self.marks {
             number(&mut out, m.0);
             number(&mut out, m.1);
-        });
+        }
         let Prologue { frame_at, end, saved } = self.prologue;
-        [frame_at, end, saved.into(), self.frame_size, self.calls_indirectly.into()].into_iter().for_each(|n| number(&mut out, n));
+        for n in [frame_at, end, saved.into(), self.frame_size, self.calls_indirectly.into()] {
+            number(&mut out, n);
+        }
         len(&mut out, self.epilogues.len());
-        self.epilogues.iter().for_each(|e| {
+        for e in &self.epilogues {
             number(&mut out, e.start);
             number(&mut out, e.end);
-        });
+        }
         len(&mut out, self.strings.len());
         for s in &self.strings {
             len(&mut out, s.len());
@@ -157,21 +161,6 @@ impl Object {
     /// `Artifacts::push` to say.
     pub(crate) fn decode(bytes: &[u8], take: &dyn Fn(&mut &[u8]) -> Option<DefId>) -> Option<Self> {
         let from = &mut { bytes };
-        fn some<'b>(from: &mut &'b [u8], n: usize) -> Option<&'b [u8]> {
-            let (head, rest) = from.split_at_checked(n)?;
-            *from = rest;
-            Some(head)
-        }
-        fn number(from: &mut &[u8]) -> Option<u32> {
-            Some(u32::from_le_bytes(some(from, 4)?.try_into().ok()?))
-        }
-        fn byte(from: &mut &[u8]) -> Option<u8> {
-            some(from, 1)?.first().copied()
-        }
-        /// As many as it says there are, which reads at least a byte for each.
-        fn list<T>(from: &mut &[u8], mut one: impl FnMut(&mut &[u8]) -> Option<T>) -> Option<Box<[T]>> {
-            (0..number(from)?).map(|_| one(from)).collect()
-        }
         let def = take(from)?;
         let n = number(from)? as usize;
         let object = Self {
@@ -210,4 +199,24 @@ impl Object {
         };
         from.is_empty().then_some(object)
     }
+}
+
+/// The next bytes.
+fn some<'b>(from: &mut &'b [u8], n: usize) -> Option<&'b [u8]> {
+    let (head, rest) = from.split_at_checked(n)?;
+    *from = rest;
+    Some(head)
+}
+
+fn number(from: &mut &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(some(from, 4)?.try_into().ok()?))
+}
+
+fn byte(from: &mut &[u8]) -> Option<u8> {
+    some(from, 1)?.first().copied()
+}
+
+/// As many as it says there are, which reads at least a byte for each.
+fn list<T>(from: &mut &[u8], mut one: impl FnMut(&mut &[u8]) -> Option<T>) -> Option<Box<[T]>> {
+    (0..number(from)?).map(|_| one(from)).collect()
 }

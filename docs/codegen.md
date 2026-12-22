@@ -1,6 +1,71 @@
-# rok: the arm64 machine layer
+# rok: machine code for arm64
 
-What the `quick` back end's emitter (#6) calls to make machine code: `src/codegen/arm64/`. It knows nothing of MIR.
+Two layers (#6): `quick`, the back end that makes a function from its [MIR](mir.md) in one pass, and under it the machine layer,
+which knows nothing of MIR.
+
+## The quick back end
+
+`src/codegen/quick/`. It walks the operations once, forward, looks at most one ahead, and has no pass before that.
+
+| File | Holds |
+|---|---|
+| `mod.rs` | `Quick`: a body in, an artifact in the store out; the walk |
+| `convention.rs` | where arguments, results and exits are. No other file knows |
+| `words.rs` | where values and locals are, and which registers are free |
+| `place.rs` | places as addresses, and whatever is no value: copies, `make`, `fill` |
+| `number.rs`, `call.rs`, `region.rs` | arithmetic, calls, and what branches |
+| `object.rs` | a function's code without a store, for the query and the shared cache |
+
+```rust
+let mut quick = Quick::new(&mut store)?;                  // one for each thread, with its own store
+let id = quick.function(&mut store, &mut symbols, def, &body)?;   // `symbols` gives a definition's symbol
+runtime::add_to(&mut store, main, used)?;                 // with `quick.used()` of all threads
+```
+
+It refuses vectors, and integers of other sizes than 8, 16, 32 and 64 bits, with `Error::Unsupported`. A body has to be valid.
+
+### Where things are
+
+- **A value** is one or two words, each on its own: in a register of x9 to x15, in the frame, or not made yet because it is
+  a constant, a string's address, or still in a local's register. So `load _1`, `len _1`, a `bounds` and a conversion that keeps the
+  bits are often no instruction. If the local changes first, the value gets a register of its own.
+- **When x9 to x15 run out,** the value that was made first goes to a slot, and is loaded where it is used.
+- **A local** has one home from `live` to `dead`: x0 to x7 if nothing is called while it is live, a parameter in the register it came
+  in; else x19 to x28; else, or if its address is taken or it is no value, a slot. `Quick::homes` says which, for the debugger (#14).
+- **A number fills its register,** widened by its sign, whatever its type. So one of up to 32 bits is added in 64 without loss, and
+  fits if widening its lowest bits gives it back.
+- **Before a region opens, every value that waits goes to the frame.** So each way out of it finds them in the same place, and no
+  branch needs moves. It costs a store and a load for a value that waits across an `if`, a `loop` or an `on_exit`.
+- **Before a call,** the values in x9 to x15 go to the frame. They are loaded when they are used, not before.
+- **Nothing in a loop that this back end writes itself,** for a large copy or a `fill`, may make room for a register: `reserve` does it before.
+
+One operation ahead, it sees that a comparison is only branched on (`cmp`, `b.cond`), and that a result is only set to a local, returned, or
+passed to the call that comes next. Then it is made where it goes.
+
+### Calls
+
+Apple's C convention, between rok's functions too: a struct or an array of up to 16 bytes goes in one or two registers, a larger one is copied
+and its address passed, and a larger result is written where x8 points. What rok adds:
+
+- A number is widened to 64 bits by whoever makes it, not only to 32.
+- A function with exits leaves 0 in x8, or the exit's number. What an exit carries goes where a result would. If one of them is
+  larger than 16 bytes, the caller gives the address of a slot that has room for the largest.
+- A result is written straight to its local, but not if a reference to that exists: `p = f(&p)` gets a slot, and a copy.
+
+### What an artifact says
+
+- **Source marks hold nodes, not bytes.** The MIR names a node of the definition's tree, since an offset would change the code
+  with every space. So a failed check says `integer overflow at byte 57 of f` where 57 is a node: whoever shows the message has to
+  look it up, and the runtime's words have to change.
+- **Relocations and calls** are the machine layer's: `Artifact::calls`, `calls_itself`, and `calls_indirectly`, which is never set so far,
+  because MIR has no functions as values.
+- **Where a local lives** is known without a cost, but not between which two bytes of the code: `Asm` doesn't say where it is.
+- **A function's code** follows from its body, the target, and the names of the function and of what it calls. A definition's own name is in it, for
+  the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes.
+
+## The machine layer
+
+What `quick` calls to make machine code: `src/codegen/arm64/`.
 
 | File | Holds |
 |---|---|
@@ -139,6 +204,11 @@ half a cycle, since a cycle has room for only so many branches.
 
 ## Tests
 
+- `tests/quick.rs` runs MIR three ways that have to end the same, stops with their message and place included: in the interpreter, in the
+  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and 300 on the Mac.
+  `tests/trouble` makes them: more values and locals than registers, values that wait across calls and regions, up to 14
+  arguments, structs of 0 to 328 bytes, and exits. It makes a program that fails small. `src/codegen/quick/tests.rs` does it in the emulator with the 3,000
+  of the MIR's own generator.
 - `tests/encodings.txt` has 7,584 instructions as clang encodes them, or refuses to, with every register in every place and
   both sides of the ends of every immediate's range. `tests/encodings.rs` compares them on any host, and asks clang again on a Mac.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
@@ -148,5 +218,5 @@ half a cycle, since a cycle has room for only so many branches.
 ## Not yet
 
 - Floating point and vectors, and so the pairs d8 to d15 in a frame.
-- 8- and 16-bit checked arithmetic, and conversions between widths.
+- In the machine layer, 8- and 16-bit checked arithmetic, and conversions between widths. `quick` has its own.
 - Tail calls, jump tables, and other targets.

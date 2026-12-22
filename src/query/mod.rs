@@ -4,6 +4,7 @@
 //! counted, and sampled for time, as it runs (#15). The design is in docs/query.md.
 
 mod build_id;
+mod codegen;
 mod db;
 mod engine;
 mod hash;

@@ -160,7 +160,14 @@ fn programs_that_aim_at_trouble_do_the_same_in_the_emulator() {
         ends
     };
     let ends = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..THREADS).map(|t| scope.spawn({ let search = &search; move || search(t) })).collect();
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                scope.spawn({
+                    let search = &search;
+                    move || search(t)
+                })
+            })
+            .collect();
         threads.into_iter().map(|t| t.join().unwrap()).fold([0; 2], |all, e| [all[0] + e[0], all[1] + e[1]])
     });
     println!("{} stopped and {} returned", ends[0], ends[1]);
@@ -190,18 +197,138 @@ fn a_function_has_the_same_code_wherever_it_is_made() {
     };
     let expected = code(0);
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (1..5).map(|t| scope.spawn({ let code = &code; move || code(t * 13) })).collect();
+        let threads: Vec<_> = (1..5)
+            .map(|t| {
+                scope.spawn({
+                    let code = &code;
+                    move || code(t * 13)
+                })
+            })
+            .collect();
         for t in threads {
-            assert!(t.join().unwrap() == expected);
+            assert_eq!(t.join().unwrap(), expected);
         }
     });
+}
+
+fn lines(count: usize, line: &dyn Fn(usize) -> String) -> String {
+    (0..count).fold(String::new(), |all, i| all + &line(i))
+}
+
+/// An exit that carries more than the function returns, less, one word, and nothing; each leaves the caller's other locals alone.
+#[test]
+fn an_exit_carries_a_value_of_any_size() {
+    let text = "struct Small {i64, i64, i64}
+struct Large {[i64; 30], i64}
+struct Two {i64, u8}
+fn f(_0: i64) -> Small exits (Large, Two, i64, _) {
+  %0 = eq _0, 1i64
+  if %0 {
+    live _1: [i64; 30]
+    _1 = fill 11i64
+    live _2: Large
+    _2 = make(_1, 12i64)
+    exit 1, _2
+  }
+  %1 = eq _0, 2i64
+  if %1 {
+    live _3: Two
+    _3 = make(21i64, 22u8)
+    exit 2, _3
+  }
+  %2 = eq _0, 3i64
+  if %2 {
+    exit 3, 31i64
+  }
+  %3 = eq _0, 4i64
+  if %3 {
+    exit 4
+  }
+  live _4: Small
+  _4 = make(1i64, 2i64, _0)
+  return _4
+}
+fn g(_0: i64) {
+  live _1: [i64; 40]
+  _1 = fill 7i64
+  live _2: Small
+  live _3: [i64; 40]
+  _3 = fill 8i64
+  loop '0 {
+    _2 = call f(_0)
+    on_exit 1, _4: Large {
+      %0 = load _4.0[29u64]
+      print_i64 %0
+      %1 = load _4.1
+      print_i64 %1
+      break '0
+    }
+    on_exit 2, _5: Two {
+      %2 = load _5.0
+      print_i64 %2
+      %3 = load _5.1
+      %4 = checked_convert %3 to i64
+      print_i64 %4
+      break '0
+    }
+    on_exit 3, _6: i64 {
+      print_i64 _6
+      break '0
+    }
+    on_exit 4 {
+      print \"nothing\"
+      break '0
+    }
+    %5 = load _2.2
+    print_i64 %5
+    break '0
+  }
+  %6 = load _1[0u64]
+  %7 = load _1[39u64]
+  %8 = load _3[0u64]
+  %9 = load _3[39u64]
+  %10 = checked_mul %6, %7
+  %11 = checked_mul %8, %9
+  %12 = checked_add %10, %11
+  print_i64 %12
+  return
+}
+fn main() {
+  call g(1i64)
+  call g(2i64)
+  call g(3i64)
+  call g(4i64)
+  call g(5i64)
+  return
+}
+";
+    let p = parse(text).unwrap();
+    let output = b"11\n12\n113\n21\n22\n113\n31\n113\nnothing\n113\n5\n113\n".into();
+    let expected = Ended { output, errors: Vec::new(), how: How::Exit(0) };
+    assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
+}
+
+/// A value that made room for a register inside the loop went to the frame in each turn, the second time as something else.
+#[test]
+fn values_wait_across_a_fill_that_needs_their_registers() {
+    let values: String = lines(7, &|i| format!("%{i} = wrapping_add _0, {i}i64\n"));
+    let sums: String = lines(7, &|i| format!("%s{i} = wrapping_mul _1, 10i64\n%t{i} = wrapping_add %s{i}, %{i}\n_1 = %t{i}\n"));
+    let text = format!(
+        "struct S {{i32, u16, i32}}\nstruct L {{[i64; 40]}}\nfn f(_0: i64) {{\nlive _1: i64\n_1 = 0i64\nlive _2: S\n_2 = make(1i32, 2u16, 3i32)\n\
+         live _3: [i64; 40]\n_3 = fill 4i64\nlive _4: L\n_4 = make(_3)\n{values}live _5: [S; 50]\n_5 = fill _2\nlive _6: [L; 9]\n_6 = fill _4\n\
+         {sums}print_i64 _1\n%x = load _5[49u64].2\n%y = checked_convert %x to i64\nprint_i64 %y\n%z = load _6[8u64].0[39u64]\n\
+         print_i64 %z\nreturn\n}}\nfn main() {{\ncall f(1i64)\nreturn\n}}\n"
+    );
+    let p = parse(&text).unwrap();
+    let expected = Ended { output: b"1234567\n3\n4\n".into(), errors: Vec::new(), how: How::Exit(0) };
+    assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
 }
 
 /// The body is written again when a branch doesn't reach: 32 KiB for a check of one bit, and 1 MiB for the others.
 #[test]
 fn a_function_so_long_that_it_is_written_twice_does_the_same() {
-    for lines in [3_000, 90_000] {
-        let filler: String = (0..lines).map(|i| format!("%a{i} = wrapping_mul _1, {}i64\n_1 = %a{i}\n", i % 7 + 3)).collect();
+    for count in [3_000, 90_000] {
+        let filler: String = lines(count, &|i| format!("%a{i} = wrapping_mul _1, {}i64\n_1 = %a{i}\n", i % 7 + 3));
         let text = format!(
             "fn f(_0: i64, _1: i64) -> i64 {{\n%z = wrapping_neg _0\n%c = checked_convert %z to u64\ndiscard %c\n\
              %w = wrapping_add _1, 5i64\n%b = gt _1, 0i64\nif %b {{\n{filler}}}\n%d = wrapping_add %w, _1\nreturn %d\n}}\n\

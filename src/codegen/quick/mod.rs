@@ -227,13 +227,13 @@ impl Emit<'_, '_> {
         match self.shape(ty) {
             Shape::One(n) => n.bytes(),
             Shape::Two => 16,
-            Shape::Memory => match self.layouts.of(self.body, ty) {
-                Some(Layout { size, .. }) => size,
-                None => {
-                    self.fail(Error::TooLarge);
-                    0
+            Shape::Memory => {
+                if let Some(Layout { size, .. }) = self.layouts.of(self.body, ty) {
+                    return size;
                 }
-            },
+                self.fail(Error::TooLarge);
+                0
+            }
         }
     }
 

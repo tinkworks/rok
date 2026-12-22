@@ -8,6 +8,8 @@
 //!
 //! Before a region opens, all values that wait are put in the frame. So every way out of it finds them there.
 
+use super::call::Argument;
+use super::convention::Pass;
 use super::{Emit, Error, Shape};
 use crate::artifact::SymbolId;
 use crate::codegen::arm64::asm::{Label, Slot};
@@ -49,9 +51,16 @@ pub(super) enum Word {
     /// The address of a string.
     Text(SymbolId),
     /// In the frame, until the operation that uses it is done.
-    Memory(Base, i64, Load),
+    Memory(Base, i32, Load),
     /// In a slot of its own.
     Spilled(Slot),
+}
+
+impl Word {
+    /// A frame is at most 1 GiB, so an offset in it always fits; the assembler refuses a larger one.
+    pub(super) fn memory(base: Base, at: i64, what: Load) -> Self {
+        Self::Memory(base, i32::try_from(at).unwrap_or(i32::MAX), what)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +99,8 @@ pub(super) struct Region {
     pub(super) end: Label,
     /// How many locals were live when it began.
     pub(super) locals: usize,
+    /// And how many values waited.
+    pub(super) waiting: usize,
 }
 
 /// A call whose exits are being handled.
@@ -98,8 +109,8 @@ pub(super) struct Pending {
     pub(super) call: InstId,
     /// Where the call goes on if it returned.
     pub(super) returned: Label,
-    pub(super) exits: u32,
-    /// Where its result is until then, if not where it is wanted.
+    pub(super) exits: usize,
+    /// Where its result is until then, if not where it is wanted, or what an exit carries.
     pub(super) result: Option<Slot>,
 }
 
@@ -126,6 +137,8 @@ pub(super) struct State {
     pub(super) pending: Vec<Pending>,
     /// Where the caller wants a result that is returned in memory: the address is in this slot.
     pub(super) result: Option<Slot>,
+    /// The arguments of a call, and where they go.
+    pub(super) arguments: Vec<(Argument, Pass, u64)>,
 }
 
 const VALUES: u32 = 0x7f << 9;
@@ -267,23 +280,44 @@ impl Emit<'_, '_> {
         }
     }
 
+    /// How many values wait.
+    pub(super) fn waiting(&self) -> usize {
+        self.s.waiting.len()
+    }
+
+    /// The region they were made in was left without using them.
+    pub(super) fn forget(&mut self, keep: usize) {
+        while self.s.waiting.len() > keep {
+            let Some((_, v)) = self.s.waiting.pop() else { return };
+            for w in std::iter::once(v.first).chain(v.second) {
+                match w {
+                    Word::Own(r) => self.s.values |= bit(r),
+                    Word::Spilled(slot) => self.a.release(slot),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // Values.
 
     /// Uses up an operand that is a value.
     pub(super) fn take(&mut self, o: Operand) -> Val {
         match o.get() {
             Use::Value(id) => {
-                let Some(i) = self.s.waiting.iter().rposition(|w| w.0 == id) else {
+                // Nearly always the last.
+                let last = self.s.waiting.pop_if(|w| w.0 == id);
+                let older = |s: &mut State| Some(s.waiting.remove(s.waiting.iter().rposition(|w| w.0 == id)?));
+                let Some((_, mut v)) = last.or_else(|| older(self.s)) else {
                     self.fail(Error::Unsupported("MIR that isn't valid"));
                     return Val { first: Word::Number(0), second: None };
                 };
-                let (_, mut v) = self.s.waiting.remove(i);
                 for w in std::iter::once(&mut v.first).chain(v.second.as_mut()) {
                     match *w {
                         Word::Own(r) => self.s.held |= bit(r),
                         Word::Spilled(slot) => {
                             self.s.dropped.push(slot);
-                            *w = Word::Memory(Base::Stack, slot.offset(), Load::U64);
+                            *w = Word::memory(Base::Stack, slot.offset(), Load::U64);
                         }
                         _ => {}
                     }
@@ -318,9 +352,9 @@ impl Emit<'_, '_> {
         match (self.s.homes[l.index()], self.shape(self.local_ty(l))) {
             (Home::Register(r), _) => Val { first: Word::Shared(r), second: None },
             (Home::Registers(r, s), _) => Val { first: Word::Shared(r), second: Some(Word::Shared(s)) },
-            (Home::Memory(base, at), Shape::One(n)) => Val { first: Word::Memory(base, at, n.load()), second: None },
+            (Home::Memory(base, at), Shape::One(n)) => Val { first: Word::memory(base, at, n.load()), second: None },
             (Home::Memory(base, at), _) => {
-                Val { first: Word::Memory(base, at, Load::U64), second: Some(Word::Memory(base, at + 8, Load::U64)) }
+                Val { first: Word::memory(base, at, Load::U64), second: Some(Word::memory(base, at + 8, Load::U64)) }
             }
             (Home::Behind(_) | Home::BehindMemory(..), _) => {
                 self.fail(Error::Unsupported("MIR that isn't valid"));
@@ -353,7 +387,7 @@ impl Emit<'_, '_> {
             Word::Own(r) | Word::Shared(r) => self.a.put(mov(W64, d, r)),
             Word::Number(n) => self.a.constant(d, n),
             Word::Text(symbol) => self.a.address(d, symbol, 0),
-            Word::Memory(base, at, what) => self.a.load(what, d, base, at),
+            Word::Memory(base, at, what) => self.a.load(what, d, base, at.into()),
             Word::Spilled(slot) => self.a.load(Load::U64, d, SP, slot.offset()),
         }
     }
@@ -419,7 +453,7 @@ impl Emit<'_, '_> {
                     return Goal { reg, word: None };
                 }
             }
-            Some(Op::Return { value: Some(value) }) if mine(value) => {
+            Some(Op::Return { value: Some(value) } | Op::Exit { value: Some(value), .. }) if mine(value) => {
                 self.done();
                 return Goal { reg: X0, word: Some(Word::Shared(X0)) };
             }
@@ -481,13 +515,11 @@ impl Emit<'_, '_> {
 
     /// A slot for this many bytes. It has whole words, so that one can be read or written at its end.
     pub(super) fn room(&mut self, size: u64) -> Slot {
-        match u32::try_from(size).ok().and_then(|s| s.max(1).checked_next_multiple_of(8)) {
-            Some(size) => self.a.slot(size, 8),
-            None => {
-                self.fail(Error::TooLarge);
-                self.a.slot(8, 8)
-            }
+        if let Some(size) = u32::try_from(size).ok().and_then(|s| s.max(1).checked_next_multiple_of(8)) {
+            return self.a.slot(size, 8);
         }
+        self.fail(Error::TooLarge);
+        self.a.slot(8, 8)
     }
 
     fn free(&mut self, r: Reg) {
@@ -503,7 +535,7 @@ impl Emit<'_, '_> {
         if self.s.waiting.is_empty() {
             return;
         }
-        let (r, s) = match self.s.homes[l.index()] {
+        let (first, other) = match self.s.homes[l.index()] {
             Home::Register(r) => (r, None),
             Home::Registers(r, s) => (r, Some(s)),
             _ => return,
@@ -513,7 +545,9 @@ impl Emit<'_, '_> {
                 // Read again each time: making room may have moved it.
                 let v = self.s.waiting[i].1;
                 let w = if second { v.second } else { Some(v.first) };
-                let Some(Word::Shared(from)) = w.filter(|w| matches!(w, Word::Shared(x) if *x == r || Some(*x) == s)) else { continue };
+                let Some(Word::Shared(from)) = w.filter(|w| matches!(w, Word::Shared(x) if *x == first || Some(*x) == other)) else {
+                    continue;
+                };
                 let d = self.alloc();
                 self.a.put(mov(W64, d, from));
                 let v = &mut self.s.waiting[i].1;

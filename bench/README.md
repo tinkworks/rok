@@ -264,6 +264,33 @@ Apple M3 Max, 2026-12-21, 23:40 UTC, 1-minute load 9 to 13, the plain row on wor
 in Rust with overflow checks, and 392 ms in C++ (medians of 9). That page has the other rows, the method, the commands
 and what decides the speed.
 
+### The quick back end
+
+`quick.rs` times `quick` (#6), from MIR to artifacts: the 9,211 functions of the 100k-line program, 248,697 operations, which become
+2,300,780 bytes of code, 1,825,808 of them without the code of failed checks. Each thread takes an equal part and has a store of its own, empty at
+the start of each of 200 runs; starting the threads is in the time.
+
+2026-12-22, 00:37 to 00:38 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 8 to 12 (other builds running),
+rustc 1.100.1, `cargo bench --bench quick` (the release profile), three runs:
+
+| Threads | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| Median, ms | 7.3 to 7.6 | 4.0 to 4.1 | 2.2 to 2.4 | 1.5 to 1.8 | 1.4 to 1.5 | 1.2 to 1.5 |
+| Fastest, ms | 7.0 to 7.3 | 3.7 | 1.9 | 1.1 to 1.3 | 1.2 to 1.3 | 1.0 to 1.2 |
+
+**The goal of 3 ms for 100k lines is met on four threads, and not on one.** The machine layer alone takes about 2.8 ms for that much code, above, so
+the walk, the registers and the choice of instructions are more than half. One function alone takes 2.2 to 2.3 µs, with a new store.
+
+Then it links and runs programs, the best of ten runs. `fib` and `sieve` are those of `tests/mir` with larger numbers, and the same functions in
+Rust, which has overflow checks at `-O0` and none at `-O3`; rok always checks:
+
+| | quick | `rustc -O0` | `rustc -O3` |
+|---|---|---|---|
+| `fib(35)` | 38 to 41 ms | 60 ms | 27 ms |
+| `sieve(50000000)` | 165 to 171 ms | 538 to 559 ms | 144 to 158 ms |
+
+Hello, world takes 0.13 ms at best, 0.15 to 0.21 ms in the middle, from its MIR to a signed file of 165,650 bytes.
+
 ## Link
 
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions

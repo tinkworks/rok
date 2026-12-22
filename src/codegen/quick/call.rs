@@ -9,10 +9,11 @@ use crate::codegen::arm64::asm::{Int, Operand as By, Slot, Trap};
 use crate::codegen::arm64::encode::{Cond, Load, Store, W64, mov};
 use crate::codegen::arm64::reg::{Reg, SP, X0, X1, X17};
 use crate::codegen::arm64::runtime::Rt;
-use crate::mir::{ArgsId, Builtin, CalleeId, InstId, Local, LocalId, Op, Operand, Use};
+use crate::mir::{ArgsId, Builtin, CalleeId, InstId, List, Local, LocalId, Op, Operand, Use};
 
 /// An argument on its way.
-enum Argument {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Argument {
     Value(Val, Shape),
     /// A local that is no value.
     Whole(LocalId),
@@ -38,27 +39,22 @@ impl Emit<'_, '_> {
         self.a.outgoing(most);
 
         let params = &self.body.locals[..self.body.params as usize];
-        let mut places = Places::default();
-        let passed: Vec<(Pass, u64)> = params.iter().map(|p| self.pass(&mut places, p.ty)).collect();
-        // None of the registers with one is given to another before that is out of it.
-        for (p, (pass, _)) in params.iter().zip(&passed) {
-            match *pass {
-                Pass::Registers(first) => {
-                    self.s.occupy(ARGUMENTS[first]);
-                    if matches!(self.shape(p.ty), Shape::Two) || matches!(self.shape(p.ty), Shape::Memory) && self.size(p.ty) > 8 {
-                        self.s.occupy(ARGUMENTS[first + 1]);
-                    }
-                }
-                Pass::Address(r) => self.s.occupy(ARGUMENTS[r]),
-                _ => {}
-            }
-        }
-        if self.body.ret != Ty::UNIT && in_memory(self.size(self.body.ret)) {
+        if self.memory(self.body.ret, self.body.exits) > 0 {
             let slot = self.a.slot(8, 8);
             self.a.store(Store::B64, RESULT, SP, slot.offset());
             self.s.result = Some(slot);
         }
-        for (i, (p, (pass, size))) in (0..).zip(params.iter().zip(passed)) {
+        let mut places = Places::default();
+        for (i, p) in (0..).zip(params) {
+            let (pass, size) = self.pass(&mut places, p.ty);
+            // What comes in one of these registers stays in it, or goes to memory or a register for longer: so none is
+            // written to before it was read.
+            if let Pass::Registers(r) | Pass::Address(r) = pass {
+                self.s.occupy(ARGUMENTS[r]);
+                if size > 8 && matches!(pass, Pass::Registers(_)) {
+                    self.s.occupy(ARGUMENTS[r + 1]);
+                }
+            }
             self.parameter(LocalId(i), p, pass, size);
         }
         self.done();
@@ -152,12 +148,13 @@ impl Emit<'_, '_> {
         let params = self.body.ty_list(c.params).unwrap_or_default();
         let args = self.body.args(args, params.len()).unwrap_or_default();
         let mut places = Places::default();
-        let mut all = Vec::with_capacity(args.len());
+        let mut all = std::mem::take(&mut self.s.arguments);
+        all.clear();
         for (&a, &ty) in args.iter().zip(params) {
             let (pass, size) = self.pass(&mut places, ty);
             all.push((self.taken(a), pass, size));
         }
-        self.spill_all(c.exits > 0);
+        self.spill_all(c.exits.len > 0);
         // First what goes to the stack from registers, then to registers, which frees the others for the copies.
         for (a, pass, size) in &all {
             if let (Pass::Stack(at), a) = (*pass, a) {
@@ -195,43 +192,46 @@ impl Emit<'_, '_> {
             self.done();
         }
         let mut result = None;
-        if let Some(to) = to
-            && in_memory(self.size(c.ret))
-        {
-            let at = if self.body.locals[to.index()].addressed {
-                // The callee may see it through a reference, and may write the result before it is done.
-                let size = self.size(c.ret);
-                let slot = self.room(size);
-                result = Some(slot);
-                At { base: Base::Stack, offset: slot.offset() }
-            } else {
-                self.home(to)
+        let most = self.memory(c.ret, c.exits);
+        if most > 0 {
+            let only = self.memory(c.ret, List::default()) > 0 && self.memory(Ty::UNIT, c.exits) == 0;
+            let at = match to {
+                Some(to) if only && !self.body.locals[to.index()].addressed => self.home(to),
+                _ => {
+                    // An exit may need more room than the local has. Or the callee may see it through a reference, and
+                    // write the result before it is done.
+                    let slot = self.room(most);
+                    result = Some(slot);
+                    At { base: Base::Stack, offset: slot.offset() }
+                }
             };
             self.a.add_imm(W64, RESULT, at.base, at.offset);
         }
-        match (self.symbols)(self.store, c.def) {
-            Ok(symbol) => self.a.call(symbol),
-            Err(e) => self.fail(e.into()),
+        match c.def().map(|def| (self.symbols)(self.store, def)) {
+            Some(Ok(symbol)) => self.a.call(symbol),
+            Some(Err(e)) => self.fail(e.into()),
+            None => self.fail(Error::Unsupported("calls of what is only known when the program runs")),
         }
-        copies.into_iter().for_each(|s| self.a.release(s));
+        for slot in copies {
+            self.a.release(slot);
+        }
+        self.s.arguments = all;
         self.done();
-        if c.exits > 0 {
+        if c.exits.len > 0 {
             let returned = self.a.label();
             self.a.cbz(W64, EXIT, returned);
-            self.s.pending.push(Pending { call: id, returned, exits: c.exits, result });
+            self.s.pending.push(Pending { call: id, returned, exits: c.exits.len as usize, result });
         } else {
             self.results(id, result);
         }
     }
 
     fn taken(&mut self, a: Operand) -> Argument {
-        match self.whole(a) {
-            Some(l) => Argument::Whole(l),
-            None => {
-                let shape = self.shape(self.ty_of(a));
-                Argument::Value(self.take(a), shape)
-            }
+        if let Some(l) = self.whole(a) {
+            return Argument::Whole(l);
         }
+        let shape = self.shape(self.ty_of(a));
+        Argument::Value(self.take(a), shape)
     }
 
     /// An argument on the stack. No register for values has to be free for it.
@@ -254,50 +254,72 @@ impl Emit<'_, '_> {
                 let Home::Memory(base, offset) = self.s.homes[l.index()] else {
                     return self.fail(Error::Unsupported("MIR that isn't valid"));
                 };
-                put(self, Word::Memory(base, offset, Load::U64), Store::B64, at);
+                put(self, Word::memory(base, offset, Load::U64), Store::B64, at);
                 if size > 8 {
-                    put(self, Word::Memory(base, offset + 8, Load::U64), Store::B64, at + 8);
+                    put(self, Word::memory(base, offset + 8, Load::U64), Store::B64, at + 8);
                 }
             }
         }
     }
 
-    /// Takes over what the call at `id` returned, right after it. `result`: where it is, if not yet in its local.
-    pub(super) fn results(&mut self, id: InstId, result: Option<Slot>) {
-        let (callee, to) = match self.body.insts[id.index()].op {
-            Op::Call { callee, .. } => (callee, None),
-            Op::CallInto { callee, to, .. } => (callee, Some(to)),
-            _ => return,
-        };
-        let ty = self.body.callees[callee.index()].ret;
-        if ty == Ty::UNIT {
-            return;
-        }
-        match (self.shape(ty), to) {
-            (Shape::One(_), _) => {
-                let goal = self.goal(id);
-                self.put_in(goal.reg, Word::Shared(X0));
-                self.reached(id, goal);
+    /// The most bytes that a function returns in memory, or leaves there by an exit. 0: it takes no address.
+    fn memory(&mut self, ret: Ty, exits: List) -> u64 {
+        let exits = self.body.ty_list(exits).unwrap_or_default();
+        let mut most = 0;
+        for &ty in exits.iter().chain([&ret]) {
+            let size = if ty == Ty::UNIT { 0 } else { self.size(ty) };
+            if in_memory(size) {
+                most = most.max(size);
             }
-            (Shape::Two, _) => self.give_pair(id),
-            (Shape::Memory, Some(to)) => {
-                let size = self.size(ty);
-                if let Some(slot) = result {
-                    let to = self.home(to);
-                    self.move_bytes(to, At { base: Base::Stack, offset: slot.offset() }, size);
-                    self.a.release(slot);
+        }
+        most
+    }
+
+    /// Takes over what the call at `id` returned, right after it. `result`: where the callee put it, if not in
+    /// registers or straight in its local.
+    pub(super) fn results(&mut self, id: InstId, result: Option<Slot>) {
+        match self.body.insts[id.index()].op {
+            Op::CallInto { to, .. } => self.receive(to, result),
+            Op::Call { callee, .. } if self.body.callees[callee.index()].ret != Ty::UNIT => {
+                match self.shape(self.body.callees[callee.index()].ret) {
+                    Shape::One(_) => {
+                        let goal = self.goal(id);
+                        self.put_in(goal.reg, Word::Shared(X0));
+                        self.reached(id, goal);
+                    }
+                    Shape::Two => self.give_pair(id),
+                    Shape::Memory => self.fail(Error::Unsupported("MIR that isn't valid")),
                 }
-                if size == 0 || in_memory(size) {
-                    return;
-                }
+            }
+            _ => {}
+        }
+        if let Some(slot) = result {
+            self.a.release(slot);
+        }
+    }
+
+    /// Writes what a call gave, as `results` finds it, to a whole local.
+    pub(super) fn receive(&mut self, to: LocalId, from: Option<Slot>) {
+        let ty = self.local_ty(to);
+        let size = self.size(ty);
+        let two = Val { first: Word::Shared(X0), second: Some(Word::Shared(X1)) };
+        match (self.shape(ty), from) {
+            (Shape::One(_), _) => self.set_words(to, Val { second: None, ..two }),
+            (Shape::Two, _) => self.set_words(to, two),
+            (Shape::Memory, Some(slot)) if in_memory(size) => {
+                let to = self.home(to);
+                self.move_bytes(to, At { base: Base::Stack, offset: slot.offset() }, size);
+            }
+            // It is there already.
+            (Shape::Memory, _) if in_memory(size) || size == 0 => {}
+            (Shape::Memory, _) => {
                 let at = self.home(to);
                 if size > 8 {
-                    self.store_words(at, Shape::Two, Val { first: Word::Shared(X0), second: Some(Word::Shared(X1)) });
+                    self.store_words(at, Shape::Two, two);
                 } else {
                     self.a.store(Store::B64, X0, at.base, at.offset);
                 }
             }
-            (Shape::Memory, None) => self.fail(Error::Unsupported("MIR that isn't valid")),
         }
     }
 

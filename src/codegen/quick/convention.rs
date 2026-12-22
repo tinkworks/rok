@@ -102,13 +102,10 @@ mod tests {
     fn arguments_go_where_c_puts_them() {
         use Pass::*;
         let word = (8, true);
-        assert_eq!(places(&[word, (16, false), (0, false), (3, false), (17, false)]).0, [
-            Registers(0),
-            Registers(1),
-            Nothing,
-            Registers(3),
-            Address(4)
-        ]);
+        assert_eq!(
+            places(&[word, (16, false), (0, false), (3, false), (17, false)]).0,
+            [Registers(0), Registers(1), Nothing, Registers(3), Address(4)]
+        );
         // Two words that don't fit in what is left go to the stack, and so does everything after them.
         let mut all = vec![word; 7];
         all.extend([(16, false), word, (1, true), (4, true), (1, true), (24, false), (3, false)]);

@@ -187,7 +187,8 @@ fn programs() {
         fs::write(&source, rust).expect("it is written");
         for level in ["0", "3"] {
             let to = folder.join(format!("rust{level}"));
-            let made = Command::new("rustc").args(["--edition=2024", "-C", &format!("opt-level={level}"), "-o"]).args([&to, &source]).status();
+            let made =
+                Command::new("rustc").args(["--edition=2024", "-C", &format!("opt-level={level}"), "-o"]).args([&to, &source]).status();
             assert!(made.expect("rustc starts").success());
             let (min, median, theirs) = time(&to);
             assert_eq!(theirs, output);

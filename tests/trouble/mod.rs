@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::program::Rng;
 
 const INTS: [&str; 8] = ["i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8"];
-/// Every struct, its fields, and one constant for each that is a number: 0, 1, 2, 3, 8, 12, 16, 24, 40 and 328 bytes.
+/// Every struct and its fields: from none to 328 bytes, on both sides of what registers take.
 const STRUCTS: [(&str, &[&str]); 9] = [
     ("Empty", &[]),
     ("One", &["u8"]),
@@ -20,8 +20,14 @@ const STRUCTS: [(&str, &[&str]); 9] = [
     ("Large", &["[i64; 40]", "Three", "u16"]),
     ("Odd", &["[Three; 3]", "u16"]),
 ];
-const ARRAYS: [(&str, &str, u64); 6] =
-    [("[i64; 40]", "i64", 40), ("[Three; 3]", "Three", 3), ("[u16; 5]", "u16", 5), ("[i64; 2]", "i64", 2), ("[u8; 200]", "u8", 200), ("[Twelve; 11]", "Twelve", 11)];
+const ARRAYS: [(&str, &str, u64); 6] = [
+    ("[i64; 40]", "i64", 40),
+    ("[Three; 3]", "Three", 3),
+    ("[u16; 5]", "u16", 5),
+    ("[i64; 2]", "i64", 2),
+    ("[u8; 200]", "u8", 200),
+    ("[Twelve; 11]", "Twelve", 11),
+];
 const SLICES: [(&str, &str, &str); 3] =
     [("&mut [i64]", "i64", "[i64; 40]"), ("&[Twelve]", "Twelve", "[Twelve; 11]"), ("&mut [u16]", "u16", "[u16; 5]")];
 const REFS: [(&str, &str); 3] = [("&mut i64", "i64"), ("&mut Mixed", "Mixed"), ("&Large", "Large")];
@@ -30,7 +36,8 @@ const REFS: [(&str, &str); 3] = [("&mut i64", "i64"), ("&mut Mixed", "Mixed"), (
 struct Function {
     params: Vec<&'static str>,
     ret: Option<&'static str>,
-    exits: usize,
+    /// What each carries, if anything.
+    exits: Vec<Option<&'static str>>,
 }
 
 #[derive(Clone)]
@@ -68,21 +75,34 @@ pub(crate) fn program(rng: &mut Rng, size: usize) -> String {
     for (name, fields) in STRUCTS {
         writeln!(out, "struct {name} {{{}}}", fields.join(", ")).unwrap();
     }
-    let now = Function { params: Vec::new(), ret: None, exits: 0 };
-    let mut g =
-        Gen { rng, out, functions: Vec::new(), now, vars: Vec::new(), locals: 0, live: Vec::new(), values: 0, labels: 0, loops: Vec::new(), room: 0, calls: 0 };
+    let now = Function { params: Vec::new(), ret: None, exits: Vec::new() };
+    let mut g = Gen {
+        rng,
+        out,
+        functions: Vec::new(),
+        now,
+        vars: Vec::new(),
+        locals: 0,
+        live: Vec::new(),
+        values: 0,
+        labels: 0,
+        loops: Vec::new(),
+        room: 0,
+        calls: 0,
+    };
     let n = 1 + g.rng.below(4);
     for i in 0..n {
         let params = if g.rng.below(3) == 0 { 6 + g.rng.below(9) } else { g.rng.below(6) };
         let params = (0..params).map(|_| g.any()).collect();
         let ret = [None, Some(g.sized()), Some(g.int())][g.rng.below(3)];
         let exits = if g.rng.below(3) == 0 { 1 + g.rng.below(3) } else { 0 };
+        let exits = (0..exits).map(|_| if g.chance(40) { None } else { Some(g.sized()) }).collect();
         g.now = Function { params, ret, exits };
         g.function(&format!("f{i}"), size);
         let f = g.now.clone();
         g.functions.push(f);
     }
-    g.now = Function { params: Vec::new(), ret: None, exits: 0 };
+    g.now = Function { params: Vec::new(), ret: None, exits: Vec::new() };
     g.function("main", size);
     g.out
 }
@@ -135,7 +155,7 @@ impl Gen<'_> {
         let name = format!("_{}", self.locals);
         self.live.push(self.locals);
         self.locals += 1;
-        self.line(&format!("live {name}: {}", type_name(ty)));
+        self.line(&format!("live {name}: {ty}"));
         name
     }
 
@@ -155,12 +175,13 @@ impl Gen<'_> {
     fn function(&mut self, name: &str, size: usize) {
         (self.vars, self.values, self.labels) = (Vec::new(), 0, 0);
         self.calls = 3;
-        let params: Vec<String> = self.now.params.iter().enumerate().map(|(i, t)| format!("_{i}: {}", type_name(t))).collect();
+        let params: Vec<String> = self.now.params.iter().enumerate().map(|(i, t)| format!("_{i}: {t}")).collect();
         self.vars.extend(self.now.params.iter().enumerate().map(|(i, &ty)| Var { name: format!("_{i}"), ty, fixed: false }));
         self.locals = params.len();
         self.live.clear();
         let ret = self.now.ret.map_or(String::new(), |t| format!(" -> {t}"));
-        let exits = if self.now.exits > 0 { format!(" exits {}", self.now.exits) } else { String::new() };
+        let exits: Vec<&str> = self.now.exits.iter().map(|e| e.unwrap_or("_")).collect();
+        let exits = if exits.is_empty() { String::new() } else { format!(" exits ({})", exits.join(", ")) };
         writeln!(self.out, "fn {name}({}){ret}{exits} {{", params.join(", ")).unwrap();
         self.room = 1 + self.rng.below(size);
         let locals = if self.chance(30) { 14 + self.rng.below(12) } else { self.rng.below(8) };
@@ -192,7 +213,7 @@ impl Gen<'_> {
 
     /// A new variable that holds something.
     fn declare(&mut self, ty: &'static str) -> String {
-        if let Some(&(_, elem, array)) = SLICES.iter().find(|s| s.0 == ty) {
+        if let Some(&(_, _, array)) = SLICES.iter().find(|s| s.0 == ty) {
             if ty.starts_with("&mut") && self.chance(30) {
                 let n = self.rng.below(5);
                 let v = self.value(&format!("alloc_array {n}i64 to {ty}"));
@@ -202,7 +223,6 @@ impl Gen<'_> {
             let mutable = if ty.starts_with("&mut") { "mut " } else { "" };
             let r = self.value(&format!("ref {mutable}{of}"));
             let v = self.value(&format!("coerce {r} to {ty}"));
-            let _ = elem;
             return self.set_new(ty, &v);
         }
         if let Some(&(_, to)) = REFS.iter().find(|r| r.0 == ty) {
@@ -317,7 +337,8 @@ impl Gen<'_> {
                 self.value(&format!("{how}_neg {v}"))
             }
             3 => {
-                let from = INTS.into_iter().cycle().skip(self.rng.below(8)).find(|t| *t != ty).unwrap();
+                let others: Vec<&'static str> = INTS.into_iter().filter(|t| *t != ty).collect();
+                let from = others[self.rng.below(others.len())];
                 let v = self.operand(from, depth + 1);
                 let how = if self.chance(5) { "checked" } else { ["wrapping", "clamping"][self.rng.below(2)] };
                 self.value(&format!("{how}_convert {v} to {ty}"))
@@ -356,7 +377,10 @@ impl Gen<'_> {
                     return Some(at);
                 }
                 if let Some(&(_, fields)) = STRUCTS.iter().find(|s| s.0 == now) {
-                    let Some(i) = self.rng.below(fields.len().max(1)).checked_sub(0).filter(|_| !fields.is_empty()) else { break };
+                    if fields.is_empty() {
+                        break;
+                    }
+                    let i = self.rng.below(fields.len());
                     // Straight there, if it is a field.
                     let i = fields.iter().position(|f| *f == ty).unwrap_or(i);
                     (at, now) = (format!("{at}.{i}"), fields[i]);
@@ -414,7 +438,7 @@ impl Gen<'_> {
     // Statements.
 
     fn statements(&mut self, depth: usize) {
-        for _ in 0..1 + self.rng.below(5) {
+        for _ in 0..=self.rng.below(5) {
             if self.room == 0 {
                 return;
             }
@@ -449,9 +473,10 @@ impl Gen<'_> {
                 let l = self.loops[self.rng.below(self.loops.len())];
                 self.line(&format!("continue '{l}"));
             }
-            3 if self.now.exits > 0 => {
-                let e = 1 + self.rng.below(self.now.exits);
-                self.line(&format!("exit {e}"));
+            3 if !self.now.exits.is_empty() => {
+                let e = self.rng.below(self.now.exits.len());
+                let value = self.now.exits[e].map_or(String::new(), |ty| format!(", {}", self.operand(ty, 0)));
+                self.line(&format!("exit {}{value}", e + 1));
             }
             _ => self.leave(),
         }
@@ -593,9 +618,18 @@ impl Gen<'_> {
                 None
             }
         };
-        for e in 1..=f.exits {
-            self.line(&format!("on_exit {e} {{"));
+        for (e, carried) in (1..).zip(&f.exits) {
+            let first = self.vars.len();
+            if let Some(ty) = *carried {
+                let name = format!("_{}", self.locals);
+                self.locals += 1;
+                self.line(&format!("on_exit {e}, {name}: {ty} {{"));
+                self.vars.push(Var { name, ty, fixed: false });
+            } else {
+                self.line(&format!("on_exit {e} {{"));
+            }
             self.block(depth.max(5), true);
+            self.vars.truncate(first);
             self.line("}");
         }
         self.vars.extend(to);
@@ -607,10 +641,6 @@ impl Gen<'_> {
             }
         }
     }
-}
-
-fn type_name(ty: &str) -> &str {
-    ty
 }
 
 /// Takes out whatever it can while `fails` holds, which says no to a text that is no program.
@@ -666,7 +696,8 @@ pub(crate) fn shrink(text: &str, fails: &dyn Fn(&str) -> bool) -> String {
                     let mut less = lines.clone();
                     less.remove(at);
                     // Its use is after it, in the same function, and there is one.
-                    let user = less[at..].iter_mut().find(|l| l.match_indices(&name).any(|(i, _)| same(l[i + name.len()..].chars().next())))?;
+                    let user =
+                        less[at..].iter_mut().find(|l| l.match_indices(&name).any(|(i, _)| same(l[i + name.len()..].chars().next())))?;
                     *user = user.replacen(&name, &constant, 1);
                     fails(&(less.join("\n") + "\n")).then_some(less)
                 })
@@ -689,7 +720,7 @@ fn numbered(lines: &[String]) -> Vec<String> {
     for line in lines {
         if line.starts_with("fn ") {
             names = (0..line.matches(": ").count()).map(|i| (i.to_string(), i)).collect();
-        } else if let Some(rest) = line.trim_start().strip_prefix("live _") {
+        } else if let Some(rest) = line.strip_prefix("live _").or_else(|| line.strip_prefix("on_exit ")?.split_once(", _").map(|e| e.1)) {
             let n = names.values().max().map_or(0, |n| n + 1);
             names.insert(rest.split(':').next().unwrap().to_owned(), n);
         }

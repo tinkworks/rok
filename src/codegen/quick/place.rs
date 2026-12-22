@@ -85,9 +85,7 @@ impl Emit<'_, '_> {
                 }
                 Step::Field(i) => {
                     let by = self.layouts.field(self.body, ty, i).unwrap_or(0);
-                    if let TypeKind::Struct(def) = self.body.types.kind(ty) {
-                        ty = self.body.fields(def).and_then(|f| f.get(i as usize)).copied().unwrap_or(Ty::ERROR);
-                    }
+                    ty = self.body.fields(ty).and_then(|f| f.get(i as usize)).copied().unwrap_or(Ty::ERROR);
                     Spot::Memory(self.further(from, by), None)
                 }
                 Step::Index(i) => {
@@ -182,13 +180,11 @@ impl Emit<'_, '_> {
 
     /// Two words, into registers that aren't the address.
     pub(super) fn load_pair(&mut self, r: Reg, s: Reg, at: At) {
-        match ldp(W64, r, s, Mem::Offset(at.base.into(), at.offset)) {
-            Some(i) => self.a.put(i),
-            None => {
-                self.a.load(Load::U64, r, at.base, at.offset);
-                self.a.load(Load::U64, s, at.base, at.offset + 8);
-            }
+        if let Some(i) = ldp(W64, r, s, Mem::Offset(at.base.into(), at.offset)) {
+            return self.a.put(i);
         }
+        self.a.load(Load::U64, r, at.base, at.offset);
+        self.a.load(Load::U64, s, at.base, at.offset + 8);
     }
 
     pub(super) fn store_words(&mut self, at: At, shape: Shape, v: Val) {
@@ -197,13 +193,11 @@ impl Emit<'_, '_> {
             return self.a.store(n.store(), first, at.base, at.offset);
         }
         let second = self.reg_or_zero(v.second.unwrap_or(Word::Number(0)));
-        match stp(W64, first, second, Mem::Offset(at.base.into(), at.offset)) {
-            Some(i) => self.a.put(i),
-            None => {
-                self.a.store(Store::B64, first, at.base, at.offset);
-                self.a.store(Store::B64, second, at.base, at.offset + 8);
-            }
+        if let Some(i) = stp(W64, first, second, Mem::Offset(at.base.into(), at.offset)) {
+            return self.a.put(i);
         }
+        self.a.store(Store::B64, first, at.base, at.offset);
+        self.a.store(Store::B64, second, at.base, at.offset + 8);
     }
 
     pub(super) fn store(&mut self, to: PlaceId, value: Operand) {
@@ -278,7 +272,8 @@ impl Emit<'_, '_> {
             done += 16;
             rest -= 16;
         }
-        for (bytes, read, write) in [(8, Load::U64, Store::B64), (4, Load::U32, Store::B32), (2, Load::U16, Store::B16), (1, Load::U8, Store::B8)]
+        for (bytes, read, write) in
+            [(8, Load::U64, Store::B64), (4, Load::U32, Store::B32), (2, Load::U16, Store::B16), (1, Load::U8, Store::B8)]
         {
             if rest & i64::cast_unsigned(bytes) != 0 {
                 self.a.put_fitting(load(read, X17, Mem::Offset(from.base.into(), from.offset + done)));
@@ -314,8 +309,8 @@ impl Emit<'_, '_> {
         let ty = self.local_ty(to);
         let at = self.home(to);
         match self.body.types.kind(ty) {
-            TypeKind::Struct(def) => {
-                let n = self.body.fields(def).map_or(0, <[Ty]>::len);
+            TypeKind::Struct(_) => {
+                let n = self.body.fields(ty).map_or(0, <[Ty]>::len);
                 for (i, &p) in (0..).zip(self.body.args(parts, n).unwrap_or_default()) {
                     let by = self.layouts.field(self.body, ty, i).unwrap_or(0).cast_signed();
                     let size = self.size(self.ty_of(p));

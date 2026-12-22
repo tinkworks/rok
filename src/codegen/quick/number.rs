@@ -8,7 +8,7 @@ use super::words::Word;
 use crate::check::{Scalar, ScalarKind, Ty};
 use crate::codegen::arm64::asm::{Int, Operand as By, Trap};
 use crate::codegen::arm64::encode::{
-    Cond, Inst, Load, Shift, Store, W32, W64, add, and, asrv, cmp, cset, csel, eor, lslv, lsrv, mov, msub, mul, mvn, neg, orr, sdiv, sub,
+    Cond, Inst, Load, Shift, Store, W32, W64, add, and, asrv, cmp, csel, cset, eor, lslv, lsrv, mov, msub, mul, mvn, neg, orr, sdiv, sub,
     subs_imm, sxtb, sxth, sxtw, udiv, uxtb, uxth,
 };
 use crate::codegen::arm64::reg::{Reg, RegZr, X16, X17, ZR};

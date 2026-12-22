@@ -4,6 +4,7 @@ use super::convention::{self, EXIT};
 use super::place::At;
 use super::words::{Base, Pending, Region, Word};
 use super::{Emit, Error};
+use crate::check::Ty;
 use crate::codegen::arm64::asm::{Int, Label, Operand as By};
 use crate::codegen::arm64::encode::{Cond, Load, W64};
 use crate::codegen::arm64::reg::{Reg, SP, X0, X1};
@@ -32,7 +33,8 @@ impl Emit<'_, '_> {
 
     fn open(&mut self, opener: InstId, other: Label, end: Label) {
         let locals = self.s.locals.len();
-        self.s.regions.push(Region { opener, other, end, locals });
+        let waiting = self.waiting();
+        self.s.regions.push(Region { opener, other, end, locals, waiting });
     }
 
     fn region(&mut self, of: InstId) -> Option<Region> {
@@ -45,19 +47,16 @@ impl Emit<'_, '_> {
 
     /// An `If` or `BreakUnless` whose condition is known.
     pub(super) fn branch(&mut self, id: InstId, op: Op, test: Test) {
-        match op {
-            Op::BreakUnless { of, .. } => {
-                if let Some(r) = self.region(of) {
-                    self.unless(test, r.end);
-                }
+        if let Op::BreakUnless { of, .. } = op {
+            if let Some(r) = self.region(of) {
+                self.unless(test, r.end);
             }
-            _ => {
-                self.spill_all(true);
-                let (other, end) = (self.a.label(), self.a.label());
-                self.unless(test, other);
-                self.open(id, other, end);
-            }
+            return;
         }
+        self.spill_all(true);
+        let (other, end) = (self.a.label(), self.a.label());
+        self.unless(test, other);
+        self.open(id, other, end);
     }
 
     pub(super) fn control(&mut self, id: InstId, op: Op) {
@@ -75,21 +74,26 @@ impl Emit<'_, '_> {
                 self.a.bind(start);
                 self.open(id, start, end);
             }
-            Op::OnExit { exit, .. } => {
+            Op::OnExit { exit, to, .. } => {
                 let next = self.a.label();
-                let last = self.s.pending.last().is_none_or(|p| p.exits == exit);
+                let last = self.s.pending.last().is_none_or(|p| p.exits == usize::from(exit));
                 if !last {
                     self.a.cmp(Int::U64, EXIT, By::Imm(exit.into()));
                     self.a.b_if(Cond::Ne, next);
                 }
                 self.open(id, next, next);
+                if let Some(to) = to {
+                    self.live(to);
+                    let from = self.s.pending.last().and_then(|p| p.result);
+                    self.receive(to, from);
+                }
             }
             Op::Else { of } => {
                 if let Some(r) = self.region(of) {
                     if self.reached_here(id) {
                         self.a.b(r.end);
                     }
-                    self.end_locals(r.locals);
+                    self.close(r);
                     self.a.bind(r.other);
                 }
             }
@@ -106,14 +110,17 @@ impl Emit<'_, '_> {
             }
             Op::Return { value } => {
                 if let Some(value) = value {
-                    self.result(value);
+                    self.result(value, self.body.ret);
                 }
-                if self.body.exits > 0 {
+                if self.body.exits.len > 0 {
                     self.a.constant(EXIT, 0);
                 }
                 self.a.ret();
             }
-            Op::Exit { exit } => {
+            Op::Exit { exit, value } => {
+                if let Some(value) = value {
+                    self.result(value, self.body.exit_ty(self.body.exits, exit).unwrap_or(Ty::ERROR));
+                }
                 self.a.constant(EXIT, exit.into());
                 self.a.ret();
             }
@@ -145,16 +152,22 @@ impl Emit<'_, '_> {
             }
             Op::OnExit { exit, .. } => {
                 self.a.bind(r.other);
-                if let Some(p) = self.s.pending.last().copied().filter(|p| p.exits == exit) {
+                if let Some(p) = self.s.pending.last().copied().filter(|p| p.exits == usize::from(exit)) {
                     self.s.pending.pop();
-                    self.end_locals(r.locals);
+                    self.close(r);
                     self.returned(p);
                     return;
                 }
             }
             _ => {}
         }
+        self.close(r);
+    }
+
+    /// Ends what a region began and didn't.
+    fn close(&mut self, r: Region) {
         self.end_locals(r.locals);
+        self.forget(r.waiting);
     }
 
     /// The call returned, after the regions of all its exits.
@@ -163,9 +176,8 @@ impl Emit<'_, '_> {
         self.results(p.call, p.result);
     }
 
-    /// Puts what the function returns where its caller looks for it.
-    fn result(&mut self, value: Operand) {
-        let ty = self.body.ret;
+    /// Puts what the function returns, or what an exit carries, where its caller looks for it.
+    fn result(&mut self, value: Operand, ty: Ty) {
         let size = self.size(ty);
         let Some(from) = self.whole(value) else {
             let v = self.take(value);
@@ -186,7 +198,7 @@ impl Emit<'_, '_> {
     pub(super) fn words_in(&mut self, (r, s): (Reg, Reg), from: At, size: u64) {
         match size {
             0 => {}
-            ..=8 => self.a.load(Load::U64, r, from.base, from.offset),
+            1..=8 => self.a.load(Load::U64, r, from.base, from.offset),
             _ => self.load_pair(r, s, from),
         }
     }
