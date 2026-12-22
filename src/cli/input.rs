@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 
 use super::args::{Arg, Kind};
 use super::schema::{Field, Shape};
-use super::{Context, Exit};
+use super::{Context, Diagnostic, Exit};
+use crate::syntax::decode;
 
 pub(super) const PATHS: Arg = Arg { name: "paths", help: "Files, and directories to search for `.rok` files", kind: Kind::Paths };
 
-pub(super) const ALL: Arg =
-    Arg { name: "all-errors", help: "Report every error, not only the first 100 of a file and 1,000 in all", kind: Kind::Flag };
+pub(super) const ALL: Arg = Arg {
+    name: "all-errors",
+    help: "Report every error that is kept, 10,000 syntax errors a file, not only the first 100 of a file and 1,000 in all",
+    kind: Kind::Flag,
+};
 
 pub(super) const FILE_COUNT: Field =
     Field::new("file_count", Shape::Integer, "How many files it read, each counted once however often it is named.");
@@ -89,13 +93,17 @@ fn search(path: &Path, named: bool, out: &mut Vec<PathBuf>, context: &mut Contex
 
 /// A file's text, or `None` after reporting why there is none.
 pub(super) fn read(path: &Path, context: &mut Context) -> Option<String> {
-    match fs::read(path).map(String::from_utf8) {
+    match fs::read(path).map(decode) {
         Ok(Ok(text)) => {
             context.read += 1;
             return Some(text);
         }
-        Ok(Err(_)) => context.failed(path, &"not UTF-8"),
-        Err(e) => context.failed(path, &e),
-    };
+        Ok(Err(e)) => {
+            let diagnostic = Diagnostic::not_utf8(path, &e);
+            context.complain(&diagnostic.to_string());
+            context.diagnostics.push(diagnostic);
+        }
+        Err(e) => _ = context.failed(path, &e),
+    }
     None
 }

@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::ArgAction;
 use clap::builder::ValueParser;
@@ -27,6 +28,8 @@ pub(super) enum Kind {
     Paths,
     /// A word named by position, which may be left out.
     Word,
+    /// `--name <SECONDS>`: a time.
+    Seconds,
     /// Everything after `--`, passed on as it is.
     Rest,
 }
@@ -37,6 +40,7 @@ enum Value {
     Path(PathBuf),
     Paths(Vec<PathBuf>),
     Word(String),
+    Seconds(u64),
     Rest(Vec<OsString>),
 }
 
@@ -79,6 +83,20 @@ impl Args {
         }
     }
 
+    pub(super) fn seconds(&self, name: &str) -> Option<Duration> {
+        match self.get(name) {
+            Some(Value::Seconds(seconds)) => Some(Duration::from_secs(*seconds)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn rest(&self, name: &str) -> &[OsString] {
+        match self.get(name) {
+            Some(Value::Rest(words)) => words,
+            _ => &[],
+        }
+    }
+
     /// Every path among them, whatever it is for.
     pub(super) fn all_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.values.iter().filter_map(|(_, value)| value.as_ref()).flat_map(|value| match value {
@@ -95,6 +113,7 @@ impl Args {
             Kind::Path { .. } => matches.remove_one(arg.name).map(Value::Path),
             Kind::Paths => matches.remove_many(arg.name).map(|paths| Value::Paths(paths.collect())),
             Kind::Word => matches.remove_one(arg.name).map(Value::Word),
+            Kind::Seconds => matches.remove_one(arg.name).map(Value::Seconds),
             Kind::Rest => matches.remove_many(arg.name).map(|words| Value::Rest(words.collect())),
         };
         Args { values: args.iter().map(|arg| (arg.name, value(arg))).collect() }
@@ -135,6 +154,11 @@ impl Args {
                     Value::Paths(paths.into_iter().map(Into::into).collect())
                 }
                 (Kind::Word, Some(json)) => Value::Word(json.as_str().ok_or_else(|| wrong("a string"))?.into()),
+                (Kind::Seconds, Some(json)) => {
+                    let number = if let Json::Number(n) = json { n.parse().ok() } else { None };
+                    let number = number.filter(|n| (1..=MOST_SECONDS).contains(n));
+                    Value::Seconds(number.ok_or_else(|| wrong(&format!("a whole number from 1 to {MOST_SECONDS}")))?)
+                }
                 (Kind::Rest, Some(json)) => Value::Rest(strings("an array of strings", json)?.into_iter().map(Into::into).collect()),
             };
             values.push((arg.name, Some(value)));
@@ -142,6 +166,9 @@ impl Args {
         Ok(Args { values })
     }
 }
+
+/// The longest time that can be asked for: a day.
+const MOST_SECONDS: u64 = 24 * 60 * 60;
 
 /// The longest path a tool call may name, in characters. No system rok runs on opens a longer one.
 const LONGEST_PATH: usize = 4096;
@@ -160,6 +187,7 @@ impl Arg {
             Kind::Path { short } => arg.long(self.name).short(short).value_name("PATH").value_parser(paths),
             Kind::Paths => arg.value_name("PATHS").num_args(1..).action(ArgAction::Append).required(true).value_parser(paths),
             Kind::Word => arg.value_name("NAME"),
+            Kind::Seconds => arg.long(self.name).value_name("SECONDS").value_parser(clap::value_parser!(u64).range(1..=MOST_SECONDS)),
             Kind::Rest => arg.value_name("ARGS").num_args(0..).last(true).value_parser(ValueParser::os_string()),
         }
     }
@@ -173,6 +201,9 @@ impl Arg {
             Kind::Flag => Json::object([of("boolean"), help]),
             Kind::Path { .. } => Json::object(path.into_iter().chain([help])),
             Kind::Word => Json::object([of("string"), help]),
+            Kind::Seconds => {
+                Json::object([of("integer"), ("minimum", 1.into()), ("maximum", Json::Number(MOST_SECONDS.to_string())), help])
+            }
             Kind::Paths => Json::object([of("array"), strings(&path), ("minItems", 1.into()), help]),
             Kind::Rest => Json::object([of("array"), strings(&[of("string")]), help]),
         }

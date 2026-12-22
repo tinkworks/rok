@@ -1,0 +1,188 @@
+# rok: release builds through Cranelift
+
+The second back end (#115): optimized machine code from a function's [MIR](mir.md), for release builds. `quick`
+([codegen.md](codegen.md)) writes arm64 in one pass for dev builds; this one hands the function to
+[Cranelift](https://cranelift.dev/), which allocates registers and optimizes, and writes x86-64. It is the first
+back end whose programs run on Linux. It isn't wired to `rok build --release` yet.
+
+```rust
+let mut back = Cranelift::new(&store)?;                        // one for each thread, with its own store
+let made = back.function(&mut store, &mut symbols, def, &body)?;  // as `Quick::function`
+// made.id is the artifact; made.data is what the artifact can't hold yet (below)
+```
+
+## Why Cranelift, and how it is used
+
+Three ways to use it were compared, from its documentation ([cranelift-codegen](https://docs.rs/cranelift-codegen/0.139.0),
+[cranelift-frontend](https://docs.rs/cranelift-frontend/0.139.0)) and the two large users of it:
+
+| Way | Used by | Fits rok? |
+|---|---|---|
+| `cranelift-codegen` and `cranelift-frontend`: a function in, its bytes and relocations out | [Wasmtime](https://github.com/bytecodealliance/wasmtime), which has its own object format | **Yes.** rok has its own artifacts and linker, so it needs exactly the bytes and the relocations by name |
+| `cranelift-module` and `cranelift-object`, which write a whole object file | [rustc_codegen_cranelift](https://github.com/rust-lang/rustc_codegen_cranelift), which hands it to the system linker | No: two more crates and `object`, and a file that rok's linker would have to read back |
+| `cranelift-jit`, which writes into executable memory | JIT compilers | No: it needs `unsafe`, which rok forbids |
+
+So rok uses the first two crates only, version 0.139, with `default-features = false`: the `x86` back end and
+`core`. Cranelift is the usual choice for a fast second tier in Rust: rustc's own Cranelift back end exists for faster
+debug builds, and Wasmtime uses it for its optimizing tier. LLVM gives faster code and takes far longer to compile and
+to build; it isn't a crate rok could add without C++.
+
+**What it costs** in dependencies: 29 crates in `Cargo.lock`, five of them only to build `cranelift-codegen` (Cranelift's own, `regalloc2`, `gimli`, `hashbrown`, `smallvec` and a few
+more), under `Apache-2.0 WITH LLVM-exception`, MIT or Apache-2.0, and `foldhash` under `Zlib`, which `deny.toml` allows for them
+(the owner, 2026-12-22). And two versions of `hashbrown`: Cranelift 0.129 to 0.139 all need `gimli` 0.33, which
+needs `hashbrown` 0.16, and `regalloc2`, which needs 0.17, so `deny.toml` skips the older one.
+
+## What it makes
+
+`src/codegen/cranelift/`. It walks the body once, forward, as [mir.md](mir.md) says a back end does, and builds Cranelift's
+IR with `cranelift-frontend`, which finds the SSA form.
+
+| File | Holds |
+|---|---|
+| `mod.rs` | `Cranelift`: a body in, an artifact in the store out; the target, the settings, relocations and the frame |
+| `shape.rs` | how a type's values are kept, and how one function of rok calls another. No other file knows |
+| `emit.rs` | the walk: values, locals, regions, calls and the runtime |
+| `place.rs` | places as addresses, and whatever is no value: copies, `make`, `fill` |
+| `number.rs` | arithmetic, conversions, and the checks that stop the program |
+
+- **A local** that is a value and that nothing refers to is a Cranelift variable, or two for a slice or a string. Any
+  other, a struct or an array, or one that is `addressed`, has a slot in the frame from its `live` on. A parameter in
+  memory is where the caller put it.
+- **A value** is Cranelift's value: it is used once, in the region it was made in, so its definition is always before
+  its use. The result of a call of a function with exits is read from memory where it is used.
+- **Regions become blocks** as they open: `if` branches to its region and to its `else` or the block after;
+  `loop` jumps to a block of its own, which its end and `continue` jump back to; `break` leaves for the block
+  after. After a jump or a return, what follows until the region ends goes to a block that nothing jumps to, which
+  Cranelift leaves out. Nothing recurses over regions.
+- **Calls:** a value goes in its registers, and a struct or array as the address of a copy that the callee may change.
+  A result in memory is written where a hidden first argument points; the caller passes the local itself when
+  nothing refers to it. A function with exits returns which way it left in 32 bits, 0 for returning, and what an exit
+  carries goes where a hidden argument of its own points; the caller switches on that number to the `on_exit`
+  regions. Calls are by Cranelift's `SystemV` convention, so the frames are the system's.
+- **Copies** up to 64 bytes are loads and stores of 8 bytes; longer ones a loop. Two places of one type are the same or
+  apart, so a copy forward is right.
+- **Every function has a frame,** as `Artifact` asks: `preserve_frame_pointers` is on. A frame larger than a page
+  touches each page (`enable_probestack`, inline), as [link.md](link.md) asks. A frame holds at most 1 GiB,
+  Cranelift's limit: a function whose locals need more has no code, and the error says its frame is too large. A copy
+  from or to a part more than 2 GiB into a value is refused as too large, as an offset can't reach it.
+
+### Numbers and checks
+
+This is the back end of release builds, so it follows the owner's rules for them ([design.md](design.md#the-languages-rules-so-far)):
+
+- **Overflow wraps:** `checked_` and `wrapping_` `add`, `sub`, `mul` and `neg` are the same instruction.
+- **A shift takes its count modulo the type's width**, which is what Cranelift's shifts do, for a count of any type.
+- **What has no answer stops in every build:** dividing by zero (both forms), the smallest number divided by -1 in the
+  `checked_` form (`div` and `rem`), with a reason of its own, `bounds`, and `checked_convert`. `BinOp::in_release`
+  says which operations stay checked, and this back end asks it. In the `wrapping_` form, the smallest number by -1
+  gives itself and a remainder of 0, and the divisor is made 1 there so that the instruction can't trap.
+- `alloc_array` stops for a length below 0 or one whose bytes don't fit in an `i64`, and when the runtime has no
+  memory.
+- No float operation exists in MIR yet. When one does, Cranelift keeps its order: it doesn't reassociate floats.
+- Operations are emitted in the MIR's order, and Cranelift moves no call, store or check past another: evaluation stays
+  left to right.
+
+A check that fails branches to a cold block after the function, one for each kind and node, which calls the runtime's
+`rok.rt.panic.*` with the definition's name and the node, as `quick`'s do, and then traps.
+
+### The runtime
+
+It calls `rok.rt.print`, `rok.rt.print_i64`, `rok.rt.alloc_array` and five of the `rok.rt.panic.*`: `bounds`, `divide`, `divide_overflow`, `convert` and `memory`. With the arguments
+of [codegen.md](codegen.md#the-runtime) in the System V registers. **There is no x86-64 runtime in rok yet:** the
+tests and the benchmark link one written in C (`tests/cranelift/harness.rs`).
+
+## The artifact
+
+`Cranelift::function` pushes the same `Artifact` as `quick`: the code, its relocations by symbol, the source map by
+node, the prologue and the frame size. Each call is a `Call` relocation, so `Artifact::calls` lists the callees. What
+the artifact can't express yet, and is not changed here:
+
+- **A reference to data.** On x86-64 a string's address is `lea` with a 32-bit distance from the end of the field
+  (`R_X86_64_PC32`). `RelocKind` has only arm64's kinds, so these come beside the artifact, in `Made::data`, as
+  `DataRef`. `Artifact` needs a kind for them, such as `PcRel32`, for rok's linker to write an executable.
+- **What `Call` means on x86-64.** Here it is the 32-bit field of a `call`, at `offset`, which counts from the field's end:
+  the linker writes the target minus the offset plus 4 (`R_X86_64_PLT32` with an addend of -4). `RelocKind` documents
+  only arm64's `bl`.
+- **`Prologue::saved`** is 0: its bits are arm64's register pairs, and nothing says which x86-64 registers were saved.
+  `frame_at` is after `push rbp; mov rbp, rsp`, and `end` after the last instruction that stores a register.
+  Both come from what Cranelift tells an unwinder.
+- **`epilogues`** is empty: Cranelift doesn't say where they are. The artifact reads that as "never returns".
+- **The target.** `target.rs` has no x86-64 Linux constant, so `cranelift::X86_64_LINUX` is one. Which processor
+  features a release build may assume isn't chosen: it is Cranelift's baseline, SSE2.
+
+## Tests
+
+- `src/codegen/cranelift/tests.rs`: what the artifact holds (relocations, data beside it, prologue, source map),
+  what is refused, and 300 programs of `src/mir/sample.rs` here and in the interpreter.
+- `tests/cranelift.rs`: `hello`, `fib`, `sieve`, `structs` and `exits` of `tests/mir`, and a rok program with structs,
+  arrays and slices; each kind of stop, the smallest number by -1 included; what wraps; and 60 programs of
+  `tests/trouble`, which aim at what is hard for a back end.
+
+Each program runs here and in the interpreter, and they have to print the same and stop at the same node for the
+same reason. A release build wraps where the interpreter stops, so the interpreter runs the program with `checked_`
+`add`, `sub`, `mul`, `neg`, `shl` and `shr` made `wrapping_`. Programs are linked by the system's `cc`, several to one
+executable, until rok's linker writes ELF. These tests need x86-64 Linux.
+
+`[profile.dev.package]` optimizes `cranelift-codegen`, `cranelift-frontend` and `regalloc2` in test builds, as for
+`blake3` and `sha2`: unoptimized, they made the tests about ten times slower.
+
+## How fast the code is
+
+2026-12-22, 04:17 to 04:20 UTC, on a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04
+(Linux 6.1), 1-minute load 0.8 to 1.0, rustc 1.100.1, cc 11.4, `cargo bench --bench cranelift`
+([bench](../bench/README.md#release-builds-through-cranelift)), three runs of ten after one. The programs are `fib` and
+`sieve` of `tests/mir` with larger numbers, and the same functions in Rust as `bench/quick.rs` has them, both linked
+with the C library by `cc`:
+
+| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+|---|---|---|---|
+| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
+| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+
+**The sieve is within the 10% that #115 asks for, at the median of two runs out of three; `fib` is not**, at about 1.5
+times rustc's time. Where it is slower and why, from the code each makes (`objdump -d`):
+
+- **`fib`: LLVM turns one of the two recursive calls into a loop** and adds the results as it goes, so it makes about
+  half the calls. Cranelift makes both, as written: its code is the plain one, with two callee-saved registers stored
+  and the frame set up even when `n < 2` returns at once. Cranelift has no such transformation and no shrink-wrapping
+  of the prologue. Inlining in rok, or a pass over the MIR that turns a recursive tail into a loop, would close it. What the
+  saved registers and the frame pointer cost wasn't measured.
+- **`sieve`** is bound by memory here: 50 MB of `bool`s on a VM. In the inner loop Cranelift checks the bound on each
+  step, with the length worked out again each time (`len _1` is `n + 1` in a register, as `lea`); LLVM proves the
+  index in bounds. Hoisting the length, or a `bounds` left out where the loop's condition proves it, would remove that.
+  The third run's median, 895 ms, came with a minimum of 756 ms: the VM, not the code.
+
+### What Cranelift costs rok
+
+The design asks that a program that never needs a release build doesn't pay for Cranelift. Measured the same day on the
+same VM: `cargo build --locked --profile <release|dev> --bin rok -j4` in a new target folder, at `main`, at this
+branch, and at a probe of this branch whose `main` compiles a function with Cranelift (not committed). Today nothing in
+`rok` calls the back end, so the linker drops it, and the binary at this branch is the size of `main`'s.
+
+| | `main` | This branch | Probe: `rok` uses Cranelift |
+|---|---|---|---|
+| Release build from nothing | 36.6 s | 103.0 s | 186.7 s |
+| Release build after `touch src/fmt.rs` | 31.9 s | 33.3 s | 105.6 s |
+| Dev build from nothing | 13.1 s | 64.1 s | 64.7 s |
+| Dev build after `touch src/fmt.rs` | 2.4 s | | 2.4 s |
+| Release binary | 1,104,760 bytes | 1,104,856 bytes | 6,010,952 bytes |
+| `rok --version`, 1,000 runs: fastest, median | 1.25 ms, 2.45 ms | | 1.51 ms, 2.67 ms |
+
+So once `rok` calls it, **the binary is 4.9 MB larger, a release build of rok after an edit takes 74 s more** (thin LTO
+and one codegen unit go through Cranelift's code each time), **and starting `rok` takes about 0.2 ms more**, on every
+command, release or not. Building the crates the first time costs about a minute in either profile.
+
+**Proposal, the owner's choice:** an optional dependency behind a Cargo feature, `cranelift`, on by default, which
+`src/codegen/mod.rs` and `rok build --release` depend on. `--no-default-features` then builds a `rok` without it: about
+a minute less from nothing, 74 s less at each release rebuild, 4.9 MB smaller, and `rok build --release` says that this
+`rok` has no release builds. The 0.2 ms at start stays in a `rok` built with it. Only a separate executable for release
+builds, which `rok` starts when it needs one, would remove that, at the cost of starting a process for each release
+build. Recommended: the feature, when `rok build --release` exists; not a second executable, unless 0.2 ms turns out to
+matter. It isn't added here, because nothing in `rok` uses the back end yet and the name is the owner's.
+
+## What comes next
+
+- `rok build --release` and `rok run --release` on this back end, once the artifact can hold a reference to data and
+  rok's linker writes ELF with an x86-64 runtime.
+- arm64: Cranelift writes it too, so macOS can have release builds; `RelocKind` already has arm64's kinds.
+- Inlining small functions, and a loop's invariant length hoisted out of its `bounds`: Cranelift does neither.

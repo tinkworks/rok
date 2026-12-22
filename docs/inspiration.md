@@ -111,6 +111,10 @@ references and algebraic effects, not anomalyco's.
 | O10 | anomalyco/tear, https://github.com/anomalyco/tear | MIT | Property and model tests with shrinking and saved failures |
 | O11 | Aeneas, https://github.com/AeneasVerif/aeneas | Apache-2.0 | A pure functional model of safe code, proved in Lean |
 | O12 | Charon, https://github.com/AeneasVerif/charon | Apache-2.0 | The intermediate form Aeneas reads |
+| O13 | Lean Language Reference, "Recursive Definitions", partial fixpoints, https://lean-lang.org/doc/reference/latest/Definitions/Recursive-Definitions/, read 2026-12-22 | Apache-2.0 (leanprover/reference-manual) | `partial_fixpoint` for loops and recursion in the Lean export |
+| O14 | Son Ho and Jonathan Protzenko, "Aeneas: Rust Verification by Functional Translation", ICFP 2022, https://arxiv.org/abs/2206.07185, read 2026-12-22 | Paper | A `&mut` modeled by the values given back, stops as results, integers as bounded numbers |
+| O15 | lean4 issue 16987, https://github.com/leanprover/lean4/issues/16987, read 2026-12-22 | GitHub terms | No `partial_correctness` theorem for monads built on `Option` |
+| O16 | Aeneas at commit 6aaefc2 (2026-12-20): backends/lean/Aeneas/Std/Scalar/Core.lean and tests/lean/Demo/Demo.lean, https://github.com/AeneasVerif/aeneas, read 2026-12-22 | Apache-2.0 | How Aeneas models integers and borrows today: a `BitVec` in each scalar; a `&mut` parameter given back as a value, a returned borrow as a backward continuation. Compared, no code copied |
 
 ### Targets rok designs for
 
@@ -137,3 +141,21 @@ references and algebraic effects, not anomalyco's.
 | N5 | secrecy, https://github.com/iqlusioninc/crates/tree/main/secrecy | Apache-2.0 or MIT | A type that keeps a value out of logs |
 | N6 | tokio, https://github.com/tokio-rs/tokio | MIT | The runtime to measure against |
 | N7 | StableHLO, https://github.com/openxla/stablehlo | Apache-2.0 | A later export format for tensor programs |
+| N8 | HACL\*, Vale and EverCrypt at commit f557259, https://github.com/hacl-star/hacl-star/tree/f557259007db9933442dde10aa995c1b00bd3446, read 2026-12-22 | Apache-2.0; the generated C also MIT | What is proved for which algorithm ([crypto.md](crypto.md)); no code taken |
+| N9 | libcrux at its commit of 2026-12-17, https://github.com/celabshq/libcrux/tree/ba253df469d83ff57f7bf2b94a17547fbb49f862 (formerly cryspen/libcrux), read 2026-12-22 | Apache-2.0 | Proven code as Rust crates |
+| N10 | Jasmin at commit f7560ed, https://github.com/jasmin-lang/jasmin/tree/f7560ed59e7dd87ba4832e37db5bcb0990997d03; Almeida et al., "The Last Mile: High-Assurance and High-Speed Cryptographic Implementations", IEEE S&P 2020, https://arxiv.org/abs/1904.04606, read 2026-12-22 | MIT; paper | A verified compiler for cryptography, and its arm64 back end |
+| N11 | formosa-libjade at commit c9d8d29, https://github.com/formosa-crypto/formosa-libjade/tree/c9d8d2900b3c9fde6b343d297aa939cad3fa618f, and the archived libjade at 89c3860, read 2026-12-22 | CC0-1.0 OR Apache-2.0 | What Jasmin code is proved today, and what its proofs trust |
+| N12 | graviola at its commit of 2026-12-07, https://github.com/ctz/graviola/tree/1ba360798c97d03fad541107cfe0aaecf9f05293, read 2026-12-22 | Apache-2.0 OR ISC OR MIT-0 | How another project takes in s2n-bignum's routines |
+| N13 | AWS-LC at commit c222231, https://github.com/aws/aws-lc/tree/c2222315da04a0be70efeed844768699db0005bd, read 2026-12-22 | Per part; new code Apache-2.0 OR ISC | Which proven code a production library uses |
+| N14 | aws-lc-verification at commit 7973024, https://github.com/awslabs/aws-lc-verification/tree/797302470c1703cbb1a3a6fa98daffef0bfd3d80, read 2026-12-22 | Apache-2.0 | SAW proofs of AWS-LC and their limits |
+| N15 | HOL Light at commit a2a2741, `EC/x25519.ml`, https://github.com/jrh13/hol-light/tree/a2a2741e6cb8cb6e1c1cc1170e877b31132d3f89, read 2026-12-22 | Its own BSD-style license | The specification s2n-bignum's X25519 is proved against |
+| N16 | Project Wycheproof at commit cb2308f, https://github.com/C2SP/wycheproof/tree/cb2308fa39a7451e03405ef4796d62dc9924d82d, read 2026-12-22 | Apache-2.0 | Test vectors; none copied |
+| N17 | C2SP CCTV at commit b88c4b2, https://github.com/C2SP/CCTV/tree/b88c4b206254ac543df240097e0f1fcc6a664821, read 2026-12-22 | None at the root; `ed25519/` BSD-3-Clause | Ed25519 test vectors; none copied |
+| N18 | NIST CAVP, https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program, and ACVP-Server at commit 3adf083, https://github.com/usnistgov/ACVP-Server/tree/3adf0837732eab0f801b387692b2db2166687208, read 2026-12-22 | NIST's notice; US government work | Test vectors; none copied |
+| N19 | IETF Trust Legal Provisions 5.0, section 4, https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/, read 2026-12-22 | Terms | Whether an RFC's vectors may be copied |
+| N20 | Schneider et al., "Breaking Bad: How Compilers Break Constant-Time Implementations", https://arxiv.org/abs/2410.13489v2 | Paper | Compilers that add secret-dependent branches |
+| N21 | Antoon Purnal, clangover at commit 7f4d5dc, https://github.com/antoonpurnal/clangover/tree/7f4d5dc162b77c362a34a0d52949f7a3e1b16d81 | None detected: its README only | A branch that Clang put into Kyber's code |
+| N22 | Simon, Chisnall and Anderson, "What You Get is What You C", IEEE EuroS&P 2018, https://doi.org/10.1109/EuroSP.2018.00009 | Paper | Compilers that remove constant-time idioms |
+| N23 | Barthe et al., "Formal verification of a constant-time preserving C compiler", POPL 2020, https://doi.org/10.1145/3371075 | Paper | A compiler proved to keep constant time |
+| N24 | Cranelift issue 5617, https://github.com/bytecodealliance/wasmtime/issues/5617, and wasmtime at commit ff72488, https://github.com/bytecodealliance/wasmtime/tree/ff72488937dc00d81532de88ff1d560e42a5c888, read 2026-12-22 | GitHub terms; Apache-2.0 WITH LLVM-exception | How Cranelift lowers `select` today |
+| N25 | Trail of Bits, "Introducing constant-time support for LLVM", 2025-12-02, https://blog.trailofbits.com/2025/12/02/introducing-constant-time-support-for-llvm-to-protect-cryptographic-code/, and llvm-project PRs 166702 and 166703, read 2026-12-22 | Publisher's terms; GitHub terms | `ct.select` in LLVM, not merged |
