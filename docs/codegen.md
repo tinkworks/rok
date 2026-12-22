@@ -271,8 +271,9 @@ where it took 5.9 to 6.0 ms, three runs each, about half of that for the slots' 
   `bl` or `blr` it puts other numbers into x9 to x17, which are never arguments, and into x19 to x28. At the return those
   must still be there, or it stops with the register's name, as the callee changed it without `save`; then the caller's
   come back, and x2 to x7, x9 to x17 get other numbers, as they are never results. The flags are the caller's, with Z, C
-  and V inverted, whatever the callee did with them, so a condition kept across a call reads otherwise, but for `mi`
-  and `pl`, which read N alone. It doesn't know a callee's signature, so x0, x1 and x8, which may be results, keep what
+  and V inverted, whatever the callee did with them, so a condition kept across a call reads otherwise for some of the
+  numbers compared (`hi`, `ls`, `gt` and `le` read the same after two equal ones), and `mi` and `pl`, which read N alone,
+  always read the same. It doesn't know a callee's signature, so x0, x1 and x8, which may be results, keep what
   the callee left there. A `ret` to the last call's address must leave the stack pointer as it was at the call, and
   when the entry returns, no call may be left.
 - **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at

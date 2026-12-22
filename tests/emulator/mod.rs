@@ -618,8 +618,9 @@ impl Call {
         Self { back, sp: cpu.x[31], to, kept, flags: cpu.flags, number }
     }
 
-    /// Back in the caller. Its flags come back changed, whatever the callee did with them: each condition but `al`
-    /// then reads otherwise than before the call.
+    /// Back in the caller. Its flags come back with Z, C and V inverted, whatever the callee did with them: each
+    /// condition that reads one of those then reads otherwise for some of the numbers compared. `mi` and `pl` read N
+    /// alone, and stay.
     fn leave(self, cpu: &mut Machine) {
         let (to, back) = (self.to, self.back - 4);
         assert_eq!(cpu.x[31], self.sp, "the call of {to:#x} at {back:#x} returns with another stack pointer");
