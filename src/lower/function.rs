@@ -8,7 +8,7 @@
 use std::cell::Cell;
 
 use super::Refused;
-use super::scan::scan;
+use super::scan::{NAMED, scan};
 use super::storage::{extended, outlived};
 use super::uses::Sigs;
 use crate::check::{self, BinOp, Body, Expr, ExprId, ExprKind, List, Ty, TypeKind, UnOp};
@@ -343,7 +343,8 @@ impl Lower<'_> {
         if let Some(init) = init {
             self.keep(init);
         }
-        let home = if Self::is_nothing(ty) {
+        // What a `let _` is given is computed, and kept nowhere.
+        let home = if Self::is_nothing(ty) || changes & NAMED == 0 {
             let keep = self.r.live.len();
             if let Some(init) = init {
                 self.run(init, Want::Nothing);
@@ -759,6 +760,11 @@ impl Lower<'_> {
 
     fn builtin(&mut self, node: NodeId, ty: Ty, which: check::Builtin, args: List) -> Arg {
         let &[arg] = self.body.list(args) else { return Arg::Unreachable };
+        match which {
+            check::Builtin::Len => return self.length(node, arg),
+            check::Builtin::Copy => return self.copy_of(node, ty, arg),
+            _ => {}
+        }
         let arg = self.operand(arg);
         self.at(node);
         match which {
@@ -768,9 +774,57 @@ impl Lower<'_> {
                 let ty = self.ty(ty);
                 return self.r.b.alloc_array(arg, ty);
             }
-            check::Builtin::ToI64 | check::Builtin::ToU64 => unreachable!("a conversion is no call"),
+            check::Builtin::ToI64 | check::Builtin::ToU64 | check::Builtin::Len | check::Builtin::Copy => {
+                unreachable!("a conversion is no call, and the others are made above")
+            }
         }
         Arg::Unreachable
+    }
+
+    /// The length of what a reference to a slice refers to, as an `i64`, which every length fits.
+    fn length(&mut self, node: NodeId, of: ExprId) -> Arg {
+        // Of an array in a variable it is known, and the variable needs no address for it.
+        if let ExprKind::Coerce(array) = self.body.expr(of).kind
+            && let ExprKind::Ref { to, .. } = self.body.expr(array).kind
+            && let Expr { ty, kind: ExprKind::Local(l), .. } = self.body.expr(to)
+            && let TypeKind::Array { len, .. } = self.body.types.kind(ty)
+        {
+            self.home(l, node);
+            return Arg::Bits(Ty::I64, len);
+        }
+        let of = self.operand(of);
+        self.at(node);
+        let len = self.r.b.len(of);
+        self.r.b.convert(Fit::Stops, len, Ty::I64)
+    }
+
+    /// What a reference refers to, copied: nothing is moved out of there, whatever its type.
+    fn copy_of(&mut self, node: NodeId, ty: Ty, of: ExprId) -> Arg {
+        let mut at = of;
+        while let ExprKind::Coerce(x) = self.body.expr(at).kind {
+            at = x;
+        }
+        if let ExprKind::Ref { to, .. } = self.body.expr(at).kind {
+            return match self.body.expr(to).kind {
+                ExprKind::Local(l) => Arg::Copy(self.home(l, node)),
+                ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) => self.read(to, ty),
+                // It is in no place, so it is a copy already.
+                _ => self.operand(to),
+            };
+        }
+        let from = self.r.path.len();
+        let p = self.behind(node, at);
+        self.at(node);
+        let value = if self.is_whole(ty) {
+            let ty = self.ty(ty);
+            let to = self.begin(ty, 0);
+            self.r.b.copy(to, &[], p.local, &self.r.path[from..]);
+            self.made_whole(to)
+        } else {
+            self.r.b.load(p.local, &self.r.path[from..])
+        };
+        self.r.path.truncate(from);
+        value
     }
 
     // Places.
@@ -827,24 +881,28 @@ impl Lower<'_> {
         let from = self.r.path.len();
         match kind {
             ExprKind::Local(l) => Place { local: self.home(l, node), from, shared: false },
-            ExprKind::Deref(of) => {
-                let reference = self.body.expr(of).ty;
-                let shared = matches!(self.body.types.kind(reference), TypeKind::Ref { mutable: false, .. });
-                let local = match self.operand(of) {
-                    Arg::Copy(l) => l,
-                    value => {
-                        self.at(node);
-                        let ty = self.r.b.arg_ty(value);
-                        let l = self.begin(ty, 0);
-                        self.r.b.set(l, value);
-                        l
-                    }
-                };
-                self.r.path.push(Proj::Deref);
-                Place { local, from, shared }
-            }
+            ExprKind::Deref(of) => self.behind(node, of),
             _ => Place { local: self.temporary(e, ty), from, shared: false },
         }
+    }
+
+    /// What a reference refers to.
+    fn behind(&mut self, node: NodeId, of: ExprId) -> Place {
+        let from = self.r.path.len();
+        let reference = self.body.expr(of).ty;
+        let shared = matches!(self.body.types.kind(reference), TypeKind::Ref { mutable: false, .. });
+        let local = match self.operand(of) {
+            Arg::Copy(l) => l,
+            value => {
+                self.at(node);
+                let ty = self.r.b.arg_ty(value);
+                let l = self.begin(ty, 0);
+                self.r.b.set(l, value);
+                l
+            }
+        };
+        self.r.path.push(Proj::Deref);
+        Place { local, from, shared }
     }
 
     /// Keeps a place what it is through something that does `later`: the reference it starts at may be written to.

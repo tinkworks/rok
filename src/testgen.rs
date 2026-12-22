@@ -2,8 +2,10 @@
 //! milestone-1 subset, and damaged programs.
 
 mod typed;
+mod unread;
 
 pub(crate) use typed::{Mistake, mixed, typed};
+pub(crate) use unread::unread;
 
 /// `SplitMix64`: enough randomness for test input, and no dependency.
 pub(crate) struct Rng(pub(crate) u64);

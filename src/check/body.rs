@@ -27,7 +27,7 @@ pub struct LocalId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Local {
-    /// The `Param` or `LetStmt` that made it.
+    /// The `Param` or `LetStmt` that made it. A `let _` makes one too, which nothing reads.
     pub node: NodeId,
     pub ty: Ty,
     pub mutable: bool,
@@ -106,13 +106,18 @@ numbered! {
 }
 
 numbered! {
-    /// A function that the compiler knows. A call of one of the two last is a [`ExprKind::Convert`].
+    /// A function that the compiler knows. A call of `ToI64` or `ToU64` is a [`ExprKind::Convert`].
+    /// `Len` is `x.len()`: its argument is a reference to a slice, whatever `x` is, and its result an `i64`.
+    /// `Copy` is `x.copy()`: its argument is a `&T`, whether `x` is one or a `T`, and its result a `T`, which is a
+    /// number, a `bool`, an array or a struct.
     Builtin {
         Print,
         PrintI64,
         AllocArray,
         ToI64,
         ToU64,
+        Len,
+        Copy,
     }
 }
 
@@ -132,11 +137,18 @@ impl Builtin {
             Builtin::AllocArray => "alloc_array",
             Builtin::ToI64 => "i64",
             Builtin::ToU64 => "u64",
+            Builtin::Len => "len",
+            Builtin::Copy => "copy",
         }
     }
 
+    /// Whether it is written after a `.`, so that its name alone means nothing.
+    pub(super) fn is_method(self) -> bool {
+        matches!(self, Builtin::Len | Builtin::Copy)
+    }
+
     pub(super) fn named(name: &str) -> Option<Builtin> {
-        Builtin::ALL.iter().copied().find(|b| b.name() == name)
+        Builtin::ALL.iter().copied().find(|b| b.name() == name && !b.is_method())
     }
 }
 

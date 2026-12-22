@@ -1,29 +1,66 @@
 //! Programs from their text to what they do in the interpreter, against Rust and against eval.rs.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::eval::{End, Eval, V, bytes, value};
 use super::*;
-use crate::check::{SigKind, Ty, TypeKind};
+use crate::check::{Code, SigKind, Ty, TypeKind};
 use crate::mir::{Code as _, Limits, Run, Stop, Why, print, run, validate, validate_calls};
 use crate::query::{Db, Namespace, View};
 use crate::target::Target;
 use crate::testgen::{Rng, typed};
 
+/// A program in which what nobody uses says so: `f(1);` as `let _ = f(1);`, and an unused `x` as `_x`, everywhere.
 fn db(files: &[impl AsRef<str>]) -> Db {
     let mut db = Db::new();
     db.set_threads(1);
-    for (i, text) in files.iter().enumerate() {
-        db.set_source(&format!("m{i}.rok"), text.as_ref().to_string()).unwrap();
+    let mut files: Vec<String> = files.iter().map(|f| f.as_ref().to_string()).collect();
+    loop {
+        for (i, text) in files.iter().enumerate() {
+            db.set_source(&format!("m{i}.rok"), text.clone()).unwrap();
+        }
+        let view = db.sync();
+        let (mut edits, mut names) = (Vec::new(), HashSet::new());
+        for def in defs(view).filter(|&d| view.def_key(d).ns == Namespace::Value) {
+            for d in &view.type_check(def).unwrap().diagnostics {
+                let shown = view.show(def, d).unwrap();
+                let file = view.files().iter().position(|&f| f == shown.main.file).unwrap();
+                let at = shown.main.span;
+                match d.code {
+                    Code::UnusedValue => edits.push((file, at.start as usize)),
+                    Code::UnusedVariable => drop(names.insert(files[file][at.start as usize..at.end as usize].to_string())),
+                    _ => {}
+                }
+            }
+        }
+        if edits.is_empty() && names.is_empty() {
+            return db;
+        }
+        edits.sort_unstable();
+        edits.iter().rev().for_each(|&(file, at)| files[file].insert_str(at, "let _ = "));
+        for text in &mut files {
+            *text = renamed(text, &|name| names.contains(name));
+        }
     }
-    db
 }
 
-fn defs(view: View<'_>) -> impl Iterator<Item = DefId> {
+/// A text with a `_` before some of its names.
+pub(super) fn renamed(text: &str, which: &dyn Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    for word in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let name = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        out.push_str(if which(name) { "_" } else { "" });
+        out.push_str(word);
+    }
+    out
+}
+
+pub(super) fn defs(view: View<'_>) -> impl Iterator<Item = DefId> {
     view.files().iter().flat_map(move |&f| view.items(f).defs.iter().copied())
 }
 
-fn function(view: View<'_>, name: &str) -> DefId {
+pub(super) fn function(view: View<'_>, name: &str) -> DefId {
     defs(view).find(|&d| view.def_key(d).ns == Namespace::Value && view.def_key(d).name == name).unwrap()
 }
 
@@ -215,6 +252,42 @@ fn everything_runs_from_left_to_right() {
     ] {
         assert_eq!(order(body), want, "{body}");
     }
+}
+
+#[test]
+fn len_and_copy_do_what_they_do_in_rust() {
+    for (body, want) in [
+        ("let a = [1, 2, 3]; p(a.len());", "3"),
+        ("p([p(1), p(2)].len());", "1 2 2"),
+        ("let a = [[0; 3]; 2]; two(a.len(), a[1].len());", "23"),
+        ("let xs: &mut [bool] = alloc_array(p(4)); p(xs.len() - 1);", "4 3"),
+        ("let xs: &[i64] = &[]; p(xs.len());", "0"),
+        ("let mut a = [1, 2, 3]; let mut i = 0; let mut sum = 0; while i < a.len() { sum += a[i]; i += 1; } p(sum);", "6"),
+        ("let mut a = [5, 6]; let r = &mut a; r[r.len() - 1] = 7; two(a[0], a[1]);", "57"),
+        ("let s = S { a: 1, b: 2, c: [3, 4] }; let mut q = s.copy(); q.a = 9; q.c[0] = 8; two(q.a, q.c[0]); two(s.a, s.c[0]);", "98 13"),
+        ("let mut s = S { a: 1, b: 2, c: [3, 4] }; let c = s.c.copy(); s.c[0] = 9; two(c[0], s.c[0]);", "39"),
+        ("let mut a = [[1, 2], [3, 4]]; let r = &mut a; let row = r[p(1)].copy(); r[1] = [5, 6]; two(row[0], a[1][0]);", "1 35"),
+        ("let mut s = S { a: 1, b: 2, c: [3, 4] }; let r = &mut s; let q = r.copy(); r.a = 5; two(q.a, r.a); p(sum(r.copy()));", "15 14"),
+        ("let mut x = 1; p(x.copy() + { x = 5; x });", "6"),
+        ("let mut c = [1, 2]; let d = [c.copy(), { c = [5, 6]; c }]; two(d[0][0], d[1][0]);", "15"),
+        ("let x = p(3).copy() + 4.copy(); p(x);", "3 7"),
+        ("let a = [1, 2]; let mut i = 0; p(at(&mut a.copy(), { i = 1; i }).copy());", "1 2"),
+        ("p(sum(S { a: 1, b: 2, c: [3, 4] }.copy()));", "10"),
+        // Nobody wants what these give, but it is still computed, and nothing else is.
+        ("let _ = p(1); let _ = S { a: p(2), b: p(3), c: [0; 2] }; let _: i64 = p(4) + 1; let _ = 5; p(6);", "1 2 3 4 6"),
+        ("let mut x = 1; let _ = &mut x; let _ = { x = 2; x }; let _ = if t(x) { p(3) } else { 4 }; p(x);", "2 3 2"),
+        ("let _ = &[p(1), 2]; let _ = loop { break p(2); }; let _ = [1, 2].len();", "1 2"),
+    ] {
+        assert_eq!(order(body), want, "{body}");
+    }
+    assert_eq!(stopped(&program("let _ = [1, 2][p(2)];")), ("2\n".into(), Why::Bounds { index: 2, len: 2 }));
+    // The length of an array in a variable is known, and one of a slice is read where it is used.
+    assert_eq!(mir("fn f(a: [i64; 3]) -> i64 { a.len() }"), "fn f(_0: [i64; 3]) -> i64 {\n  return 3i64\n}\n");
+    assert_eq!(
+        mir("fn f(a: &[i64]) -> i64 { a.len() }"),
+        "fn f(_0: &[i64]) -> i64 {\n  %0 = len _0\n  %1 = checked_convert %0 to i64\n  return %1\n}\n"
+    );
+    assert_eq!(refused("fn f() -> i64 { let a: [i64; 3]; a.len() }"), "unset");
 }
 
 #[test]
@@ -551,6 +624,9 @@ impl Writes {
             "set(&mut P, I)",
             "two(I, I)",
             "sum(Q)",
+            "(P).copy()",
+            "(Q).copy().b",
+            "r.len()",
             "({ T I })",
             "({ T P })",
             "(if B { I } else { I })",
@@ -579,7 +655,15 @@ impl Writes {
         self.text(
             depth,
             1,
-            &["s", "(S { a: I, b: I, c: a })", "(S { c: [I, I], b: P, a: I })", "({ T s })", "(if B { Q } else { s })", "same(Q)"],
+            &[
+                "s",
+                "(S { a: I, b: I, c: a })",
+                "(S { c: [I, I], b: P, a: I })",
+                "({ T s })",
+                "(if B { Q } else { s })",
+                "same(Q)",
+                "s.copy()",
+            ],
         )
     }
 

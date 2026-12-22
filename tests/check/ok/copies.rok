@@ -1,0 +1,32 @@
+struct Small {
+    x: i64,
+    ok: bool,
+}
+
+struct Large {
+    cells: [i64; 100],
+    small: Small,
+}
+
+// A function may be called `copy`.
+fn copy(large: &Large) -> Large {
+    large.copy()
+}
+
+fn change(large: &mut Large) -> Large {
+    let before = large.copy();
+    large.small = before.small.copy();
+    large.cells = before.cells.copy();
+    large.cells[0] = 1.copy() + before.cells[1].copy();
+    let same: &Large = &before;
+    same.copy()
+}
+
+fn main() {
+    let large = Large { cells: [0; 100], small: Small { x: 1, ok: true } };
+    let mut other = copy(&large);
+    let ok = change(&mut other).small.ok.copy();
+    if ok {
+        print_i64((&large.small.x).copy());
+    }
+}
