@@ -403,11 +403,11 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             if next == b'=' { (with_eq, two) } else { (bare, one) }
         }
         b'#' => string::hashes(b, i, errors),
+        // Only at the start of a file: a part of one that is read alone starts at an item's keyword.
+        _ if i == 0 && b.starts_with(BYTE_ORDER_MARK.as_bytes()) => (Kind::Whitespace, skip(b, BYTE_ORDER_MARK.len(), WS)),
         _ => {
             let end = i.saturating_add(utf8_len(c)).min(b.len());
-            let mark = i == 0 && b.starts_with(BYTE_ORDER_MARK);
-            let problem = if mark { Problem::ByteOrderMark } else { Problem::UnexpectedCharacter };
-            errors.push(Diagnostic::new(span(i, end), problem));
+            errors.push(Diagnostic::new(span(i, end), Problem::UnexpectedCharacter));
             (Kind::ErrorToken, end)
         }
     }
@@ -557,8 +557,8 @@ fn number(b: &[u8], i: usize) -> (Kind, usize) {
     (kind, skip(b, end, IDENT))
 }
 
-/// U+FEFF, which some editors write at the start of a UTF-8 file.
-const BYTE_ORDER_MARK: &[u8] = "\u{FEFF}".as_bytes();
+/// U+FEFF, which some editors write at the start of a UTF-8 file. There it is whitespace.
+pub const BYTE_ORDER_MARK: &str = "\u{FEFF}";
 
 /// Where the block comment that starts at `i` ends.
 pub(super) fn comment_end(b: &[u8], i: usize) -> usize {

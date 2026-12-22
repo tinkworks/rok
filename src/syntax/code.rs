@@ -62,9 +62,6 @@ errors! {
     NotUtf8 = "R0001", "a file isn't UTF-8 text" {
         NotUtf8: "not UTF-8 text",
     }
-    ByteOrderMark = "R0002", "a file starts with a byte-order mark" {
-        ByteOrderMark: "byte-order mark: save the file as UTF-8 without one",
-    }
     UnexpectedCharacter = "R0003", "a character that no token has" {
         UnexpectedCharacter: "unexpected character",
     }

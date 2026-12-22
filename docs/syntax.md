@@ -18,13 +18,12 @@ A file that isn't UTF-8 never reaches the lexer: `decode` takes its bytes and gi
 `R0001`, with the line, the column and the bytes that are no character. Every command reads files through it, and
 the language server is to.
 
-A byte-order mark (U+FEFF) at the start of a file is one error of its own, `R0002`, and the rest is parsed as
-if it weren't there. Open, for the owner: refusing it is the cautious choice for now, because accepting it later
-breaks no file. The proposal is to accept one there as trivia, since some editors on Windows write it, and to
-have `rok fmt` remove it, so that there is still one way to write a file.
+A byte-order mark (U+FEFF) at the start of a file is whitespace, since some editors on Windows write it, and `rok fmt` is to
+remove it (the owner's decision, 2026-12-22), so that there is still one way to write a file. It is no column in an error's
+place. Anywhere else it is a character that no token has.
 
 ```text
-whitespace    = (' ' | '\t' | '\n' | '\r')+
+whitespace    = (' ' | '\t' | '\n' | '\r')+             and U+FEFF as a file's first character
 line_comment  = '//' (any byte but '\n')*
 block_comment = '/*' (block_comment | any)* '*/'        nested, as in Rust; unclosed runs to the end
 ident         = (letter | '_') (letter | digit | '_')*    unless it is a keyword
@@ -146,7 +145,7 @@ The type checker's codes start at `R0101`.
 
 | Codes | About |
 |---|---|
-| `R0001` to `R0005` | the file, its characters and its comments |
+| `R0001`, `R0003` to `R0005` | the file, its characters and its comments |
 | `R0010` to `R0014` | strings |
 | `R0020` to `R0025` | an item, a name, a type, a statement, an expression or a list's element is expected |
 | `R0030` to `R0034` | punctuation that is missing |

@@ -144,7 +144,7 @@ Every output has `exit`, the exit code, `omitted` (below) and `diagnostics`, a l
 - `severity` is `error` or `warning`. A later rok may add words: take one you don't know for a warning.
 - `place` is left out if it is about no file in particular, and its `start` and `end` if it is about a whole file, such
   as one that can't be read. `offset` is in bytes from 0; `line` and `column` count from 1, and `column` in characters
-  (the owner's decision, 2026-12-21). `end` is just after the last one.
+  (the owner's decision, 2026-12-21), without a byte-order mark. `end` is just after the last one.
 - `source` is the line `place` starts on, left out if it is longer than 200 characters.
 - `related` has other places that explain it, each with a `place` and a `message`.
 - `fix`, if there is one, has a `message` and `edits`, each with a `place` and its `replacement`, to be made together

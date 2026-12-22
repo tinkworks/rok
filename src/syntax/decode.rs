@@ -3,7 +3,7 @@
 use std::fmt;
 
 use super::code::Problem;
-use super::{Diagnostic, Span};
+use super::{BYTE_ORDER_MARK, Diagnostic, Span};
 
 /// A file isn't UTF-8 text: its one error, and the place for whoever shows it, who has no text to find it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +25,8 @@ impl fmt::Display for NotUtf8 {
 impl std::error::Error for NotUtf8 {}
 
 /// The text of a file, or its one error if it isn't UTF-8. Every command and the language server read a
-/// file through this, so that they say the same. A byte-order mark is left in the text, for the lexer.
+/// file through this, so that they say the same. A byte-order mark is left in the text, for the lexer,
+/// and is no column.
 pub fn decode(bytes: Vec<u8>) -> Result<String, NotUtf8> {
     String::from_utf8(bytes).map_err(|e| {
         let error = e.utf8_error();
@@ -33,7 +34,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<String, NotUtf8> {
         // No length: the file ends inside a character.
         let end = error.error_len().map_or(e.as_bytes().len(), |len| start.saturating_add(len));
         let good = String::from_utf8_lossy(e.as_bytes().get(..start).unwrap_or_default());
-        let last = good.rsplit('\n').next().unwrap_or_default();
+        let last = good.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&good).rsplit('\n').next().unwrap_or_default();
         let offset = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
         NotUtf8 {
             diagnostic: Diagnostic::new(Span { start: offset(start), end: offset(end) }, Problem::NotUtf8),
@@ -66,6 +67,8 @@ mod tests {
             // A surrogate, an overlong `/`, UTF-16.
             (b"\n\n\xED\xA0\x80", 2, 3, 3, 1),
             (b"\xC0\xAF", 0, 1, 1, 1),
+            // A byte-order mark before it is no column.
+            (b"\xEF\xBB\xBFa\xFF", 4, 5, 1, 2),
             (b"\xFF\xFEf\0n\0", 0, 1, 1, 1),
         ] {
             let error = decode(bytes.to_vec()).unwrap_err();

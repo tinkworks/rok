@@ -19,7 +19,7 @@ use std::fmt;
 pub use code::Code;
 pub use decode::{NotUtf8, decode};
 pub use kind::Kind;
-pub use lexer::{Tokens, lex, trivia};
+pub use lexer::{BYTE_ORDER_MARK, Tokens, lex, trivia};
 pub use pieces::parse_on;
 pub use string::unescape;
 pub use tree::{Event, MAX_DIAGNOSTICS, NodeId, Tree};
@@ -384,6 +384,11 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
         // Without a body it was meant to be the body, and is still one error. The next one's is another.
         assert_eq!(messages("fn f() { if a == b { c: d } g(); }"), [bare]);
         assert_eq!(messages("fn f() { if a == S { b: 1 } {} if a g(); }"), [bare, "expected `{`"]);
+        // Each condition's error is about its own body, also when one is inside another.
+        assert_eq!(messages("fn f() { if x == S { a: { if q g(); } } { h(); } }"), [bare, "expected `{`"]);
+        assert_eq!(messages("fn f() { if x == S { a: { if q { g(); } } } h(); }"), [bare]);
+        assert_eq!(messages("fn f() requires x == S { a: 1 } { if q g(); }"), [bare, "expected `{`"]);
+        assert_eq!(messages("fn f() requires x == S { a: 1 }\nfn g() { if q h(); }"), [bare, "expected a function body", "expected `{`"]);
         // What may be a body is one.
         clean("fn f() { if x { a } while y { a = 1; } if z {} if w { a } { b } }");
         // The end of a piece may be anywhere in it.
@@ -394,14 +399,23 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     }
 
     #[test]
-    fn a_byte_order_mark_is_one_error_of_its_own() {
-        for rest in ["", "fn f() {}", "\n// c\nstruct S {}\n"] {
+    fn a_byte_order_mark_is_whitespace_at_the_start_of_a_file() {
+        for (rest, space) in [("", 3), ("fn f() {}", 3), (" \n// c\nstruct S {}\n", 5), ("\nfn f() {}\nfn g() {}", 4)] {
             let text = format!("\u{FEFF}{rest}");
-            let t = tree(&text);
-            assert_eq!(t.diagnostics(), [Diagnostic::new(Span { start: 0, end: 3 }, code::Problem::ByteOrderMark)], "{text:?}");
+            let t = clean(&text);
+            assert_eq!(t.items().len(), parse(rest).unwrap().items().len(), "{text:?}");
+            assert_eq!(pieces(&text, 0, t.tokens().span(0).start).first(), Some(&(Kind::Whitespace, Span { start: 0, end: space })));
+            // Written or removed by an editor.
+            for (old, new) in [(rest, text.as_str()), (&text, rest)] {
+                let mut edited = parse(old).unwrap();
+                edited.update(old, new).unwrap();
+                assert_eq!(edited, parse(new).unwrap(), "{text:?}");
+            }
         }
-        // Anywhere else it is a character like any other that no token has.
-        assert_eq!(messages("fn f() {}\u{FEFF}"), ["unexpected character"]);
+        // Anywhere else it is a character like any other that no token has, a second one at the start too.
+        for text in ["fn f() {}\u{FEFF}", "\u{FEFF}\u{FEFF}fn f() {}", " \u{FEFF}fn f() {}", "fn f() {}\n\u{FEFF}fn g() {}"] {
+            assert_eq!(messages(text), ["unexpected character"], "{text:?}");
+        }
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub(super) struct Parser<'t> {
     pub(super) diagnostics: Vec<Diagnostic>,
     /// One more than the last token with an error of the parser, or 0.
     reported: usize,
-    /// The condition being read has a struct literal without parentheses, which may have taken the body's `{`.
+    /// The condition being read has a struct literal without its parentheses: `condition`.
     bare: bool,
     /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
     if_marks: Vec<Mark>,
@@ -659,8 +659,13 @@ impl<'t> Parser<'t> {
         self.expr_bp(0, Structs::Allowed);
     }
 
-    fn condition(&mut self) {
+    /// The condition of an `if`, a `while` or a clause. Whether it has a struct literal without its parentheses,
+    /// which may have taken the `{` of what follows.
+    fn condition(&mut self) -> bool {
+        // Conditions nest, in the struct literal too: each has its own.
+        let outer = std::mem::replace(&mut self.bare, false);
         self.expr_bp(0, Structs::Forbidden);
+        std::mem::replace(&mut self.bare, outer)
     }
 
     fn expr_bp(&mut self, min: u8, structs: Structs) {
@@ -767,13 +772,13 @@ impl<'t> Parser<'t> {
             Kind::IfKw => self.if_expr(),
             Kind::WhileKw => {
                 self.bump();
-                self.condition();
-                self.body();
+                let struct_literal = self.condition();
+                self.body(struct_literal);
                 self.finish(m, Kind::WhileExpr);
             }
             Kind::LoopKw => {
                 self.bump();
-                self.body();
+                self.body(false);
                 self.finish(m, Kind::LoopExpr);
             }
             Kind::ContinueKw => {
@@ -814,8 +819,8 @@ impl<'t> Parser<'t> {
         bare
     }
 
-    fn body(&mut self) {
-        let bare = std::mem::take(&mut self.bare);
+    /// A block, which isn't missed if the condition before it is `bare`.
+    fn body(&mut self, bare: bool) {
         if self.at(Kind::LBrace) {
             self.block();
         } else if !bare {
@@ -830,8 +835,8 @@ impl<'t> Parser<'t> {
         self.if_marks.push(self.start());
         loop {
             self.bump();
-            self.condition();
-            self.body();
+            let struct_literal = self.condition();
+            self.body(struct_literal);
             if !self.eat(Kind::ElseKw) {
                 break;
             }
@@ -839,7 +844,7 @@ impl<'t> Parser<'t> {
                 self.if_marks.push(self.start());
                 continue;
             }
-            self.body();
+            self.body(false);
             break;
         }
         while self.if_marks.len() > base
