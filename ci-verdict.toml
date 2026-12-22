@@ -1,12 +1,28 @@
-# Which changes run the job `macos` of .github/workflows/ci.yml, and which install an emulator for tests/elf.rs in its job
-# `rust`. The jobs `changes` and `rust` ask ci-verdict (https://github.com/tinkworks/ci-verdict). In a glob, `*` stops at `/`
-# and `**` doesn't. A renamed file counts at both its paths, and a change to this file runs both checks.
+# Which changes run the job `macos` of .github/workflows/ci.yml, and which make its job `rust` install Lean and an emulator for
+# tests/elf.rs. The jobs `changes` and `rust` ask ci-verdict (https://github.com/tinkworks/ci-verdict), for `macos` and `lean` with
+# scripts/needs-check.sh. In a glob, `*` stops at `/` and `**` doesn't. A renamed file counts at both its paths, and a change to
+# this file runs all three.
 
 # Any other file needs neither. A path in `paths` counts even though it is here too.
 nothing = ["**"]
 
 # `changes` decides for another job, so an edit anywhere in ci.yml counts, not only one to its own lines.
 workflow_readers = ["changes"]
+
+# What the tests with Lean in tests/verify.rs check: the export, the interpreter it is compared with, and what makes the
+# MIR. A change elsewhere that changes a model shows without Lean, in tests/verify/model.lean, which is here.
+[check.lean]
+paths = [
+    ".github/workflows/ci.yml",
+    "scripts/needs-check.sh",
+    "scripts/pinned-lean.sh",
+    "src/lower/**",
+    "src/mir/**",
+    "src/verify/**",
+    "tests/mir/**",
+    "tests/verify.rs",
+    "tests/verify/**",
+]
 
 # What can change a Linux executable or how it is tested. tests/macos_paths.rs fails when the linker uses a file that isn't here.
 [check.elf]
@@ -48,6 +64,7 @@ paths = [
     "build.rs",
     "clippy.toml",
     "rust-toolchain.toml",
+    "scripts/needs-check.sh",
     "src/artifact.rs",
     "src/check/types.rs",
     "src/cli/build.rs",

@@ -409,18 +409,64 @@ mod fixing {
 
     #[test]
     fn what_needs_a_person_is_shown_and_left() {
-        let text = "fn f() -> i64 { let x = 1; g(); g() }\nfn g() -> i64 { 1; }\n";
+        let text = "fn f(x: i64) -> i64 { g(); g() }\nfn g() -> i64 { 1; }\n";
         let d = dir("fix-left", &[("a.rok", text)]);
         let file = d.join("a.rok");
         let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str(), read(&file).as_str()), (Some(3), "", text));
-        for fix in ["remove `x`", "write `let _ = ` before it", "remove the `;`"] {
+        for fix in ["name it `_x`", "write `let _ = ` before it", "remove the `;`"] {
             assert!(stderr.contains(&format!("\nfix: {fix} (not applied: it may not be what you mean)\n")), "{fix}: {stderr}");
         }
         let found = json(&["fix", "--json", file.to_str().unwrap()]);
         let why = array(&found, "diagnostics").iter().map(|d| string(d.get("fix").unwrap(), "not_applied"));
         assert_eq!(why.collect::<Vec<_>>(), ["it may not be what you mean"; 3]);
-        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: remove `x`\n"), "only `fix` says why");
+        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: name it `_x`\n"), "only `fix` says why");
+    }
+
+    /// With its line, and in rounds: `d` is in what `a` is given. Calls, comments and what may stop the program stay, and so does a
+    /// parameter, which is shown.
+    #[test]
+    fn an_unused_variable_is_removed_at_once() {
+        let text = "fn f(xs: &[i64], i: i64, n: i64) {
+    // the total
+    let total = g();
+    let a = { let d = 1; d };
+    let b = 2; // why
+    let c = /* how */ 3;
+    let first = xs[i];
+    let e =
+        n;
+\tlet h = e | 1;\t
+}
+fn g() -> i64 { let mut n = 0; n += 1; 1 }
+";
+        let left = "fn f(xs: &[i64], i: i64, n: i64) {
+    // the total
+    let _ = g();
+     // why
+    let c = /* how */ 3;
+    let _ = xs[i];
+}
+fn g() -> i64 { let mut n = 0; n += 1; 1 }
+";
+        for (name, text, left) in
+            [("lf", text.to_string(), left.to_string()), ("crlf", text.replace('\n', "\r\n"), left.replace('\n', "\r\n"))]
+        {
+            let d = dir(&format!("fix-unused-{name}"), &[("a.rok", &text)]);
+            let file = d.join("a.rok");
+            let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
+            assert_eq!((code, read(&file)), (Some(3), left), "{stderr}");
+            assert_eq!(stdout.matches(": fixed[R0223]: remove `").count(), 5, "{stdout}");
+            assert_eq!(stderr.matches("fix: name it `_n` (not applied: it may not be what you mean)\n").count(), 2, "{stderr}");
+            assert_eq!(stderr.matches("fix: remove `c` (not applied: it would remove a comment)\n").count(), 1, "{stderr}");
+            assert_eq!(stderr.matches(": error").count(), 3, "{stderr}");
+            assert_eq!(rok(&["fix", file.to_str().unwrap()]).1, "", "a second run has nothing to do");
+        }
+        // One error goes, and two that it hid come.
+        let d = dir("fix-unused-two", &[("a.rok", "fn f(n: i64, m: i64) {\n    let a = n | m;\n}\n")]);
+        let (code, _, stderr) = rok(&["fix", d.to_str().unwrap()]);
+        assert_eq!((code, stderr.matches(": error").count()), (Some(3), 2), "{stderr}");
+        assert_eq!(read(&d.join("a.rok")), "fn f(n: i64, m: i64) {\n}\n");
     }
 
     /// `i` is compared with a `u64`, and later needed as an `i64`: `0u64` may be the wrong way out.
@@ -583,10 +629,15 @@ mod fixing {
             let made = array(&found, "fixes").len();
             count += made;
             let after = json(&["check", "--all-errors", "--json", folder]);
+            let mut new = 0;
             for (error, n) in errors(&after) {
-                assert!(n <= before.get(&error).copied().unwrap_or(0), "{name}: {error:?} is new");
+                let more = n.saturating_sub(before.get(&error).copied().unwrap_or(0));
+                // What only something unused used, if that alone can't be removed.
+                assert!(more == 0 || error.0 == "R0223", "{name}: {error:?} is new");
+                new += more;
             }
-            assert_eq!(before.values().sum::<usize>() - errors(&after).values().sum::<usize>(), made, "{name}: one error for each fix");
+            let gone = before.values().sum::<usize>() + new - errors(&after).values().sum::<usize>();
+            assert_eq!(gone, made, "{name}: one error for each fix");
             assert_eq!(array(&json(&["fix", "--check", "--json", folder]), "fixes"), [], "{name}: a second run has nothing to do");
             // What is left has its reason, and none is that the engine refused.
             for d in array(&found, "diagnostics").iter().filter_map(|d| d.get("fix")) {
@@ -692,7 +743,7 @@ mod table {
             // A code, a second place and a fix.
             ("wrong.rok", "fn g(x: u64) {}\nfn h() { let a = 1; g(a); }\n"),
             ("fixable.rok", FIXABLE),
-            ("unused.rok", "fn f() { let x = 1; }\n"),
+            ("unused.rok", "fn f(x: i64) {}\n"),
         ];
         let d = dir("table-json", &files);
         std::fs::write(d.join("latin1.txt"), b"\xe9").unwrap();
