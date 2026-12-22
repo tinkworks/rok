@@ -106,6 +106,12 @@ impl Paths {
         self.len(a).abs_diff(self.len(b)) as usize
     }
 
+    /// Whether `b` is `a` or a part of it.
+    pub(super) fn holds(&self, a: PathId, b: PathId) -> bool {
+        let n = self.len(a);
+        n <= self.len(b) && self.first(b, n) == a
+    }
+
     fn first(&self, mut path: PathId, n: u32) -> PathId {
         while let Some((before, _, len)) = self.last(path)
             && len > n
@@ -165,6 +171,8 @@ impl Slots {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum How {
     Read,
+    /// Only its length was read, which is in no element.
+    Measured,
     /// Read, to be changed after: `x += 1`.
     Updated,
     Changed,
@@ -182,6 +190,36 @@ pub(super) enum How {
 pub(super) struct Lost {
     pub(super) at: ExprId,
     pub(super) how: How,
+    /// The reference waited for its call, and this was done as it may be before the call: see [`Waits`].
+    pub(super) early: bool,
+}
+
+impl Lost {
+    pub(super) fn new(at: ExprId, how: How) -> Lost {
+        Lost { at, how, early: false }
+    }
+}
+
+/// A `&mut` that is an argument, until its call begins: what it refers to can still be read, as if it were a `&`, but only in
+/// the way that it was borrowed itself (docs/borrow.md, rule 6). In four bytes, for every reference has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Waits(u32);
+
+impl Waits {
+    /// It doesn't wait.
+    pub(super) const NO: Waits = Waits(u32::MAX);
+    /// It was borrowed straight from the variable that it refers to.
+    const OWN: Waits = Waits(u32::MAX - 1);
+
+    /// It was borrowed through this `&mut` variable, or through none.
+    pub(super) fn by(by: Option<Slot>) -> Waits {
+        by.map_or(Waits::OWN, Waits)
+    }
+
+    /// The `&mut` variable that it was borrowed through.
+    pub(super) fn through(self) -> Option<Slot> {
+        Some(self.0).filter(|&s| s < Waits::OWN.0)
+    }
 }
 
 /// One thing a reference may refer to.
@@ -208,6 +246,7 @@ impl Referred {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Refs {
     pub(super) mutable: bool,
+    pub(super) waits: Waits,
     /// The variables with a `&mut` that this one may have been made from, directly or not.
     pub(super) from: Slots,
     /// Each place once, in order.
@@ -217,7 +256,7 @@ pub(super) struct Refs {
 impl Refs {
     /// A reference made from no other.
     pub(super) fn new(mutable: bool, root: Root, path: PathId, made: Option<ExprId>) -> Refs {
-        Refs { mutable, from: Slots::default(), to: vec![Referred { root, path, made, lost: None }] }
+        Refs { mutable, waits: Waits::NO, from: Slots::default(), to: vec![Referred { root, path, made, lost: None }] }
     }
 
     pub(super) fn join(&self, other: &Refs) -> Refs {
@@ -235,7 +274,9 @@ impl Refs {
             });
         }
         to.extend(others.cloned());
-        Refs { mutable: self.mutable || other.mutable, from, to }
+        // On one way it may have stopped waiting. If it still does on the other, it begins with the call.
+        let waits = if self.waits == Waits::NO { other.waits } else { self.waits };
+        Refs { mutable: self.mutable || other.mutable, waits, from, to }
     }
 
     /// About how long it takes to look at all of it.

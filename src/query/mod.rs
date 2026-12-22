@@ -5,6 +5,7 @@
 
 mod build_id;
 mod codegen;
+mod comptime;
 mod db;
 mod engine;
 mod hash;
@@ -23,6 +24,7 @@ mod threads;
 pub use build_id::NoBuildId;
 pub(crate) use build_id::is_running;
 pub use codegen::{CODE_TARGET, Generated, NoCode, symbol_name};
+pub use comptime::{CallId, Computed};
 pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, ShownFix, View};
 pub use engine::Cycle;
 pub use hash::{ContentHash, StableHasher, hash_str};

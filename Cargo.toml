@@ -34,6 +34,11 @@ path = "bench/compare/main.rs"
 harness = false
 
 [[bench]]
+name = "comptime"
+path = "bench/comptime.rs"
+harness = false
+
+[[bench]]
 name = "cranelift"
 path = "bench/cranelift.rs"
 harness = false
