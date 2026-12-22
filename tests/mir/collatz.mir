@@ -1,0 +1,34 @@
+// How many steps the Collatz sequences of all numbers below a limit take: divisions by 2, and branches that no processor foresees.
+fn main() {
+  live _0: i64
+  _0 = 0i64
+  live _1: i64
+  _1 = 1i64
+  loop '0 {
+    %0 = lt _1, 1000i64
+    break '0 unless %0
+    live _2: i64
+    _2 = _1
+    loop '1 {
+      %1 = gt _2, 1i64
+      break '1 unless %1
+      %2 = checked_rem _2, 2i64
+      %3 = eq %2, 0i64
+      if %3 {
+        %4 = checked_div _2, 2i64
+        _2 = %4
+      } else {
+        %5 = checked_mul _2, 3i64
+        %6 = checked_add %5, 1i64
+        _2 = %6
+      }
+      %7 = checked_add _0, 1i64
+      _0 = %7
+    }
+    dead _2
+    %8 = checked_add _1, 1i64
+    _1 = %8
+  }
+  print_i64 _0
+  return
+}

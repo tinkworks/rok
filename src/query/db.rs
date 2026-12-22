@@ -21,7 +21,7 @@ use super::names::Names;
 use super::probe::{FileNames, Uses};
 #[cfg(test)]
 use super::queries::Stage;
-use super::queries::{DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
+use super::queries::{BorrowCheck, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
@@ -72,6 +72,8 @@ pub enum QueryKind {
     Resolve,
     /// Its typed body and everything that is wrong with it.
     TypeCheck,
+    /// What is wrong with how it uses values and references.
+    BorrowCheck,
     /// Its MIR, if nothing is wrong with it.
     Mir,
     /// Its machine code, if it has MIR.
@@ -95,6 +97,7 @@ impl QueryKind {
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::BorrowCheck,
         QueryKind::Mir,
         QueryKind::Codegen,
         #[cfg(test)]
@@ -116,6 +119,7 @@ impl QueryKind {
             QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
+            QueryKind::BorrowCheck => "borrow_check",
             QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
@@ -769,6 +773,12 @@ impl<'db> View<'db> {
         self.get::<TypeCheck>(def)
     }
 
+    /// What borrow checking says is wrong with it, without a body; nothing if type checking found something. A
+    /// function is compiled only if this isn't `broken`.
+    pub fn borrow_check(self, def: DefId) -> Result<&'db Checked, Cycle> {
+        self.get::<BorrowCheck>(def)
+    }
+
     /// Its MIR, or why it has none (docs/mir.md).
     pub fn mir(self, def: DefId) -> Result<&'db Lowered, Cycle> {
         self.get::<Mir>(def)
@@ -804,7 +814,7 @@ impl<'db> View<'db> {
         (row.file, Span { start: at(span.start), end: at(span.end) })
     }
 
-    /// One of [`View::type_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
+    /// One of [`View::type_check`]'s or [`View::borrow_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
     /// the definition is gone.
     pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
@@ -832,7 +842,7 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
-            let _ = cx.get::<TypeCheck>(def);
+            let _ = cx.get::<BorrowCheck>(def);
         });
         defs.len()
     }

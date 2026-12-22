@@ -59,13 +59,13 @@ cond     = expr, without a struct literal outside parentheses, and not starting 
 In a body, `requires a > 0;` gets an error that says where the clause goes. `requires (a > 0);` there is a call to
 a function named `requires`, so only name resolution can report it.
 
-### With `needs` and `fails`
+### With `needs` and `throws`
 
 Capabilities and errors come later, but the owner has chosen how they look. All together, in one fixed order: types,
-`needs`, `fails`, `requires`, `ensures`.
+`needs`, `throws`, `requires`, `ensures`.
 
 ```text
-fn append(log: &mut Log, note: Note) -> u64 needs Fs, Clock fails IoError
+fn append(log: &mut Log, note: Note) -> u64 needs Fs, Clock throws IoError
     requires note.text.len() > 0
     ensures result == old(log.count)
     ensures log.count == old(log.count) + 1
@@ -78,11 +78,11 @@ fn append(log: &mut Log, note: Note) -> u64 needs Fs, Clock fails IoError
 ```
 
 The grammar has room, because the four words work alike: each comes after a complete type, name or condition,
-where no name can follow. `needs A, B fails E` ends its list at the first name without a comma before it, so
-that list can't have a trailing comma. One thing for the design of function types: in `-> fn(i64) -> i64 fails E`
-the `fails` could belong to either function. Contracts don't have this problem, since a type has none.
+where no name can follow. `needs A, B throws E` ends its list at the first name without a comma before it, so
+that list can't have a trailing comma. One thing for the design of function types: in `-> fn(i64) -> i64 throws E`
+the `throws` could belong to either function. Contracts don't have this problem, since a type has none.
 
-`?` isn't allowed in a condition: a contract has nowhere to pass a failure on to. A call that can fail has to be
+`?` isn't allowed in a condition: a contract has nowhere to pass an error on to. A call that can throw has to be
 handled in place, as in `parse(text) else 0`.
 
 ## Meaning
@@ -96,13 +96,13 @@ code changes.
 3. At each normal return (`return` or the end of the body) the `ensures` are evaluated in order, once the
    result is known and the function's locals are dropped.
 
-An `ensures` says nothing about a call that fails through `fails E`. A promise about failures could get a clause of
+An `ensures` says nothing about a call that throws. A promise about errors could get a clause of
 its own later. A call that stops the program or never ends keeps no promise either; whether that is an error of its own
 is under [Stops](#stops).
 
 **Names in a condition.** Those of the parameters and of the file, not the body's locals. In an `ensures`:
 
-- `result` is the value returned, and with `fails E` the value of a success. In a function that returns nothing it is
+- `result` is the value returned, and with `throws E` the value when nothing was thrown. In a function that returns nothing it is
   an error. It hides any function of that name, and a parameter named `result` is an error in a function with
   an `ensures`. In a `requires` it is an ordinary name.
 - If the function returns a reference to part of a parameter, `*result` is what it holds at the return, before the
@@ -271,7 +271,7 @@ So there are two parts, and a hash over both for whoever needs it. The first is 
 
 | Part | Holds | Read by |
 |---|---|---|
-| `signature` | the types of the parameters and the result; later `needs` and `fails` | every caller's type check |
+| `signature` | the types of the parameters and the result; later `needs` and `throws` | every caller's type check |
 | `contract`, not built | the `requires` and `ensures` clauses, checked | the function's own checks in `rok test`, `rok verify` for it and its callers, `rok check`, `rok lsp` |
 
 The definition's published signature hash covers both parts, as the issue asks.
@@ -315,7 +315,7 @@ alone, and `rok verify` proves again every function whose contract reaches it, a
 
 Each clause goes on a line of its own, one level deeper than `fn`, even if everything would fit on one line. The `{` then
 gets its own line at the level of `fn`, as it does after any header whose last line is indented (docs/fmt.md), and
-an empty body is `{}` there. `needs` and `fails` stay on the signature's line. A condition that is too wide
+an empty body is `{}` there. `needs` and `throws` stay on the signature's line. A condition that is too wide
 breaks before its operators, one level deeper than its clause. The examples above are laid out this way.
 
 **`rok fmt` doesn't do this yet.** It treats clauses as part of the signature's line, `fn f(a: i64) requires a > 0 {`,

@@ -1,0 +1,40 @@
+struct Big {
+    a: [i64; 9],
+}
+
+struct Holds {
+    big: Big,
+    n: i64,
+}
+
+fn take(b: Big) -> i64 {
+    b.a[0]
+}
+
+fn twice(b: Big) -> i64 {
+    take(b) + take(b)
+//       - it is moved here
+//       + b.copy()
+//                 ^ R0304 `b` was moved, so it holds nothing here: `Big` takes 72 bytes, and only up to 64 are copied without asking. Lend it there with `&b`, or copy it there with `b.copy()`
+}
+
+fn round(b: Big, n: i64) {
+    let mut i = 0;
+    while i < n {
+        i += take(b);
+//                ^ R0304 `b` was moved, so it holds nothing here: `Big` takes 72 bytes, and only up to 64 are copied without asking. Lend it there with `&b`, or copy it there with `b.copy()`
+//                - it is moved here, the last time round the loop
+//                + b.copy()
+    }
+}
+
+fn parts(h: Holds, r: &Big, rows: [[bool; 65]; 2]) -> i64 {
+    let row = rows[1];
+//            ^^^^^^^ R0305 this can't be moved out of the place it is in: `[bool; 65]` takes 65 bytes, and only up to 64 are copied without asking. Lend it with `&`, or copy it with `.copy()`
+//            +++++++ rows[1].copy()
+    take(h.big) + take(*r) + h.n + (if row[0] { 1 } else { 0 })
+//       ^^^^^ R0305 this can't be moved out of the place it is in: `Big` takes 72 bytes, and only up to 64 are copied without asking. Lend it with `&`, or copy it with `.copy()`
+//       +++++ h.big.copy()
+//                     ^^ R0305 this can't be moved out of the place it is in: `Big` takes 72 bytes, and only up to 64 are copied without asking. Lend it with `&`, or copy it with `.copy()`
+//                     ++ (*r).copy()
+}
