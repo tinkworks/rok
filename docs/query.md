@@ -33,12 +33,23 @@ phase, and gives indices and results that don't depend on which thread came firs
   host, and removed by `Db::remove_source`. `./a.rok` and `a.rok` are one file; an absolute path, a `..`, a
   `\` or a drive is an error. Case, Unicode form and symbolic links are not resolved: the caller passes the
   name the directory lists. Setting the same text again is no edit, nor is one undone before the next sync.
-- **A definition** is a top-level `fn` or `struct`, named by its file, namespace (value or type), name and
-  `nth`, how many items of that name and namespace came before it in the file.
-- An edit in one body changes one `def_entry`, and moving an item changes none.
+- **A definition** is a top-level `fn` or `struct`, named by its folder, namespace (value or type), name and
+  `nth`, how many items of that name and namespace come before it in the folder, by path and then by order: 0 for all in
+  a program without an error. All files are one folder until folders are modules ([modules.md](modules.md)), and the folder in the
+  key is empty. A method's key will also have a type and a trait ([generics.md](generics.md)), as a kind of key of its own.
+- **Its file is no part of the key.** The definition's row knows the file and where the item starts there, and no
+  query can read either: only `View::node_span`, `View::place_span` and `View::show` do, to show a place.
+- An edit in one body changes one `def_entry`, and moving an item changes none, in its file or to another. So a file
+  renamed, split in two or merged into another runs no query, if one sync sees both sides of it
+  (`moving_definitions_between_files_runs_no_query_and_gives_the_same_bytes`). In a sync the files that changed first give up
+  the rows of items that aren't where they were, and then each item takes the row of its name. A move seen in two syncs, with the
+  definition gone in between, runs its queries again.
+- **Two definitions of one name** in two files are an error in the second by path, whatever the order the files came in.
+  When one comes or goes, those after it get other numbers, also in files that nobody edited.
 - **A name** has a row of its own (`src/query/names.rs`), which lists its definitions. So a query depends on the names
   it looks for, found or not, and on no others: a function added in one file runs only the definitions that
-  use its name (`a_function_added_elsewhere_runs_only_what_uses_its_name`). A name means the first of its definitions by
+  use its name (`a_function_added_elsewhere_runs_only_what_uses_its_name`). What the row says is how many definitions
+  there are, and the keys follow from that. A name means the first of its definitions by
   path and then by order. The row keeps its last change when its last definition goes.
 - **A name nobody defined** gets its row when a query first looks for it, the one key that isn't made in a sync. Its
   number depends on which thread was first, and stays inside the `Db`: a dependency is shown, hashed and stored
@@ -177,12 +188,14 @@ length, and each use has its own domain. The crate's `pure` feature needs no C c
 **A result's name** is a chain:
 
 ```text
-name 0     = hash(compiler's build, query kind, the key: path, namespace, name, nth)
+name 0     = hash(compiler's build, query kind, the key: folder, namespace, name, nth)
 name i + 1 = hash(name i, what was read: kind and key, the fingerprint of what it said)
 ```
 
-The name after the last read is the result's (`View::content_key`). No index, pointer or absolute path
-goes in, so two worktrees with the same sources name their results alike (tested).
+The name after the last read is the result's (`View::content_key`). No index, pointer or path of a file
+goes in, so two worktrees with the same definitions name their results alike, also if they have them in other files
+(`worktrees_with_other_files_share_results`). Results stored when keys had files can't be found: the name starts from the
+compiler's build.
 
 **Looking a result up before running its query.** Because what is read next follows from the answers so far, a
 name decides the read after it. An entry is stored under the name at which its lookup found nothing, and

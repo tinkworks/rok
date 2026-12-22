@@ -1,8 +1,8 @@
 # rok: how the standard library gets into a program
 
 A design; nothing of it is built. What the library offers is in the documents on [modules](modules.md), generics (#109), memory (#111) and
-capabilities (#113). Here is where its source lies, how it is compiled, and what it costs a program. Everything is **ours** and can still change, but for the
-what is marked as the owner's.
+capabilities (#113). Here is where its source lies, how it is compiled, and what it costs a program. Everything is **ours** and can still change, but for what
+is marked as the owner's.
 
 ## Where it lies
 

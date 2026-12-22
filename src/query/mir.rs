@@ -1,11 +1,11 @@
 //! The query for a definition's MIR, and MIR as a query's result (docs/mir.md): compared as a value, named by its
 //! bytes and kept in a store as them.
 
-use super::db::{Db, DefId, DefKey, KeyName, Namespace, QueryKind, View};
+use super::db::{Db, DefId, QueryKind, View};
 use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
 use super::queries::{BorrowCheck, Signature, TypeCheck};
-use super::store::Persist;
+use super::store::{Persist, put_def, take_def};
 use crate::lower::{Lowered, Refused, lower};
 use crate::mir::{Body, Code, decode, encode};
 
@@ -55,43 +55,6 @@ impl Code for View<'_> {
     fn body(&self, def: DefId) -> Option<&Body> {
         self.mir(def).ok()?.body()
     }
-}
-
-/// A definition by its key, which means the same in every database.
-fn put_def(db: &Db, def: DefId, out: &mut Vec<u8>) {
-    let key = db.def_key(def);
-    out.push(match key.ns {
-        Namespace::Value => 0,
-        Namespace::Type => 1,
-    });
-    out.extend_from_slice(&key.nth.to_le_bytes());
-    for s in [key.file, key.name] {
-        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-}
-
-/// Reads what [`put_def`] wrote, for a definition this database knows.
-fn take_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
-    fn array<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
-        let (head, rest) = from.split_first_chunk()?;
-        *from = rest;
-        Some(*head)
-    }
-    fn str<'b>(from: &mut &'b [u8]) -> Option<&'b str> {
-        let n = usize::try_from(u64::from_le_bytes(array(from)?)).ok()?;
-        let (head, rest) = from.split_at_checked(n)?;
-        *from = rest;
-        std::str::from_utf8(head).ok()
-    }
-    let ns = match array(from)? {
-        [0] => Namespace::Value,
-        [1] => Namespace::Type,
-        _ => return None,
-    };
-    let nth = u32::from_le_bytes(array(from)?);
-    let (file, name) = (str(from)?, str(from)?);
-    db.find_key(KeyName::Def(DefKey { file, ns, name, nth })).map(DefId)
 }
 
 impl Value for Body {
@@ -175,7 +138,7 @@ struct Pair {i64, i64}
     fn a_known_answer_pins_the_hash_across_hosts() {
         let program = parse(TEXT).unwrap();
         let (db, _) = db(&program, 0);
-        assert_eq!(program.bodies[1].1.fingerprint(&db).to_string(), "0926c365a5e31aa3073a80cffd97af7fef813176944d510f98f6950db7156175");
+        assert_eq!(program.bodies[1].1.fingerprint(&db).to_string(), "c72ef8cbdba5e1147f98a8611b4a4d88a670d80d0c210824923f8f301d437583");
     }
 
     #[test]
