@@ -38,6 +38,8 @@ Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of the
 
 ## Built-in functions
 
+- `x.len()`: the length of an array or a slice, an `i64`
+- `x.copy()`: a copy of a number, a `bool`, an array or a struct, not of a slice
 - `print("text")`: writes a string literal and a line break
 - `print_i64(x)`: writes an `i64` and a line break
 - `alloc_array(n)`: makes a `&mut [T]` of `n` elements, each 0 or `false`; `T` comes from the `let`'s type, else `i64`
@@ -47,7 +49,7 @@ Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of the
 ## Tokens
 
 ```text
-whitespace    = (' ' | '\t' | '\n' | '\r')+
+whitespace    = (' ' | '\t' | '\n' | '\r')+             and U+FEFF as a file's first character
 line_comment  = '//' (any byte but '\n')*
 block_comment = '/*' (block_comment | any)* '*/'        nested, as in Rust; unclosed runs to the end
 ident         = (letter | '_') (letter | digit | '_')*    unless it is a keyword
@@ -68,7 +70,8 @@ punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / %
 ```text
 file       = item*
 item       = fn | struct
-fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? block
+fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? contract block
+contract   = ('requires' cond)* ('ensures' cond)*       names anywhere else (contracts.md)
 param      = 'mut'? ident ':' type
 struct     = 'struct' ident '{' (field (',' field)* ','?)? '}'
 field      = ident ':' type
@@ -112,5 +115,6 @@ atom       = int | float | string | 'true' | 'false'
 if         = 'if' cond block ('else' (if | block))?
 while      = 'while' cond block
 loop       = 'loop' block
-cond       = expr, without a struct literal outside parentheses: `if x {` opens the body
+cond       = expr, without a struct literal outside parentheses: `if x {` opens the body;
+             in a contract it doesn't start with `{` either
 ```

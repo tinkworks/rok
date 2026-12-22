@@ -8,24 +8,31 @@ A code keeps its meaning for ever.
 
 | Code | What is wrong |
 |---|---|
-| [R0001](../errors/R0001.md) | a character that rok has no use for |
-| [R0002](../errors/R0002.md) | a block comment isn't closed |
-| [R0003](../errors/R0003.md) | a string has no closing quote |
-| [R0004](../errors/R0004.md) | an escape in a string is wrong |
-| [R0005](../errors/R0005.md) | a name touches the start of a string |
-| [R0006](../errors/R0006.md) | an invisible character changes the direction of text |
-| [R0020](../errors/R0020.md) | code is nested too deeply |
-| [R0021](../errors/R0021.md) | only `fn` and `struct` can be at the top of a file |
-| [R0022](../errors/R0022.md) | a `;` is missing |
-| [R0023](../errors/R0023.md) | a bracket isn't closed |
-| [R0024](../errors/R0024.md) | a `,` is missing in a list |
-| [R0025](../errors/R0025.md) | a `:` is missing between a name and its type |
-| [R0026](../errors/R0026.md) | a `{` is missing |
-| [R0027](../errors/R0027.md) | a name is missing |
-| [R0028](../errors/R0028.md) | a type is missing |
-| [R0029](../errors/R0029.md) | an expression is missing |
-| [R0030](../errors/R0030.md) | a statement can't start like this |
-| [R0031](../errors/R0031.md) | a function has no parameter list |
+| [R0001](../errors/R0001.md) | a file isn't UTF-8 text |
+| [R0003](../errors/R0003.md) | a character that no token has |
+| [R0004](../errors/R0004.md) | an invisible character changes the direction of text |
+| [R0005](../errors/R0005.md) | a block comment isn't closed |
+| [R0010](../errors/R0010.md) | a string isn't closed on its line |
+| [R0011](../errors/R0011.md) | a string with something before its quote |
+| [R0012](../errors/R0012.md) | a `\` with something after it that is no escape |
+| [R0013](../errors/R0013.md) | an escape by number isn't written as rok reads it |
+| [R0014](../errors/R0014.md) | an escape's number is no character it can stand for |
+| [R0020](../errors/R0020.md) | something between items that isn't one |
+| [R0021](../errors/R0021.md) | a name is missing |
+| [R0022](../errors/R0022.md) | a type is missing |
+| [R0023](../errors/R0023.md) | something in a block that starts no statement |
+| [R0024](../errors/R0024.md) | an expression is missing |
+| [R0025](../errors/R0025.md) | something in a list that can't be in it |
+| [R0030](../errors/R0030.md) | a statement doesn't end with `;` |
+| [R0031](../errors/R0031.md) | no `,` between two elements of a list |
+| [R0032](../errors/R0032.md) | no `:` between a name and its type |
+| [R0033](../errors/R0033.md) | a list or a block doesn't start with its bracket |
+| [R0034](../errors/R0034.md) | a bracket isn't closed |
+| [R0040](../errors/R0040.md) | a struct literal in a condition without parentheses |
+| [R0041](../errors/R0041.md) | code is nested more than 256 levels deep |
+| [R0050](../errors/R0050.md) | a `requires` or `ensures` that isn't between a function's signature and its body |
+| [R0051](../errors/R0051.md) | the return type, `requires` and `ensures` are in another order |
+| [R0052](../errors/R0052.md) | something in a contract that belongs to no clause |
 
 ## Names
 
@@ -61,6 +68,25 @@ A code keeps its meaning for ever.
 | [R0217](../errors/R0217.md) | `break` or `continue` outside a loop's body |
 | [R0218](../errors/R0218.md) | only `loop` gives the value of a `break` |
 | [R0219](../errors/R0219.md) | `main` takes no parameters, and returns nothing or an `i64` |
+| [R0220](../errors/R0220.md) | a value is computed and nothing uses it |
+| [R0221](../errors/R0221.md) | `_` is used as a name |
+| [R0222](../errors/R0222.md) | the type has no such method |
+| [R0223](../errors/R0223.md) | nothing reads a variable or a parameter |
+| [R0224](../errors/R0224.md) | `.copy()` of something that can't be copied |
+
+## Values and references
+
+| Code | What is wrong |
+|---|---|
+| [R0301](../errors/R0301.md) | a variable that isn't `mut` is changed |
+| [R0302](../errors/R0302.md) | something is changed through a `&` reference |
+| [R0303](../errors/R0303.md) | a variable is used before it has a value |
+| [R0304](../errors/R0304.md) | a value is used after it was moved |
+| [R0305](../errors/R0305.md) | a value is moved out of a place that must keep one |
+| [R0306](../errors/R0306.md) | something is used while a reference to it is still needed |
+| [R0307](../errors/R0307.md) | a reference is used after what it refers to is gone |
+| [R0308](../errors/R0308.md) | a function returns a reference to something of its own |
+| [R0309](../errors/R0309.md) | a function uses too many references at once to be checked |
 
 ## The compiler
 

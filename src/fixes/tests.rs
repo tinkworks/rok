@@ -135,6 +135,28 @@ fn a_comment_goes_only_when_asked() {
     assert_eq!(once(text, vec![swap(text, "why", "that")], SAFE).text, "fn f() { g(a /* that */ + 0); }");
 }
 
+/// A comment has to be left as a comment, and as often as it was there.
+#[test]
+fn a_comment_is_lost_if_only_its_text_is_left() {
+    for (text, edits) in [
+        ("fn f() { g(a, // why\nb // why\n); }", vec![edit(11, 28, "a // why")]),
+        ("fn f() { g(a /* no */); }", vec![edit(11, 21, "\"/* no */\"")]),
+        // The replacement alone would be a comment, but it is in a string.
+        ("fn f() { g(/* no */); }", vec![edit(11, 11, "\""), edit(11, 19, "/* no */"), edit(19, 19, "\"")]),
+        ("fn f() { g(a /* no */); }", vec![edit(13, 21, "/**/")]),
+        ("fn f() { g(a /* no */); }", vec![edit(13, 21, "/* no, */")]),
+    ] {
+        let kept = once(text, vec![safe(edits.clone())], SAFE);
+        assert_eq!((kept.text.as_str(), whys(&kept)), (text, vec![Why::LosesComment]), "{edits:?}");
+    }
+    // Moved from one edit to another of the same fix, it is still there.
+    let text = "fn f() { g(a /* no */, b); }";
+    let fixed = once(text, vec![safe(vec![edit(11, 21, "b"), edit(23, 24, "a /* no */")])], SAFE);
+    assert_eq!(fixed.text, "fn f() { g(b, a /* no */); }");
+    // To empty one is a change inside it.
+    assert_eq!(once(text, vec![swap(text, " no ", "")], SAFE).text, "fn f() { g(a /**/, b); }");
+}
+
 #[test]
 fn malformed_edits_are_refused() {
     let text = "fn f() { é; b; }";
@@ -222,6 +244,57 @@ fn a_syntax_error_can_be_fixed_and_others_can_stay() {
     let at = text.find(" let b").unwrap();
     let fixed = once(text, vec![safe(vec![edit(at, at, ";")])], SAFE);
     assert_eq!(fixed.text, "fn f() { let a = 1; let b = 2; ) }");
+}
+
+/// An error that goes makes no room for the same one elsewhere.
+#[test]
+fn an_error_is_not_traded_for_the_same_one_in_another_place() {
+    for text in ["fn f() { let a = 1 let b = 2; }", "fn f() { let a = 1 } fn g() { let b = 2; }"] {
+        let (one, two) = (text.find('1').unwrap() + 1, text.find("2;").unwrap() + 1);
+        let (good, bad) = (edit(one, one, ";"), edit(two, two + 1, ""));
+        let whole = once(text, vec![safe(vec![good.clone(), bad.clone()])], ALL);
+        assert_eq!((whole.text.as_str(), whys(&whole)), (text, vec![Why::BreaksSyntax]));
+        // Of two fixes only the good one is applied, whichever comes first.
+        for fixes in [[&good, &bad], [&bad, &good]] {
+            let fixed = once(text, fixes.map(|e| safe(vec![e.clone()])).to_vec(), ALL);
+            assert_eq!((fixed.text, fixed.applied), (text.replacen('1', "1;", 1), vec![safe(vec![good.clone()])]));
+        }
+    }
+}
+
+#[test]
+fn an_error_next_to_an_edit_may_stay() {
+    // The `)` that starts no statement, with something put before it, after it and on both sides.
+    let text = "fn f() { a; ) b; }";
+    for (edits, new) in [
+        (vec![edit(12, 12, "c; ")], "fn f() { a; c; ) b; }"),
+        (vec![edit(13, 13, " c;")], "fn f() { a; ) c; b; }"),
+        (vec![edit(9, 12, "c; ")], "fn f() { c; ) b; }"),
+        (vec![edit(9, 11, "c;"), edit(14, 15, "d")], "fn f() { c; ) d; }"),
+    ] {
+        assert_eq!(once(text, vec![safe(edits)], SAFE).text, new);
+    }
+    // One that is put in the place of another is new.
+    let moved = once(text, vec![safe(vec![edit(11, 14, " c; ) ")])], SAFE);
+    assert_eq!((moved.text.as_str(), whys(&moved)), (text, vec![Why::BreaksSyntax]));
+}
+
+#[test]
+fn fixes_whose_edits_only_meet_take_turns() {
+    let text = "fn f() { a+b; }";
+    let both = vec![swap(text, "a", "c"), swap(text, "+", "-")];
+    let fixed = once(text, both.clone(), SAFE);
+    assert_eq!((fixed.text.as_str(), fixed.applied), ("fn f() { c+b; }", both[..1].to_vec()));
+}
+
+#[test]
+fn a_fix_that_waits_for_ones_that_undo_each_other_is_left_too() {
+    let turn = |now: &str| {
+        let (old, new) = if now.contains("one") { ("one", "two") } else { ("two", "one") };
+        vec![swap(now, old, new), swap(now, old, "three")]
+    };
+    let fixed = fix("fn f() { one; }", SAFE, turn).unwrap();
+    assert_eq!((fixed.text.as_str(), whys(&fixed)), ("fn f() { one; }", vec![Why::Circular; 3]));
 }
 
 #[test]

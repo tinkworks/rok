@@ -1,17 +1,20 @@
 //! Makes edits and checks what they did: the text still parses, and what is outside them is what it was.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::{Edit, Fix, Why};
-use crate::syntax::{Kind, Span, TooLarge, Tree, parse, trivia};
+use crate::syntax::{Kind, Span, TooLarge, Tree, lex, parse, trivia};
 
 /// A text and what the checks need of it.
 pub(super) struct Source {
     pub(super) text: String,
     /// The tokens and the comments, in order. Only whitespace isn't here.
     items: Vec<(Kind, Span)>,
-    /// How often it has each syntax error.
-    errors: BTreeMap<&'static str, usize>,
+    /// Where it has each syntax error, in order.
+    errors: Vec<(u32, &'static str)>,
+    /// How many more it has that the tree doesn't keep.
+    omitted: usize,
 }
 
 fn is_comment(kind: Kind) -> bool {
@@ -30,44 +33,111 @@ fn class(kind: Kind) -> u8 {
 impl Source {
     pub(super) fn new(text: String) -> Result<Source, TooLarge> {
         let tree = parse(&text)?;
-        let mut errors = BTreeMap::new();
-        for d in tree.diagnostics() {
-            let n: &mut usize = errors.entry(d.message).or_default();
-            *n = n.saturating_add(1);
-        }
+        let mut errors: Vec<_> = tree.diagnostics().iter().map(|d| (d.span.start, d.message)).collect();
+        errors.sort_unstable();
         let items = items(&tree, &text);
-        Ok(Source { text, items, errors })
+        Ok(Source { text, items, errors, omitted: tree.omitted() })
     }
 
     /// The text with the fixes made, or why it can't be. They are well-formed and don't touch each other.
-    pub(super) fn apply(&self, fixes: &[Fix]) -> Result<Result<Source, Why>, TooLarge> {
-        let mut edits: Vec<&Edit> = fixes.iter().flat_map(|f| &f.edits).collect();
-        edits.sort_by_key(|e| (e.span.start, e.span.end));
+    pub(super) fn apply(&self, fixes: &[Fix], comments_too: bool) -> Result<Result<Source, Why>, TooLarge> {
+        let mut edits: Vec<(&Edit, usize)> = fixes.iter().enumerate().flat_map(|(n, f)| f.edits.iter().map(move |e| (e, n))).collect();
+        edits.sort_by_key(|(e, _)| (e.span.start, e.span.end));
+        // Where each fix's replacements are in the new text.
+        let mut places = vec![Vec::new(); fixes.len()];
         let mut out = String::with_capacity(self.text.len());
         let mut from = 0;
-        for e in &edits {
+        for &(e, n) in &edits {
             out.push_str(self.text.get(from..e.span.start as usize).unwrap_or_default());
+            let start = out.len();
             out.push_str(&e.replacement);
+            if let Some(places) = places.get_mut(n) {
+                places.push(start..out.len());
+            }
             from = e.span.end as usize;
         }
         out.push_str(self.text.get(from..).unwrap_or_default());
         let new = Source::new(out)?;
-        if new.errors.iter().any(|(message, n)| self.errors.get(message).is_none_or(|before| n > before)) {
+        let kept = |fix: &Fix, places: &[Range<usize>]| {
+            let of = self.covered(&fix.edits);
+            of.is_empty() || !missing(of, places.iter().flat_map(|p| new.comments_from(p)))
+        };
+        if !comments_too && !fixes.iter().zip(&places).all(|(fix, places)| kept(fix, places)) {
+            return Ok(Err(Why::LosesComment));
+        }
+        let edits: Vec<&Edit> = edits.into_iter().map(|(e, _)| e).collect();
+        if !self.had_errors_of(&new, &edits) {
             return Ok(Err(Why::BreaksSyntax));
         }
         Ok(if self.kept(&new, &edits) { Ok(new) } else { Err(Why::Spills) })
     }
 
-    /// Whether an edit covers a whole comment that isn't in the fix's new text.
-    pub(super) fn loses_comment(&self, edits: &[Edit]) -> bool {
-        edits.iter().any(|e| {
+    /// Whether each syntax error of the new text is one that this text has, in the same place. A count of them
+    /// isn't enough: one that goes may not make room for one that comes elsewhere. One where an edit starts or
+    /// ends may be on either side of what was put there. One inside what was replaced is gone, so an error in
+    /// the replacement is new.
+    fn had_errors_of(&self, new: &Source, edits: &[&Edit]) -> bool {
+        // By message and place in the new text, the old errors that can be there.
+        let mut places: BTreeMap<(&str, i64), Vec<usize>> = BTreeMap::new();
+        let mut passed = edits.iter().peekable();
+        let mut moved = 0i64;
+        for (n, &(at, message)) in self.errors.iter().enumerate() {
+            while let Some(e) = passed.next_if(|e| e.span.end < at) {
+                moved = moved.saturating_add(growth(e));
+            }
+            let mut put = |moved| places.entry((message, i64::from(at).saturating_add(moved))).or_default().push(n);
+            let mut after = moved;
+            // It is free on the left if nothing that ends here has started before.
+            let mut inside = false;
+            let mut left = true;
+            for e in passed.clone().take_while(|e| e.span.start <= at) {
+                inside |= e.span.start < at && at < e.span.end;
+                left &= e.span.start == at;
+                if e.span.end == at {
+                    after = after.saturating_add(growth(e));
+                }
+            }
+            if !inside && left {
+                put(moved);
+            }
+            if !inside && (!left || after != moved) {
+                put(after);
+            }
+        }
+        let mut used = vec![false; self.errors.len()];
+        let mut had = |&(at, message): &(u32, &'static str)| {
+            let old = places.get(&(message, i64::from(at)))?.iter().copied().find(|&n| used.get(n) == Some(&false))?;
+            used.get_mut(old).map(|used| *used = true)
+        };
+        new.omitted <= self.omitted && new.errors.iter().all(|e| had(e).is_some())
+    }
+
+    /// The comments that edits cover whole.
+    fn covered(&self, edits: &[Edit]) -> Vec<&str> {
+        let of = |e: &Edit| {
             let first = self.items.partition_point(|(_, s)| s.start < e.span.start);
-            let covered = self.items.iter().skip(first).take_while(|(_, s)| s.end <= e.span.end);
-            covered.filter(|(kind, _)| is_comment(*kind)).any(|(_, s)| {
-                let comment = self.text.get(s.start as usize..s.end as usize).unwrap_or_default();
-                !edits.iter().any(|e| e.replacement.contains(comment))
-            })
-        })
+            let end = e.span.end;
+            self.items.iter().skip(first).take_while(move |(_, s)| s.end <= end)
+        };
+        edits.iter().flat_map(of).filter_map(|item| self.comment(item)).collect()
+    }
+
+    /// The comments that start in a part of the text.
+    fn comments_from(&self, part: &Range<usize>) -> impl Iterator<Item = &str> {
+        let first = self.items.partition_point(|(_, s)| (s.start as usize) < part.start);
+        let end = part.end;
+        self.items.iter().skip(first).take_while(move |(_, s)| (s.start as usize) < end).filter_map(|item| self.comment(item))
+    }
+
+    fn comment(&self, (kind, span): &(Kind, Span)) -> Option<&str> {
+        self.text.get(span.start as usize..span.end as usize).filter(|_| is_comment(*kind))
+    }
+
+    /// Whether edits cover a whole comment that is no comment of the new text put there. `apply` looks again, at what
+    /// the replacements are where they stand; this only spares it a parse.
+    pub(super) fn surely_loses_comment(&self, edits: &[Edit]) -> bool {
+        let covered = self.covered(edits);
+        !covered.is_empty() && missing(covered, edits.iter().flat_map(|e| comments(&e.replacement)))
     }
 
     /// Whether every token and comment outside the edits is in the new text, the same and in its place. One
@@ -118,6 +188,23 @@ impl Source {
         }
         true
     }
+}
+
+/// Whether some of `wanted` isn't in `found`, each as often as it is there.
+fn missing<'a>(mut wanted: Vec<&'a str>, found: impl Iterator<Item = &'a str>) -> bool {
+    for f in found {
+        if let Some(i) = wanted.iter().position(|w| *w == f) {
+            wanted.swap_remove(i);
+        }
+    }
+    !wanted.is_empty()
+}
+
+/// The comments of a text on its own.
+fn comments(text: &str) -> Vec<&str> {
+    let Ok(tokens) = lex(text) else { return Vec::new() };
+    let all = (0..tokens.len()).flat_map(|t| trivia(text, tokens.trivia_before(t)));
+    all.filter(|(kind, _)| *kind != Kind::Whitespace).filter_map(|(_, s)| text.get(s.start as usize..s.end as usize)).collect()
 }
 
 fn growth(e: &Edit) -> i64 {

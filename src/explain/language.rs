@@ -79,12 +79,14 @@ pub(super) fn levels() -> Vec<Level> {
         .collect()
 }
 
-/// The built-in types and functions, with what each does. The type checker (#5) has the names; until it is
-/// merged they are kept here.
+/// The built-in types and functions, with what each does. A test compares them with the
+/// type checker's.
 pub(super) const TYPES: &[(&str, &str)] =
     &[("i64", "an integer from -2^63 to 2^63 - 1"), ("u64", "an integer from 0 to 2^64 - 1"), ("bool", "`true` or `false`")];
 
 pub(super) const FUNCTIONS: &[(&str, &str)] = &[
+    ("x.len()", "the length of an array or a slice, an `i64`"),
+    ("x.copy()", "a copy of a number, a `bool`, an array or a struct, not of a slice"),
     ("print(\"text\")", "writes a string literal and a line break"),
     ("print_i64(x)", "writes an `i64` and a line break"),
     ("alloc_array(n)", "makes a `&mut [T]` of `n` elements, each 0 or `false`; `T` comes from the `let`'s type, else `i64`"),
@@ -95,6 +97,8 @@ pub(super) const FUNCTIONS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check::{Builtin, builtin_names};
+    use crate::query::Namespace;
 
     #[test]
     fn the_words_are_those_of_the_lexer() {
@@ -102,6 +106,19 @@ mod tests {
         assert!(["break", "fn", "while"].iter().all(|w| words.iter().any(|k| k == w)), "{words:?}");
         // One for each kind, whatever it is called.
         assert_eq!(words.len(), include_str!("../syntax/kind.rs").matches("Kw,").count());
+    }
+
+    #[test]
+    fn the_built_in_ones_are_the_type_checkers() {
+        let types: Vec<_> = TYPES.iter().map(|t| t.0).collect();
+        assert_eq!(types, builtin_names(Namespace::Type).collect::<Vec<_>>());
+        let mut functions: Vec<_> =
+            FUNCTIONS.iter().filter_map(|f| f.0.split_once('(')).map(|(name, _)| name.trim_start_matches("x.")).collect();
+        let methods = [Builtin::Len, Builtin::Copy].map(Builtin::name);
+        let mut known: Vec<_> = builtin_names(Namespace::Value).chain(methods).collect();
+        functions.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(functions, known);
     }
 
     #[test]

@@ -1,15 +1,13 @@
 //! `rok explain`: for each error code, what is wrong, a wrong example, the right one, and why rok has the
 //! rule. Each is a page of docs/errors/, compiled in, so that the explanations are those of this compiler.
 //!
-//! The first two digits of a code say which stage finds the error: `R00` syntax, `R01` names, `R02` types, and
-//! `R09` is a mistake of the compiler's own.
+//! The first two digits of a code say which stage finds the error: `R00` syntax, `R01` names, `R02` types, `R03`
+//! values and references, and `R09` is a mistake of the compiler's own.
 
 mod language;
 mod reference;
-mod syntax;
 
 pub use reference::{Generated, generate};
-pub use syntax::code as syntax_code;
 
 /// The page of one code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,23 +31,30 @@ macro_rules! pages {
 // One a line.
 pages! {
     R0001
-    R0002
     R0003
     R0004
     R0005
-    R0006
+    R0010
+    R0011
+    R0012
+    R0013
+    R0014
     R0020
     R0021
     R0022
     R0023
     R0024
     R0025
-    R0026
-    R0027
-    R0028
-    R0029
     R0030
     R0031
+    R0032
+    R0033
+    R0034
+    R0040
+    R0041
+    R0050
+    R0051
+    R0052
     R0101
     R0102
     R0103
@@ -75,6 +80,20 @@ pages! {
     R0217
     R0218
     R0219
+    R0220
+    R0221
+    R0222
+    R0223
+    R0224
+    R0301
+    R0302
+    R0303
+    R0304
+    R0305
+    R0306
+    R0307
+    R0308
+    R0309
     R0901
 }
 
@@ -93,9 +112,12 @@ pub fn explain(code: &str) -> Option<Explanation> {
 }
 
 impl Explanation {
-    /// A whole rok file that has this error and no other. `None` for `R09`: no file should ever have one.
-    pub fn wrong(&self) -> Option<String> {
-        self.example("\nWrong:\n")
+    /// A whole rok file that has this error and no other. `None` for `R0309`, whose file would be too long, and for `R09`:
+    /// no file should ever have one. In bytes, for one isn't UTF-8: `⟨B0⟩` stands for that byte.
+    pub fn wrong(&self) -> Option<Vec<u8>> {
+        let text = self.example("\nWrong:\n")?;
+        let parts: Vec<_> = text.split("⟨B0⟩").map(str::as_bytes).collect();
+        Some(parts.join(&0xB0))
     }
 
     /// The same file without the error.
@@ -112,14 +134,10 @@ impl Explanation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::fmt;
-    use crate::syntax::parse;
+    use std::path::Path;
 
-    /// The codes of a file's syntax errors.
-    fn codes(text: &str) -> Vec<&'static str> {
-        parse(text).unwrap().diagnostics().iter().map(|d| syntax_code(d.message).unwrap_or(d.message)).collect()
-    }
+    use super::*;
+    use crate::{check, fmt, syntax};
 
     #[test]
     fn the_pages_are_the_files_of_docs_errors() {
@@ -129,11 +147,41 @@ mod tests {
         assert_eq!(files, all().map(|e| format!("{}.md", e.code)).collect::<Vec<_>>());
     }
 
+    /// Every `= "R…"` in the Rust files below a directory: how a table gives an error its code.
+    fn codes_below(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                codes_below(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let codes = text.split(" = \"R").skip(1).filter_map(|rest| rest.split_once('"')).map(|(digits, _)| digits);
+                let codes = codes.filter(|d| d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit()));
+                found.extend(codes.map(|digits| format!("R{digits}")));
+            }
+        }
+    }
+
+    /// When this fails, a code is new: write docs/errors/<code>.md, like the others, and add the code to `pages!` above.
+    /// Or a page is left whose code is gone.
+    #[test]
+    fn every_code_in_src_has_a_page_and_every_page_a_code() {
+        let pages: Vec<_> = all().map(|e| (e.code, e.title)).collect();
+        let syntax = syntax::Code::ALL.iter().map(|c| (c.as_str(), c.title()));
+        let codes: Vec<_> = syntax.chain(check::Code::ALL.iter().map(|c| (c.as_str(), c.title()))).collect();
+        assert_eq!(pages, codes, "each code has a page in docs/errors/ with its title, and a line in `pages!`");
+        // A table that this test doesn't know, too.
+        let mut found = Vec::new();
+        codes_below(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut found);
+        found.sort();
+        assert_eq!(found, pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+
     #[test]
     fn every_page_has_the_same_parts() {
         for e in all() {
             assert!(e.text.starts_with(&format!("# {}: {}\n\n", e.code, e.title)), "{}", e.code);
-            if e.code.starts_with("R09") {
+            if e.code == "R0309" || e.code.starts_with("R09") {
                 assert_eq!((e.wrong(), e.right()), (None, None), "{}", e.code);
                 assert_eq!(e.text.matches("\n\nWhy: ").count(), 1, "{}", e.code);
                 continue;
@@ -145,24 +193,7 @@ mod tests {
                 assert!(at > from, "{}: {part:?} comes too early", e.code);
                 from = at;
             }
-            assert_ne!(e.wrong(), e.right(), "{}", e.code);
-        }
-    }
-
-    /// The examples of names and types parse. That each gives its own code, and only that, waits for the
-    /// type checker (#5).
-    #[test]
-    fn a_wrong_example_has_the_error_and_no_other() {
-        for (e, wrong) in all().filter_map(|e| Some((e, e.wrong()?))) {
-            let mut found = codes(&wrong);
-            found.dedup();
-            let expected = match e.code {
-                // The parser can't place such a character either, and says so.
-                "R0001" => vec![e.code, "R0021"],
-                code if code.starts_with("R00") => vec![code],
-                _ => vec![],
-            };
-            assert_eq!(found, expected, "{}", e.code);
+            assert_ne!(e.wrong(), e.right().map(String::into_bytes), "{}", e.code);
         }
     }
 

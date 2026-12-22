@@ -12,22 +12,21 @@ struct Stats {
     largest: i64,
 }
 
-// A slice doesn't know its length yet, so it is passed too.
-fn stats(xs: &[i64], length: i64) -> Stats {
+fn stats(xs: &[i64]) -> Stats {
     let mut largest = xs[0];
     let mut i = 1;
-    while i < length {
+    while i < xs.len() {
         if xs[i] > largest {
             largest = xs[i];
         }
         i += 1;
     }
-    Stats { count: length, largest: largest }
+    Stats { count: xs.len(), largest: largest }
 }
 
-fn fill(xs: &mut [i64], length: i64) {
+fn fill(xs: &mut [i64]) {
     let mut i = 0;
-    while i < length {
+    while i < xs.len() {
         xs[i] = i * i % 7;
         i += 1;
     }
@@ -39,8 +38,8 @@ fn add_one(x: &mut i64) {
 
 fn main() {
     let xs: &mut [i64] = alloc_array(10);
-    fill(xs, 10);
-    let s = stats(xs, 10);
+    fill(xs);
+    let s = stats(xs);
     let mut n = if s.largest > 5 { s.largest } else { 0 };
     add_one(&mut n);
     let small = [3, 1, 2];
@@ -60,6 +59,7 @@ fn main() {
 - A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with.
 - All files of a program share one set of names. There are no imports.
 - Every parameter, field and result has a type. A function that returns nothing has no `->`.
+- Between the signature and the `{`, `requires a > 0` and then `ensures result > a`, each with one condition, are a contract. Nothing checks it yet.
 - Comments are `//` and `/* */`, which nest.
 - These words can't be names: {{keywords}}
 
@@ -80,12 +80,22 @@ Inside a function a `let` can leave out the type. A plain number is then an `i64
 - Conditions are `bool`s, without parentheses, and bodies always have braces.
 - `if` gives a value when it has an `else`. `loop` gives the value of its `break x;`. `while` gives none.
 - An index is an `i64` or a `u64`.
-- Use what a function returns. To ignore it, write `let _ = f();`.
-- To go on using a struct or an array after a call, pass `&x`.
+- A value that nothing uses is an error: write `let _ = f();` to ignore one.
+- A variable or a parameter that nothing reads is always an error: remove it, or name it `_x`.
 - `.` and `[]` read through a reference. Operators don't: write `*x + 1`.
 - Strings are literals only, on one line, with the escapes `\n \r \t \0 \\ \" \x41 \u{1F600}`.
-- Overflow, division by zero, a shift by 64 or more and an index out of bounds stop the program, in every build.
+- Division by zero and an index out of bounds stop the program in every build. Overflow and a shift by 64 or more stop it in a dev build and in `rok test`; in a release build overflow wraps around.
 - Everything runs from left to right as written.
+
+### Values and references
+
+- Numbers, `bool`s, and structs and arrays of up to 64 bytes (8 `i64`s) are copied by themselves. A larger one is moved when it is passed, returned or assigned, and its variable is then empty: pass `&x`, or `x.copy()`.
+- A large value can't be moved out of a field, an element or a reference: use `&rows[i]` or `rows[i].copy()`.
+- A variable needs a value on every way that leads to its use.
+- `&mut x` needs `let mut x`. It is written in the call, `add_one(&mut n)`; a variable that is a `&mut` already is passed as it is, `fill(xs)`.
+- Until the last use of a reference, what it refers to can't be changed, and behind a `&mut` it can't be read either. Two fields are apart, two elements of an array aren't: pass the array and the indexes.
+- `f(&mut x, x)` is wrong: read `x` into a variable first.
+- A function returns only references that come from its reference parameters, never one to its own variable or its `alloc_array`.
 
 ### Operators, tightest first
 
@@ -101,9 +111,9 @@ Both sides have the same type. Arithmetic, shifts and `<` take integers; `==`, `
 
 ### Not in rok
 
-- `for`, ranges, `match`, `enum`, tuples, closures, methods, `impl`, traits, generics, lifetimes, macros (`print`, not `println!`)
+- `for`, ranges, `match`, `enum`, tuples, closures, methods of your own, `impl`, traits, generics, lifetimes, macros (`print`, not `println!`)
 - `use`, `mod`, `pub`, `const`, `static`, attributes, `unsafe`, `async`
-- `as` (write `i64(x)`), `++`, `.len()` (pass the length), `usize`, `i32`, floating-point numbers, `char`, `String`, `Vec`, `Box`, `Option`
+- `as` (write `i64(x)`), `++`, `usize`, `i32`, floating-point numbers, `char`, `String`, `Vec`, `Box`, `Option`
 - values in strings: print text and numbers with separate calls
 
 ### Error codes

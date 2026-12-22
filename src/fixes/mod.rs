@@ -6,6 +6,9 @@
 //!
 //! After each round the text is parsed again (`verify.rs`). A fix is refused if it brings a syntax error, or if
 //! code or a comment outside its edits is no longer what it was, as after a replacement that opens a comment.
+//!
+//! That it means what was meant is for whoever suggests it: `b` replaced by `b + c` in `a * b` parses, so the parentheses
+//! it needs have to be in the replacement.
 
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -72,7 +75,7 @@ pub struct Left {
 pub enum Why {
     /// It isn't marked safe.
     Unsafe,
-    /// It would remove a comment.
+    /// It would remove a comment. One that is changed from the inside, or emptied, is no loss: that is what such a fix is about.
     LosesComment,
     /// Its edits overlap, lie outside the text or cut a character, or it changes nothing.
     Malformed,
@@ -147,7 +150,7 @@ impl Round {
                 Why::Malformed
             } else if !fix.safe && !options.also_unsafe {
                 Why::Unsafe
-            } else if !options.also_unsafe && now.loses_comment(&fix.edits) {
+            } else if !options.also_unsafe && now.surely_loses_comment(&fix.edits) {
                 Why::LosesComment
             } else {
                 waiting.push(fix);
@@ -159,7 +162,7 @@ impl Round {
         loop {
             let (chosen, others) = apart(waiting);
             waiting = others;
-            let (next, applied) = admit(now, chosen, &mut left, &mut tries)?;
+            let (next, applied) = admit(now, chosen, options, &mut left, &mut tries)?;
             // If all were refused, those that touch them can have their place in this round.
             if next.is_some() || waiting.is_empty() {
                 return Ok(Round { next, applied, waiting, left });
@@ -195,7 +198,13 @@ fn apart(fixes: Vec<Fix>) -> (Vec<Fix>, Vec<Fix>) {
 
 /// Applies fixes that don't touch each other, without those that do harm. All at once if none does; else by
 /// halves, so that one bad fix among many costs few tries.
-fn admit(now: &Source, fixes: Vec<Fix>, left: &mut Vec<Left>, tries: &mut usize) -> Result<(Option<Source>, Vec<Fix>), TooLarge> {
+fn admit(
+    now: &Source,
+    fixes: Vec<Fix>,
+    options: Options,
+    left: &mut Vec<Left>,
+    tries: &mut usize,
+) -> Result<(Option<Source>, Vec<Fix>), TooLarge> {
     let (mut next, mut good) = (None, Vec::new());
     let mut todo = vec![fixes];
     while let Some(mut some) = todo.pop() {
@@ -208,7 +217,7 @@ fn admit(now: &Source, fixes: Vec<Fix>, left: &mut Vec<Left>, tries: &mut usize)
         }
         let known = good.len();
         good.append(&mut some);
-        let why = match now.apply(&good)? {
+        let why = match now.apply(&good, options.also_unsafe)? {
             Ok(source) => {
                 next = Some(source);
                 continue;
