@@ -13,7 +13,7 @@ use crate::check::ExprId;
 pub(super) type Slot = u32;
 
 /// Memory that something can refer to. Two that differ never overlap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Root {
     Local(Slot),
     /// What a parameter refers to. The caller made sure that no other parameter can change it.
@@ -75,6 +75,11 @@ impl Paths {
 
     fn last(&self, path: PathId) -> Option<(PathId, Step, u32)> {
         path.0.checked_sub(1).map(|i| self.all[i as usize])
+    }
+
+    /// The path, and each on the way to it, the empty one last.
+    fn up(&self, path: PathId) -> impl Iterator<Item = PathId> + '_ {
+        std::iter::successors(Some(path), |&p| self.last(p).map(|l| l.0))
     }
 
     fn len(&self, path: PathId) -> u32 {
@@ -159,6 +164,10 @@ impl Slots {
         } else if let Ok(i) = self.more.binary_search(&slot) {
             self.more.remove(i);
         }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = Slot> + '_ {
+        (0..64).filter(|&s| self.contains(s)).chain(self.more.iter().copied())
     }
 
     pub(super) fn add(&mut self, other: &Slots) {
@@ -282,6 +291,37 @@ impl Refs {
     /// About how long it takes to look at all of it.
     pub(super) fn weight(&self) -> usize {
         self.to.len() + self.from.more.len()
+    }
+}
+
+/// Where many references point, so that each can be told from all others at once and not one by one.
+#[derive(Default)]
+pub(super) struct Crowd {
+    /// Of all references, and of those that may have been made from each `&mut` variable that matters: how many refer to just this
+    /// place, and how many to it or a part of it.
+    places: HashMap<(Option<Slot>, Root, PathId), (u32, u32)>,
+}
+
+impl Crowd {
+    /// Adds a reference to those made from `by`, or to all. How many places were looked at.
+    pub(super) fn add(&mut self, by: Option<Slot>, refs: &Refs, paths: &Paths) -> usize {
+        let mut work = 0;
+        for t in &refs.to {
+            self.places.entry((by, t.root, t.path)).or_default().0 += 1;
+            for path in paths.up(t.path) {
+                work += 1;
+                self.places.entry((by, t.root, path)).or_default().1 += 1;
+            }
+        }
+        work
+    }
+
+    /// Whether what this one, which is in it, refers to surely overlaps nothing that another of those made from `by` does.
+    pub(super) fn is_alone(&self, by: Option<Slot>, refs: &Refs, paths: &Paths) -> bool {
+        refs.to.iter().all(|t| {
+            let count = |path| self.places.get(&(by, t.root, path)).copied().unwrap_or_default();
+            count(t.path).1 <= 1 && paths.up(t.path).skip(1).all(|path| count(path).0 == 0)
+        })
     }
 }
 

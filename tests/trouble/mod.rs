@@ -53,6 +53,8 @@ struct Var {
 struct Gen<'r> {
     rng: &'r mut Rng,
     out: String,
+    /// How many lines that has.
+    lines: usize,
     functions: Vec<Function>,
     now: Function,
     vars: Vec<Var>,
@@ -85,14 +87,11 @@ fn is_int(ty: &str) -> bool {
 
 /// A program of up to `size` statements a function.
 pub(crate) fn program(rng: &mut Rng, size: usize) -> String {
-    let mut out = String::new();
-    for (name, fields) in STRUCTS {
-        writeln!(out, "struct {name} {{{}}}", fields.join(", ")).unwrap();
-    }
     let now = Function { params: Vec::new(), ret: None, exits: Vec::new() };
     let mut g = Gen {
         rng,
-        out,
+        out: String::new(),
+        lines: 0,
         functions: Vec::new(),
         now,
         vars: Vec::new(),
@@ -104,6 +103,9 @@ pub(crate) fn program(rng: &mut Rng, size: usize) -> String {
         room: 0,
         calls: 0,
     };
+    for (name, fields) in STRUCTS {
+        g.write(&format!("struct {name} {{{}}}", fields.join(", ")));
+    }
     let n = 1 + g.rng.below(4);
     for i in 0..n {
         let params = if g.rng.below(3) == 0 { 6 + g.rng.below(9) } else { g.rng.below(6) };
@@ -152,10 +154,16 @@ impl Gen<'_> {
 
     // Text.
 
+    /// Writes one line. All that is written goes through here, so that nobody has to count the lines again.
+    fn write(&mut self, line: &str) {
+        self.out.push_str(line);
+        self.out.push('\n');
+        self.lines += 1;
+    }
+
     fn line(&mut self, text: &str) {
         // A node of its own for each, so that a stop has one place.
-        let node = self.out.lines().count();
-        writeln!(self.out, "{text} @{node}").unwrap();
+        self.write(&format!("{text} @{}", self.lines));
     }
 
     fn value(&mut self, what: &str) -> String {
@@ -196,7 +204,7 @@ impl Gen<'_> {
         let ret = self.now.ret.map_or(String::new(), |t| format!(" -> {t}"));
         let exits: Vec<&str> = self.now.exits.iter().map(|e| e.unwrap_or("_")).collect();
         let exits = if exits.is_empty() { String::new() } else { format!(" exits ({})", exits.join(", ")) };
-        writeln!(self.out, "fn {name}({}){ret}{exits} {{", params.join(", ")).unwrap();
+        self.write(&format!("fn {name}({}){ret}{exits} {{", params.join(", ")));
         self.room = 1 + self.rng.below(size);
         let locals = if self.chance(30) { 14 + self.rng.below(12) } else { self.rng.below(8) };
         for _ in 0..locals.min(2 * size) {
@@ -205,7 +213,7 @@ impl Gen<'_> {
         }
         self.statements(0);
         self.leave();
-        self.out.push_str("}\n");
+        self.write("}");
     }
 
     /// Prints what the numbers are, and returns.

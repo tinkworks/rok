@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use crate::check::{Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, Layout, List, LocalId, Sig, Target, Ty, TypeKind, Types};
 use crate::query::{Cycle, DefId};
-use state::{Cell, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Waits, Way, either};
+use state::{Cell, Crowd, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Waits, Way, either};
 
 /// What decides whether a value is copied, for the check and for lowering.
 pub(crate) trait Structs<'a> {
@@ -236,6 +236,23 @@ struct Loop {
 /// the references that are in use at once and with how they are passed round in loops. No program that does something comes near
 /// (docs/borrow.md, "How it is checked").
 const MOST_WORK: usize = if cfg!(test) { 20_000_000 } else { 100_000_000 };
+
+/// For a call with more arguments than this, what each needs to know of the others is found for all at once.
+const FEW_ARGS: usize = 8;
+
+/// [`FEW_ARGS`], which tests change to see that both ways say the same.
+fn few_args() -> usize {
+    #[cfg(test)]
+    return tests::FEW.get();
+    #[cfg(not(test))]
+    FEW_ARGS
+}
+
+/// What the arguments of a call name: for each variable the last expression that does, and the last that names a reference.
+struct Named {
+    locals: HashMap<LocalId, usize>,
+    reference: Option<usize>,
+}
 
 /// Whether each walk is checked to have come to every expression: in debug builds and in tests.
 const WATCHED: bool = cfg!(any(debug_assertions, test));
@@ -1067,6 +1084,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     fn call(&mut self, e: ExprId, args: List, to: Slot) {
         let args = self.body.list(args);
         let (mut slot, mut deferred) = (to, 0);
+        let named = if args.len() > few_args() { self.names_in(args) } else { None };
         for (i, &a) in args.iter().enumerate() {
             let reference = match self.body.types.kind(self.body.expr(a).ty) {
                 TypeKind::Ref { mutable, .. } => Some(mutable),
@@ -1075,7 +1093,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             if reference == Some(true)
                 && i + 1 < args.len()
                 && let Some(last) = args.last()
-                && self.wait(a, *last, slot)
+                && self.wait(a, *last, named.as_ref(), slot)
             {
                 deferred += 1;
                 self.room.deferred += 1;
@@ -1088,8 +1106,12 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             self.room.deferred -= deferred;
             // The call begins. The last one first, so that of two that overlap the earlier is lost. They needn't be told that they don't
             // wait any more: nothing is read from here to the call.
+            let crowd = (deferred > few_args()).then(|| self.crowd(to..slot));
             for s in (to..slot).rev() {
                 if let Some(refs) = self.room.state.refs(s).filter(|r| r.waits != Waits::NO).cloned() {
+                    if crowd.as_ref().is_some_and(|c| c.is_alone(refs.waits.through(), &refs, &self.room.paths)) {
+                        continue;
+                    }
                     self.exclude(s, &refs);
                 }
             }
@@ -1118,11 +1140,53 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         }
     }
 
+    /// Every reference that is still needed, for the arguments of a call that have waited for it.
+    #[cold]
+    fn crowd(&mut self, args: Range<Slot>) -> Crowd {
+        let mut crowd = Crowd::default();
+        // The variables that they were borrowed through: only what was made from the same one concerns each.
+        let through: HashSet<Slot> = args.filter_map(|s| self.room.state.refs(s)?.waits.through()).collect();
+        let Room { state, refs, paths, .. } = &self.room;
+        let end = Slot::try_from(state.cells.len()).expect("a body has fewer than 2^32 slots");
+        let slots = refs.iter().copied().chain(self.first_free()..end);
+        let mut work = 0;
+        for refs in slots.filter_map(|s| state.refs(s)) {
+            work += 1 + refs.weight() + crowd.add(None, refs, paths);
+            for by in refs.from.iter().filter(|s| through.contains(s)) {
+                work += crowd.add(Some(by), refs, paths);
+            }
+        }
+        self.spend(work);
+        crowd
+    }
+
+    /// What is named in the arguments of a call, all looked through once.
+    #[cold]
+    fn names_in(&mut self, args: &[ExprId]) -> Option<Named> {
+        // The first without what weakens it, which comes after the others.
+        let (mut first, last) = (*args.first()?, args.last()?.index());
+        while let ExprKind::Coerce(of) = self.kind(first) {
+            first = of;
+        }
+        let first = first.index();
+        let mut named = Named { locals: HashMap::new(), reference: None };
+        for (i, e) in self.body.exprs().iter().enumerate().take(last + 1).skip(first) {
+            if let ExprKind::Local(l) = e.kind {
+                named.locals.insert(l, i);
+                if self.is_ref(self.body.locals[l.0 as usize].ty) {
+                    named.reference = Some(i);
+                }
+            }
+        }
+        self.spend(last - first);
+        Some(named)
+    }
+
     /// Walks an argument that is a `&mut` with others after it, if it can wait for the call: `&mut` of a variable or of a part of what one
     /// is or refers to, or the name of a `&mut` variable. Any other isn't walked, nor one for which waiting makes no difference to those up to
     /// `last`. Until the call begins it is borrowed as a `&` is.
     #[inline(never)]
-    fn wait(&mut self, arg: ExprId, last: ExprId, to: Slot) -> bool {
+    fn wait(&mut self, arg: ExprId, last: ExprId, named: Option<&Named>, to: Slot) -> bool {
         let mut e = arg;
         while let ExprKind::Coerce(of) = self.kind(e) {
             e = of;
@@ -1135,11 +1199,16 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         let Some(start) = start else { return false };
         // An expression comes after those it is made of, and after what is written before it. If none of these names the variable or a
         // reference, none is about what this refers to.
-        let later = self.body.exprs().get(e.index() + 1..=last.index()).unwrap_or_default();
-        let names = |l: LocalId| l == start || self.is_ref(self.body.locals[l.0 as usize].ty);
-        let found = later.iter().position(|x| matches!(x.kind, ExprKind::Local(l) if names(l)));
-        self.spend(found.unwrap_or(later.len()));
-        if found.is_none() {
+        let found = if let Some(named) = named {
+            named.locals.get(&start).copied().max(named.reference).is_some_and(|i| i > e.index())
+        } else {
+            let later = self.body.exprs().get(e.index() + 1..=last.index()).unwrap_or_default();
+            let concerns = |l: LocalId| l == start || self.is_ref(self.body.locals[l.0 as usize].ty);
+            let found = later.iter().position(|x| matches!(x.kind, ExprKind::Local(l) if concerns(l)));
+            self.spend(found.unwrap_or(later.len()));
+            found.is_some()
+        };
+        if !found {
             return false;
         }
         let (refs, by) = if let ExprKind::Ref { to: of, .. } = self.kind(e) {

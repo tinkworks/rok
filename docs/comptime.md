@@ -21,7 +21,8 @@ Everything here is *ours* unless it says **owner**.
   time.
 - **The same as in the program.** Random functions on structs, arrays and numbers give the value, or stop for the reason and at the place, that the code of
   `quick` does in the emulator (`tests/comptime.rs`). A release build wraps on overflow: there a call that would have wrapped is still an
-  error, for the interpreter always checks (**owner**, [design.md](design.md)).
+  error, for the interpreter always checks (**owner**, [design.md](design.md)). After random edits a call says what a new compiler says, also from a cache
+  that was damaged (`tests/comptime_edits.rs`).
 - **Nothing outside.** The interpreter has no way to read a file, the time or the environment. A function that prints is refused, at
   the `print`, when it is called, even if that `print` wouldn't be reached, since its signature will say it one day.
 - **It always ends,** at the latest at a limit: of steps, of memory, and of how many functions are inside each other. Taking the

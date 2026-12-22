@@ -246,6 +246,7 @@ fn parentheses_go_in_only_where_the_tree_needs_them() {
         one("pick", Makes::Expr, &[expr("c"), expr("v")], "pick(c, v)", "if c { v } else { 0 }"),
         one("sum", Makes::Expr, &[expr("a"), expr("b")], "sum(a, b)", "a + b"),
         one("id", Makes::Expr, &[expr("e")], "id(e)", "e"),
+        one("back", Makes::Expr, &[expr("e")], "back(e)", "return e"),
     ]);
     for (call, result) in [
         ("x = double(a + b);", "x = (a + b) * 2;"),
@@ -264,6 +265,10 @@ fn parentheses_go_in_only_where_the_tree_needs_them() {
         ("while id(P { a: 1 }) == b { }", "while (P { a: 1 }) == b {}"),
         ("while f(id(P { a: 1 })) { }", "while f(P { a: 1 }) {}"),
         ("while pick(P { a: 1 }, 2) { }", "while if (P { a: 1 }) { 2 } else { 0 } {}"),
+        // In a condition, `return {` would be a `return` without a value, and the body.
+        ("if back({ 1 }) { }", "if return ({ 1 }) {}"),
+        ("if back({ a } + 1) { }", "if return ({ a } + 1) {}"),
+        ("x = back({ 1 });", "x = return { 1 };"),
     ] {
         let text = shown(&m, &format!("fn f() {{ {call} }}"));
         let line: Vec<&str> = text.lines().map(str::trim).collect();
@@ -287,6 +292,96 @@ fn a_call_that_does_not_fit_says_where() {
         error(&m, "fn f() { let x = swap(a, b); }"),
         says("`swap` makes statements, so its call has to be a statement, with a `;`", "swap")
     );
+}
+
+/// Every node a call can have has a name, so that no message says "something else".
+#[test]
+fn every_kind_of_node_is_described() {
+    let all = "fn f(a: [i64; 2], b: &[i64]) -> bool requires a[0] == 1 ensures result { let x = -a[0] + (1); ; g(S { x }).y; \
+        let _ = [1, 2]; let _ = [1; 2]; if x == 1 { return true; } while true { break; } loop { continue; } true } struct S { x: i64 }";
+    let t = tree(all);
+    for n in (0..t.len()).map(|n| t.kind(NodeId(u32::try_from(n).unwrap()))) {
+        assert_ne!(super::matching::describe(n), "something else", "{n:?}");
+    }
+    let m = macros(vec![one("mk", Makes::Items, &[hole("n", HoleKind::Name), expr("e")], "fn n(p: i64) requires e {}", "fn n() { e; }")]);
+    for (text, found) in [("fn n(p: i64) {}", "a block"), ("fn n(p: i64) ensures p == 1 {}", "an `ensures` clause")] {
+        let e = m.expand_items("mk", &tree(text), text, &tree(text).items(), None).unwrap_err();
+        assert_eq!(e.message, format!("`mk` expects a `requires` clause here, not {found}"));
+    }
+}
+
+#[test]
+fn only_a_few_of_many_rules_are_named() {
+    let holes: Vec<String> = (0..500).map(|i| format!("m({i})")).collect();
+    let rules = |n: usize| holes[..n].iter().map(|pattern| RuleText { holes: &[], pattern, template: "0" }).collect::<Vec<_>>();
+    for (n, wanted) in [(4, "`0` or `1` or `2` or `3`"), (5, "`0` or `1` or `2` or `3`, among others,")] {
+        let m = macros(vec![Macro::new("m", Makes::Expr, &rules(n)).unwrap()]);
+        assert_eq!(error(&m, "fn f() { m(a); }").0, format!("`m` expects {wanted} here, not `a`"));
+    }
+    // Those of a rule that got less far aren't among them.
+    let mut some = rules(500);
+    some.push(RuleText { holes: &[], pattern: "m(a, 1)", template: "0" });
+    let m = macros(vec![Macro::new("m", Makes::Expr, &some).unwrap()]);
+    assert_eq!(error(&m, "fn f() { m(a, 2); }").0, "`m` expects `1` here, not `2`");
+}
+
+#[test]
+fn an_item_that_can_not_be_written_leaves_the_others_alone() {
+    let m = macros(vec![log_macro(), assert_macro(), one("stop", Makes::Stmts, &[], "stop()", "break;")]);
+    let text = "fn a() { log(1); }
+fn b(print_i64: i64) { assert(); log(2); }
+fn c() { while x { stop(); } }
+fn d() { assert(y); }
+fn e(z: i64) { log(z); }";
+    let e = expand(&m, text);
+    let said: Vec<&str> = e.errors.iter().map(|e| e.message.split_inclusive(' ').next().unwrap()).collect();
+    assert_eq!(said, ["`assert` ", "`print_i64` ", "this "], "{:?}", e.errors);
+    let expected = "\
+fn a() {
+    print_i64(1);
+}
+
+fn b(print_i64: i64) {
+    assert();
+    log(2);
+}
+
+fn c() {
+    while x {
+        stop();
+    }
+}
+
+fn d() {
+    if !y {
+        fail(1);
+    }
+}
+
+fn e(z: i64) {
+    print_i64(z);
+}
+";
+    let shown = e.formatted().unwrap();
+    assert_eq!(shown.text, expected);
+    // Each token still knows where it was written.
+    let places: Vec<_> = (0..shown.tree.tokens().len()).filter(|&t| shown.tree.token_text(&shown.text, t) == "log").collect();
+    let [log] = places[..] else { panic!("{places:?}") };
+    assert_eq!(shown.token_place(log).span.start as usize, text.find("log(2)").unwrap());
+}
+
+/// A contract is outside the body: a call in it is refused, and its names are those of the parameters and the result.
+#[test]
+fn a_contract_is_left_as_it_is() {
+    let bind = one("bind", Makes::Stmts, &[expr("e")], "bind(e)", "let result = e; g(result);");
+    let m = macros(vec![one("id", Makes::Expr, &[expr("e")], "id(e)", "e"), bind]);
+    let text = "fn f(a: i64) -> i64 requires id(a) > 0 ensures result > a { a }";
+    let why = "`id` can't be called here: what is outside a function's body has to be readable without expanding it";
+    assert_eq!(error(&m, text), (why.to_string(), "id"));
+    let text = "fn f(a: i64) -> i64 requires a > 0 ensures result > a { let result = a; bind(result); result }";
+    let body = "let result = a ; let result_1 = result ; g ( result_1 ) ; result }";
+    let written = expand(&m, text).text;
+    assert!(written.contains("requires a > 0 ensures result > a {") && written.ends_with(body), "{written}");
 }
 
 #[test]

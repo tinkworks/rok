@@ -206,10 +206,12 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
         if !called_tree.diagnostics().is_empty() || before != after {
             continue;
         }
+        // The template and the program are cut anywhere, so also between a loop and its `break`.
+        let unlucky = |e: &Error| e.message.contains("can't leave each other's loops") || e.message.contains("hides it");
         let e = match all.expand(&called_tree, &called, &called_tree.items(), None) {
+            Ok(Some(e)) if e.errors.iter().any(unlucky) => continue,
             Ok(e) => e.expect("a call"),
-            // The template and the program are cut anywhere, so also between a loop and its `break`.
-            Err(e) if e.message.contains("can't leave each other's loops") || e.message.contains("hides it") => continue,
+            Err(e) if unlucky(&e) => continue,
             Err(e) => panic!("{e}\n{called}\n{template}"),
         };
         if !in_body(&t, at) {

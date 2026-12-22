@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::build::{Recipe, build};
 use super::define::{Macro, Makes, callee};
-use super::finish::{Expanded, finish};
+use super::finish::{Expanded, fault, finish};
 use super::flat::{Mark, Origin, Splice, Syntax, Token, has_text, index};
 use super::matching::{Bound, Matcher, Miss, describe, expected};
 use crate::syntax::{Kind, NodeId, Span, Tree};
@@ -20,6 +20,9 @@ pub const MAX_WORK: usize = 1 << 20;
 
 /// How many bytes of text those tokens may stand for: one token can be a long string.
 pub const MAX_BYTES: usize = 1 << 24;
+
+/// How many of the things that would have fit a message names.
+const MAX_WANTED: usize = 4;
 
 /// The macros that calls may name.
 #[derive(Debug, Default)]
@@ -127,10 +130,22 @@ impl Macros {
     /// Expands the calls in items of a file that follow each other, such as one of `tree.items()`. `None` if there
     /// are no calls. A call that can't be expanded stays as it is, with an error in [`Expanded::errors`]. So do
     /// the calls after one that went over a limit, up to the end of its item, without an error of their own.
+    ///
+    /// If all calls of an item can be expanded, but what it becomes can't be written (a parameter hides what a template
+    /// needs, for example), then of several items that one stays as it is, and its error is among the others. Of a
+    /// single item it is the result.
     pub fn expand(&self, tree: &Tree, text: &str, items: &[NodeId], cache: Option<&mut Cache>) -> Result<Option<Expanded>, Error> {
         let mut run = Run::new(self, text, cache);
-        let Some((syntax, errors)) = run.replaced(tree, items)? else { return Ok(None) };
-        finish(&run, &syntax, errors).map(Some)
+        let Some(mut replaced) = run.replaced(tree, items)? else { return Ok(None) };
+        let mut finished = finish(&run, &replaced.all());
+        if finished.is_err() && items.len() > 1 {
+            run.leave_out(tree, items, &mut replaced);
+            finished = finish(&run, &replaced.all());
+        }
+        finished.map(|mut e| {
+            e.errors = replaced.errors.into_iter().map(|e| e.1).collect();
+            Some(e)
+        })
     }
 
     /// Only the first half of [`Macros::expand`], for the benchmark: how many tokens the items have with their
@@ -138,7 +153,7 @@ impl Macros {
     #[doc(hidden)]
     pub fn replace(&self, tree: &Tree, text: &str, items: &[NodeId], cache: Option<&mut Cache>) -> Result<usize, Error> {
         let replaced = Run::new(self, text, cache).replaced(tree, items)?;
-        Ok(replaced.map_or(0, |(s, _)| s.tokens.len()))
+        Ok(replaced.map_or(0, |r| r.all().tokens.len()))
     }
 
     /// Gives items that follow each other to a macro that makes items. The result is the new ones alone.
@@ -157,7 +172,7 @@ impl Macros {
         match self.by_name.get(name) {
             Some(&called) if self.list[called as usize].makes == Makes::Items => {
                 let out = run.whole(&syntax, Call { node: root, replaces: root, called, outside: false })?;
-                finish(&run, &out, Vec::new())
+                finish(&run, &out)
             }
             Some(_) => Err(run.error(origin, format!("`{name}` doesn't make items"))),
             None => Err(run.error(origin, format!("there is no macro `{name}`"))),
@@ -196,6 +211,21 @@ struct Open {
     current: Option<u32>,
 }
 
+/// Some items, and what the calls in them become.
+struct Replaced {
+    syntax: Syntax,
+    /// Each with the node that it goes in place of, in order.
+    parts: Vec<(u32, Syntax)>,
+    /// Why some calls weren't expanded, each with the node that would have been replaced, in order.
+    errors: Vec<(u32, Error)>,
+}
+
+impl Replaced {
+    fn all(&self) -> Syntax {
+        self.syntax.splice(&self.parts)
+    }
+}
+
 pub(super) struct Run<'a> {
     macros: &'a Macros,
     source: &'a str,
@@ -230,7 +260,7 @@ impl<'a> Run<'a> {
     }
 
     /// Some items with their calls replaced, and why some weren't. `None` if there is no call.
-    fn replaced(&mut self, tree: &Tree, items: &[NodeId]) -> Result<Option<(Syntax, Vec<Error>)>, Error> {
+    fn replaced(&mut self, tree: &Tree, items: &[NodeId]) -> Result<Option<Replaced>, Error> {
         let syntax = self.items(tree, items)?;
         let calls = self.calls(&syntax);
         if calls.is_empty() {
@@ -250,10 +280,31 @@ impl<'a> Run<'a> {
             }
             match self.whole(&syntax, call) {
                 Ok(part) => parts.push((call.replaces, part)),
-                Err(e) => errors.push(e),
+                Err(e) => errors.push((call.replaces, e)),
             }
         }
-        Ok(Some((syntax.splice(&parts), errors)))
+        Ok(Some(Replaced { syntax, parts, errors }))
+    }
+
+    /// Puts each item back as it was that can't be written with its calls replaced.
+    #[cold]
+    fn leave_out(&self, tree: &Tree, items: &[NodeId], all: &mut Replaced) {
+        let mut nodes: Vec<u32> = all.syntax.children_rev(all.syntax.root()).collect();
+        nodes.reverse();
+        let mut parts = std::mem::take(&mut all.parts).into_iter().peekable();
+        for (id, node) in items.iter().zip(nodes) {
+            // By itself the item's nodes are the same, from 0.
+            let first = all.syntax.node(node).first;
+            let own: Vec<_> = std::iter::from_fn(|| parts.next_if(|p| p.0 <= node)).map(|(at, s)| (at.saturating_sub(first), s)).collect();
+            if own.is_empty() {
+                continue;
+            }
+            match fault(self, &Syntax::of_items(tree, std::slice::from_ref(id)).splice(&own)) {
+                Some(e) => all.errors.push((node, e)),
+                None => all.parts.extend(own.into_iter().map(|(at, s)| (at.saturating_add(first), s))),
+            }
+        }
+        all.errors.sort_by_key(|e| e.0);
     }
 
     pub(super) fn text(&self, token: &Token) -> &'a str {
@@ -413,6 +464,7 @@ impl<'a> Run<'a> {
     fn fit(&self, called: &Macro, s: &Syntax, node: u32, at: Origin) -> Result<(u32, Bound), Error> {
         let mut furthest: Option<Miss> = None;
         let mut wanted: Vec<String> = Vec::new();
+        let mut others = false;
         for (i, rule) in called.rules.iter().enumerate() {
             let mut m = Matcher::new(rule, s, |t| self.text(s.token(t)));
             let Err(miss) = m.node(rule.pattern.syntax.root(), node) else {
@@ -421,16 +473,18 @@ impl<'a> Run<'a> {
             if furthest.is_none_or(|f| miss.progress > f.progress) {
                 furthest = Some(miss);
                 wanted.clear();
+                others = false;
             }
             if furthest.is_some_and(|f| miss.progress == f.progress) {
                 let want = miss.expected.map_or_else(|| "nothing more".to_string(), |e| expected(&rule.pattern, e));
                 if !wanted.contains(&want) {
-                    wanted.push(want);
+                    if wanted.len() < MAX_WANTED { wanted.push(want) } else { others = true }
                 }
             }
         }
         let Some(miss) = furthest else { return Err(self.error(at, format!("`{}` has no rules", called.name))) };
-        Err(self.misfit(called, s, miss, &wanted.join(" or ")))
+        let more = if others { ", among others," } else { "" };
+        Err(self.misfit(called, s, miss, &(wanted.join(" or ") + more)))
     }
 
     #[cold]

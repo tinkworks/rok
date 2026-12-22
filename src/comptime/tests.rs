@@ -165,6 +165,57 @@ fn regression_parts_without_a_size_cannot_keep_the_compiler_busy() {
     assert_eq!(ran.result.unwrap().bytes(), [1; 10]);
 }
 
+/// A type of numbers alone, but of too many, is told apart from one that no value has.
+#[test]
+fn a_type_of_too_many_parts_is_said_to_be_one() {
+    let wide = |n: usize| {
+        let [fields, values] = [": i64", ": 1"].map(|e| (0..n).fold(String::new(), |all, i| all + &format!("a{i}{e}, ")));
+        format!("struct W {{ {fields} }}\nfn f() -> W {{ W {{ {values} }} }}\n")
+    };
+    // The struct is a part too.
+    assert_eq!(rok(&wide(9_999), vec![], LIMITS).result.unwrap().bytes().len(), 8 * 9_999);
+    let why = failed(rok(&wide(10_000), vec![], LIMITS));
+    assert_eq!(why.why, Cause::TooManyParts);
+    assert!(why.message(&|_| "").contains("more than 10000 parts"), "{}", why.message(&|_| ""));
+    // One that a parameter has, and one that nests.
+    let doubled =
+        (1..15).fold("struct S0 { a: i64 }\n".to_string(), |all, i| all + &format!("struct S{i} {{ a: S{0}, b: S{0} }}\n", i - 1));
+    let text = format!("{doubled}fn f(s: S14) -> i64 {{ let _ = &s; 1 }}\n");
+    assert_eq!(failed(rok(&text, vec![Value::i64(1)], LIMITS)).why, Cause::TooManyParts);
+}
+
+/// What `decode` reads has zeros between the fields and after the last, or two equal values could differ in their bytes.
+#[test]
+fn bytes_between_the_fields_are_zero() {
+    let put = |def: DefId, out: &mut Vec<u8>| out.extend(def.0.to_le_bytes());
+    let take = |from: &mut &[u8]| {
+        let (head, rest) = from.split_first_chunk()?;
+        *from = rest;
+        Some(DefId(u32::from_le_bytes(*head)))
+    };
+    let flags = Value::array(Shape::BOOL, &[Value::bool(true), Value::bool(true)]).unwrap();
+    let inner = Value::record(DefId(1), &[Value::bool(true), Value::i64(-1)]).unwrap();
+    for (fields, gaps) in [
+        // Before a number, after the last field, before an array and before a struct.
+        (vec![Value::bool(true), Value::i64(-1)], 7),
+        (vec![Value::i64(-1), Value::bool(true)], 7),
+        (vec![Value::bool(true), Value::array(Shape::I64, &[Value::i64(-1)]).unwrap()], 7),
+        (vec![flags, inner], 6 + 7),
+    ] {
+        let value = Value::record(DefId(0), &fields).unwrap();
+        let bytes = encode(&value, &put);
+        assert_eq!(decode(&bytes, &take), Some(value.clone()));
+        let start = bytes.len() - value.bytes().len();
+        let zeros: Vec<_> = (0..value.bytes().len()).filter(|&i| value.bytes()[i] == 0).collect();
+        assert_eq!(zeros.len(), gaps);
+        for i in zeros {
+            let mut other = bytes.clone();
+            other[start + i] = 1;
+            assert_eq!(decode(&other, &take), None, "byte {i} of {value:?}");
+        }
+    }
+}
+
 #[test]
 fn nothing_outside_can_be_reached() {
     // Even if the print would not run.

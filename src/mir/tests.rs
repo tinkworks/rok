@@ -1045,6 +1045,17 @@ fn a_stop_says_which_calls_led_to_it() {
     let r = main_of(&parse(&text("a")).unwrap(), Limits { steps: 3000, ..Limits::default() });
     assert!(matches!(r.result, Err(Stop::Steps { .. })));
     assert!(calls(&r).len() == 2 && r.calls[1].times > 100 && r.calls_left_out == 0, "{:?}", r.calls);
+    // One of those left out can stand for many calls: `a` goes 5 deep each time before it goes on with `b`.
+    let nested = "fn main() {\ncall a(99i64) @1\nreturn\n}\nfn a(_0: i64) {\n%0 = checked_rem _0, 5i64\n%1 = eq %0, 0i64\n\
+                  if %1 {\ncall b(_0) @2\nreturn\n}\n%2 = checked_sub _0, 1i64\ncall a(%2) @3\nreturn\n}\n\
+                  fn b(_0: i64) {\n%0 = checked_div 1i64, _0 @4\n%1 = checked_sub _0, 1i64\ncall a(%1) @5\nreturn\n}\n";
+    let r = main_of(&parse(nested).unwrap(), Limits::default());
+    assert_eq!(r.result, Err(Stop::Panic { why: Why::DivideByZero, def: DefId(2), node: NodeId(4) }));
+    // `main`, and 20 times 4 calls of `a` in `a`, one of `b`, and one of `a` in `b` but for the last.
+    let all = 1 + 20 * 5 + 19;
+    assert_eq!(calls(&r)[..4], [(0, 1, 1), (1, 3, 4), (1, 2, 1), (2, 5, 1)]);
+    assert_eq!(r.calls.iter().map(|c| c.times).sum::<u64>() + r.calls_left_out, all);
+    assert!(r.calls_left_out > 60, "{}", r.calls_left_out);
     // A call of what has no body is in the list.
     let r = main_of(&parse(&text("c")).unwrap(), Limits::default());
     assert_eq!((r.result.clone(), calls(&r)), (Err(Stop::NoBody(DefId(3))), vec![(0, 1, 1), (1, 2, 1)]));

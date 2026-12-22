@@ -6,12 +6,13 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use super::Cause;
 use crate::check::{Layout, Marks, Scalar, ScalarKind, Ty, TypeKind};
 use crate::mir::Body;
 use crate::query::DefId;
 
 /// A shape is a tree, though a struct may be in it many times: this many parts, and as deep as a type may be.
-const MAX_PARTS: u32 = 10_000;
+pub(super) const MAX_PARTS: u32 = 10_000;
 const MAX_DEPTH: u32 = crate::lower::MAX_NESTING;
 
 /// A type that a value may have. It names a struct and has its fields, so it means the same without a body.
@@ -34,10 +35,11 @@ impl Shape {
     pub const U64: Shape = Shape::Scalar(Scalar { kind: ScalarKind::Unsigned, bits: 64, lanes: 1 });
     pub const BOOL: Shape = Shape::Scalar(Scalar { kind: ScalarKind::Bool, bits: 1, lanes: 1 });
 
-    /// The shape of a type of a body. `None` for what no value has: a reference, nothing, a vector, a type with a mark,
+    /// The shape of a type of a body. An error for what no value has: a reference, nothing, a vector, a type with a mark,
     /// or one with too many parts.
-    pub(super) fn of(body: &Body, ty: Ty) -> Option<Shape> {
-        Shape::read(body, ty, 0, &mut 0)
+    pub(super) fn of(body: &Body, ty: Ty) -> Result<Shape, Cause> {
+        let mut parts = 0;
+        Shape::read(body, ty, 0, &mut parts).ok_or(if parts > MAX_PARTS { Cause::TooManyParts } else { Cause::NoValue })
     }
 
     fn read(body: &Body, ty: Ty, depth: u32, parts: &mut u32) -> Option<Shape> {

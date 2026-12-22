@@ -13,7 +13,7 @@ use program::Rng;
 use rok::artifact::{ArtifactId, Artifacts, Origin};
 use rok::codegen::arm64::runtime::{self, Rt};
 use rok::codegen::quick::Quick;
-use rok::comptime::{Call, Cause, Kind, LIMITS, Part, Shape, Value};
+use rok::comptime::{Call, Cause, Failure, Kind, LIMITS, Part, Shape, Value};
 use rok::link::{DEFAULT_SPARE, Image, Options};
 use rok::mir::{Code as _, Why};
 use rok::query::{Computed, Db, DefId, Namespace, View};
@@ -248,12 +248,13 @@ fn emulated(view: View<'_>) -> Ended {
     emulator::execute(image.bytes(), Writes::ALL, |_, _| ())
 }
 
-/// How many programs it makes, 3,000 or `ROK_COMPTIME`.
+/// How many programs it makes, 3,000 or `ROK_COMPTIME`. Those that reach a limit are passed over: the program itself has others.
 #[test]
 fn a_call_gives_while_compiling_what_it_gives_in_the_program() {
     let count = std::env::var("ROK_COMPTIME").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
-    let (mut returned, mut stopped, mut large) = (0, 0, 0);
-    for seed in 0..count {
+    let (mut returned, mut stopped, mut large, mut limited) = (0, 0, 0, 0);
+    // The last one calls a function 2^40 deep.
+    for seed in (0..count).chain((count <= 4576).then_some(4576)) {
         let mut g = Gen { rng: Rng(seed), structs: Vec::new() };
         let params: Vec<_> = (0..=g.rng.below(3)).map(|_| g.ty(3)).collect();
         let ret = if g.rng.below(4) == 0 { params[0].clone() } else { g.ty(4) };
@@ -284,6 +285,10 @@ fn a_call_gives_while_compiling_what_it_gives_in_the_program() {
                 printed(value.whole(), &mut output);
                 Ended { output: output.into(), errors: Vec::new(), how: How::Exit(0) }
             }
+            Computed(Err(Failure { why: Cause::Depth(_) | Cause::Steps(_) | Cause::Memory(_), .. })) => {
+                limited += 1;
+                continue;
+            }
             Computed(Err(failure)) => {
                 stopped += 1;
                 let (Cause::Stopped(why), Some((def, node))) = (&failure.why, failure.at) else {
@@ -295,6 +300,7 @@ fn a_call_gives_while_compiling_what_it_gives_in_the_program() {
         };
         assert_eq!(emulated(view), expected, "seed {seed}:\n{text}");
     }
-    println!("{returned} returned, {large} of them more than 64 bytes, and {stopped} stopped");
+    println!("{returned} returned, {large} of them more than 64 bytes, {stopped} stopped and {limited} reached a limit");
+    assert!(limited > 0 && limited <= 1 + count / 500, "{limited} reached a limit");
     assert!(returned > count / 3 && stopped > count / 20 && large > count / 20, "{returned}, {stopped}, {large}");
 }

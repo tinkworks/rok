@@ -38,6 +38,10 @@ fn db(text: &str) -> Db {
     lower::tests::db(&[text])
 }
 
+thread_local! {
+    pub(super) static FEW: std::cell::Cell<usize> = const { std::cell::Cell::new(FEW_ARGS) };
+}
+
 /// The errors in the function `name`: codes, and the text each is at, as the test wrote it.
 fn errors(view: View<'_>, name: &str) -> Vec<String> {
     let def = function(view, name);
@@ -46,6 +50,13 @@ fn errors(view: View<'_>, name: &str) -> Vec<String> {
     let text = &view.parse_file(view.files()[0]).unwrap().text;
     assert!(!typed.broken, "{said:?} in {}", &**text);
     let found = check(typed, &mut Standin(view, def)).unwrap();
+    if typed.body().is_some_and(|b| b.exprs().len() < 2_000) {
+        // A call's arguments are looked at all at once if they are many. That says what looking at each by itself does.
+        FEW.set(0);
+        let at_once = check(typed, &mut Standin(view, def)).unwrap();
+        FEW.set(FEW_ARGS);
+        assert_eq!(at_once.diagnostics, found.diagnostics, "{}", &**text);
+    }
     assert_eq!(found.broken, !found.diagnostics.is_empty());
     let show = |d| {
         let shown = view.show(def, d).unwrap();
@@ -199,6 +210,30 @@ fn a_function_that_takes_too_long_to_check_says_so() {
     assert_eq!(body("p: &mut [i64]", &one), NONE);
 }
 
+/// A call with thousands of `&mut`s: each is told from all others at once, also if they are parts of one thing.
+#[test]
+fn a_call_may_be_given_thousands_of_references() {
+    let n = 5_000;
+    let each = |one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>();
+    let params = each(&|i| format!("p{i}: &mut i64, ")).concat();
+    let fields = each(&|i| format!("a{i}: i64, ")).concat();
+    let own = each(&|i| format!("let mut x{i} = {i};\n")).concat();
+    let (variables, parts) = (each(&|i| format!("&mut x{i}, ")).concat(), each(&|i| format!("&mut w.a{i}, ")).concat());
+    let last = n - 1;
+    for (args, want) in [
+        (format!("{variables}*q"), vec![]),
+        (format!("{parts}*q"), vec![]),
+        (format!("{parts}w.a7"), vec![]),
+        (format!("{variables}{{ x7 = 1; 1 }}"), vec!["R0306 x7".to_string()]),
+        (format!("{}*q", variables.replacen(&format!("&mut x{last}"), "&mut x7", 1)), vec!["R0306 &mut x7".into()]),
+        (format!("{}*q", parts.replacen(&format!("&mut w.a{last}"), "&mut w.a7", 1)), vec!["R0306 &mut w.a7".into()]),
+    ] {
+        let mut db =
+            db(&format!("struct W {{ {fields} }} fn many({params} v: i64) {{ }} fn f(w: &mut W, q: &mut i64) {{ {own} many({args}); }}"));
+        assert_eq!(errors(db.sync(), "f"), want, "{}", &args[args.len() - 30..]);
+    }
+}
+
 /// Each place that an expression can be in, with one in it that has an error of its own. rok#123 passed over the
 /// whole of a function whose value was weakened.
 #[test]
@@ -338,6 +373,9 @@ fn arguments_may_read_what_the_call_changes() {
         ("if c && bump(r, bump(r, 1)) > 1 { }", &["R0306 r"]),
         ("while bump(r, bump(r, 1)) > 1 { }", &["R0306 r"]),
         ("two(&mut p.a, &mut p.a); two(&mut p.a, &mut p.b); pair(r, 1, r, *r);", &["R0306 &mut p.a", "R0306 r"]),
+        // One is a part of the other, whichever comes first.
+        ("part2(p, &mut p.a, 1, *r); part2(&mut *p, other, p.b, *r);", &["R0306 &mut p.a"]),
+        ("part1(&mut p.a, p, 1, *r);", &["R0306 p"]),
         ("let mut o = big(1); put(&mut o.h, eat(o));", &["R0306 o"]),
         // Only the way that the reference was borrowed can still read.
         ("let mut x = 1; let s = &mut x; put(s, x);", &["R0306 x"]),
@@ -355,7 +393,8 @@ fn arguments_may_read_what_the_call_changes() {
         ("let mut s = &*other; put(r, { s = &*r; r = other; 1 }); print_i64(*s);", &["R0306 r"]),
     ] {
         let mut db = db(&format!(
-            "{COMMON} fn at(xs: &mut [i64], i: i64) -> &mut i64 {{ &mut xs[i] }} fn f({params}) {{ {} }}",
+            "{COMMON} fn at(xs: &mut [i64], i: i64) -> &mut i64 {{ &mut xs[i] }} fn part1(x: &mut i64, p: &mut P, n: i64, m: i64) {{ *x = n; p.a = m; }}
+             fn part2(p: &mut P, x: &mut i64, n: i64, m: i64) {{ *x = n; p.a = m; }} fn f({params}) {{ {} }}",
             text.replace("all(", "let _ = all(").replace("fill(", "let _ = fill(").replace("pair(", "let _ = pair(")
         ));
         assert_eq!(errors(db.sync(), "f"), want, "{text}");
@@ -470,6 +509,81 @@ fn made(x: &mut i64) -> P { *x = 1; P { a: 1, b: 2 } }
     ] {
         assert_eq!(fixed(&whole(body)), (whole(body), 1), "{body}");
     }
+}
+
+/// The message says to work the argument out before only where that does the same.
+#[test]
+fn a_move_that_changes_the_meaning_is_not_advised() {
+    for (text, advised) in [
+        ("put(&mut s, bump(&mut s, 1) * 2);", true),
+        ("while bump(&mut s, bump(&mut s, 1)) < 9 {}", true),
+        ("p = 1 + bump(&mut s, bump(&mut s, 1));", true),
+        // It only reads, and so does what is before it.
+        ("let mut i = 0; i += 1; put(&mut xs[i], *&mut xs[0]);", true),
+        // `s` would be read, and the element found, after it was changed; `k` would be another reference.
+        ("let _ = three(s, &mut s, bump(&mut s, 1));", false),
+        ("let _ = three(bump(&mut p, 1), &mut s, bump(&mut s, 1));", false),
+        ("let mut i = 0; put(&mut xs[i], { i = 1; xs[i] = 3; i });", false),
+        ("let mut k = &mut s; let _ = bump(k, { k = same(k); *k });", false),
+        ("let mut k = &mut s; let _ = bump(k, { *k = 1; let j = k; k = &mut p; *j });", false),
+    ] {
+        let mut db = db(&format!(
+            "{COMMON} fn same(x: &mut i64) -> &mut i64 {{ x }} fn three(a: i64, x: &mut i64, v: i64) -> i64 {{ *x = v; a }}
+             fn f() {{ let mut s = 1; let mut p = 2; let mut xs = [1, 2]; {text} print_i64(s + p + xs[0]); }}"
+        ));
+        let view = db.sync();
+        let def = function(view, "f");
+        let typed = view.type_check(def).unwrap();
+        assert!(!typed.broken, "{text}");
+        let found = check(typed, &mut Standin(view, def)).unwrap().diagnostics;
+        assert!(!found.is_empty(), "{text}");
+        assert_eq!(found[0].message.contains("out before the call"), advised, "{text}: {}", found[0].message);
+    }
+}
+
+/// Finding the words and the fix takes steps in proportion to the function, however many errors it has.
+#[test]
+fn thousands_of_errors_are_worded_in_steps_that_grow_with_the_function() {
+    let steps = |params: &str, text: &str, count: usize| {
+        let found = body(params, text);
+        assert_eq!(found.len(), count);
+        report::STEPS.get()
+    };
+    // Changes inside changes, places that are needed again after what is worked out, and changes in one argument.
+    let nested = |n: usize| "let _ = bump(&mut s, bump(&mut s, 1) * 2);\n".repeat(n);
+    let looped = |n: usize| {
+        let each = |one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<String>();
+        each(&|i| format!("let mut x{i} = 1; let mut r{i} = &x{i};\n"))
+            + "while c {\n"
+            + &each(&|i| format!("print_i64(*r{i});\n"))
+            + &each(&|i| format!("x{i} = 2;\n"))
+            + "}\n"
+    };
+    for (params, make) in [("mut s: i64", &nested as &dyn Fn(usize) -> String), ("c: bool", &looped)] {
+        let (few, many) = (steps(params, &make(100), 100), steps(params, &make(1600), 1600));
+        assert!(many > 1600 && many < few * 17, "{few} steps for 100 errors and {many} for 1600");
+        // Past a limit no more fixes are made, which would hide that each takes too many.
+        assert!(few < 100 * 100, "{few} steps for 100 errors");
+    }
+}
+
+/// An argument that is copied into each of its errors' fixes stops being copied.
+#[test]
+fn fixes_do_not_copy_a_long_argument_for_ever() {
+    let n = 1_000;
+    let each = |one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<String>();
+    let params = each(&|i| format!("p{i}: &mut i64, "));
+    let own = each(&|i| format!("let mut x{i} = 1;\n"));
+    let args = each(&|i| format!("&mut x{i}, "));
+    let long = format!("/* {} */", "long ".repeat(4_000));
+    let changes = each(&|i| format!("x{i} = 2; "));
+    let mut db = db(&format!("fn many({params} v: i64) {{ }} fn f() {{ {own} many({args}{{ {long} {changes} 1 }}); }}"));
+    let view = db.sync();
+    let def = function(view, "f");
+    let found = check(view.type_check(def).unwrap(), &mut Standin(view, def)).unwrap().diagnostics;
+    let copied: usize = found.iter().filter_map(|d| view.show(def, d).unwrap().fix).flat_map(|f| f.edits).map(|e| e.message.len()).sum();
+    assert_eq!(found.len(), n);
+    assert!(copied > 1 << 20 && copied < 5 << 20, "{copied}");
 }
 
 /// Applying what the errors offer leaves no error that offers something.

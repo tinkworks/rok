@@ -1,19 +1,83 @@
 //! What borrow checking says to the user: where the reference was made, where it is still needed, and what to
 //! write instead.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 
 use super::state::{How, Lost, Root};
 use super::{COPIED_BYTES, Env, Found, Moves, moves};
 use crate::check::{
-    Ast, BinOp, Body, Code, Diagnostic, Edit, ExprId, ExprKind, Fix, Local, LocalId, Part, Place, Suggestion, Ty, TypeKind,
+    Ast, BinOp, Body, Builtin, Code, Diagnostic, Edit, ExprId, ExprKind, Fix, Local, LocalId, Part, Place, Suggestion, Ty, TypeKind,
 };
 use crate::query::Cycle;
-use crate::syntax::{Kind, lex};
+use crate::syntax::{Kind, Tokens, lex};
 
 struct Words<'r, 'a> {
     body: &'r Body,
     ast: Ast<'a>,
+    // A function can have thousands of errors, so what is looked up in all of it is made once, for the first that asks.
+    tree: OnceCell<Tree>,
+    text: OnceCell<Option<Text<'a>>>,
+    /// How many expressions, tokens and bytes were looked at or copied.
+    steps: Cell<usize>,
+}
+
+/// How many of those there may be before no more fixes are offered: each copies the argument that it moves, and an argument can
+/// have as many errors as it has statements. An error without its fix still says what to do.
+const MOST_STEPS: usize = 1 << 22;
+
+/// What each expression of a body is in.
+struct Tree {
+    parents: Vec<Option<ExprId>>,
+    /// The innermost expression around it that works it out after a place: an assignment that it is the value of, or an indexing that it
+    /// is the index of, or part of one of these.
+    waits: Vec<Option<ExprId>>,
+    /// Whether it, or something in it, does more than read.
+    acts: Vec<bool>,
+}
+
+impl Tree {
+    fn new(body: &Body) -> Tree {
+        let n = body.exprs().len();
+        let mut tree = Tree { parents: vec![None; n], waits: vec![None; n], acts: Vec::with_capacity(n) };
+        let mut todo = vec![body.root];
+        while let Some(e) = todo.pop() {
+            let kind = body.expr(e).kind;
+            let after = match kind {
+                ExprKind::Assign { value, .. } | ExprKind::AssignOp { value, .. } => Some(value),
+                ExprKind::Index { index, .. } => Some(index),
+                _ => None,
+            };
+            body.parts(kind, |p| {
+                tree.parents[p.index()] = Some(e);
+                tree.waits[p.index()] = if after == Some(p) { Some(e) } else { tree.waits[e.index()] };
+                todo.push(p);
+            });
+        }
+        // An expression comes after all that is in it.
+        for e in body.exprs() {
+            let mut acts = match e.kind {
+                ExprKind::Call { .. }
+                | ExprKind::Assign { .. }
+                | ExprKind::AssignOp { .. }
+                | ExprKind::Break(_)
+                | ExprKind::Continue
+                | ExprKind::Return(_) => true,
+                ExprKind::CallBuiltin { which, .. } => !matches!(which, Builtin::Len | Builtin::Copy),
+                _ => false,
+            };
+            body.parts(e.kind, |p| acts |= tree.acts[p.index()]);
+            tree.acts.push(acts);
+        }
+        tree
+    }
+}
+
+/// The function's block as it is written.
+struct Text<'a> {
+    tokens: Tokens,
+    /// What its names say. What its comments and strings say is no name.
+    used: HashSet<&'a str>,
 }
 
 /// Why a value is moved.
@@ -28,7 +92,7 @@ pub(super) fn diagnostics<'a>(body: &Body, env: &mut impl Env<'a>, found: &[Foun
         return Ok(Vec::new());
     }
     let Some(ast) = env.ast()? else { return Ok(Vec::new()) };
-    let words = Words { body, ast };
+    let words = Words { body, ast, tree: OnceCell::new(), text: OnceCell::new(), steps: Cell::new(0) };
     let mut out = Vec::with_capacity(found.len());
     for f in found {
         out.push(match *f {
@@ -51,10 +115,44 @@ pub(super) fn diagnostics<'a>(body: &Body, env: &mut impl Env<'a>, found: &[Foun
         });
     }
     out.sort_by_key(|d| (ast.span(d.at).start, d.code));
+    #[cfg(test)]
+    STEPS.set(words.steps.get());
     Ok(out)
 }
 
-impl Words<'_, '_> {
+#[cfg(test)]
+thread_local! {
+    /// The steps that it took to word the errors of the last function that had some.
+    pub(super) static STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl<'a> Words<'_, 'a> {
+    fn step(&self, n: usize) {
+        self.steps.set(self.steps.get().saturating_add(n));
+    }
+
+    fn tree(&self) -> &Tree {
+        self.tree.get_or_init(|| {
+            self.step(self.body.exprs().len());
+            Tree::new(self.body)
+        })
+    }
+
+    fn text_of_all(&self) -> Option<&Text<'a>> {
+        let text = self.text.get_or_init(|| {
+            let source = self.ast.source(self.at(self.body.root));
+            let tokens = lex(source).ok()?;
+            self.step(tokens.len());
+            let named = (0..tokens.len()).filter(|&t| tokens.kind(t) == Kind::Ident).map(|t| tokens.span(t));
+            let used = named
+                .filter_map(|s| source.get(s.start as usize..s.end as usize))
+                .chain((0..self.body.locals.len()).filter_map(|i| self.ast.name(self.body.locals[i].node)))
+                .collect();
+            Some(Text { tokens, used })
+        });
+        text.as_ref()
+    }
+
     fn at(&self, e: ExprId) -> Place {
         Place::whole(self.body.expr(e).node)
     }
@@ -79,21 +177,41 @@ impl Words<'_, '_> {
         if then >= first {
             return format!("{say} here");
         }
-        let when = self.body.exprs().iter().find_map(|e| {
-            let (place, after, when) = match e.kind {
-                ExprKind::Assign { to, value } | ExprKind::AssignOp { to, value, .. } => (to, value, "once the new value is worked out"),
-                ExprKind::Index { base, index } => (base, index, "once the index is worked out"),
-                _ => return None,
+        // The innermost expression with the first in what it works out after a place, and the second in that place.
+        let (mut around, mut when) = (self.tree().waits[first.index()], None);
+        while let (Some(e), None) = (around, when) {
+            self.step(1);
+            when = match self.body.expr(e).kind {
+                ExprKind::Assign { to, .. } | ExprKind::AssignOp { to, .. } if self.within(then, to) => {
+                    Some("once the new value is worked out")
+                }
+                ExprKind::Index { base, .. } if self.within(then, base) => Some("once the index is worked out"),
+                _ => None,
             };
-            (self.within(then, place) && self.within(first, after)).then_some(when)
-        });
+            around = self.tree().waits[e.index()];
+        }
         format!("{say} here, {}", when.unwrap_or("the next time round the loop"))
     }
 
     /// Whether both are written in the arguments of this call.
     fn are_in_one_call(&self, a: ExprId, b: ExprId, call: ExprId) -> bool {
         let (ExprKind::Call { args, .. } | ExprKind::CallBuiltin { args, .. }) = self.body.expr(call).kind else { return false };
-        [a, b].iter().all(|&e| self.body.list(args).iter().any(|&arg| self.within(e, arg)))
+        [a, b].iter().all(|&e| self.argument(self.body.list(args), e).is_some())
+    }
+
+    /// Which of a call's arguments an expression is written in.
+    fn argument(&self, args: &[ExprId], e: ExprId) -> Option<usize> {
+        // They are in the order that they are written in, though not always in that of their numbers.
+        let end = self.ast.span(self.at(e)).end;
+        let i = args.partition_point(|&a| self.ast.span(self.at(a)).end < end);
+        args.get(i).filter(|&&a| self.within(e, a)).map(|_| i)
+    }
+
+    /// Whether the call still does the same if this argument is worked out before all others.
+    fn may_go_first(&self, args: &[ExprId], i: usize) -> bool {
+        let acts = |a: &ExprId| self.tree().acts[a.index()];
+        self.step(i);
+        args[..i].iter().all(|&a| self.can_wait(a)) || !args[..=i].iter().any(acts)
     }
 
     /// The fix for a call one of whose arguments changes, at `change`, what an earlier one lends to be changed: that argument is worked
@@ -101,30 +219,41 @@ impl Words<'_, '_> {
     /// runs only sometimes or again and again.
     fn on_two_lines<'e>(&self, change: ExprId, call: ExprId, env: &impl Env<'e>) -> Option<Fix> {
         let ExprKind::Call { args, .. } = self.body.expr(call).kind else { return None };
+        if self.steps.get() > MOST_STEPS {
+            return None;
+        }
         let args = self.body.list(args);
-        let i = args.iter().position(|&a| self.within(change, a))?;
+        let i = self.argument(args, change)?;
         let (before, arg) = (args.get(..i)?, *args.get(i)?);
+        self.step(i);
         let ty = self.body.expr(arg).ty;
         if ty == Ty::NEVER || matches!(self.body.types.kind(ty), TypeKind::Ref { .. }) || !before.iter().all(|&a| self.can_wait(a)) {
             return None;
         }
-        let (statement, block) = self.statement(call)?;
-        let source = self.ast.source(self.at(block));
-        let start = self.ast.span(self.at(statement)).start - self.ast.span(self.at(block)).start;
-        let ahead = source.get(..start as usize)?;
+        let statement = self.statement(call)?;
         // It may be in parentheses, which the body doesn't say.
-        let tokens = lex(ahead).ok()?;
-        let last = (0..tokens.len()).rev().map(|t| tokens.kind(t)).find(|&k| k != Kind::Eof)?;
-        if !matches!(last, Kind::LBrace | Kind::RBrace | Kind::Semi) {
+        let all = self.at(self.body.root);
+        let start = (self.ast.span(self.at(statement)).start - self.ast.span(all).start) as usize;
+        let tokens = &self.text_of_all()?.tokens;
+        let (mut from, mut to) = (0, tokens.len());
+        while from < to {
+            let t = usize::midpoint(from, to);
+            if (tokens.span(t).start as usize) < start { from = t + 1 } else { to = t }
+        }
+        if !matches!(tokens.kind(from.checked_sub(1)?), Kind::LBrace | Kind::RBrace | Kind::Semi) {
             return None;
         }
-        let line = ahead.rsplit('\n').next().unwrap_or_default();
-        let indent = if ahead.contains('\n') && line.trim().is_empty() { format!("\n{line}") } else { " ".into() };
+        let ahead = self.ast.source(all).get(..start)?;
+        let before = ahead.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+        let indent = &ahead[before.len()..];
+        self.step(indent.len());
+        let indent = if before.ends_with('\n') { format!("\n{indent}") } else { " ".into() };
         let name = self.new_name()?;
         // A number in it may be a `u64` only because the function wants one.
         let shown =
             if ty == Ty::I64 || ty == Ty::BOOL { String::new() } else { format!(": {}", self.body.types.show(ty, &|d| env.name(d))) };
         let value = self.ast.source(self.at(arg));
+        self.step(value.len());
         let first = format!("let {name}{shown} = {value};");
         let message = if value.contains('\n') || value.len() > 60 {
             format!("work the argument out on a line before, `let {name}{shown} = …;`, and pass `{name}`")
@@ -138,31 +267,30 @@ impl Words<'_, '_> {
         Some(Fix { message, edits })
     }
 
-    /// The statement or the last value of a block that a call is in, with the block, if nothing that runs before the call in it would notice
-    /// that something else ran first.
-    fn statement(&self, call: ExprId) -> Option<(ExprId, ExprId)> {
-        let mut parents = vec![None; self.body.exprs().len()];
-        let mut todo = vec![self.body.root];
-        while let Some(e) = todo.pop() {
-            self.body.parts(self.body.expr(e).kind, |p| {
-                parents[p.index()] = Some(e);
-                todo.push(p);
-            });
-        }
+    /// The statement or the last value of a block that a call is in, if nothing that runs before the call in it would notice that
+    /// something else ran first.
+    fn statement(&self, call: ExprId) -> Option<ExprId> {
+        let parents = &self.tree().parents;
+        let all_wait = |parts: &mut dyn Iterator<Item = ExprId>, at| {
+            parts.take_while(|&p| p != at).all(|p| {
+                self.step(1);
+                self.can_wait(p)
+            })
+        };
         let mut at = call;
         loop {
+            self.step(1);
             let around = parents[at.index()]?;
-            let all_wait = |parts: &[ExprId]| parts.iter().take_while(|&&p| p != at).all(|&p| self.can_wait(p));
             let right = match self.body.expr(around).kind {
-                ExprKind::Block { .. } => return Some((at, around)),
+                ExprKind::Block { .. } => return Some(at),
                 ExprKind::Binary { op, left, .. } => at == left || !matches!(op, BinOp::And | BinOp::Or) && self.can_wait(left),
                 ExprKind::Assign { to, .. } => at == to || self.is_fixed(to),
                 ExprKind::AssignOp { to, .. } => at == to,
                 ExprKind::Index { base, .. } => at == base || self.is_fixed(base),
                 ExprKind::If { cond, .. } => at == cond,
                 ExprKind::While { .. } | ExprKind::Loop { .. } => false,
-                ExprKind::Call { args, .. } | ExprKind::Array { elems: args } => all_wait(self.body.list(args)),
-                ExprKind::Struct { inits } => all_wait(&self.body.inits(inits).iter().map(|i| i.value).collect::<Vec<_>>()),
+                ExprKind::Call { args, .. } | ExprKind::Array { elems: args } => all_wait(&mut self.body.list(args).iter().copied(), at),
+                ExprKind::Struct { inits } => all_wait(&mut self.body.inits(inits).iter().map(|i| i.value), at),
                 _ => true,
             };
             if !right {
@@ -198,18 +326,13 @@ impl Words<'_, '_> {
         }
     }
 
-    /// A name that nothing in the function has. What its comments and strings say is no name.
+    /// A name that nothing in the function has.
     fn new_name(&self) -> Option<String> {
-        let text = self.ast.source(self.at(self.body.root));
-        let tokens = lex(text).ok()?;
-        let named = (0..tokens.len()).filter(|&t| tokens.kind(t) == Kind::Ident).map(|t| tokens.span(t));
-        let used: HashSet<&str> = named
-            .filter_map(|s| text.get(s.start as usize..s.end as usize))
-            .chain((0..self.body.locals.len()).filter_map(|i| self.ast.name(self.body.locals[i].node)))
-            .collect();
+        let used = &self.text_of_all()?.used;
         let mut name = String::from("value");
         let mut n = 1;
         while used.contains(name.as_str()) {
+            self.step(1);
             n += 1;
             name = format!("value{n}");
         }
@@ -225,11 +348,14 @@ impl Words<'_, '_> {
             _ => return None,
         };
         let args = self.body.list(args);
-        let arg = *args.iter().find(|&&a| self.within(lost.at, a))?;
-        if !args.iter().any(|&a| self.within(made, a)) {
-            return None;
-        }
+        let i = self.argument(args, lost.at)?;
+        self.argument(args, made)?;
+        let arg = args[i];
         Some(if !matches!(self.body.types.kind(self.body.expr(arg).ty), TypeKind::Ref { .. }) {
+            // Before the others it may be another value, or change what they are.
+            if !self.may_go_first(args, i) {
+                return None;
+            }
             format!("work {} out before the call, into a variable", self.text(arg))
         } else if self.is_element(lost.at) && self.is_element(made) {
             "two indexes may be equal, so one call can't be given both: pass it the array and the indexes".into()
