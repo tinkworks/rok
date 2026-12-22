@@ -144,8 +144,9 @@ impl Cranelift {
             UserFuncName::user(0, def.0),
             cranelift_codegen::ir::Signature::new(self.isa.default_call_conv()),
         );
-        let constants =
-            emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)?;
+        let constants = emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)
+            // What a function left halfway keeps in the builder would be the next one's.
+            .inspect_err(|_| self.builder = FunctionBuilderContext::new())?;
         let id = self.finish(store, own, &names)?;
         Ok(Made { id, constants })
     }
