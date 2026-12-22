@@ -93,3 +93,18 @@ A code keeps its meaning for ever.
 | Code | What is wrong |
 |---|---|
 | [R0901](../errors/R0901.md) | a mistake in the compiler, not in the program |
+
+## Projects
+
+| Code | What is wrong |
+|---|---|
+| [R1101](../errors/R1101.md) | `rok.toml` isn't written as rok reads it |
+| [R1102](../errors/R1102.md) | `rok.toml` has no such key |
+| [R1103](../errors/R1103.md) | a key or an entry is given twice |
+| [R1104](../errors/R1104.md) | a value that its key can't have |
+| [R1105](../errors/R1105.md) | `optimize` names no folder with code |
+| [R1106](../errors/R1106.md) | a folder's name can't be written in a `use` |
+| [R1107](../errors/R1107.md) | names differ only in upper and lower case |
+| [R1108](../errors/R1108.md) | two programs have one name |
+| [R1109](../errors/R1109.md) | a folder with code in `src/bin` |
+| [R1110](../errors/R1110.md) | a project has no folder `src` |

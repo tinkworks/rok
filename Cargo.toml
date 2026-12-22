@@ -74,6 +74,11 @@ path = "bench/parse.rs"
 harness = false
 
 [[bench]]
+name = "project"
+path = "bench/project.rs"
+harness = false
+
+[[bench]]
 name = "query"
 path = "bench/query.rs"
 harness = false

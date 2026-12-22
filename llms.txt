@@ -201,6 +201,16 @@ Both sides have the same type. Arithmetic, shifts and `<` take integers; `==`, `
 - R0308: a function returns a reference to something of its own
 - R0309: a function uses too many references at once to be checked
 - R0901: a mistake in the compiler, not in the program
+- R1101: `rok.toml` isn't written as rok reads it
+- R1102: `rok.toml` has no such key
+- R1103: a key or an entry is given twice
+- R1104: a value that its key can't have
+- R1105: `optimize` names no folder with code
+- R1106: a folder's name can't be written in a `use`
+- R1107: names differ only in upper and lower case
+- R1108: two programs have one name
+- R1109: a folder with code in `src/bin`
+- R1110: a project has no folder `src`
 
 ## Documentation
 
