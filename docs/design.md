@@ -417,7 +417,7 @@ later without breaking code. The subset under First milestone says what is built
 - **A name can be reused** in the same function, as in Rust.
 - **An ignored result is an error,** unless written `let _ = compute(x);`.
 - **An unused variable is an error.** The message shows everything else that has to change with it, and the automatic
-  fix removes the whole chain but keeps the calls. A command also answers what would fail if a line or a variable were
+  fix removes the whole chain but keeps the calls. `rok fix` makes it unasked. A command also answers what would fail if a line or a variable were
   removed (#119).
 - **`items.len()`** is the length of an array or a slice.
 - **`for user in users { … }` means `users.each(|user| { … })`,** and `for i in 0..10` counts from 0 to 9. `break`,
@@ -542,7 +542,7 @@ later without breaking code. The subset under First milestone says what is built
 - **Lists, maps, text, the basic traits and the capabilities need no `use`.** Everything else in the library does:
   `use std.json;` ([library.md](library.md)).
 - **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder
-  without one, still builds.
+  without one, still builds. A project may be named `my-tool`, and code imports it as `my_tool`.
 
 **Commands**
 

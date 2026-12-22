@@ -212,4 +212,11 @@ fn a_name_that_lean_keeps_for_itself_is_quoted_or_numbered() {
     {
         assert_eq!(give(word), format!("«{word}»"));
     }
+    // Lean reads these as its own only in some places. tests/verify.rs asks Lean for all such words.
+    for word in ["assert", "rec", "ensures"] {
+        assert_eq!(give(word), format!("«{word}»"));
+    }
+    // A local without a name in the source is `«_3»`.
+    assert_eq!(give("_3"), "_3₁");
+    assert_eq!(give("_x3"), "_x3");
 }

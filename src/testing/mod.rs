@@ -8,6 +8,8 @@
 pub mod model;
 pub mod run;
 pub mod saved;
+#[cfg(test)]
+mod saved_model;
 pub mod shape;
 mod shrink;
 pub mod tape;

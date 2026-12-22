@@ -21,13 +21,32 @@ type Res<T> = Result<T, Unsupported>;
 /// How deep `if`s and loops may nest, and expressions be written in each other.
 const DEEPEST: usize = 64;
 
-/// Lean's keywords: a name that is one is written `«if»`.
-const KEYWORDS: &str = "abbrev at attribute axiom break by calc catch class continue decreasing_by def deriving do elab else end \
-    example exists export extends finally for forall from fun have if import in include inductive infix infixl infixr initialize \
-    instance let local macro macro_rules match matches meta mut mutual namespace nofun nomatch noncomputable nonrec notation omit \
-    opaque open partial partial_fixpoint postfix prefix private protected public repeat return scoped section set_option show \
-    simproc sorry structure suffices syntax termination_by then theorem this try unless universe unsafe until using variable where \
-    with Prop Sort Type";
+/// Lean's keywords: a name that is one is written `«if»`. `a_word_of_leans_can_be_any_name` in tests/verify.rs asks Lean for
+/// them, and names any that isn't here.
+const KEYWORDS: &str = "\
+    Prop Sort StateRefT Type abbrev add_decl_doc assert_not_exists assert_not_imported at attribute axiom bif \
+    binder_predicate break builtin_cbv_simproc builtin_cbv_simproc_decl builtin_dsimproc builtin_dsimproc_decl \
+    builtin_grind_propagator builtin_initialize builtin_simproc builtin_simproc_decl by by_elab calc catch cbv_eval \
+    cbv_simproc cbv_simproc_decl class coinductive coinductive_fixpoint continue dbg_trace declare_bitwise_int_theorems \
+    declare_bitwise_uint_theorems declare_decidable_int_quantifiers declare_decidable_uint_quantifiers \
+    declare_int_theorems declare_simp_like_tactic declare_syntax_cat declare_uint_theorems decreasing_by def \
+    deprecated_module deprecated_syntax deriving do docs_to_verso dsimproc dsimproc_decl elab elab_rules else end \
+    eval_prec eval_prio example exists export extends finally for forall from fun generalizing grind_annotated \
+    grind_pattern grind_propagator have haveI hiding idbg if import in include include_str inductive inductive_fixpoint \
+    inferInstanceAs infix infixl infixr init_grind_norm init_quot initialize instance leading_parser let letI let_delayed \
+    let_expr let_fun let_tmp local logNamedError logNamedErrorAt logNamedWarning logNamedWarningAt macro macro_rules match \
+    match_expr matches max_prec meta mod_cast monotonicity_by mut mutual namespace nat_lit no_index nofun nomatch \
+    noncomputable nonrec norm_cast_add_elim notation omit opaque open partial partial_fixpoint postfix prefix private \
+    protected public recall recommended_spelling register_error_explanation register_sym_dsimp register_sym_simp \
+    register_tactic_tag renaming repeat return run_cmd run_elab run_meta scoped seal section set_library_suggestions \
+    set_option show show_term show_term_elab simproc simproc_decl sorry structure suffices syntax tactic_alt \
+    tactic_extension tactic_name tactic_tag termination_by then theorem this throwNamedError throwNamedErrorAt \
+    trailing_parser try unif_hint universe unless unlock_limits unsafe unseal until using variable where while with \
+    with_weak_namespace without_expected_type";
+
+/// Words that Lean reads as its own only in some of the places where the export writes a name, such as the start of a line or
+/// a definition's types: they are written as keywords are.
+const SOMETIMES: &str = "assert ensures given rec requires throws";
 
 /// Names that the prelude, Lean or the export itself use, which a rok name would hide: such a name gets a number.
 const TAKEN: &str = "Array Bool DecidableEq Elems Flow Inhabited Int M Nat Repr Rok Stop Unit Vector Word alloc decide default \
@@ -39,7 +58,7 @@ const PRINTING: &str = "printing: the model has no output yet";
 /// What Lean makes of each structure, which a field can't be called.
 const STRUCTURE: &str = "below brecOn casesOn ctorIdx mk noConfusion noConfusionType rec recOn";
 
-/// Gives each name once: a second `x` is `x₁`.
+/// Gives each name once: a second `x` is `x₁`. Without quotes, since `«x»` and `x` are the same name to Lean.
 struct Taken(HashSet<String>);
 
 impl Taken {
@@ -51,14 +70,23 @@ impl Taken {
         Taken::of(TAKEN)
     }
 
+    /// Whether the name wasn't taken yet.
+    fn add(&mut self, name: &str) -> bool {
+        self.0.insert(name.replace(['«', '»'], ""))
+    }
+
     fn give(&mut self, want: &str) -> String {
         let plain = want.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && want.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         let want = want.replace(['«', '»'], "");
-        let base = if plain && !KEYWORDS.split_whitespace().any(|k| k == want) { want } else { format!("«{want}»") };
+        let base = if plain && !KEYWORDS.split_whitespace().chain(SOMETIMES.split_whitespace()).any(|k| k == want) {
+            want
+        } else {
+            format!("«{want}»")
+        };
         let mut name = base.clone();
         let mut n = 0u32;
-        while is_loop_name(&name) || !self.0.insert(name.clone()) {
+        while is_loop_name(&name) || is_number(&name) || !self.add(&name) {
             n += 1;
             let digits: String =
                 n.to_string().chars().map(|c| char::from_u32(0x2080 + c.to_digit(10).unwrap_or(0)).unwrap_or('_')).collect();
@@ -74,6 +102,11 @@ impl Taken {
 /// `loop0`: a loop's definition is `f.loop0`, inside which `loop0` would be that.
 fn is_loop_name(name: &str) -> bool {
     name.strip_prefix("loop").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `_3`: a local without a name in the source is `«_3»`, which is the same to Lean.
+fn is_number(name: &str) -> bool {
+    name.strip_prefix('_').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A name with a `'`, for what is given back for it.
@@ -389,7 +422,7 @@ impl<'a> Fun<'a> {
     ) -> Res<Fun<'a>> {
         let mut taken = Taken::reserved();
         for g in global.values() {
-            taken.0.insert(g.clone());
+            taken.add(g);
         }
         let locals = (0..body.locals.len()).map(|l| match names.local(def, LocalId(index(l))) {
             Some(n) => taken.give(&n),
