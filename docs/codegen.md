@@ -192,7 +192,7 @@ half a cycle, since a cycle has room for only so many branches.
 
 | Symbol | Given | Does |
 |---|---|---|
-| `rok.rt.start` | | the entry: calls the program's `main`, returns 0. Made for each program, since it names `main` |
+| `rok.rt.start` | | the entry: calls the program's `main`, returns 0, or the number that `main` returns, which stops the program if it isn't from 0 to 255. Made for each program, since it names `main` |
 | `rok.rt.print` | x0, x1: a string's address and length | writes it and a newline to the output |
 | `rok.rt.print_i64` | x0: a number | writes it in decimal and a newline |
 | `rok.rt.alloc_array` | x0, x1: a count and an element's size | gives the address of that many zeros, or 0 without memory. Call it through `Asm::alloc_array`, which checks |

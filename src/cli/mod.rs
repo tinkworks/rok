@@ -12,6 +12,7 @@ pub mod json;
 mod launch;
 mod mcp;
 pub mod output;
+mod process;
 pub mod program;
 pub mod schema;
 #[cfg(test)]
@@ -122,11 +123,30 @@ struct Answer {
     fields: Vec<(&'static str, Json)>,
 }
 
+/// Who waits for an answer.
+#[derive(Debug, Default)]
+struct Caller {
+    /// It wants none any more.
+    cancelled: AtomicBool,
+    /// It closed its end, so it may be there or not. What takes long isn't worth going on with.
+    gone: AtomicBool,
+}
+
+impl Caller {
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+}
+
 /// What a running command reports to. As text, that is printed at once; as JSON, it is collected.
 struct Context<'a> {
     command: &'static str,
     text: bool,
-    cancelled: &'a AtomicBool,
+    caller: &'a Caller,
     diagnostics: Vec<Diagnostic>,
     /// Whether to report every error in the code, however many.
     all: bool,
@@ -142,8 +162,8 @@ const PER_FILE: usize = 100;
 const PER_ANSWER: usize = 1000;
 
 impl<'a> Context<'a> {
-    fn new(command: &'static str, text: bool, cancelled: &'a AtomicBool) -> Context<'a> {
-        Context { command, text, cancelled, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, read: 0 }
+    fn new(command: &'static str, text: bool, caller: &'a Caller) -> Context<'a> {
+        Context { command, text, caller, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, read: 0 }
     }
 
     /// How many of a file's `errors` to report. The rest count as left out. It is never none of them, so that
@@ -198,7 +218,7 @@ impl<'a> Context<'a> {
 
     /// Whether nobody waits for the answer any more. A command asks before each file.
     fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.caller.cancelled()
     }
 }
 
@@ -260,8 +280,8 @@ fn clap() -> clap::Command {
 }
 
 /// A command's whole JSON output. `run` is a tool's.
-fn answer_json(run: fn(&Args, &mut Context) -> Answer, command: &Command, args: &Args, cancelled: &AtomicBool) -> (Exit, Json) {
-    let mut context = Context::new(command.name, false, cancelled);
+fn answer_json(run: fn(&Args, &mut Context) -> Answer, command: &Command, args: &Args, caller: &Caller) -> (Exit, Json) {
+    let mut context = Context::new(command.name, false, caller);
     let answer = run(args, &mut context);
     let diagnostics = Json::Array(context.diagnostics.iter().map(Diagnostic::to_json).collect());
     let exit = usize::from(answer.exit.code());
@@ -276,15 +296,15 @@ pub fn main() -> ExitCode {
         return ExitCode::from(Exit::Usage.code());
     };
     let args = Args::from_matches(command.args, &mut matches);
-    let cancelled = AtomicBool::new(false);
+    let caller = Caller::default();
     let exit = match command.run {
         Run::Server(run) => run(&args),
         Run::Tool { run, .. } if matches.get_flag(JSON) => {
-            let (exit, json) = answer_json(run, command, &args, &cancelled);
+            let (exit, json) = answer_json(run, command, &args, &caller);
             if print(command.name, &json.to_string()) { exit } else { exit.max(Exit::Input) }
         }
         Run::Tool { run, .. } => {
-            let mut context = Context::new(command.name, true, &cancelled);
+            let mut context = Context::new(command.name, true, &caller);
             let exit = run(&args, &mut context).exit;
             if context.omitted > 0 {
                 complain(&format!("rok {}: {} more not shown: `--all-errors` shows every one", command.name, context.omitted));

@@ -7,7 +7,7 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 | Command | What it does | Its own JSON fields |
 |---|---|---|
 | `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
-| `rok run [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted` |
+| `rok run [--timeout <SECONDS>] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
 | `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)) | `file_count` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
 | `rok mcp [--root <PATH>]` | Serves the other commands to an agent | |
@@ -21,6 +21,14 @@ the others is checked, since a name may be missing for that reason. `check` find
 
 `build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
 then say that this system has no back end yet.
+
+## Not checked yet
+
+Borrow checking isn't there yet (#123). Until it is, `check`, `build` and `run` accept these wrong programs without a word, and they run:
+
+- a variable without `mut` that is changed: `let x = 1; x = 2;`
+- a value that is used after it was moved;
+- two references to one variable, one of them `&mut`, in use at once: `f(&mut x, &mut x)`.
 
 ## Exit codes
 
@@ -38,8 +46,7 @@ The same for every command (the owner's decision, 2026-12-21). With several reas
 `rok run` exits with the program's own code (the owner's decision, 2026-12-21). When rok itself fails, so that the
 program didn't run, it prints a message and exits with a code from the table. With `--json`, `program_exit` tells the
 two apart: it is there only if the program ran. A program killed by a signal counts as exiting with 128 plus the
-signal's number, as in a shell. A program's code has 8 bits, as the system gives it: a `main` that returns 256 exits with 0, and
-one that returns -1 with 255.
+signal's number, as in a shell.
 
 ## Running a program
 
@@ -48,6 +55,25 @@ at once: a program that runs doesn't need its file. So nothing is left, however 
 millisecond between.
 
 The program has the terminal: its input and output are rok's own, and rok only passes on its error output. Ctrl-C ends both.
+
+**No program outlives rok,** unless rok is killed by `SIGKILL`, which nobody can catch.
+
+- `SIGTERM`, `SIGHUP` and `SIGINT` that reach rok are passed on to the program. When that has ended, rok ends by the same signal. So
+  `nohup` doesn't keep `rok run` going.
+- With `--json` and as a tool, a program has a process group of its own, and rok kills all of it: at such a signal, when the call is
+  cancelled, when the server's input ends, and at the time limit. In a plain `rok run` the program stays in rok's group, or
+  Ctrl-C and the terminal's input wouldn't reach it, and only the program itself gets the signal.
+- `--timeout` stops a program after so many seconds, at most 86,400. By default it is 30 with `--json` and as a tool, where nobody can press
+  Ctrl-C, and none otherwise. A program stopped so counts as ended by signal 9, exit code 137, `timed_out` is true, and a diagnostic says
+  why.
+
+**What `main` returns** is the exit code. It has to be from 0 to 255, all that the system passes on. Any other number stops the program
+with an error instead of being cut to 8 bits (the owner's decision, 2026-12-21), however it was started. By itself it prints this
+to its error output, and ends by `SIGTRAP`, as after a failed check:
+
+```text
+panic: `main` returned a number that is no exit code (0 to 255) at node 9 of main
+```
 
 **When the program stops itself,** at an overflow or an index out of bounds, `rok run` looks the place up in the source it has just
 built (the owner's decision, 2026-12-21: "Look the line up when needed") and exits with 133, 128 and `SIGTRAP`'s 5:
@@ -82,8 +108,8 @@ The owner's decision, 2026-12-21 (`src/cli/output.rs`).
 - A program is always a new file, renamed to its place ([link.md](link.md)). So a symlink of that name is replaced, whatever it leads
   to, a program that is running goes on, and after any error the one that was there is still whole. If the file holds the same
   program already, it is left alone, and macOS doesn't check it again when it starts.
-- A path without a name for a program, such as `..rok`, needs `-o`. An output that is one of the program's own files is refused. Both
-  are exit code 2.
+- A path without a name for a program, such as `..rok`, needs `-o`. An output that is one of the program's own files is refused,
+  and so is one that ends in `.rok`: it would replace code, or look like it. All are exit code 2.
 - The name and the place may change. `BUILD_FOLDER` is the one constant that holds them.
 
 ## JSON
@@ -152,7 +178,8 @@ handshake of 2025-11-25.
 - **Cancelling** a request drops it if it is waiting. If it is running it stops before its next file, and it is
   not answered. A program that `run` started is killed. A file that `fmt` has rewritten stays so. While it still searches
   folders for files, it doesn't look: that is finished first.
-- **When its input ends,** the server answers the calls it has read before it exits.
+- **When its input ends,** the server answers the calls it has read before it exits. A program that runs is stopped, and none is
+  started: nobody could cancel it any more. Its answer says so.
 
 ## Adding a command
 

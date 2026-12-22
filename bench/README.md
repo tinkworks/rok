@@ -315,22 +315,27 @@ running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), thre
 From rok files to a program that runs (#28, #76, [../docs/cli.md](../docs/cli.md)). All on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2,
 2026-12-22, rustc 1.100.1, release profile.
 
-**Whole processes**, 300 runs of each after 20 to warm up, three times (40 runs for the 100k lines; 10 for rustc, once). 01:59 to 02:00 UTC,
-1-minute load 1.3 to 2.2, medians:
+**A cold `rok build` of hello world takes 1.9 ms on a quiet machine (1-minute load 1.3 to 2.2), and 2.3 to 2.5 ms beside other builds
+(load 9.4 to 12.5).** The goal of 8 ms is met. Most of it is starting a process: `rok --version` and `/usr/bin/true` are below.
 
-| Command | Median |
-|---|---|
-| **`rok build hello.rok`, with no `build/` yet** | **1.88 to 1.89 ms** |
-| The same again: the program is there | 1.59 to 1.61 ms |
-| `rok run hello.rok`: built, checked by macOS as a new file, run | 2.91 to 2.98 ms |
-| `rok check hello.rok` | 1.51 to 1.53 ms |
-| `build/hello` alone, a later run | 1.03 to 1.05 ms |
-| `rok build` of the 100k-line program with a `main` | 27.9 to 28.1 ms |
-| `rustc -C opt-level=0` of hello world in Rust, and running it | 68.9 ms, 1.27 ms |
-| `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms |
+Whole processes, medians of 300 runs of each after 20 to warm up, three times (40 runs for the 100k lines; 10 for rustc, once). Quiet: 01:59 to 02:00
+UTC. Beside other builds: 03:31 to 03:33 UTC, with the program's time limit and the signals that `rok run` passes on, which the first
+don't have:
 
-**The goal of 8 ms for a cold build of hello world is met.** Most of it is starting a process: `rok --version` alone takes 1.5 ms, and
-`/usr/bin/true` 0.9 ms. The program has 33,554 bytes, and rustc's 471,736 to 472,264.
+| Command | Quiet | Beside other builds |
+|---|---|---|
+| **`rok build hello.rok`, with no `build/` yet** | **1.88 to 1.89 ms** | **2.27 to 2.49 ms** |
+| The same again: the program is there | 1.59 to 1.61 ms | 2.04 to 2.18 ms |
+| `rok run hello.rok`: built, checked by macOS as a new file, run | 2.91 to 2.98 ms | 3.63 to 3.88 ms |
+| `rok check hello.rok` | 1.51 to 1.53 ms | 1.95 to 2.00 ms |
+| `rok --version` | 1.45 to 1.46 ms | 1.82 to 1.89 ms |
+| `/usr/bin/true` | 0.88 to 0.89 ms | 1.07 to 1.16 ms |
+| `build/hello` alone, a later run | 1.03 to 1.05 ms | 1.25 to 1.42 ms |
+| `rok build` of the 100k-line program with a `main` | 27.9 to 28.1 ms | 28.7 to 29.6 ms |
+| `rustc -C opt-level=0` of hello world in Rust, and running it | 68.9 ms, 1.27 ms | 75.8 ms, 1.63 ms |
+| `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms | 81.2 ms, 1.58 ms |
+
+The program has 33,554 bytes, and rustc's 471,736 to 472,264.
 
 ```bash
 cd "$(mktemp -d)" && cp ~/rok/tests/fixtures/hello.rok . # rok is ~/rok/target/release/rok

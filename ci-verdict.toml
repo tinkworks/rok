@@ -25,6 +25,7 @@ paths = [
     "src/check/types.rs",
     "src/cli/build.rs",
     "src/cli/launch.rs",
+    "src/cli/process.rs",
     "src/cli/program.rs",
     "src/codegen.rs",
     "src/codegen/**",

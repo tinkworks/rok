@@ -3,26 +3,44 @@
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError::Disconnected};
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use super::json::Json;
 use super::program::{PANIC, Program, Stop};
-use super::{Context, Exit};
+use super::{Context, Exit, process};
 use crate::link::{Image, write};
 
 /// How much of what a program writes to each of its outputs goes into the JSON answer, in bytes: the first of it.
 const KEPT: usize = 64 << 10;
 
-/// How often a cancelled call is looked for while a program runs.
-const CANCELLED: Duration = Duration::from_millis(50);
+/// How long a program may run if its output is kept and the caller doesn't say. An agent's program that never ends must end, and
+/// before the agent's own patience does: a minute in common clients.
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn limit_of(asked: Option<Duration>, text: bool) -> Option<Duration> {
+    asked.or((!text).then_some(LIMIT))
+}
+
+/// How often rok looks whether anyone still waits for a program that runs.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Why rok ended a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    Limit(Duration),
+    /// The client closed the server's input.
+    Gone,
+    Cancelled,
+}
 
 /// How a program ended.
 pub(super) struct Ended {
     /// Its own exit code, or 128 and the signal's number.
     pub(super) code: u8,
     signal: Option<i32>,
+    stopped: Option<Stopped>,
     /// The line about why it stopped, if that was the last thing it wrote to its error output. Not printed yet.
     last: Vec<u8>,
     stdout: Kept,
@@ -38,13 +56,24 @@ impl Ended {
             fields.extend([("stdout", text(&self.stdout)), ("stderr", text(&self.stderr))]);
             fields.push(("output_omitted", self.stdout.omitted.saturating_add(self.stderr.omitted).into()));
         }
+        fields.push(("timed_out", matches!(self.stopped, Some(Stopped::Limit(_))).into()));
         fields
     }
 }
 
 /// Runs the image in the current folder and waits for its end. As text it has the terminal: rok only reads its error
 /// output on the way. Else nobody could tell its output from rok's, so both are kept, and it reads nothing.
-pub(super) fn launch(image: &Image, name: &Path, args: &[std::ffi::OsString], context: &mut Context) -> Result<Ended, Exit> {
+pub(super) fn launch(
+    image: &Image,
+    name: &Path,
+    args: &[std::ffi::OsString],
+    limit: Option<Duration>,
+    context: &mut Context,
+) -> Result<Ended, Exit> {
+    if context.cancelled() || context.caller.gone() {
+        return Err(context.failed_at_all("the client has gone, so the program isn't started".into(), Exit::Input));
+    }
+    let limit = limit_of(limit, context.text);
     let folder = folder().map_err(|e| context.failed_at_all(format!("no folder for the program: {e}"), Exit::Input))?;
     let path = folder.join(name);
     let mut command = Command::new(&path);
@@ -53,10 +82,10 @@ pub(super) fn launch(image: &Image, name: &Path, args: &[std::ffi::OsString], co
         command.stdin(Stdio::null()).stdout(Stdio::piped());
     }
     // Once this returns, the program has started and doesn't need the file. So whatever ends rok, nothing is left.
-    let child = write(&path, image).and_then(|()| command.spawn());
+    let child = write(&path, image).and_then(|()| process::start(&mut command, !context.text));
     let _ = fs::remove_file(&path);
     let _ = fs::remove_dir(&folder);
-    let ended = child.and_then(|child| if context.text { relay(child) } else { keep(child, context) });
+    let ended = child.and_then(|child| watch(child, limit, context));
     ended.map_err(|e| context.failed_at_all(format!("the program can't be run: {e}"), Exit::Input))
 }
 
@@ -90,24 +119,21 @@ fn ended(status: ExitStatus, last: Vec<u8>, stdout: Kept, stderr: Kept) -> Ended
     let signal = None;
     let code = signal.map_or_else(|| status.code().unwrap_or(1), |signal| 128 + signal);
     // As the system does: the low 8 bits.
-    Ended { code: code.to_le_bytes()[0], signal, last, stdout, stderr }
+    Ended { code: code.to_le_bytes()[0], signal, stopped: None, last, stdout, stderr }
 }
 
 /// Passes on what the program writes to its error output, at once, but for a last line that says why it stopped.
-fn relay(mut child: Child) -> io::Result<Ended> {
+fn relay(mut from: impl Read) -> Vec<u8> {
     let mut held = Held::default();
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut bytes = [0; 4096];
-        loop {
-            match stderr.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(n) => print(held.pass(&bytes[..n])),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
+    let mut bytes = [0; 4096];
+    loop {
+        match from.read(&mut bytes) {
+            Ok(0) => return held.line,
+            Ok(n) => print(held.pass(&bytes[..n])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return held.line,
         }
     }
-    Ok(ended(child.wait()?, held.line, Kept::default(), Kept::default()))
 }
 
 /// To the error output. If that is closed, there is nobody to tell.
@@ -176,32 +202,55 @@ impl Kept {
     }
 }
 
-/// Keeps what the program writes. A cancelled call kills it.
-fn keep(mut child: Child, context: &Context) -> io::Result<Ended> {
+/// Reads what the program writes until it ends, or until it is to be stopped.
+fn watch(mut child: Child, limit: Option<Duration>, context: &Context) -> io::Result<Ended> {
+    let until = limit.map(|limit| Instant::now() + limit);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (done, wait) = mpsc::channel::<()>();
-    let (stdout, stderr) = std::thread::scope(|scope| {
+    let mut stopped = None;
+    let text = context.text;
+    let (stdout, stderr, line) = std::thread::scope(|scope| {
         let also = done.clone();
         let stdout = scope.spawn(move || {
             let kept = stdout.map(Kept::read);
             drop(also);
-            kept
+            kept.unwrap_or_default()
         });
         let stderr = scope.spawn(move || {
-            let kept = stderr.map(Kept::read);
+            let (mut kept, mut line) = (Kept::default(), Vec::new());
+            match stderr {
+                Some(stderr) if text => line = relay(stderr),
+                Some(stderr) => kept = Kept::read(stderr),
+                None => {}
+            }
             drop(done);
-            kept
+            (kept, line)
         });
         // Until both have dropped their ends.
-        while wait.recv_timeout(CANCELLED) == Err(RecvTimeoutError::Timeout) {
-            if context.cancelled() {
-                let _ = child.kill();
+        while stopped.is_none() {
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            // As text nobody can go or cancel, so without a limit nothing wakes up.
+            let next = if text { left } else { Some(left.map_or(LOOK, |left| left.min(LOOK))) };
+            let ended = next.map_or_else(|| wait.recv().map_err(|_| Disconnected), |next| wait.recv_timeout(next));
+            if ended == Err(Disconnected) {
+                break;
             }
+            stopped = if context.cancelled() {
+                Some(Stopped::Cancelled)
+            } else if context.caller.gone() {
+                Some(Stopped::Gone)
+            } else {
+                limit.filter(|_| left.is_some_and(|left| left.is_zero())).map(Stopped::Limit)
+            };
         }
-        (stdout.join().ok().flatten().unwrap_or_default(), stderr.join().ok().flatten().unwrap_or_default())
+        if stopped.is_some() {
+            process::kill(&mut child, !text);
+        }
+        let (stderr, line) = stderr.join().unwrap_or_default();
+        (stdout.join().unwrap_or_default(), stderr, line)
     });
-    let last = stderr.first.split_inclusive(|&b| b == b'\n').next_back().unwrap_or_default().to_vec();
-    Ok(ended(child.wait()?, last, stdout, stderr))
+    let last = if text { line } else { stderr.first.split_inclusive(|&b| b == b'\n').next_back().unwrap_or_default().to_vec() };
+    Ok(Ended { stopped, ..ended(process::end(&mut child)?, last, stdout, stderr) })
 }
 
 /// Says why a program was stopped, unless whoever stopped it knows: at which line, if it stopped itself.
@@ -212,6 +261,21 @@ pub(super) fn explain(ended: &Ended, program: &mut Program, context: &mut Contex
     if context.text {
         print(ended.last.clone());
     }
+    match ended.stopped {
+        Some(Stopped::Limit(limit)) => {
+            let seconds = limit.as_secs();
+            let message = format!("the program was stopped, as it still ran after {seconds} s: `timeout` gives it longer");
+            context.failed_at_all(message, Exit::Done);
+            return;
+        }
+        Some(Stopped::Gone) => {
+            context.failed_at_all("the program was stopped, as the client has gone".into(), Exit::Done);
+            return;
+        }
+        // Nobody reads the answer.
+        Some(Stopped::Cancelled) => return,
+        None => {}
+    }
     // The user's own Ctrl-C, and a reader that has gone, as in `rok run a.rok | head`.
     let known = [2, 13];
     if let Some(signal) = ended.signal.filter(|signal| !known.contains(signal)) {
@@ -220,7 +284,9 @@ pub(super) fn explain(ended: &Ended, program: &mut Program, context: &mut Contex
             5 => " (SIGTRAP)",
             6 => " (SIGABRT)",
             9 => " (SIGKILL)",
-            10 | 11 => " (memory it may not use: calls that nest without end do this)",
+            10 | 11 => {
+                " (it ran out of stack, most likely: calls that nest too deep do that, and so does a value too large for it, such as a long array)"
+            }
             15 => " (SIGTERM)",
             _ => "",
         };
@@ -257,6 +323,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Rok programs can't start others yet, so this is a shell's. The other one holds the outputs open until it is killed too.
+    #[cfg(unix)]
+    #[test]
+    fn whatever_the_program_started_is_stopped_with_it() {
+        let caller = super::super::Caller::default();
+        let context = Context::new("run", false, &caller);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 & wait"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Time for the shell to start the other one. If it takes longer, this only sees less.
+        let limit = Duration::from_millis(500);
+        let start = Instant::now();
+        let ended = watch(process::start(&mut command, true).unwrap(), Some(limit), &context).unwrap();
+        assert_eq!((ended.code, ended.stopped), (128 + 9, Some(Stopped::Limit(limit))));
+        assert!(start.elapsed() < Duration::from_secs(20), "it waited for the other one");
+    }
+
+    #[test]
+    fn where_nobody_can_press_ctrl_c_there_is_a_time_limit() {
+        let asked = Some(Duration::from_secs(5));
+        assert_eq!([limit_of(None, true), limit_of(None, false)], [None, Some(LIMIT)]);
+        assert_eq!([limit_of(asked, true), limit_of(asked, false)], [asked; 2]);
+        assert!(super::super::build::RUN.args.iter().any(|a| a.help.contains(&format!("By default {} with `--json`", LIMIT.as_secs()))));
     }
 
     #[test]

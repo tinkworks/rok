@@ -45,7 +45,16 @@ pub(super) static RUN: Command = Command {
               it didn't run, rok says why and exits 3 when the code has errors, 4 when there is no input or a file \
               can't be read, and 5 on a system there is no back end for yet; with `--json`, `program_exit` tells the two \
               apart. With `--json` the program reads nothing and what it writes is in the answer.",
-    args: &[input::ALL, input::PATHS, Arg { name: "args", help: "What the program gets as its own arguments", kind: Kind::Rest }],
+    args: &[
+        Arg {
+            name: "timeout",
+            help: "Stop the program if it still runs after so many seconds. By default 30 with `--json` and as a tool, else never",
+            kind: Kind::Seconds,
+        },
+        input::ALL,
+        input::PATHS,
+        Arg { name: "args", help: "What the program gets as its own arguments", kind: Kind::Rest },
+    ],
     run: Run::Tool {
         run,
         output: &[
@@ -61,6 +70,7 @@ pub(super) static RUN: Command = Command {
             ),
             Field::optional("stderr", Shape::String, "What it wrote to its error output, as much of it. There if it ran."),
             Field::optional("output_omitted", Shape::Integer, "How many bytes of both were left out. There if it ran."),
+            Field::optional("timed_out", Shape::Boolean, "Whether it was stopped because it took longer than `timeout`. There if it ran."),
         ],
         effect: Effect::Runs,
     },
@@ -92,6 +102,10 @@ fn built(args: &Args, context: &mut Context) -> Result<PathBuf, Exit> {
         return Err(
             context.failed_at_all(format!("{} is a file of the program: name another with --output", planned.display()), Exit::Usage)
         );
+    }
+    // Even if there is none yet: it would look like code, and the next `rok build` of its folder would read it.
+    if output.is_some_and(|output| output.extension().is_some_and(|e| e.eq_ignore_ascii_case("rok"))) {
+        return Err(context.failed_at_all(format!("{}: a program can't have the name of a rok file", planned.display()), Exit::Usage));
     }
     let name = planned.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let image = program.link(&name, context)?;
@@ -147,7 +161,7 @@ fn run(args: &Args, context: &mut Context) -> Answer {
         // It is only the name of a file that is gone at once, so any will do for a path without one.
         let name = output::name(Path::new(""), args.paths("paths")).unwrap_or_else(|_| "program".into());
         let image = program.link(&name.to_string_lossy(), context)?;
-        let ended = launch::launch(&image, &name, args.rest("args"), context)?;
+        let ended = launch::launch(&image, &name, args.rest("args"), args.seconds("timeout"), context)?;
         launch::explain(&ended, &mut program, context);
         context.finish(program);
         Ok(ended)

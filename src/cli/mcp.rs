@@ -7,13 +7,13 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak, mpsc};
 
 use super::args::{Arg, Args, Kind};
 use super::json::{self, Json};
 use super::version::VERSION;
-use super::{COMMANDS, Command, Effect, Exit, Run, answer_json, complain, find, shown};
+use super::{COMMANDS, Caller, Command, Effect, Exit, Run, answer_json, complain, find, shown};
 
 /// The revision this server is written to.
 const REVISION: &str = "2026-07-28";
@@ -83,7 +83,7 @@ struct Request {
     id: Json,
     method: String,
     params: Json,
-    cancelled: Arc<AtomicBool>,
+    caller: Arc<Caller>,
 }
 
 /// What the reading thread hands on.
@@ -105,12 +105,12 @@ pub(super) fn serve(input: impl BufRead + Send + 'static, output: &mut impl Writ
         let (id, result) = match incoming {
             Incoming::Failed(e) => return Err(e),
             Incoming::Refused(id, e) => (id, Err(e)),
-            Incoming::Request(Request { id, method, params, cancelled }) => {
-                let result = if cancelled.load(Ordering::Relaxed) { Ok(Json::Null) } else { server.answer(&method, &params, &cancelled) };
-                if cancelled.load(Ordering::Relaxed) {
+            Incoming::Request(Request { id, method, params, caller }) => {
+                let result = if caller.cancelled() { Ok(Json::Null) } else { server.answer(&method, &params, &caller) };
+                if caller.cancelled() {
                     continue;
                 }
-                // `cancelled` ends here, before the answer: the client may use the id again after it.
+                // `caller` ends here, before the answer: the client may use the id again after it.
                 (Some(id), result)
             }
         };
@@ -134,10 +134,20 @@ fn response(id: Option<Json>, result: Result<Json, Error>) -> Json {
     Json::object(fields)
 }
 
-/// Hands on the messages of `input`, until it ends or nobody takes them.
-fn read(mut input: impl BufRead, sender: &mpsc::SyncSender<Incoming>) {
-    // The requests that aren't answered yet: the other end drops its half when one is.
-    let mut open: Vec<(Json, Weak<AtomicBool>)> = Vec::new();
+/// The requests that aren't answered yet: the other end drops its half when one is.
+type Open = Vec<(Json, Weak<Caller>)>;
+
+/// Hands on the messages of `input`, until it ends or nobody takes them. Then nobody can cancel a call any more, so a program
+/// that runs for one is stopped.
+fn read(input: impl BufRead, sender: &mpsc::SyncSender<Incoming>) {
+    let mut open = Open::new();
+    read_all(input, sender, &mut open);
+    for caller in open.iter().filter_map(|(_, caller)| caller.upgrade()) {
+        caller.gone.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_all(mut input: impl BufRead, sender: &mpsc::SyncSender<Incoming>, open: &mut Open) {
     loop {
         let incoming = match read_line(&mut input) {
             Ok(None) => return,
@@ -147,14 +157,14 @@ fn read(mut input: impl BufRead, sender: &mpsc::SyncSender<Incoming>) {
             Ok(Some(Line::Message(line))) if line.trim_ascii().is_empty() => continue,
             Ok(Some(Line::Message(line))) => match message(&line) {
                 Ok(Message::Request(id, method, params)) => {
-                    let cancelled = Arc::new(AtomicBool::new(false));
-                    open.retain(|(_, flag)| flag.strong_count() > 0);
-                    open.push((id.clone(), Arc::downgrade(&cancelled)));
-                    Incoming::Request(Request { id, method, params, cancelled })
+                    let caller = Arc::new(Caller::default());
+                    open.retain(|(_, caller)| caller.strong_count() > 0);
+                    open.push((id.clone(), Arc::downgrade(&caller)));
+                    Incoming::Request(Request { id, method, params, caller })
                 }
                 Ok(Message::Cancel(id)) => {
-                    for flag in open.iter().filter(|(open, _)| *open == id).filter_map(|(_, flag)| flag.upgrade()) {
-                        flag.store(true, Ordering::Relaxed);
+                    for caller in open.iter().filter(|(open, _)| *open == id).filter_map(|(_, caller)| caller.upgrade()) {
+                        caller.cancelled.store(true, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -244,7 +254,7 @@ struct Server<'a> {
 }
 
 impl Server<'_> {
-    fn answer(&mut self, method: &str, params: &Json, cancelled: &AtomicBool) -> Result<Json, Error> {
+    fn answer(&mut self, method: &str, params: &Json, caller: &Caller) -> Result<Json, Error> {
         let fields = match method {
             // The answer names the one revision there is a handshake for, whichever was asked for.
             "initialize" => {
@@ -278,7 +288,7 @@ impl Server<'_> {
             }
             "tools/call" => {
                 self.revision(params)?;
-                self.call(params, cancelled)?
+                self.call(params, caller)?
             }
             _ => return Err(Error::new(NO_METHOD, format!("there is no method `{}`", method.escape_debug()))),
         };
@@ -317,7 +327,7 @@ impl Server<'_> {
 
     /// The fields of a `tools/call` result. What is wrong with the arguments is a result too, so that the
     /// model that wrote them reads it.
-    fn call(&self, params: &Json, cancelled: &AtomicBool) -> Result<Vec<(&'static str, Json)>, Error> {
+    fn call(&self, params: &Json, caller: &Caller) -> Result<Vec<(&'static str, Json)>, Error> {
         let Some(name) = params.get("name").and_then(Json::as_str) else {
             return Err(Error::new(INVALID_PARAMS, "`name` must be a string"));
         };
@@ -336,7 +346,7 @@ impl Server<'_> {
         let args = Args::from_json(command.args, arguments).and_then(|args| {
             for path in args.all_paths() {
                 // Nobody reads the answer then: with many paths, asking about each takes a while.
-                if cancelled.load(Ordering::Relaxed) {
+                if caller.cancelled() {
                     return Err("cancelled".into());
                 }
                 self.inside(path)?;
@@ -347,7 +357,7 @@ impl Server<'_> {
             Ok(args) => args,
             Err(e) => return Ok(vec![text(e), ("isError", true.into())]),
         };
-        let (exit, json) = answer_json(run, command, &args, cancelled);
+        let (exit, json) = answer_json(run, command, &args, caller);
         // Finding errors in the code is an answer; not being able to look is an error.
         let failed = matches!(exit, Exit::Usage | Exit::Input | Exit::Unsupported);
         Ok(vec![text(json.to_string()), ("structuredContent", json), ("isError", failed.into())])

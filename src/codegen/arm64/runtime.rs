@@ -2,7 +2,7 @@
 //! nothing to link but the functions that are used. They call the C library only through `_write`, `_exit` and
 //! `_mmap`. See docs/codegen.md.
 
-use super::asm::{Asm, AsmError, Int, Operand};
+use super::asm::{Asm, AsmError, Int, Operand, Trap};
 use super::encode::{Cond, Load, Store, W32, W64, add, add_imm, brk, csel, csinc, csneg, load, mov, msub, mul, store, sub, udiv, umulh};
 use super::encode::{Mem, subs_imm};
 use super::reg::{Reg, SP, X0, X1, X2, X3, X4, X5, X9, X10, X11, X12, X13, X19, X20, X21, X22, ZR};
@@ -15,7 +15,7 @@ pub const WRITE_FAILED: u16 = 74;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Rt {
-    /// The entry, with C's `main` arguments. Calls the program's `main` and returns 0.
+    /// The entry, with C's `main` arguments. Calls the program's `main` and returns 0, or the number that gives.
     Start,
     /// x0: a number, signed. Writes it in decimal, and a newline, to the output.
     PrintI64,
@@ -113,6 +113,16 @@ impl FromIterator<Rt> for Used {
 /// Adds the entry of the program whose `main` this is, and those functions of the runtime that `used` names or that
 /// they call themselves. Link the ids after the program's. `main` takes nothing, and what it returns is dropped.
 pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<ArtifactId>, AsmError> {
+    make(store, main, None, used)
+}
+
+/// The same for a `main` that returns an i64, which the program exits with. If it isn't from 0 to 255, which is what an exit
+/// code can be, the program stops as at a failed check, at `node` of `main`: the owner's decision of 2026-12-21.
+pub fn add_to_with_number(store: &mut Artifacts, main: SymbolId, node: u32, used: Used) -> Result<Vec<ArtifactId>, AsmError> {
+    make(store, main, Some(node), used)
+}
+
+fn make(store: &mut Artifacts, main: SymbolId, number: Option<u32>, used: Used) -> Result<Vec<ArtifactId>, AsmError> {
     let mut a = Asm::new(store)?;
     let mut ids = Vec::new();
     for rt in Rt::ALL {
@@ -122,7 +132,7 @@ pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<A
             let write = store.intern("_write", Origin::System)?;
             let exit = store.intern("_exit", Origin::System)?;
             let id = match rt {
-                Rt::Start => a.function(store, symbol, |a, _| start(a, main)),
+                Rt::Start => a.function(store, symbol, |a, _| start(a, main, number)),
                 Rt::PrintI64 => a.function(store, symbol, |a, _| print_i64(a)),
                 Rt::Print => a.function(store, symbol, |a, _| print(a)),
                 Rt::AllocArray => {
@@ -149,10 +159,22 @@ pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<A
 const OUTPUT: u64 = 1;
 const ERRORS: u64 = 2;
 
-fn start(a: &mut Asm, main: SymbolId) {
+fn start(a: &mut Asm, main: SymbolId, number: Option<u32>) {
     a.call(main);
-    a.constant(X0, 0);
+    let Some(node) = number else {
+        a.constant(X0, 0);
+        a.ret();
+        return;
+    };
+    let wrong = a.label();
+    // Less than 0 is a large number here.
+    a.cmp(Int::U64, X0, Operand::Imm(256));
+    a.b_if(Cond::Hs, wrong);
     a.ret();
+    a.bind(wrong);
+    a.mark(node, main);
+    string(a, X0, X1, "`main` returned a number that is no exit code (0 to 255)");
+    a.trap(Trap::Message);
 }
 
 /// Puts a string's address and length into two registers.

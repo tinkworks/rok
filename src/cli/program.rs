@@ -10,7 +10,7 @@ use crate::check::{Place, SigKind, Ty};
 use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::link::{Image, Options};
 use crate::lower::Refused;
-use crate::query::{CODE_TARGET, Db, DefId, FileId, Namespace, NoCode, Note, Shown, View, symbol_name};
+use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, View, symbol_name};
 use crate::syntax::{NodeId, Span, TooLarge};
 
 /// Room for a patch to put larger functions in. `rok build` always links everything, so it would only make each program
@@ -93,7 +93,12 @@ impl Program {
     pub(super) fn stopped(&mut self, stop: &Stop<'_>, context: &mut Context) -> bool {
         let view = self.db.sync();
         let def = functions(view).find(|&d| symbol_name(view.def_key(d).name) == stop.symbol);
-        let Some((def, (file, span))) = def.and_then(|d| Some((d, view.node_span(d, NodeId(stop.node))?))) else { return false };
+        let place = |def| {
+            // The whole function is where the runtime stopped, after `main` had returned: its name is enough.
+            let root = view.def_form(def).ok()?.root()?;
+            if NodeId(stop.node) == root { at_name(view, def) } else { view.node_span(def, NodeId(stop.node)) }
+        };
+        let Some((def, (file, span))) = def.and_then(|d| Some((d, place(d)?))) else { return false };
         let said = format!("the program stopped in `{}`: {}", view.def_key(def).name, stop.why);
         show(view, &self.paths, &[Fault { file, span, what: What::Said(said) }], context);
         true
@@ -104,7 +109,14 @@ impl Program {
         let view = self.db.sync();
         link(view, name).map_err(|e| match e {
             NoProgram::Faults(faults) => show(view, &self.paths, &faults, context),
-            NoProgram::NoMain => context.failed_at_all("there is no function `main` to start in".into(), Exit::Source),
+            NoProgram::NoMain => {
+                // There is a file, or there would be no program.
+                let others = self.paths.len().saturating_sub(1);
+                let more = if others == 0 { String::new() } else { format!(", nor in the other files, {others} of them") };
+                let first = self.paths.first().map_or(Path::new(""), PathBuf::as_path);
+                context.failed(first, &format!("there is no function `main` here to start in{more}"));
+                Exit::Source
+            }
             NoProgram::Broken(why) => context.failed_at_all(format!("{MISTAKE} ({why})"), Exit::Source),
         })
     }
@@ -281,13 +293,15 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     let mut ids: Vec<ArtifactId> = store.ids().collect();
     let main_symbol = view.symbol(&mut store, main).map_err(|e| broken(&e))?;
     let used = objects.iter().fold(Used::default(), |all, object| all.and(object.used()));
-    let runtime = runtime::add_to(&mut store, main_symbol, used).map_err(|e| broken(&e))?;
-    let start = store.intern(Rt::Start.name(), Origin::Rok).map_err(|e| broken(&e))?;
-    // The runtime's entry drops what `main` returns and gives 0. A `main` that returns a number is an entry itself: the
-    // system calls it as it does C's, and its number is the exit code.
+    // If `main` returns a number, that is the exit code. One that can't be stops the program, at all of `main`.
     let gives_number = view.signature(main).is_ok_and(|s| matches!(s.kind, SigKind::Fn { ret, .. } if ret != Ty::UNIT));
-    let entry = if gives_number { main_symbol } else { start };
-    ids.extend(runtime.into_iter().filter(|&id| !gives_number || store.get(id).is_none_or(|a| a.symbol != start)));
+    let node = view.def_form(main).ok().and_then(Form::root).filter(|_| gives_number);
+    let runtime = match node {
+        Some(node) => runtime::add_to_with_number(&mut store, main_symbol, node.0, used),
+        None => runtime::add_to(&mut store, main_symbol, used),
+    };
+    ids.extend(runtime.map_err(|e| broken(&e))?);
+    let entry = store.intern(Rt::Start.name(), Origin::Rok).map_err(|e| broken(&e))?;
 
     let code: usize = objects.iter().map(|o| o.bytes().len()).sum();
     let threads = if code < CODE_FOR_THREADS { 1 } else { std::thread::available_parallelism().map_or(1, usize::from).min(8) };
