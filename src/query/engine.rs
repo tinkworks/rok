@@ -16,12 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+use super::codegen::{BackEnd, Codegen};
 use super::db::{Db, DefId, Dep, FileId, Items, KeyName, Namespace, QueryKind, Revision, View, lock};
 use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{Codegen, DefForm, DefParse, Resolve, Signature, TypeCheck};
+use super::queries::{BorrowCheck, DefForm, DefParse, Resolve, Signature, TypeCheck};
 use super::stats::Stats;
 use super::store::{self, Codec};
 use super::text::Text;
@@ -97,6 +98,7 @@ macro_rules! with_query {
             QueryKind::Signature => { type $Q = Signature; $e }
             QueryKind::Resolve => { type $Q = Resolve; $e }
             QueryKind::TypeCheck => { type $Q = TypeCheck; $e }
+            QueryKind::BorrowCheck => { type $Q = BorrowCheck; $e }
             QueryKind::Mir => { type $Q = Mir; $e }
             QueryKind::Codegen => { type $Q = Codegen; $e }
             #[cfg(test)]
@@ -137,8 +139,9 @@ memos! {
     signature: Signature -> crate::check::Sig,
     resolve: Resolve -> crate::check::Resolved,
     type_check: TypeCheck -> crate::check::Checked,
+    borrow_check: BorrowCheck -> crate::check::Checked,
     mir: Mir -> crate::lower::Lowered,
-    codegen: Codegen -> super::queries::Stage,
+    codegen: Codegen -> super::codegen::Generated,
     #[cfg(test)]
     names: FileNames -> super::probe::NameList,
     #[cfg(test)]
@@ -419,12 +422,14 @@ pub(super) struct Cx<'db> {
     reads: Vec<Dep>,
     stats: Stats,
     ran: Vec<Dep>,
+    /// Made when the first code is.
+    back_end: Option<Box<BackEnd>>,
 }
 
 impl<'db> Cx<'db> {
     pub(super) fn new(db: &'db Db) -> Self {
         let worker = db.next_worker.fetch_add(1, Ordering::Relaxed);
-        Cx { db, worker, stack: Vec::new(), reads: Vec::new(), stats: Stats::default(), ran: Vec::new() }
+        Cx { db, worker, stack: Vec::new(), reads: Vec::new(), stats: Stats::default(), ran: Vec::new(), back_end: None }
     }
 
     /// How many memos it has made.
@@ -490,6 +495,15 @@ impl<'db> Cx<'db> {
     /// The database, for what is the same in every revision: the names of keys.
     pub(super) fn db(&self) -> &'db Db {
         self.db
+    }
+
+    /// This thread's back end, for its buffers. What it made before changes nothing in what it makes next.
+    pub(super) fn back_end(&mut self) -> Result<&mut BackEnd, crate::codegen::quick::Error> {
+        let back_end = match self.back_end.take() {
+            Some(there) => there,
+            None => Box::new(BackEnd::new()?),
+        };
+        Ok(self.back_end.insert(back_end))
     }
 
     fn read(&mut self, kind: QueryKind, index: u32) {

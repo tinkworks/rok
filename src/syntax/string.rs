@@ -4,17 +4,9 @@
 
 use std::borrow::Cow;
 
+use super::code::{Code, Problem};
 use super::lexer::{at, span, utf8_len};
-use super::{Diagnostic, Span};
-
-/// A string without its closing quote. The parser looks for it: such a string may have swallowed the
-/// tokens it misses next.
-pub(super) const UNTERMINATED: &str = "unterminated string";
-const RESERVED_PREFIX: &str = "reserved string prefix";
-const DIRECTION: &str = "invisible text-direction character: write it as `\\u{…}`";
-const DIRECTION_IN_COMMENT: &str = "invisible text-direction character";
-const SURROGATE: &str = "a surrogate, D800 to DFFF, is not a character";
-const ABOVE: &str = "`\\u{…}` goes up to 10FFFF";
+use super::{Diagnostic, Kind, Span};
 
 /// The end of the string whose opening quote is at `i`: after its closing quote or, unfinished, at the
 /// end of its line. Records an error for each bad escape and each text-direction character, in order, and
@@ -25,7 +17,7 @@ pub(super) fn scan(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
         let rest = b.get(end..).unwrap_or_default();
         let from = end;
         end = end.saturating_add(rest.iter().position(|&c| matches!(c, b'"' | b'\\' | b'\n' | b'\r')).unwrap_or(rest.len()));
-        directions(b, from, end, DIRECTION, errors);
+        directions(b, from, end, Problem::DirectionInString, errors);
         let next = end.saturating_add(1);
         match b.get(end) {
             Some(b'"') => return next,
@@ -36,16 +28,16 @@ pub(super) fn scan(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
             }
             Some(b'\\') => {
                 let (after, read) = escape(b, end);
-                if let Err(message) = read {
-                    errors.push(Diagnostic { span: span(end, after), message });
-                    directions(b, end, after, DIRECTION, errors);
+                if let Err(problem) = read {
+                    errors.push(Diagnostic::new(span(end, after), problem));
+                    directions(b, end, after, Problem::DirectionInString, errors);
                 }
                 end = after;
             }
             _ => break,
         }
     }
-    errors.push(Diagnostic { span: span(i, end), message: UNTERMINATED });
+    errors.push(Diagnostic::new(span(i, end), Problem::OpenString));
     end
 }
 
@@ -57,23 +49,44 @@ pub(super) fn scan(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
 /// error if the string is unfinished: after `print(abc");` it is the opening quote that is missing. With a
 /// `#` it is a prefix all the same.
 pub(super) fn prefixed(b: &[u8], prefix: Span, end: usize, first: usize, errors: &mut Vec<Diagnostic>) -> Option<usize> {
-    let reserved = Diagnostic { span: prefix, message: RESERVED_PREFIX };
     let i = prefix.end as usize;
     if at(b, i) == b'"' {
         let own = errors.split_off(first.min(errors.len()));
-        if own.last().is_none_or(|d| d.message != UNTERMINATED) {
-            errors.push(reserved);
+        if own.last().is_none_or(|d| d.code != Code::OpenString) {
+            errors.push(Diagnostic::new(prefix, Problem::ReservedPrefix));
         }
-        errors.extend(own.into_iter().filter(|d| matches!(d.message, UNTERMINATED | DIRECTION)));
+        errors.extend(own.into_iter().filter(|d| matches!(d.code, Code::OpenString | Code::TextDirection)));
         return Some(end);
     }
-    let rest = b.get(i..).unwrap_or_default();
-    let hashes = rest.iter().take_while(|&&c| c == b'#').count();
-    if hashes == 0 || rest.get(hashes) != Some(&b'"') {
+    let hashes = count_hashes(b, i);
+    if hashes == 0 || at(b, i.saturating_add(hashes)) != b'"' {
         return None;
     }
-    // Up to a quote and as many `#`, or, as any string, the end of the line. Reads nothing past its end but
-    // for the `#`.
+    errors.truncate(first);
+    Some(hashed(b, i, hashes, prefix, errors))
+}
+
+fn count_hashes(b: &[u8], i: usize) -> usize {
+    b.get(i..).unwrap_or_default().iter().take_while(|&&c| c == b'#').count()
+}
+
+/// What starts with the `#` at `i`: a string if a quote follows the `#`s, reserved as one with a name before
+/// them is, or else one error token of all of them.
+pub(super) fn hashes(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> (Kind, usize) {
+    let hashes = count_hashes(b, i);
+    let end = i.saturating_add(hashes);
+    if at(b, end) == b'"' {
+        return (Kind::Str, hashed(b, i, hashes, span(i, end), errors));
+    }
+    errors.push(Diagnostic::new(span(i, end), Problem::UnexpectedCharacter));
+    (Kind::ErrorToken, end)
+}
+
+/// The end of the string whose quote follows the `hashes` `#`s at `i`: after a quote and as many `#`, or, as
+/// any string, the end of the line. `prefix` is what its error is about. Reads nothing past its end but for
+/// the `#`.
+fn hashed(b: &[u8], i: usize, hashes: usize, prefix: Span, errors: &mut Vec<Diagnostic>) -> usize {
+    let rest = b.get(i..).unwrap_or_default();
     let mut end = hashes.saturating_add(1);
     let mut closed = false;
     while !closed {
@@ -88,23 +101,22 @@ pub(super) fn prefixed(b: &[u8], prefix: Span, end: usize, first: usize, errors:
         closed = after == hashes;
     }
     let end = i.saturating_add(end);
-    errors.truncate(first);
-    errors.push(reserved);
-    directions(b, i, end, DIRECTION, errors);
+    errors.push(Diagnostic::new(prefix, Problem::ReservedPrefix));
+    directions(b, i, end, Problem::DirectionInString, errors);
     if !closed {
-        errors.push(Diagnostic { span: span(i, end), message: UNTERMINATED });
+        errors.push(Diagnostic::new(span(i, end), Problem::OpenString));
     }
-    Some(end)
+    end
 }
 
 /// Records an error for each text-direction character of the comment `i..end`.
 pub(super) fn comment_directions(b: &[u8], i: usize, end: usize, errors: &mut Vec<Diagnostic>) {
-    directions(b, i, end, DIRECTION_IN_COMMENT, errors);
+    directions(b, i, end, Problem::DirectionInComment, errors);
 }
 
 /// Records an error for each character in `i..end` that changes the direction of the text after it, U+202A
 /// to U+202E and U+2066 to U+2069: invisible, they can make code look like something else.
-fn directions(b: &[u8], i: usize, end: usize, message: &'static str, errors: &mut Vec<Diagnostic>) {
+fn directions(b: &[u8], i: usize, end: usize, problem: Problem, errors: &mut Vec<Diagnostic>) {
     let text = b.get(i..end).unwrap_or_default();
     if text.is_ascii() {
         return;
@@ -112,7 +124,7 @@ fn directions(b: &[u8], i: usize, end: usize, message: &'static str, errors: &mu
     for (n, c) in text.windows(3).enumerate() {
         if matches!(c, [0xE2, 0x80, 0xAA..=0xAE] | [0xE2, 0x81, 0xA6..=0xA9]) {
             let start = i.saturating_add(n);
-            errors.push(Diagnostic { span: span(start, start.saturating_add(3)), message });
+            errors.push(Diagnostic::new(span(start, start.saturating_add(3)), problem));
         }
     }
 }
@@ -150,7 +162,7 @@ pub fn unescape(literal: &str) -> Cow<'_, str> {
 /// The escape whose `\` is at `i`: where it ends, always past the `\`, and its character or what is
 /// wrong with it. A bad one ends before the first byte that can't belong to it, never past a quote it
 /// doesn't escape.
-fn escape(b: &[u8], i: usize) -> (usize, Result<char, &'static str>) {
+fn escape(b: &[u8], i: usize) -> (usize, Result<char, Problem>) {
     let one = i.saturating_add(1);
     let two = i.saturating_add(2);
     let c = match b.get(one) {
@@ -164,32 +176,32 @@ fn escape(b: &[u8], i: usize) -> (usize, Result<char, &'static str>) {
             let digits = hex(b.get(two..).unwrap_or_default(), 2);
             let end = two.saturating_add(digits.len());
             let read = match value(digits) {
-                _ if digits.len() < 2 => Err("expected two hex digits after `\\x`"),
+                _ if digits.len() < 2 => Err(Problem::TwoHexDigits),
                 Some(c) if c.is_ascii() => Ok(c),
-                _ => Err("`\\x` goes up to 7F: use `\\u{…}`"),
+                _ => Err(Problem::AboveAscii),
             };
             return (end, read);
         }
-        Some(b'u') if at(b, two) != b'{' => return (two, Err("expected `{` after `\\u`")),
+        Some(b'u') if at(b, two) != b'{' => return (two, Err(Problem::BraceAfterU)),
         Some(b'u') => {
             let open = two.saturating_add(1);
             let digits = hex(b.get(open..).unwrap_or_default(), usize::MAX);
             let end = open.saturating_add(digits.len());
             if at(b, end) != b'}' {
-                return (end, Err("expected hex digits and a `}` after `\\u{`"));
+                return (end, Err(Problem::OpenBraces));
             }
             let read = if matches!(digits.len(), 1..=6) {
                 // Six digits that start with neither `0` nor `10` are above 10FFFF; what else fails is a surrogate.
                 let above = digits.len() == 6 && !digits.starts_with(b"0") && !digits.starts_with(b"10");
-                value(digits).ok_or(if above { ABOVE } else { SURROGATE })
+                value(digits).ok_or(if above { Problem::AboveUnicode } else { Problem::Surrogate })
             } else {
-                Err("`\\u{…}` takes one to six hex digits")
+                Err(Problem::SixHexDigits)
             };
             return (end.saturating_add(1), read);
         }
         // The whole character, so that the span and what follows stay on characters.
-        Some(&c) => return (one.saturating_add(utf8_len(c)).min(b.len()), Err("unknown escape")),
-        None => return (one, Err("unknown escape")),
+        Some(&c) => return (one.saturating_add(utf8_len(c)).min(b.len()), Err(Problem::UnknownEscape)),
+        None => return (one, Err(Problem::UnknownEscape)),
     };
     (two, Ok(c))
 }
@@ -210,6 +222,13 @@ fn value(digits: &[u8]) -> Option<char> {
 mod tests {
     use super::super::{Kind, lex, parse};
     use super::*;
+
+    const UNTERMINATED: &str = Problem::OpenString.message();
+    const RESERVED_PREFIX: &str = Problem::ReservedPrefix.message();
+    const DIRECTION: &str = Problem::DirectionInString.message();
+    const DIRECTION_IN_COMMENT: &str = Problem::DirectionInComment.message();
+    const SURROGATE: &str = Problem::Surrogate.message();
+    const ABOVE: &str = Problem::AboveUnicode.message();
 
     type Pieces<'t> = Vec<(Kind, &'t str)>;
     type Errors<'t> = Vec<(&'t str, &'static str)>;
@@ -323,8 +342,18 @@ mod tests {
             assert_eq!(read(&format!("{s}+")), (vec![(Kind::Str, s), (Kind::Plus, "+")], vec![(prefix, RESERVED_PREFIX)]));
         }
         assert_eq!(read("r#\"a\"\n+").1, [("r", RESERVED_PREFIX), ("#\"a\"", UNTERMINATED)]);
-        for text in ["r#a", "r# \"a\"", "r #\"a\"", "return#\"a\"", "r##"] {
-            assert!(read(text).1.iter().all(|e| *e == ("#", "unexpected character")), "{text}");
+        // With no name before the `#`, they are the prefix.
+        for (before, s) in [("return", "#\"a\"#"), ("r ", "##\"a\"#\"##"), ("1", "#\"\\q\"#"), ("é", "#\"a\"#")] {
+            let hashes = &s[..s.find('"').unwrap()];
+            let text = format!("{before}{s}+");
+            let (tokens, errors) = read(&text);
+            assert_eq!(tokens[1..], [(Kind::Str, s), (Kind::Plus, "+")], "{text}");
+            assert_eq!(errors.last(), Some(&(hashes, RESERVED_PREFIX)), "{text}");
+        }
+        assert_eq!(read("#\"a\"\n+").1, [("#", RESERVED_PREFIX), ("#\"a\"", UNTERMINATED)]);
+        // Without a quote, a run of them is one error.
+        for (text, run) in [("r#a", "#"), ("r# \"a\"", "#"), ("r##", "##"), ("### a", "###")] {
+            assert_eq!(read(text).1, [(run, "unexpected character")], "{text}");
         }
         assert_eq!(read("1.f\"\"").1, [("f", RESERVED_PREFIX)]);
         // Not a name, or not touching.

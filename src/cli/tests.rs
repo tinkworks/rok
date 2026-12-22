@@ -49,6 +49,7 @@ fn the_command_line_and_the_tools_have_the_same_commands_and_arguments() {
             let expected = match arg.get_action() {
                 clap::ArgAction::SetTrue => "boolean",
                 _ if arg.get_num_args().is_some_and(|n| n.max_values() > 1) => "array",
+                _ if arg.get_id() == "timeout" => "integer",
                 _ => "string",
             };
             assert_eq!(property.get("type"), Some(&expected.into()), "{arg}");
@@ -67,6 +68,7 @@ fn an_argument_means_the_same_on_the_command_line_and_in_a_call() {
         ("build a -o out", r#"{"paths":["a"],"output":"out"}"#),
         ("build --output out a b", r#"{"paths":["a","b"],"output":"out"}"#),
         ("run a -- --check -- b", r#"{"paths":["a"],"args":["--check","--","b"]}"#),
+        ("run --timeout 5 a", r#"{"paths":["a"],"timeout":5}"#),
         ("help fmt", r#"{"command":"fmt"}"#),
         ("version", "{}"),
     ] {
@@ -133,6 +135,11 @@ fn wrong_arguments_are_a_result_that_says_so() {
         ("fmt", r#"{"paths":["a"],"json":true}"#, "no argument `json`"),
         ("build", r#"{"paths":["a"],"output":"../x"}"#, "outside"),
         ("build", r#"{"paths":["a"],"output":""}"#, "of 1 to 4096 characters"),
+        ("run", r#"{"paths":["a"],"args":[1]}"#, "an array of strings"),
+        ("run", r#"{"paths":["../a"]}"#, "outside"),
+        ("run", r#"{"paths":["a"],"timeout":0}"#, "a whole number from 1 to 86400"),
+        ("run", r#"{"paths":["a"],"timeout":86401}"#, "a whole number from 1 to 86400"),
+        ("run", r#"{"paths":["a"],"timeout":"5"}"#, "a whole number from 1 to 86400"),
         ("check", &format!(r#"{{"paths":["{}"]}}"#, "a/".repeat(480_000)), "each of 1 to 4096 characters"),
     ] {
         let answer = &session(call(1, tool, arguments))[0];
@@ -195,13 +202,32 @@ fn a_cancelled_request_is_not_answered() {
 /// Every file with errors is named, and what is left out is counted.
 #[test]
 fn the_errors_of_an_answer_are_limited() {
-    let cancelled = AtomicBool::new(false);
-    let mut context = Context::new("check", false, &cancelled);
+    let caller = Caller::default();
+    let mut context = Context::new("check", false, &caller);
     let rooms: Vec<usize> = [1, 100, 101, 1_000_000].into_iter().chain([PER_FILE; 9]).map(|errors| context.room(errors)).collect();
     assert_eq!(rooms, [1, 100, 100, 100, 100, 100, 100, 100, 100, 100, 99, 1, 1]);
     assert_eq!((context.reported, context.omitted), (1002, 1 + 999_900 + 1 + 99 + 99));
     context.all = true;
     assert_eq!(context.room(5000), 5000);
+}
+
+/// What the last line promises is what `--all-errors` does.
+#[test]
+fn what_is_left_out_says_whether_it_can_be_shown() {
+    let caller = Caller::default();
+    for (all, errors, unkept, omitted, line) in [
+        (false, 100, 0, 0, None),
+        (false, 150, 0, 50, Some("rok check: 50 more not shown: `--all-errors` shows every one")),
+        (false, 10_000, 2345, 12_245, Some("rok check: 12245 more not shown: `--all-errors` shows 9900 of them")),
+        (true, 10_000, 2345, 2345, Some("rok check: 2345 more not shown: rok keeps only the first 10000 syntax errors of a file")),
+        (true, 10_000, 0, 0, None),
+    ] {
+        let mut context = Context::new("check", true, &caller);
+        context.all = all;
+        context.room(errors);
+        context.unkept(unkept);
+        assert_eq!((context.omitted, context.more().as_deref()), (omitted, line), "{errors} and {unkept}");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -217,10 +243,12 @@ fn a_cancelled_command_stops_before_the_next_file() {
     // Not rok code, so each has errors.
     let args = Args::from_json(check::COMMAND.args, &parse(r#"{"paths":["Cargo.toml","clippy.toml"]}"#).unwrap()).unwrap();
     for (cancelled, exit) in [(false, Exit::Source), (true, Exit::Done)] {
-        assert_eq!(answer_json(run, &check::COMMAND, &args, &AtomicBool::new(cancelled)).0, exit);
+        let caller = Caller { cancelled: AtomicBool::new(cancelled), ..Caller::default() };
+        assert_eq!(answer_json(run, &check::COMMAND, &args, &caller).0, exit);
     }
 }
 
+/// Neither `build` nor `run`: with a random path for the output they could replace any file here.
 const WORDS: &[&str] = &[
     "jsonrpc",
     "2.0",
@@ -240,8 +268,6 @@ const WORDS: &[&str] = &[
     "check",
     "fmt",
     "help",
-    "run",
-    "build",
     "version",
     "mcp",
     "paths",

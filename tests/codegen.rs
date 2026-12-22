@@ -5,11 +5,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+mod crashes;
 #[expect(dead_code, reason = "the linker's tests use the rest")]
 mod emulator;
 #[expect(dead_code, reason = "written for the linker's tests, which use the rest")]
 mod program;
 
+use crashes::Crashes;
 use emulator::{Ended, How, Writes};
 use program::Rng;
 use rok::artifact::{ArtifactId, ArtifactKind, Artifacts, Origin, SymbolId};
@@ -308,6 +310,7 @@ enum Op {
 const OPS: [Op; 7] = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Rem, Op::Shl, Op::Shr];
 
 const OVERFLOW: &str = "integer overflow";
+const DIVIDE_OVERFLOW: &str = "smallest number divided by -1";
 
 impl Op {
     fn emit(self, a: &mut Asm, int: Int, d: Reg, n: Reg, m: Operand) {
@@ -333,9 +336,10 @@ impl Op {
             Self::Sub => n - m,
             Self::Mul => n.checked_mul(m).ok_or(OVERFLOW)?,
             Self::Div | Self::Rem if m == 0 => return Err("division by zero"),
+            // Not an overflow: it has no answer, and stops in every build. As in Rust, `rem` stops too, though the
+            // remainder itself, 0, would fit.
+            Self::Div | Self::Rem if n / m > most => return Err(DIVIDE_OVERFLOW),
             Self::Div => n / m,
-            // As in Rust, though the remainder itself, 0, would fit.
-            Self::Rem if n / m > most => return Err(OVERFLOW),
             Self::Rem => n % m,
             Self::Shl | Self::Shr if !(0..i128::from(bits)).contains(&m) => return Err("shift by too many bits"),
             Self::Shr => n >> m,
@@ -1041,13 +1045,19 @@ fn run_file(name: &str, built: &Built, output: Stdio) -> Ended {
 #[cfg(unix)]
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
 fn every_program_ends_the_same_on_macos() {
+    let mut crashes = Crashes::new();
     for (i, (built, expected)) in programs().iter().enumerate() {
-        assert_eq!(run_file(&format!("program{i}"), built, Stdio::piped()), *expected, "program {i}");
+        if crashes.allow(expected) {
+            assert_eq!(run_file(&format!("program{i}"), built, Stdio::piped()), *expected, "program {i}");
+        }
     }
-    // Of those that stop, a few of each.
+    // Of those that stop, some from all over: the emulator runs every one.
     let (_, stops) = arithmetic();
-    for (i, (built, expected)) in stops.iter().enumerate().step_by(23) {
-        assert_eq!(run_file(&format!("stop{i}"), built, Stdio::piped()), *expected, "stop {i}");
+    let step = stops.len().div_ceil(crashes.left().max(1));
+    for (i, (built, expected)) in stops.iter().enumerate().step_by(step) {
+        if crashes.allow(expected) {
+            assert_eq!(run_file(&format!("stop{i}"), built, Stdio::piped()), *expected, "stop {i}");
+        }
     }
 }
 

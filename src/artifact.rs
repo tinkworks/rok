@@ -28,12 +28,16 @@ impl SymbolId {
     }
 }
 
+/// The library that `Origin::System` alone means on macOS.
+pub(crate) const LIB_SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
+
 /// Where a symbol's definition comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     /// An artifact.
     Rok,
-    /// A function in the system's C library, libSystem on macOS.
+    /// A function or data of a system library: the C library, libSystem on macOS, unless `Artifacts::import` names
+    /// another.
     System,
 }
 
@@ -45,7 +49,8 @@ struct Symbol {
     origin: Origin,
 }
 
-/// A store's names. The names are one array.
+/// A store's names, in one array. An import from another library than libSystem has the library's path after its
+/// name, with a NUL between: the same name in two libraries is two symbols. `split` takes them apart.
 #[derive(Debug, Default)]
 pub(crate) struct Symbols {
     text: Vec<u8>,
@@ -58,6 +63,10 @@ impl Symbols {
         if name.is_empty() || name.contains('\0') {
             return Err(ArtifactError::BadName);
         }
+        self.add(name, origin)
+    }
+
+    fn add(&mut self, name: &str, origin: Origin) -> Result<u32, ArtifactError> {
         let hash = hash_name(name.as_bytes());
         if let Some(i) = self.index.find(hash, |i| self.name(i) == Some(name.as_bytes())) {
             return if self.origin(i) == Some(origin) { Ok(i) } else { Err(ArtifactError::TwoOrigins) };
@@ -88,6 +97,19 @@ impl Symbols {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, Origin)> + '_ {
         self.rows.iter().map(|s| (s.hash, s.origin))
     }
+}
+
+/// `Symbols`' name of a symbol, for an error.
+pub(crate) fn readable(symbol: &[u8]) -> String {
+    let (name, library) = split(symbol);
+    let name = String::from_utf8_lossy(name).into_owned();
+    library.map_or(name.clone(), |library| format!("{name} from {}", String::from_utf8_lossy(library)))
+}
+
+/// A symbol's name in the file, and the path of the library it is from, if `Symbols` holds one.
+pub(crate) fn split(symbol: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut parts = symbol.splitn(2, |b| *b == 0);
+    (parts.next().unwrap_or(symbol), parts.next())
 }
 
 pub(crate) fn hash_name(name: &[u8]) -> u64 {
@@ -189,6 +211,11 @@ pub enum RelocKind {
     Page,
     /// The rest of the address: `add`, or a load or store with an unsigned offset, scaled by its size.
     PageOffset,
+    /// The 4 KiB page of an import's pointer, which the system fills in with the symbol's address: `adrp`. It is how
+    /// code reaches imported data, and learns whether a weak import is there: the pointer is 0 if not.
+    PointerPage,
+    /// The rest of the pointer's address: `ldr` of 8 bytes, which loads the symbol's address.
+    PointerPageOffset,
 }
 
 /// A resource a GPU kernel's parameter is bound to. Machine code has none.
@@ -483,6 +510,19 @@ impl Artifacts {
         Ok(SymbolId { store: self.number, index: self.symbols.intern(name, origin)? })
     }
 
+    /// The id of what the library at `library`, its install name, calls `name`. An import is this pair: the same name in
+    /// another library is another symbol. From libSystem it is what `intern` gives for `Origin::System`.
+    pub fn import(&mut self, library: &str, name: &str) -> Result<SymbolId, ArtifactError> {
+        if library == LIB_SYSTEM {
+            return self.intern(name, Origin::System);
+        }
+        if [library, name].iter().any(|s| s.is_empty() || s.contains('\0')) {
+            return Err(ArtifactError::BadName);
+        }
+        let index = self.symbols.add(&format!("{name}\0{library}"), Origin::System)?;
+        Ok(SymbolId { store: self.number, index })
+    }
+
     /// Adds constant bytes, such as a string's, and gives their symbol. It is named by their content and
     /// alignment, so equal constants are one, in this store and in the file. Link the id too, wherever it was
     /// made: `link` keeps the first of equal constants.
@@ -509,10 +549,23 @@ impl Artifacts {
         Ok((symbol, id))
     }
 
-    /// A symbol's name, or `"?"` for an id of another store.
+    /// A symbol's name, or `"?"` for an id of another store. An import's is without its library.
     pub fn name(&self, id: SymbolId) -> &str {
-        let name = if id.store == self.number { self.symbols.name(id.index) } else { None };
-        name.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
+        self.key(id).map(|key| split(key).0).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
+    }
+
+    /// The name as `Symbols` holds it.
+    pub(crate) fn key(&self, id: SymbolId) -> Option<&[u8]> {
+        if id.store == self.number { self.symbols.name(id.index) } else { None }
+    }
+
+    /// The name for an error, with an import's library.
+    pub(crate) fn text(&self, id: SymbolId) -> String {
+        readable(self.key(id).unwrap_or(b"?"))
+    }
+
+    pub(crate) fn origin(&self, id: SymbolId) -> Option<Origin> {
+        if id.store == self.number { self.symbols.origin(id.index) } else { None }
     }
 
     pub(crate) fn number(&self) -> u32 {
@@ -543,12 +596,17 @@ impl Artifacts {
     /// Puts a new artifact of the same symbol in the place of `id`, which stays valid, so after an edit only
     /// what changed is compiled and pushed. The old one's space is taken back once half of all is unused.
     ///
+    /// A row that `constant` made can't be replaced, as its name says what is in it: make a new constant instead.
+    ///
     /// Another store's artifact doesn't fit here: list its id instead of the old one, and nothing is replaced.
     pub fn replace(&mut self, id: ArtifactId, a: Artifact<'_>) -> Result<(), ArtifactError> {
         a.check(self.number, self.target.arch)?;
         let old = self.get(id).ok_or(ArtifactError::NotHere)?;
         if old.symbol != a.symbol {
             return Err(ArtifactError::OtherSymbol);
+        }
+        if self.constants.get(&a.symbol) == Some(&id) {
+            return Err(ArtifactError::NamedByContent);
         }
         let dead = old.elements();
         let new = self.arrays.add(&a)?;
@@ -615,6 +673,8 @@ pub enum ArtifactError {
     NotHere,
     /// A replacement is for another symbol.
     OtherSymbol,
+    /// A replacement is for a row that `constant` made.
+    NamedByContent,
     TooLarge,
 }
 
@@ -630,6 +690,7 @@ impl fmt::Display for ArtifactError {
             Self::BadFrame => "a function without a possible frame, or data with one",
             Self::NotHere => "an id is not from this store",
             Self::OtherSymbol => "a replacement has another symbol",
+            Self::NamedByContent => "a constant is named by its content, so it can't be replaced",
             Self::TooLarge => "more than 4 GiB of artifacts or names",
         })
     }
@@ -676,6 +737,21 @@ mod tests {
         assert_eq!(s.intern("f7", Origin::System), Err(ArtifactError::TwoOrigins));
         assert_eq!(s.intern("", Origin::Rok), Err(ArtifactError::BadName));
         assert_eq!(s.intern("a\0b", Origin::Rok), Err(ArtifactError::BadName));
+    }
+
+    #[test]
+    fn an_import_is_a_library_and_a_name() {
+        let mut s = store();
+        let a = s.import("/a", "_f").unwrap();
+        let [again, b, system] = ["/a", "/b", LIB_SYSTEM].map(|library| s.import(library, "_f").unwrap());
+        assert_eq!(a, again);
+        assert!(a != b && b != system && a != system);
+        assert_eq!(s.intern("_f", Origin::System), Ok(system));
+        assert_eq!([a, b, system].map(|id| s.name(id)), ["_f"; 3]);
+        assert_eq!([a, system].map(|id| s.text(id)), ["_f from /a", "_f"]);
+        for (library, name) in [("", "_f"), ("/a", ""), ("/a\0b", "_f"), ("/a", "_f\0/b")] {
+            assert_eq!(s.import(library, name), Err(ArtifactError::BadName));
+        }
     }
 
     #[test]
@@ -789,6 +865,12 @@ mod tests {
         assert!(a.name(hello) != a.name(wide) && a.name(hello) != a.name(empty));
         // Pinned: a patch finds a constant of an earlier build by it.
         assert_eq!(a.name(hello), "rok.const.70c33d0e7cf7b84d71fe4046347160ca");
+        // So another content can't take its place.
+        let other = Artifact { bytes: b"other", ..a.get(id).unwrap() };
+        let mut store = Artifacts::new(Target::AARCH64_MACOS);
+        let (symbol, id) = store.constant(b"hello", 1).unwrap();
+        assert_eq!(store.replace(id, Artifact { symbol, ..other }), Err(ArtifactError::NamedByContent));
+        assert_eq!((store.constant(b"hello", 1), store.get(id).unwrap().bytes), (Ok((symbol, id)), &b"hello"[..]));
     }
 
     #[test]
