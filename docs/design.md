@@ -353,8 +353,9 @@ build scripts, full debuginfo, and an external linker.
 
 - Traits with at most one level of associated-type projection, no blanket impls over foreign traits,
   and an orphan rule, so resolving an impl is a table lookup on (trait, type), not a search.
-- **Generics compiled once for each shape of type in dev builds, and once for each type in release builds**,
-  so a dev build makes few copies. Swift and Rattle go further, with one copy for all types [A3, A4, O7].
+- **Generics compiled once for each shape of type,** in dev and release builds. Types share a copy only where the
+  machine code would be the same, so nothing runs slower for it. Swift and Rattle go further, with one copy for all
+  types [A3, A4, O7].
 - **Capabilities:** `fn save(n: Note) needs Fs, Clock throws IoError`. They are passed as hidden parameters in
   registers, which costs little at run time (#140), with no continuations [B1, B2].
 
@@ -556,9 +557,9 @@ Not decided by the owner, but taken as usual unless they object:
 - the words of the language. Reserved, beside those the lexer has (`break`, `continue`, `else`, `false`, `fn`, `if`,
   `let`, `loop`, `mut`, `return`, `struct`, `true`, `while`), and all in one change before milestone 1 ends: `const`,
   `dyn`, `enum`, `extern`, `for`, `impl`, `in`, `move`, `none`, `pub`, `self`, `Self`, `throw`, `throws`, `trait`,
-  `type`, `use`, `when`, `where` and `with`. Special only in their place, and free as names elsewhere: `as`,
-  `ensures`, `framework`, `kernel`, `macro`, `model`, `needs`, `ok`, `old`, `property`, `requires`, `result`, `secret`
-  and `view`;
+  `type`, `use`, `when`, `where` and `with`. Special only in their place, and free as names elsewhere: `as`, `check`,
+  `ensures`, `framework`, `kernel`, `macro`, `model`, `needs`, `ok`, `old`, `op`, `property`, `requires`, `result`,
+  `secret` and `view`. After `->`, `needs`, `requires` and `ensures` begin a clause and are never a type's name;
 - `rok fmt` turns neither `for` nor `each` into the other, and the body of a `for` is checked as a loop's body, so a
   view of something made in one turn can't outlive it;
 - a parameter's name is part of the signature's hash; defaults have a query of their own, so a changed one recompiles
@@ -567,7 +568,7 @@ Not decided by the owner, but taken as usual unless they object:
 - a value given away in only one branch is dropped at the end of the other;
 - a folder without `rok.toml` needs no `src/`;
 - a field that is a `secret` takes away `==`, printing and use as a map key. Two secrets are compared by themselves,
-  which gives a secret answer. `debug` shows such a struct, with `<secret>` for the field;
+  which gives a secret answer. `debug` shows such a struct, with `secret` for the field;
 - an error that leaves a `property` fails it and is printed, as for `main`;
 - a map with a fixed order may come later, as a type of its own;
 - all files share one set of names in milestone 1;
