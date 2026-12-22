@@ -206,8 +206,8 @@ help less and less; what they wait for has not been measured.
 
 ## Code generation
 
-`codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. There is no
-emitter yet, so the benchmark plays one that knows already what to emit: 9,211 functions, one for each of the 100k-line
+`codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. The
+benchmark plays an emitter that knows already what to emit: 9,211 functions, one for each of the 100k-line
 program's, with a frame of four slots, eight source marks, loads and stores around checked operations, bounds checks,
 branches and a call. That makes 2,906,668 bytes, 727,000 instructions, with 27,632 relocations. Each of 200 runs starts with an empty
 store.
@@ -232,6 +232,33 @@ It then runs small programs that do one operation 240 million times, plain and c
 empty loop. docs/codegen.md has the table, from the first run. The other two, at a load up to 24, differ by up to 0.17 ns, but for four
 values that were disturbed: a chain of checked i64 multiplications at 3.14 ns, plain ones side by side at 0.99 and checked at 0.55, and a chain of
 plain divisions at 2.85.
+
+### The quick back end
+
+`quick.rs` times `quick` (#6), from MIR to artifacts: the 9,211 functions of the 100k-line program, 248,697 operations, which become
+2,300,780 bytes of code, 1,825,808 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
+empty at the start of each of 200 runs; starting the threads is in the time.
+
+2026-12-22, 02:17 to 02:18 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.6 to 7.6 (other builds running),
+rustc 1.100.1, `cargo bench --bench quick` (the release profile), three runs:
+
+| Threads | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| Median, ms | 7.2 to 7.5 | 3.9 to 4.0 | 2.1 to 2.3 | 1.3 | 1.2 to 1.3 | 1.1 to 1.2 |
+| Fastest, ms | 7.0 to 7.2 | 3.8 to 3.9 | 2.0 | 1.1 | 1.0 to 1.2 | 1.0 to 1.1 |
+
+**The goal of 3 ms for 100k lines is met on four threads, and not on one.** The machine layer alone would take more than a third of the time on one,
+at the speed above. One function alone takes 2.1 to 2.3 µs, with a new store.
+
+Then it links and runs programs, the best of ten runs. `fib` and `sieve` are those of `tests/mir` with larger numbers, and the same functions
+in Rust. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only with `-C overflow-checks=on`; rok's release builds won't:
+
+| | quick | `rustc -O0` | `rustc -O3`, with checks | `rustc -O3` |
+|---|---|---|---|---|
+| `fib(35)` | 38 to 39 ms | 58 to 59 ms | 32 to 33 ms | 26 to 27 ms |
+| `sieve(50000000)` | 174 to 184 ms | 554 to 573 ms | 157 to 171 ms | 157 to 166 ms |
+
+Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
 
 ## Levenshtein
 
@@ -263,6 +290,25 @@ and of 10,000 over one function:
 **It takes 101 bytes a source line in memory,** 10.2 MB, and 22 a line stored. Of an edit's 20 ms, one function's
 MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
 unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 2.1 to 2.3 ms.
+
+## Lowering
+
+`lower.rs` times lowering ([../docs/mir.md](../docs/mir.md)) of the 100k-line program: the `mir` query of all 10,526
+definitions, type checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
+took 2.8 ms on one thread in the same minutes, so finding out what to build, and the queries, take 5 ms.
+
+2026-12-22, 01:50 to 01:53 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 5 to 6 (other builds
+running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), three runs of 60 each:
+
+| Threads | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| Median, ms | 7.7 to 7.9 | 6.3 to 6.4 | 3.7 to 3.9 | 1.9 to 2.1 | 1.4 to 1.6 |
+| Fastest, ms | 7.4 | 4.6 | 3.3 | 1.8 | 1.3 |
+
+- **Hello world**, inside one process: 2.8 to 2.9 µs from its text to its MIR, and 3.1 to 3.3 µs to its output in
+  the interpreter (medians of 1000).
+- **An edit in one body** of that program, up to all its MIR, on one thread: 6.7 to 7.0 ms. That parses the file, which is
+  the whole program, and checks every memo.
 
 ## Link
 
@@ -330,3 +376,19 @@ the tree, since only the faster way was kept:
 | 31 MB: edit to output | 62 to 65 ms | 26 to 28 ms |
 
 A second run took the same time either way: about 2 ms, and 17 ms for the larger file.
+
+## What the rules cost
+
+`rules/cost.rs` times, in Rust, what some of the language's rules cost: a check on every addition, float sums in strict
+order, and passing a large struct by copy. The owner chose after seeing these numbers (docs/design.md, "The language's
+rules so far"). Best of 15, each the mean of 2,000 calls, 2026-12-21, on an Apple M3 Max with rustc 1.100.1:
+
+```bash
+rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /tmp/cost
+```
+
+| What | One way | The other |
+|---|---|---|
+| Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
+| Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
+| Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |

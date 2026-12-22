@@ -2,8 +2,8 @@
 
 MIR is the form of a function between the type checker (#5) and whatever runs it: a back end (#6), or the
 interpreter that runs plugins and compile-time functions (#16, #31). `src/mir/` holds the data, a builder, a
-validator, a text form, the interpreter and the stored bytes. Lowering from the typed body and borrow
-checking are the next step of #5; what they need is listed at the end.
+validator, a text form, the interpreter and the stored bytes. `src/lower/` makes it from the typed
+body. Borrow checking is the next step of #5.
 
 ```text
 fn fib(_0: i64) -> i64 {
@@ -196,7 +196,7 @@ declared (`fn f(i64) -> i64;`), in any order.
 ## The interpreter
 
 `run(code, target, limits, def, args)` runs a function on arguments given as the bytes they have on the target, and returns
-the result's bytes, what was printed and the number of steps. A back end is right if it does the same.
+the result's bytes, what was printed and the number of steps. A back end is right if it does the same, in a dev build; a release build wraps on overflow instead of stopping.
 
 - **Values are bytes in the target's layout.** What is between fields is zero, in an argument too, whatever was given there;
   one with a `bool` that is neither 0 nor 1 is refused. A pointer is a buffer and an offset, so
@@ -221,28 +221,86 @@ returns was validated. The hash is of those bytes. Two bodies that do the same m
 if type checking, borrow checking and lowering together turn out to cost more than that; codegen's artifact is
 what is worth storing.
 
-## What lowering and borrow checking need
+## Lowering
 
-- **Signatures of what a body uses,** as `Defs`: a callee's parameters and result, and the fields of a struct and of every
-  struct inside it. All of them are `Sig`s. Reading them is what makes the MIR change when a layout does.
-- **Order.** Expressions are stored after the ones they are made of, but a block's code has to be made from the outside
-  in, since regions open before what is in them. So lowering recurses from `Body::root`, as deep as the parser allows.
-- **An operand that is a local is read when its operation runs.** If something in between may write to it, as in
-  `x + { x = 5; x }`, its value is loaded first (`%0 = load _0`).
-- **What is used twice** goes to a local: the index and the reference in `a[f()] += 1`.
-- **Every way out repeats the drops** of what is live there, so code grows with droppable locals times ways out, of which each
-  `?` is one. Measure it once drops exist. A local that is moved on one way only needs a `bool` local that says whether it
-  still has to be dropped.
-- **A value never owns anything,** because a way out leaves behind the values that are not used yet, and nothing drops them.
-  That is so today, since only scalars, references and strings are values. What owns memory, such as a `Box`, has to stay in a local.
-- **`&&` and `||`** are an `if` that writes to a `bool` local.
-- **Whether a type is copied or moved** decides between `_0` and `move _0`. The typed body doesn't say it yet.
-- **Borrow checking** can walk the finished MIR as the validator does. A reference in a value lives until its
-  use, one in a local until `dead`. The validator already refuses what is read after it was moved. Where a call returns a
-  reference, `Callee` doesn't say which argument it came from: that has to be added, or read from the signature.
+`src/lower/` makes the MIR of a definition from its typed body (docs/types.md). `View::mir` asks for it: a query that
+reads the definition's `type_check` and the `signature`s of what it calls and of every struct inside a type it uses. So
+an edit in a callee's body doesn't make its callers' MIR again, and a new field does. `View` is the interpreter's
+`Code`, so a program runs from its text (`src/lower/tests.rs`).
+
+**Order** is strictly left to right as written:
+
+- `a[i()] = v()` runs `i()`, checks the index, runs `v()`, then stores. So an index out of bounds stops the program
+  before `v()` prints.
+- `x += v()` is `x = x + v()` with `x` found once: what `x` holds is read before `v()` runs. *Proposed.*
+- A struct literal's fields run as they are given and are used in the order of the struct.
+- An operand that is a local is read when its operation runs. If something in between may write to it, it is copied
+  first. `scan.rs` says what may: an assignment, to a variable that is assigned to or borrowed as `&mut` anywhere in the
+  function, and a call, to one that is borrowed so. The reference that a place starts at is kept in the same way.
+
+**Values and locals:**
+
+- A variable of a value type begins after its first value is there, so a call that gives it isn't one that it lives through.
+- What fits in no register, an `if`, a `loop` with a value, `&&` and `||` are made in the local they go to. When that is
+  a variable that is assigned to, `&&` and `||` get a local of their own, since the variable may be read in them.
+- What a function returns isn't kept in a local: each branch returns, and so does each `break` of a `loop` that is returned.
+- **Copy or move** is decided in one place, `Lower::is_copied`. A struct made only of simple data is copied (the owner,
+  2026-12-21), and in milestone 1 every struct is. What lowering made for one use is moved.
+- A value never owns what has to be dropped; only locals may.
+- `a[2]` of an array of three has no `bounds`.
+
+**When storage ends:** a variable with its block, and a temporary, which is a value that `&` or `[]` needed a place for,
+with its statement or, at a block's end, with the block. One in the condition of an `if` or a `while`, or on the right of
+`&&` or `||`, ends before what that decides begins. What a `let` borrows lives as long as its variable, as in Rust (the
+owner, 2026-12-21): the value of an `&` that is the `let`'s own value, or that ends a block or each side of an `if` that is, and
+what such a place is a part of. `storage.rs` has the rule:
+
+| Lives as long as `r` | Ends with the statement |
+|---|---|
+| `let r = &5;` | `r = &5;` |
+| `let r: &mut [i64] = &mut [1, 2, 3];` | `let r = first(&mut [1, 2, 3]);` |
+| `let r = &S { x: 1 }.x;`, `let r = &*&5;` | `let r = &*first(&mut [1, 2, 3]);` |
+| `let r = if c { &1 } else { &2 };`, `let r = { f(); &3 };` | `let r = loop { break &4; };` |
+
+Its local begins before the variable and outside the branch that gives it its value.
+
+**What is refused.** `Lowered` holds MIR or why there is none (`Refused`). A definition with an error has none; nor has one
+that uses something with an error, such as a struct that contains itself: type checking gives no body for it. A type may be 256
+deep, counting the arrays, references and structs in it (`uses.rs`): as deep as the parser lets a written type nest, so that a
+later stage may recurse over one. Until borrow checking does, lowering also refuses three things that no right MIR says:
+
+- to read a variable that may have no value;
+- to write behind a `&`;
+- to keep a reference where it may outlive what it refers to: in a variable whose block goes on longer, or as the value of a
+  block, a loop or the function. That looks at where things are written and not at when they run, so it also
+  refuses `{ let b = 2; r = &b; print_i64(*r); }`, which borrow checking accepts if `r` isn't used after. It goes away once
+  only bodies that borrow checking accepts are lowered.
+
+**Depth.** Lowering recurses as deep as expressions nest, which the parser limits. Chains of operators, of `else if`
+and of `.x` and `[i]` can be longer and are loops.
+
+**Tests.** `src/lower/eval.rs` walks the typed body with values that are trees and never end. Generated functions print,
+return and stop in the interpreter as they do there, at the same node; so do programs in which any operand may write to
+what another reads, or keep a reference to it. The interpreter stops at a use of storage that has ended.
+
+### What a back end should know
+
+- A value may wait while other regions open and close, and through calls: `f(1) + if c { g() } else { 2 }`.
+- A value may be left unused where its region is left: in `f(g(), return)` nothing uses what `g` gave.
+- `_1 = call f(…)` may have a reference to `_1` among its arguments, as in `p = f(&p)`. The result is written when `f`
+  has returned, so pass the address of `_1` for it only if `_1` isn't `addressed`.
+- An `if` with an empty region, and one on a constant, happen. Nothing is folded.
+- `||` is `not` and `if`: worth looking one operation ahead, as for a comparison.
+- Regions nest as deep as an `else if` chain is long, 100,000 in a test, so don't recurse over them.
+
+### What borrow checking needs
+
+It can walk the finished MIR as the validator does. A reference in a value lives until its use, one in a local until
+`dead`. The validator already refuses what is read after it was moved.
 
 ## Not yet
 
+- Conditions as jumps: `while a && b` puts `a && b` in a local first.
 - Drops, moves out of a field, and functions as values. A drop will be an operation before `dead` and before each way out.
 - Floats, comparisons of vectors, and access to one lane.
 - Code from another definition, when callees are inlined or fused: a node will need to say whose it is, best in a table beside
