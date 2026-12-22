@@ -254,6 +254,14 @@ fn what_does_not_fit_stops_the_program_after_what_came_before() {
         ("a[p(2)];", "2\n", Why::Bounds { index: 2, len: 2 }),
         // The index is checked before the value runs.
         ("a[p(-1)] = p(1);", "-1\n", Why::Bounds { index: u64::MAX, len: 2 }),
+        // An index that is known to be past the end is no error yet: it stops the program there.
+        ("p(1); a[2];", "1\n", Why::Bounds { index: 2, len: 2 }),
+        ("a[2] = p(1);", "", Why::Bounds { index: 2, len: 2 }),
+        ("a[18446744073709551615u64] += p(1);", "", Why::Bounds { index: u64::MAX, len: 2 }),
+        ("a[-1] = 1;", "", Why::Bounds { index: u64::MAX, len: 2 }),
+        ("p(1); let r = &mut a[2];", "1\n", Why::Bounds { index: 2, len: 2 }),
+        ("let e = [0; 0]; e[0];", "", Why::Bounds { index: 0, len: 0 }),
+        ("let b = [[1], [2]]; b[1][1];", "", Why::Bounds { index: 1, len: 1 }),
         ("(&a)[2];", "", Why::Bounds { index: 2, len: 2 }),
         ("let s: &[i64] = &a; s[2];", "", Why::Bounds { index: 2, len: 2 }),
         ("let s: &mut [bool] = alloc_array(p(-1));", "-1\n", Why::ArrayLength),
