@@ -86,6 +86,28 @@ fn main() {
         println!("{threads:>2} threads:     min {min:>10.3?}  median {med:>10.3?}");
     }
 
+    // The tree after an edit, from the tree before it: there and back, so each run is one of the two.
+    for (place, i) in [("start", 1), ("middle", 5000), ("end", 10_000)] {
+        let line = format!("let mut x = a * 3 + {i};");
+        assert!(text.contains(&line), "f{i} is in the program");
+        for (what, new) in [
+            ("a digit for another", line.replace("* 3", "* 4")),
+            ("a digit more", line.replace("* 3", "* 33")),
+            ("two tokens more", line.replace("* 3", "* 3 + a")),
+        ] {
+            let edited = text.replacen(&line, &new, 1);
+            let after = parse(&edited).expect("parse");
+            let (mut now, mut forth) = (tree.clone(), false);
+            let (min, med) = time(RUNS, || {
+                forth = !forth;
+                let (old, new) = if forth { (&text, &edited) } else { (&edited, &text) };
+                now.update(black_box(old), black_box(new)).expect("update");
+            });
+            assert!(now == if forth { after } else { tree.clone() }, "an update gives the tree of a parse");
+            println!("edit at the {place:<6} {what:<20} min {min:>10.3?}  median {med:>10.3?}");
+        }
+    }
+
     // Smaller files, around the size from which `parse_on` starts a second thread.
     for kib in [1, 16, 32, 48, 64, 96, 128, 256, 512] {
         let end = text[..kib * 1024].rfind("\n\n").expect("an item ends") + 2;

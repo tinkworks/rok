@@ -11,7 +11,7 @@ use super::wire::Cancel;
 use super::{uri, wire};
 use crate::cli::json::Json;
 use crate::query::Db;
-use crate::syntax::Span;
+use crate::syntax::{self, BYTE_ORDER_MARK, NotUtf8, Span};
 
 /// What a program is made of. One folder's comes before that of a folder in it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,12 +30,40 @@ struct Program {
     unsearched: Vec<PathBuf>,
     /// The files found on disk that aren't open.
     on_disk: BTreeSet<String>,
-    /// Those of them that can't be read as text, and why.
-    unreadable: BTreeMap<String, String>,
+    /// Those of them that can't be read as text.
+    unreadable: BTreeMap<String, Unreadable>,
     /// The open documents' URIs, by the file's name here.
     open: BTreeMap<String, String>,
     /// Files whose diagnostics the client hasn't been told.
     changed: BTreeSet<String>,
+}
+
+/// Why a file has no text, and the text before the place where that is.
+struct Unreadable {
+    problem: Problem,
+    before: String,
+}
+
+impl Unreadable {
+    fn new(e: &dyn std::fmt::Display) -> Unreadable {
+        Unreadable { problem: Problem::whole(e.to_string()), before: String::new() }
+    }
+
+    /// The range is empty: the bytes there are no character.
+    fn not_utf8(e: NotUtf8) -> Unreadable {
+        let before = without_mark(e.before);
+        let at = u32::try_from(before.len()).unwrap_or(u32::MAX);
+        Unreadable { problem: Problem { span: Span { start: at, end: at }, ..Problem::from(&e.diagnostic) }, before }
+    }
+}
+
+/// The text of a file on disk as an editor has it once it is open there, so that places in it are right: a
+/// byte-order mark is no part of it. In an open document they are counted as the client's text has it.
+fn without_mark(mut text: String) -> String {
+    if text.starts_with(BYTE_ORDER_MARK) {
+        text.drain(..BYTE_ORDER_MARK.len());
+    }
+    text
 }
 
 struct Open {
@@ -65,12 +93,14 @@ const ERROR: usize = 1;
 
 fn publish(uri: &str, version: Option<Json>, problems: &[Problem], mut places: Locator<'_>) -> Json {
     let one = |p: &Problem| {
-        Json::object([
+        let mut fields = vec![
             ("range", places.range(p.span.start as usize, p.span.end as usize)),
             ("severity", ERROR.into()),
             ("source", "rok".into()),
             ("message", (&*p.message).into()),
-        ])
+        ];
+        fields.extend(p.code.map(|code| ("code", code.into())));
+        Json::object(fields)
     };
     let mut fields = vec![("uri", uri.into()), ("diagnostics", Json::Array(problems.iter().map(one).collect()))];
     fields.extend(version.map(|v| ("version", v)));
@@ -106,10 +136,10 @@ impl Program {
         self.unreadable.remove(&name);
         let is_there = belongs(folder, &name) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
         let read = is_there.then(|| fs::read(&path));
-        let problem = match read.map(|r| r.map(String::from_utf8)) {
-            Some(Ok(Ok(text))) => self.db.set_source(&name, text).err().map(|e| e.to_string()),
-            Some(Ok(Err(_))) => Some("not UTF-8".into()),
-            Some(Err(e)) => Some(e.to_string()),
+        let problem = match read.map(|r| r.map(syntax::decode)) {
+            Some(Ok(Ok(text))) => self.db.set_source(&name, without_mark(text)).err().map(|e| Unreadable::new(&e)),
+            Some(Ok(Err(e))) => Some(Unreadable::not_utf8(e)),
+            Some(Err(e)) => Some(Unreadable::new(&e)),
             None => {
                 self.on_disk.remove(&name);
                 // Not a name the database knows, or gone.
@@ -348,8 +378,9 @@ impl Workspace {
                     continue;
                 }
                 let file = view.file(&name);
-                let problems = match (file, program.unreadable.get(&name)) {
-                    (_, Some(why)) => vec![Problem { span: Span::default(), message: why.clone().into() }],
+                let unreadable = program.unreadable.get(&name);
+                let problems = match (file, unreadable) {
+                    (_, Some(why)) => vec![why.problem.clone()],
                     (Some(file), None) => features::problems(view, file),
                     (None, None) => Vec::new(),
                 };
@@ -358,7 +389,8 @@ impl Workspace {
                 } else if !self.published.remove(&uri) && open.is_none() {
                     continue;
                 }
-                let text = file.and_then(|f| view.parse_file(f)).map_or("", |p| &*p.text);
+                let parsed = file.and_then(|f| view.parse_file(f)).map_or("", |p| &*p.text);
+                let text = unreadable.map_or(parsed, |why| &why.before);
                 let own;
                 let lines = if let Some((_, open)) = open {
                     &open.buffer.lines
