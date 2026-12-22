@@ -158,8 +158,8 @@ impl Words<'_, '_> {
                 let mut d = Diagnostic::new(Code::NotMut, self.at(at), message).with(None, self.defined(local), "it is defined here");
                 let message = format!("write `mut {name}`");
                 let Local { node, ty, .. } = self.body.locals[local.0 as usize];
-                if local.0 < self.body.params && !matches!(self.body.types.kind(ty), TypeKind::Ref { .. }) {
-                    d.suggest(Suggestion::MutParameter, Fix::one(message, Place { node, part: Part::Before }, "mut "));
+                if local.0 < self.body.params || matches!(self.body.types.kind(ty), TypeKind::Ref { mutable: true, .. }) {
+                    d.suggest(Suggestion::UnsureMut, Fix::one(message, Place { node, part: Part::Before }, "mut "));
                 } else {
                     d.suggest(Suggestion::Mut, Fix::one(message, self.defined(local), format!("mut {name}")));
                 }

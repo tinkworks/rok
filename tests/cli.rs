@@ -444,11 +444,17 @@ mod fixing {
             "let xs = [1, 2, 3]; let mut i = 2; let mut t = 0; while 0 <= i { t += at(&xs, i); i = i + 1; } print_i64(t);",
             "let have = 3; let want = 5; show(have); show(want); if have - want < 0 { print(\"few\"); }",
             "let have = 3; show(have); let missing = have - 5; print_i64(i64(missing));",
+            // The error about the `u64` only shows once `.copy` is a call.
+            "let sizes = [4u64, 5, 6]; let sorted = sizes.copy; let mut i = 2; while i >= 0 { show(sorted[0] * i); i -= 1; }",
+            "let xs = [1, 2, 3]; let mut i = 2; while i > 0 { print_i64(at(&xs, i)); i += -1; }",
         ];
         let params = [
             "struct A { n: i64 }\nfn add(a: A, n: i64) { a.n = a.n + n; }\nfn main() { let a = A { n: 1 }; add(a, 5); print_i64(a.n); }\n",
             "fn swap(xs: [i64; 2]) { let x = xs[0]; xs[0] = xs[1]; xs[1] = x; }\nfn main() { swap([1, 2]); }\n",
             "fn add(x: i64) { x = x + 1; }\nfn main() { add(1); }\n",
+            // `*low = *high` was meant.
+            "fn raise(low: &mut i64, high: &mut i64) { if *low < *high { low = high; } }\nfn main() { let mut a = 1; let mut b = 5; raise(&mut a, &mut b); print_i64(a); }\n",
+            "fn main() { let mut a = 1; let mut b = 5; let low = &mut a; let high = &mut b; if *low < *high { low = high; } print_i64(*low); }\n",
             // And `.copy()`, which only costs time and memory.
             "fn first(xs: [i64; 99]) { print_i64(xs[0]); }\nfn main() { let xs = [7; 99]; first(xs); first(xs); }\n",
         ];
@@ -460,10 +466,10 @@ mod fixing {
             assert_eq!((code, stdout.as_str(), read(&d.join("a.rok"))), (Some(3), "", text), "{stderr}");
             assert!(stderr.contains("(not applied: ") && stderr.contains(why), "{stderr}");
         }
-        let text = "fn f(xs: &[i64], ys: &[i64]) -> i64 { xs = ys; xs[0] }\n";
+        let text = "fn f(xs: &[i64], ys: &[i64]) -> i64 { let zs = xs; if zs[0] < 1 { zs = ys; } zs[0] }\n";
         let d = dir("fix-mut-reference", &[("a.rok", text)]);
         assert_eq!(rok(&["fix", d.to_str().unwrap()]).0, Some(0));
-        assert_eq!(read(&d.join("a.rok")), text.replace("f(xs", "f(mut xs"));
+        assert_eq!(read(&d.join("a.rok")), text.replace("let zs", "let mut zs"));
     }
 
     #[test]

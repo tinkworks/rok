@@ -169,6 +169,8 @@ impl Program {
                 return Some((before, fixed));
             }
             let known = held.len();
+            // In any round: the error may only show once another fix is made.
+            let said_u64 = fixed.applied.iter().any(|f| f.code == Some(Code::Mismatch.as_str()));
             for (i, (had, has)) in had.iter().zip(&errors(self.db.sync())).enumerate() {
                 let safe: Vec<Suggestion> = had.iter().filter_map(|e| e.1).filter(|&s| !held.contains(&(i, s))).collect();
                 // Each has to take one error away, and not to put another in its place.
@@ -177,8 +179,8 @@ impl Program {
                 }
                 // That a number is a `u64` is sure only if all of the definition agrees: a later use may need the `i64`, or an
                 // error that is left be about it.
-                let disagrees = || has.iter().any(|e| matches!(e.0, Code::Mismatch | Code::BadOperand));
-                if safe.contains(&Suggestion::SayU64) && (disagrees() || counts_down(self.db.sync(), file, i)) {
+                let disagrees = || has.iter().any(|e| matches!(e.0, Code::Mismatch | Code::BadOperand | Code::LiteralOutOfRange));
+                if said_u64 && (disagrees() || counts_down(self.db.sync(), file, i)) {
                     held.insert((i, Suggestion::SayU64));
                 }
             }

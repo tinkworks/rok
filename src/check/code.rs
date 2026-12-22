@@ -171,10 +171,10 @@ pub enum Suggestion {
     SayU64,
     /// Write the `()` of `.len()` or `.copy()`.
     CallIt,
-    /// Write `mut` where a variable is defined, or a parameter that is a reference.
+    /// Write `mut` where a variable is defined.
     Mut,
-    /// Write `mut` before another parameter.
-    MutParameter,
+    /// Write `mut` before a parameter, or before a variable that holds a `&mut`.
+    UnsureMut,
     /// Write `let _ = ` before a value that nothing uses.
     Ignore,
     /// Take out the `;` that keeps a block from giving a value.
@@ -199,8 +199,8 @@ impl Suggestion {
             // - `GiveValue`: the last call may return what nobody wanted, and the value to return may be what is missing.
             // - `Unused`: what reads the variable may not be written yet, or read another one by mistake.
             // - `Copy`: it takes time and memory, and a change to it doesn't reach the original. `&x` is often better.
-            // - `MutParameter`: the change is lost when the function returns, so `&mut` may be what was meant.
-            Suggestion::Ignore | Suggestion::GiveValue | Suggestion::Unused | Suggestion::Copy | Suggestion::MutParameter => false,
+            // - `UnsureMut`: the change may be lost. `&mut` in the parameter's type, or `*x = …`, may be what was meant.
+            Suggestion::Ignore | Suggestion::GiveValue | Suggestion::Unused | Suggestion::Copy | Suggestion::UnsureMut => false,
         }
     }
 }
@@ -231,7 +231,7 @@ impl Diagnostic {
             (Code::Mismatch | Code::NoValue, Part::End) => Suggestion::GiveValue,
             (Code::UnknownField, Part::Name) => Suggestion::CallIt,
             (Code::NotMut, Part::Whole | Part::Name) => Suggestion::Mut,
-            (Code::NotMut, Part::Before) => Suggestion::MutParameter,
+            (Code::NotMut, Part::Before) => Suggestion::UnsureMut,
             (Code::UnusedValue, Part::Before) => Suggestion::Ignore,
             (Code::UnusedVariable, _) => Suggestion::Unused,
             (Code::UsedAfterMove | Code::CantMove, Part::Whole) => Suggestion::Copy,
