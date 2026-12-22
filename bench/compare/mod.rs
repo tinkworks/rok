@@ -86,7 +86,8 @@ impl Tool {
 }
 
 /// The linker in a command that `rustc --print link-args` printed, for people: the program it starts, and the linker that
-/// one is told to use, if any. Words before it such as `LC_ALL="C"` set its environment.
+/// one is told to use, if any. Words before it such as `LC_ALL="C"` set its environment, on macOS after
+/// `env -u NAME`, which takes names out of it.
 pub(crate) fn linker(link_args: &str) -> String {
     // Words are split at spaces outside quotes: a value in front may have spaces of its own.
     let mut words = vec![String::new()];
@@ -99,6 +100,15 @@ pub(crate) fn linker(link_args: &str) -> String {
         }
     }
     words.retain(|w| !w.is_empty());
+    let mut words = &words[..];
+    if words.first().is_some_and(|w| w == "env") {
+        words = &words[1..];
+        while let [option, _, rest @ ..] = words
+            && option == "-u"
+        {
+            words = rest;
+        }
+    }
     let Some(driver) = words.iter().find(|w| !w.contains('=')) else { return "a linker that rustc didn't name".to_owned() };
     let driver = format!("`{}`", driver.rsplit('/').next().unwrap_or(driver));
     let rustc_lld = words.iter().any(|w| w.starts_with("-B") && w.ends_with("/gcc-ld"));
@@ -143,7 +153,16 @@ pub(crate) fn measure(plan: &Plan, programs: &[Program], tools: &[Tool], mut pro
             let dir = plan.work.join(format!("{}-{i}", program.name.replace(' ', "-")));
             jobs.push(Job::new(&dir, tool, i, &runner, &program.base).map_err(|e| format!("{}: {e}", dir.display()))?);
         }
+        let from = rows.len();
         measure_program(plan, program, &mut jobs, &mut rows);
+        // Last, so that the first run of all is still a timed one.
+        for job in jobs.iter().filter(|job| job.tool.checks_only && job.gap.is_none()) {
+            if let Err(gap) = job.refuses_an_error() {
+                for row in rows[from..].iter_mut().filter(|row| row.tool == job.index) {
+                    (row.samples, row.first) = (Err(gap.clone()), None);
+                }
+            }
+        }
     }
     fs::remove_dir_all(&plan.work).map_err(|e| format!("{}: {e}", plan.work.display()))?;
     Ok(rows)
@@ -344,6 +363,16 @@ impl<'t> Job<'t> {
     fn build(&self, command: &[String]) -> Result<Done, Gap> {
         let done = self.start(command).map_err(|e| failed(format!("compile: {e}")))?;
         if self.tool.checks_only || self.out.is_file() { Ok(done) } else { Err(failed("compile: it made no file")) }
+    }
+
+    /// A checker's answer is only its exit status, so it must also be seen to refuse a program: one that says yes to
+    /// everything would be the fastest of all.
+    fn refuses_an_error(&self) -> Result<(), Gap> {
+        self.write(&programs::with_a_type_error()).map_err(|e| failed(format!("the source: {e}")))?;
+        match self.start(&self.command()) {
+            Ok(_) => Err(failed("check: it accepts a program with a type error")),
+            Err(_) => Ok(()),
+        }
     }
 
     fn run(&self, expected: &str) -> Result<Duration, Gap> {

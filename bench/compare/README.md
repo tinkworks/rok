@@ -19,16 +19,19 @@ After `--`, `--program 10k` and `--tool rok` take only the names that contain th
 the programs there, `<name>.rs`, `<name>.rok` and `<name>.out`, to time them by hand.
 
 **What rok can't do yet, its rows say.** A warm cache: no command uses the cache ([docs/cache.md](../../docs/cache.md)), so an edit
-costs a whole build. A release build: `rok build` has no `--release`. Both rows fill themselves once rok can.
-Where rok has no back end (exit code 5, [docs/cli.md](../../docs/cli.md)), all the rows of `rok build` say so; `rok check`
-works on every system.
+costs a whole build. A kind of build that rok has no back end for on this system (exit code 5,
+[docs/cli.md](../../docs/cli.md)), and a release build with a rok that has no `rok build --release`: the harness asks for a
+dev build and a release build of `hello` by themselves, and times each kind that works. `rok check` works on every system.
+
+It uses `strip` for the size without symbols, whose rows say "failed" without it, and `/usr/bin/time` for memory, whose rows
+say "not installed" without it.
 
 Ctrl-C stops the compiler or program that is running and removes the work folder.
 
 | Exit code | Means |
 |---|---|
 | 0 | Every number was taken, or its row says "not yet" or "not installed" |
-| 1 | Something failed, hung or printed a wrong answer: its rows say what, the others stand |
+| 1 | Something failed, hung, printed a wrong answer or, as a checker, accepted a type error: its rows say what, the others stand |
 | 2 | The command line is wrong |
 | 4 | No answer: no such program or compiler, no rustc, or a file that can't be written |
 
@@ -58,11 +61,13 @@ Ctrl-C stops the compiler or program that is running and removes the work folder
 ## Is it the same work?
 
 `rok build` makes dev builds, whose fair partner is `-O0`. `rok check` checks and makes nothing, whose fair partner is
-`rustc --emit=metadata`, what `cargo check` runs: it checks the same and writes the crate's metadata, with no code and no
-link. Each result file says in a sentence what each command does in its time. What differs:
+`rustc --emit=metadata`, what `cargo check` runs: it finds the same kinds of errors, also runs rustc's lints, and
+writes the crate's metadata and, for the next check, its incremental cache, with no code and no link. rok writes nothing.
+rok checks on several cores and stable rustc's checks run on one, so the times compare what a user waits for, not the work
+done. Each result file says in a sentence what each command does in its time. What differs:
 
 - **Checks in the program are the same**: both stop on overflow and on an index out of bounds. `-O3` checks bounds, but not overflow, as
-  a rok release build will.
+  a rok release build does.
 - **Both check borrows,** so that work is in both compiles.
 - **Linking.** rustc loads its standard library, generates code from it and starts `cc`, which starts a linker: on macOS the
   system's, on x86-64 Linux rustc's own LLD, its default there (the harness reads which from `rustc --print link-args`, so the
@@ -89,7 +94,8 @@ comes about as often after each other one.
 - **The same command again:** the cache is warm and nothing changed.
 - **Edit:** a constant in one function in the middle changes, to a new value each time, and the same command runs again with
   its cache. Only for compilers that keep one, and rok. "And its first run" adds the new program's run, which must show the edit.
-- **Run:** from before the process starts to its end. Every run's output is compared.
+- **Run:** from before the process starts to its end. Every run's output is compared. A checker's answer is only its
+  exit status, so after its times it gets a program with a type error, and one that accepts it has failed.
 - **Memory:** three runs of its own under `/usr/bin/time`, which would add to a time.
 - **rustc** is started directly. The `rustc` in the path is rustup's, which adds about 10 ms: 87.3 ± 1.2 ms against
   77.3 ± 1.1 for `fib.rs` at `-O0` (`hyperfine -N --warmup 3 --runs 20`, 2026-12-21, 23:22 UTC, load 10).
@@ -133,20 +139,21 @@ the likely reason. The `sieve` there is another text, so the two can't be compar
 
 The same command. What this system can't compare, its rows say, and no number stands in for another:
 
-- **`rok build` and `rok run` have no back end on Linux yet** (exit code 5): every row of `rok` and `rok release` says
-  "not yet: no back end for this system". rok's ELF writer makes arm64 Linux programs, but no command does yet, and on an
-  x86-64 machine they would run only under qemu, whose run times are qemu's and not the program's: the harness never times
-  a program under an emulator. Release builds, for x86-64 Linux among others, are #115's.
-- **`rok check` works,** so on Linux rok's compile time is that of checking, beside `rustc check` (`--emit=metadata`), which
-  checks the same. rustc's builds are timed too, for scale: they do more.
+- **`rok build` makes no dev builds on Linux yet** (exit code 5): every row of `rok` says "not yet". rok's ELF writer makes
+  arm64 Linux programs, but no command does yet, and on an x86-64 machine they would run only under qemu, whose run times are
+  qemu's and not the program's: the harness never times a program under an emulator. The rows of `rok release` have numbers
+  where `rok build --release` works (#115), and say "not yet" elsewhere.
+- **`rok check` works,** so on Linux rok's compile time is that of checking, beside `rustc check` (`--emit=metadata`), its
+  nearest partner. rustc's builds are timed too, for scale: they do more.
 - Cranelift for rustc is "not installed" with the pinned stable toolchain, as on the Mac.
 
 ### Linux baseline
 
-rok 0.1.0 at commit 850488c with this harness (not committed yet) and rustc 1.100.1, on an Intel Xeon at 2.20 GHz (4 cores,
+rok 0.1.0 at commit 850488c with this harness (not committed yet), before release builds (#178), and rustc 1.100.1, on an Intel Xeon at 2.20 GHz (4 cores,
 4 GiB, no SHA extensions), a virtual machine, Ubuntu 22.04, Linux 6.1.189, ext4: `cargo bench --bench compare`, 3 runs to warm
-up and 10, 2026-12-22, 14:53 to 15:15 UTC, 1-minute load 1.2 to 1.7, over the warning's 1.0 for 4 cores: nothing else was
-started, and this machine idles at about 1. Every sample: [baseline/xeon-linux-1.json](baseline/xeon-linux-1.json), the
+up and 10, 2026-12-22, 14:53 to 15:15 UTC, 1-minute load 1.2 to 1.7, read before each program and at the end, over the
+warning's 1.0 for 4 cores. This machine idles at about 1. By their times, the other measurements on this page (15:06 to 15:20
+UTC) may have overlapped the end of this run, the 100k lines. Every sample: [baseline/xeon-linux-1.json](baseline/xeon-linux-1.json), the
 tables: [baseline/xeon-linux-1.md](baseline/xeon-linux-1.md). Medians, and the range as a share of the median:
 
 | | rok check | rustc check | rustc `-O0` | rustc `-O3` | rustc `-O0` incremental, LLD |
@@ -160,11 +167,12 @@ tables: [baseline/xeon-linux-1.md](baseline/xeon-linux-1.md). Medians, and the r
 | After an edit of one function, 100k lines | **207 ms** (76%) | 1.37 s (30%) | | | 2.09 s (24%) |
 | Peak memory, cold, 100k lines | **101 MB** (0%) | 400 MB (0%) | 469 MB (1%) | 438 MB (0%) | 435 MB (0%) |
 
-- **rok checks 14 to 20 times faster than rustc checks**: 3.47 against 50.2 ms for `hello`, 192 ms against 3.91 s for 100k
-  lines. An edit costs rok a whole check, 207 ms, and rustc 1.37 s with its incremental cache.
+- **rok checks in a 14th to a 20th of rustc's time**, on several cores against one, and rustc's cold time includes writing its
+  cache: 3.47 against 50.2 ms for `hello`, 192 ms against 3.91 s for 100k lines. An edit costs rok a whole check, 207 ms, and rustc 1.37 s with its incremental cache.
 - **Checking is most of rustc's work here:** at 100k lines `rustc check` takes 82% of a `-O0` build's time.
-- **This machine is slower than the Mac** by 2 to 3 times for rustc (`hello` at `-O0`: 154 against 69.6 to 71.2 ms; 100k
-  lines: 4.76 against 1.84 to 1.85 s), and by more for rok, whose whole cold build of 100k lines took 33 ms there: see below.
+- **This machine is slower than the Mac** by 2 to 3.3 times for rustc (`hello` at `-O0`: 154 against 69.6 to 71.2 ms; 100k
+  lines: 4.76 against 1.84 to 1.85 s, and at `-O3` 12.8 against 3.92 to 4.03 s), and by more for
+  rok, whose whole cold build of 100k lines took 33 ms there: see below.
 - **Times move much more here than on the Mac:** up to 91% between the fastest and slowest of 10 runs of a 30 ms check, on 4
   shared cores of a virtual machine. Peak memory moves by 0 to 4%.
 
@@ -222,8 +230,10 @@ them as a share of the median, for three measures: the time of the whole process
 (Valgrind's Cachegrind) and the bytes it allocates (Valgrind's DHAT). On GitHub's runners and here, with one build of
 rok each, `rok check` of the generated programs: `bench/compare/noise.sh 10 rok check <program>.rok`, three times over (the
 programs from `--sources`). GitHub: four `ubuntu-latest` jobs at once (4 cores, 16 GiB, Ubuntu 26.04.1, Linux 7.0.0-1024-azure,
-ext4), 2026-12-22, 15:17 to 15:26 UTC, from a throwaway workflow on the branch `work/8-noise-probe` that is never merged.
-Here: the machine above, between 15:10 and 15:20 UTC, once. The largest range of 10 runs:
+ext4), 2026-12-22, 15:17 to 15:26 UTC, from a throwaway workflow that is never merged
+([run 51093105603](https://github.com/tinkworks/rok/actions/runs/51093105603), whose logs expire).
+Here: the machine above, between 15:10 and 15:20 UTC, once, with no record kept. The script has
+no runs to warm up, so one slow first run makes a range. The largest range of 10 runs:
 
 | | Time | Instructions | Allocated bytes |
 |---|---|---|---|
@@ -258,12 +268,13 @@ noise of instructions, and 8 times above that of allocations.
    sides in one job, 3 runs each (counts hardly move, so more say nothing new). The job fails when one is more than 10% above
    main's. These are not time, and miss what Valgrind can't see: threads run one at a time there, and nothing of the disk
    (the 15 ms that ext4 adds to a rewrite, above) or of caches counts. A change that makes rok do more work shows; one that
-   makes it wait more doesn't.
+   makes it wait more doesn't. It costs two release builds of rok on each such pull request, and runs about 50 times slower under
+   Valgrind: the jobs measured above, with one build and more runs, took 6 to 10 minutes.
 3. **Time is reported beside them and limits nothing:** `perf-report run --wall --main <main> --change <change> -- {}/rok check
    100k-lines.rok`, 8 runs of each side in turn. Its verdict, FASTER, SLOWER, NO REAL DIFFERENCE or CAN'T TELL, goes in the job's
    summary. Once several weeks of the same commit on both sides have never given SLOWER, a time limit can be weighed.
 4. **`rok build`'s times on the Mac** are not in it: macOS runners have no Valgrind, and their noise is not measured. On
-   Linux, `rok build` has no back end yet. Once it has, the same counts cover it.
+   x86-64 Linux the same counts could cover `rok build --release`, which came after these measurements.
 5. **perf-report is the tool for it**, not a new one. It compares report files ([docs/report.md there](https://github.com/tinkworks/perf-report/blob/main/docs/report.md)),
    and counts and limits for each metric are steps 5 and 6 of its plan: noise.sh's numbers would become such reports, and
    the 10% limit a limit there. Until perf-report has limits, a step of a few lines can compare the two sides' counts.

@@ -57,7 +57,9 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
     let mut tools = vec![
         Tool {
             checks_only: true,
-            does: format!("{CHECKS}, and writes the crate's metadata, as `cargo check` does: no code and no link"),
+            does: format!(
+                "{CHECKS}, and writes the crate's metadata and its incremental cache, as `cargo check` does: no code and no link"
+            ),
             ..rustc("check", &["--emit=metadata", "-Cincremental={cache}"], true, None, String::new())
         },
         rustc("-O0", &["-Copt-level=0"], false, None, llvm("0")),
@@ -82,16 +84,18 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
     Ok(tools)
 }
 
-/// rok, from `path` or as cargo built it. Where `rok build` works, a program it can't compile is a failure and not a gap.
+/// rok, from `path` or as cargo built it. Where that kind of `rok build` works, a program it can't compile is a failure and not a gap.
 fn rok(path: Option<&Path>) -> Result<[Tool; 3], String> {
     let rok = path.map_or_else(|| env!("CARGO_BIN_EXE_rok").to_owned(), |p| p.display().to_string());
     let mut version = answer(&[&rok, "--version"]).ok_or_else(|| format!("{rok} is no rok"))?;
     if path.is_some() {
         version.push_str(", given with --rok");
     }
-    let no_back_end = (!builds(&rok)?).then_some(Gap::NotYet("no back end for this system"));
-    let release = answer(&[&rok, "help", "build"]).is_some_and(|help| help.split_whitespace().any(|word| word == "--release"));
-    let no_release = no_back_end.clone().or((!release).then_some(Gap::NotYet("no release build")));
+    // Asked for each kind of build: a system may have a back end for one and not for the other.
+    let no_back_end = Gap::NotYet("no back end here for this kind of build");
+    let no_dev = (!builds(&rok, &[])?).then_some(no_back_end.clone());
+    let release = answer(&[&rok, "help", "build"]).is_some_and(|help| help.contains("--release"));
+    let no_release = if release { (!builds(&rok, &["--release"])?).then_some(no_back_end) } else { Some(Gap::NotYet("no release build")) };
     let tool = |name: &str, options: &[&str], missing, does: &str| Tool {
         name: name.to_owned(),
         version: version.clone(),
@@ -115,8 +119,8 @@ fn rok(path: Option<&Path>) -> Result<[Tool; 3], String> {
     };
     Ok([
         check,
-        tool("rok", &[], no_back_end, &format!("generates code with its `quick` back end {links}")),
-        tool("rok release", &["--release"], no_release, &format!("generates optimized code {links}")),
+        tool("rok", &[], no_dev, &format!("generates code with its `quick` back end {links}")),
+        tool("rok release", &["--release"], no_release, &format!("generates optimized code with Cranelift {links}")),
     ])
 }
 
@@ -138,12 +142,12 @@ fn blood() -> [Tool; 2] {
     [tool("blood --dev", &["--dev"]), tool("blood release", &[])]
 }
 
-/// Whether `rok build` can make programs here at all. If not, it says so with a status of its own (docs/cli.md).
-fn builds(rok: &str) -> Result<bool, String> {
+/// Whether `rok build` with these options can make programs here at all. If not, it says so with a status of its own (docs/cli.md).
+fn builds(rok: &str, options: &[&str]) -> Result<bool, String> {
     const NOT_YET: i32 = 5;
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("compare-hello-{}", std::process::id()));
     let mut build = Command::new(rok);
-    build.arg("build").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/bench/compare/programs/hello.rok")).arg("-o").arg(&out);
+    build.arg("build").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/bench/compare/programs/hello.rok")).arg("-o").arg(&out).args(options);
     let done = build.stdin(Stdio::null()).output().map_err(|e| format!("{rok}: {e}"))?;
     if out.exists() {
         fs::remove_file(&out).map_err(|e| format!("{}: {e}", out.display()))?;

@@ -37,6 +37,12 @@ pub(crate) fn all() -> Vec<Program> {
     ]
 }
 
+/// A program that a checker must refuse: a function returns what isn't its type. The same text in both languages.
+pub(crate) fn with_a_type_error() -> Version {
+    let text = "fn wrong() -> i64 {\n    true\n}\n\nfn main() {}\n".to_owned();
+    Version { rust: text.clone(), rok: text, output: String::new() }
+}
+
 /// Writes each program to `dir`, which must exist, in both languages and with what it prints: `<name>.rs`, `<name>.rok`
 /// and `<name>.out`, with `-` for a space in the name. Gives the paths written.
 pub(crate) fn write(programs: &[Program], dir: &Path) -> io::Result<Vec<PathBuf>> {

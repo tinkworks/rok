@@ -2,9 +2,12 @@
 
 #[path = "../bench/compare/mod.rs"]
 mod compare;
+#[path = "../bench/compare/tools.rs"]
+mod tools;
 
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +19,12 @@ use compare::process::{ENVIRONMENT, GUARD, Runner, answer, output, peak_memory};
 use compare::programs::{Program, Version, all, generated, write};
 use compare::report::{Context, markdown, perf_report, quote, samples_json};
 use compare::{Gap, Language, Metric, Plan, Row, Tool, linker, measure, median, order};
+
+/// Writes a shell script that can be started.
+fn executable(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 /// An empty folder for one test.
 fn scratch(name: &str) -> PathBuf {
@@ -422,6 +431,10 @@ fn the_linker_is_read_from_the_command_rustc_prints() {
     assert_eq!(linker(linux), "`cc`, which starts rustc's own LLD");
     let macos = r#"LC_ALL="C" PATH="/a b/bin:/c" VSLANG="1033" ZERO_AR_DATE="1" "/usr/bin/cc" "-arch" "arm64" "/tmp/x.o" "-o" "h""#;
     assert_eq!(linker(macos), "`cc` and the system's default linker");
+    // As rustc 1.100.1 prints it on macOS.
+    let unset = r#"env -u IPHONEOS_DEPLOYMENT_TARGET -u TVOS_DEPLOYMENT_TARGET -u XROS_DEPLOYMENT_TARGET LC_ALL="C" PATH="/a b:/c" VSLANG="1033" "cc" "-arch" "arm64" "-o" "h""#;
+    assert_eq!(linker(unset), "`cc` and the system's default linker");
+    assert_eq!(linker("env -u A"), "a linker that rustc didn't name");
     assert_eq!(linker(r#""cc" "-fuse-ld=mold" "-o" "h""#), "`cc`, which starts `mold`");
     assert_eq!(linker("A=1"), "a linker that rustc didn't name");
 }
@@ -438,6 +451,11 @@ fn a_tool_that_only_checks_has_no_run_and_its_failure_is_one() {
         assert_eq!(samples(&rows, 1, metric), &Err(Gap::Failed("compile: exit status 3: error: wrong".to_owned())));
     }
     assert_eq!(samples(&rows, 0, Metric::Warm), &Err(Gap::NotYet("it keeps nothing between builds")));
+    // One that says yes to everything has checked nothing.
+    let accepting = measure(&plan(&dir), &[program(true)], &[checks("exit 0"), tool("good", COPY)], |_| {}).unwrap();
+    let accepts = Err(Gap::Failed("check: it accepts a program with a type error".to_owned()));
+    assert!(accepting.iter().filter(|r| r.tool == 0).all(|r| r.samples == accepts && r.first.is_none()));
+    assert!(samples(&accepting, 1, Metric::Compile).is_ok());
     for metric in [Metric::Run, Metric::Size, Metric::Stripped, Metric::RunMemory, Metric::EditToOutput] {
         assert!(!rows.iter().any(|r| r.metric == metric), "{metric:?} for a checker");
     }
@@ -490,4 +508,62 @@ fn the_noise_script_sums_up_runs_and_a_failed_run_is_an_error() {
     assert_eq!(run(&["2", "false"]).0, Some(1));
     assert_eq!(run(&["0", "true"]).0, Some(2));
     assert_eq!(run(&["2", "no-such-command-here"]).0, Some(4));
+}
+
+#[test]
+fn the_noise_script_never_reports_a_measure_it_did_not_take() {
+    let dir = scratch("noise");
+    let noise = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/compare/noise.sh");
+    let command = dir.join("command");
+    // Its last line has no end, and it prints what the script looks for in the reports.
+    executable(&command, r"printf 'elapsed 5\nI refs: 7\nTotal: 7\noops' >&2");
+    let run = |valgrind: &str| {
+        executable(&dir.join("valgrind"), valgrind);
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let done = Command::new(noise).arg("3").arg(&command).env("PATH", path).output().unwrap();
+        (done.status.code(), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
+    };
+    let report = r#"for a; do case $a in --log-file=*) echo "$REPORT" >"${a#*=}" ;; esac; done"#;
+    let (code, out, err) = run(&format!("REPORT='==1== I   refs:      1,234\n==1== Total:     56 bytes in 2 blocks'\n{report}"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.ends_with("instructions\t1234\t1234\t1234\t0.00%\nallocated_bytes\t56\t56\t56\t0.00%\n"), "{out}");
+    for line in out.lines().skip(1).take(3) {
+        let ms = line.split('\t').nth(1).unwrap();
+        assert!(ms != "5" && ms.parse::<f64>().unwrap() > 0.0, "{out}");
+    }
+
+    let one = format!("REPORT='I refs: 9'\n{report}");
+    for (valgrind, missing) in [("exit 0", "run 1: no instructions"), (one.as_str(), "run 1: no allocated_bytes")] {
+        let (code, out, err) = run(valgrind);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(err.contains(missing) && !out.contains("median"), "{err}{out}");
+    }
+}
+
+#[test]
+fn each_kind_of_rok_build_is_timed_where_it_works() {
+    let rok = scratch("kinds").join("rok");
+    // The exit codes of a dev and a release build, and what the help says.
+    let gaps = |dev: i32, release: i32, help: &str| {
+        executable(
+            &rok,
+            &format!(
+                "case \"$*\" in --version) echo 'rok 1' ;; 'help build') echo '{help}' ;; *--release*) exit {release} ;; build*) exit {dev} ;; esac"
+            ),
+        );
+        let tools = tools::all(Some(&rok)).unwrap();
+        // What the real rustc says, on whichever system this is.
+        let rustc = tools.iter().find(|t| t.name == "rustc -O0").unwrap();
+        assert!(rustc.does.contains("through `cc`"), "{}", rustc.does);
+        ["rok", "rok release"].map(|name| tools.iter().find(|t| t.name == name).unwrap().missing.clone())
+    };
+    let none_here = Some(Gap::NotYet("no back end here for this kind of build"));
+    let help = "rok build [--release] <PATHS>...";
+    assert_eq!(gaps(0, 5, help), [None, none_here.clone()]);
+    assert_eq!(gaps(5, 0, help), [none_here.clone(), None]);
+    assert_eq!(gaps(5, 5, help), [none_here.clone(), none_here]);
+    // Another failure is no gap: it is timed, and its rows say what failed.
+    assert_eq!(gaps(0, 1, help), [None, None]);
+    // A rok from before `--release`, for which that is a wrong command line.
+    assert_eq!(gaps(0, 2, "rok build <PATHS>..."), [None, Some(Gap::NotYet("no release build"))]);
 }

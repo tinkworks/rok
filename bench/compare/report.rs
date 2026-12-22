@@ -116,7 +116,7 @@ pub(crate) fn markdown(context: &Context, tools: &[Tool], rows: &[Row]) -> Strin
         "{date}, {} ({} cores, {} GiB), {}, 1-minute load {}, commit {commit}. The median of {runs} runs after {warmups} \
          to warm up, and in brackets the fastest, the slowest and the range between them as a share of the median. \
          \"First\" is the first run of all, the first to warm up, where it lies outside that range. Every run's output was \
-         compared. A compiler could use {}; of the environment it saw {}.\n\n",
+         compared; a checker's answer is only its exit status, and one that accepts a type error has failed. A compiler could use {}; of the environment it saw {}.\n\n",
         machine.cpu,
         machine.cpus,
         machine.memory_gib,
