@@ -63,7 +63,7 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `resolve` | definition | `def_form`, its own `name` and those it uses | what each name means |
 | `type_check` | definition | `def_form`, `signature`, `resolve`, and the `signature` of what it uses | the typed body and what is wrong ([types.md](types.md)) |
 | `mir` | definition | `type_check`, and the `signature` of what it calls and of the structs it uses | its MIR, or why it has none ([mir.md](mir.md)) |
-| `codegen` | definition | `type_check` | placeholder |
+| `codegen` | definition | `mir` | its machine code, as an `Object` ([codegen.md](codegen.md)), or why it has none |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
 again (`an_edit_in_a_body_does_not_check_its_callers_again`). Type checking a body may read any
@@ -200,7 +200,7 @@ name 0 was the alternative: it grows with every variant, and two writers must me
 - **`Store`** is the trait #13 implements: `get` and `put` of bytes by name. Only tests have one now, in memory.
 - **Entries** end with a hash of their name, kind and bytes: one that was cut short, added to, damaged, of
   another kind or put under another name is a miss, and the run after it writes it again.
-- **What is stored:** queries with a `Codec`, today `resolve` and `type_check`. A definition's form isn't: parsing
+- **What is stored:** queries with a `Codec`, today `resolve`, `type_check` and `codegen`. A definition's form isn't: parsing
   costs less than reading it. A member of a cycle isn't either.
 - A result that holds a `DefId` must write the key's name, so `Persist` gets the `Db`.
 - **The compiler's build** is a hash of its own executable, because the version is the same for every
@@ -219,8 +219,9 @@ name 0 was the alternative: it grows with every variant, and two writers must me
 
   These belong to the query's own key, not to an input of the whole `Db`: one build holds several targets at
   once, and switching between them must not run everything again. `content_key` takes a `ResultKey`, an enum
-  that may grow, so an artifact is a new variant that can't be made without these fields. Until then
-  `codegen`, a placeholder, can't be named or stored at all.
+  that may grow, so an artifact is a new variant that can't be made without these fields. Until then `codegen` makes
+  code for one target, `CODE_TARGET`, with one back end. Both are constants of the compiler, and so in the name by its build. A second
+  of either must come with the key.
 
 Options and plugin hashes join the name as inputs, like a file's text. Plugins and compile-time functions
 run in an interpreter of rok's MIR inside the compiler (docs/design.md): such a query reads the MIR of the

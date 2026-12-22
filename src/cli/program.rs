@@ -1,0 +1,375 @@
+//! From rok files to an executable in memory: what `check`, `build` and `run` share. The files make one program, and
+//! nothing here touches the disk.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+use super::{Context, Diagnostic, Edit, Exit, Fix, Related, Source};
+use crate::artifact::{ArtifactId, Artifacts, Origin};
+use crate::check::{Place, SigKind, Ty};
+use crate::codegen::arm64::asm::Asm;
+use crate::codegen::arm64::runtime::{self, Rt, Used};
+use crate::codegen::quick::Refers;
+use crate::link::{Image, Options};
+use crate::lower::Refused;
+use crate::query::{CODE_TARGET, Db, DefId, FileId, Namespace, NoCode, Note, Shown, View, symbol_name};
+use crate::syntax::{NodeId, Span, TooLarge};
+
+/// Room for a patch to put larger functions in. `rok build` always links everything, so it would only make each program
+/// 128 KiB larger.
+const SPARE: u32 = 0;
+
+/// Below this much code, starting a thread takes longer than what it would hash.
+const CODE_FOR_THREADS: usize = 1 << 20;
+
+const MISTAKE: &str = "the compiler made a mistake here, so nothing is built: please report it";
+
+/// The files of one program.
+#[derive(Default)]
+pub struct Program {
+    db: Db,
+    /// Each file's path as it was named or found, by its [`FileId`].
+    paths: Vec<PathBuf>,
+    /// The names the database knows them by.
+    names: HashSet<String>,
+}
+
+/// Something that is wrong with the code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub file: FileId,
+    pub span: Span,
+    what: What,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum What {
+    Said(String),
+    /// Number `nth` of a definition's type check, whose message takes a search of all names: it is made when it is shown.
+    Checked(DefId, usize),
+}
+
+impl Program {
+    pub fn new() -> Program {
+        Program::default()
+    }
+
+    /// Adds a file. No two may be the same one.
+    pub fn add(&mut self, path: &Path, text: String) {
+        let mut name = name(path);
+        while !self.names.insert(name.clone()) {
+            // Only paths that aren't UTF-8 can look the same.
+            name.insert_str(0, "@/");
+        }
+        let id = self.db.set_source(&name, text).expect("a name made of plain parts");
+        debug_assert_eq!(id.0 as usize, self.paths.len());
+        self.paths.push(path.to_path_buf());
+    }
+
+    /// Its files, as they were named or found.
+    pub(super) fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// The program as of now, to ask of.
+    pub fn view(&mut self) -> View<'_> {
+        self.db.sync()
+    }
+
+    /// Reports everything that is wrong with the program. `whole` is false if a file of it couldn't be read: then only the
+    /// syntax is looked at, since names may be missing for that reason.
+    pub(super) fn report(&mut self, whole: bool, context: &mut Context) -> Exit {
+        let view = self.db.sync();
+        let mut exit = Exit::Done;
+        for &file in view.files() {
+            if view.parse_file(file).is_some_and(|p| p.tree.is_none()) {
+                exit = context.failed(&self.paths[file.0 as usize], &TooLarge);
+            }
+        }
+        let faults = faults(view, whole && exit == Exit::Done);
+        exit.max(show(view, &self.paths, &faults, context))
+    }
+
+    /// Reports what is wrong when `rok run` runs it: the program stopped at a node of a function. The answer is false if
+    /// there is no such function.
+    pub(super) fn stopped(&mut self, stop: &Stop<'_>, context: &mut Context) -> bool {
+        let view = self.db.sync();
+        let def = functions(view).find(|&d| symbol_name(view.def_key(d).name) == stop.symbol);
+        let Some((def, (file, span))) = def.and_then(|d| Some((d, view.node_span(d, NodeId(stop.node))?))) else { return false };
+        let said = format!("the program stopped in `{}`: {}", view.def_key(def).name, stop.why);
+        show(view, &self.paths, &[Fault { file, span, what: What::Said(said) }], context);
+        true
+    }
+
+    /// Makes the executable. `name` goes into its signature.
+    pub(super) fn link(&mut self, name: &str, context: &mut Context) -> Result<Image, Exit> {
+        let view = self.db.sync();
+        link(view, name).map_err(|e| match e {
+            NoProgram::Faults(faults) => show(view, &self.paths, &faults, context),
+            NoProgram::NoMain => context.failed_at_all("there is no function `main` to start in".into(), Exit::Source),
+            NoProgram::Broken(why) => context.failed_at_all(format!("{MISTAKE} ({why})"), Exit::Source),
+        })
+    }
+}
+
+/// The name the database knows a file by. It must be inside a workspace, and a path on the command line may lead anywhere.
+/// It decides the order of the files, and reaches no output.
+fn name(path: &Path) -> String {
+    let part = |c: Component<'_>| match c {
+        Component::CurDir => None,
+        Component::ParentDir => Some("@up".into()),
+        Component::RootDir => Some("@root".into()),
+        Component::Prefix(_) | Component::Normal(_) => Some(c.as_os_str().to_string_lossy().replace('\\', "@")),
+    };
+    let name = path.components().filter_map(part).collect::<Vec<_>>().join("/");
+    // As in `a:b.rok`, which would be a path on another drive.
+    if name.as_bytes().get(1) == Some(&b':') { format!("@/{name}") } else { name }
+}
+
+fn definitions(view: View<'_>) -> impl Iterator<Item = DefId> {
+    view.files().iter().flat_map(move |&f| view.items(f).defs.iter().copied())
+}
+
+fn functions(view: View<'_>) -> impl Iterator<Item = DefId> {
+    definitions(view).filter(move |&d| view.def_key(d).ns == Namespace::Value)
+}
+
+/// Where a definition's name is.
+fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
+    view.place_span(def, Place::ITEM)
+}
+
+/// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
+/// [`Program::report`].
+pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
+    let mut found = Vec::new();
+    for &file in view.files() {
+        let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
+        let errors = tree.iter().flat_map(|t| t.diagnostics());
+        found.extend(errors.map(|e| Fault { file, span: e.span, what: What::Said(e.message.into()) }));
+    }
+    if whole {
+        view.check();
+        for def in definitions(view) {
+            let Ok(checked) = view.type_check(def) else {
+                found.extend(said(at_name(view, def), MISTAKE));
+                continue;
+            };
+            for (nth, d) in checked.diagnostics.iter().enumerate() {
+                let place = view.place_span(def, d.at);
+                found.extend(place.map(|(file, span)| Fault { file, span, what: What::Checked(def, nth) }));
+            }
+        }
+        // Borrow checking comes here, `View::borrow_check`: after the types are right, and before anything is lowered.
+        if found.is_empty() {
+            view.lower();
+            found.extend(functions(view).filter_map(|def| refused(view, def)));
+        }
+    }
+    found.sort_by_key(|f| (f.file, f.span.start));
+    found
+}
+
+fn said(place: Option<(FileId, Span)>, message: impl Into<String>) -> Option<Fault> {
+    let (file, span) = place?;
+    Some(Fault { file, span, what: What::Said(message.into()) })
+}
+
+/// Why a function in a program without an error has no MIR. Most of it is for borrow checking to say, once it is there.
+fn refused(view: View<'_>, def: DefId) -> Option<Fault> {
+    let why = match view.mir(def) {
+        Ok(lowered) => lowered.0.as_ref().err()?,
+        Err(_) => return said(at_name(view, def), MISTAKE),
+    };
+    match *why {
+        Refused::Unset(node) => said(view.node_span(def, node), "this variable may have no value yet"),
+        Refused::Shared(node) => said(view.node_span(def, node), "this is behind a `&`, so it can't be changed: that takes a `&mut`"),
+        Refused::TooDeep(def) => {
+            said(at_name(view, def), format!("structs are in each other more than {} deep", crate::lower::MAX_NESTING))
+        }
+        Refused::NoType(node) => said(view.node_span(def, node), MISTAKE),
+        Refused::NoBody | Refused::Uses(_) => said(at_name(view, def), MISTAKE),
+    }
+}
+
+/// Reports faults, as many of each file as there is room for.
+fn show(view: View<'_>, paths: &[PathBuf], faults: &[Fault], context: &mut Context) -> Exit {
+    let mut sources = Sources { view, paths, open: HashMap::new() };
+    for of_file in faults.chunk_by(|a, b| a.file == b.file) {
+        for fault in &of_file[..context.room(of_file.len())] {
+            let diagnostic = match &fault.what {
+                What::Said(message) => sources.of(fault.file).error(fault.span, message),
+                What::Checked(def, nth) => {
+                    let checked = view.type_check(*def).ok().and_then(|c| view.show(*def, c.diagnostics.get(*nth)?));
+                    match checked {
+                        Some(shown) => sources.shown(shown),
+                        None => sources.of(fault.file).error(fault.span, MISTAKE),
+                    }
+                }
+            };
+            context.complain(&diagnostic.to_string());
+            context.diagnostics.push(diagnostic);
+        }
+    }
+    if faults.is_empty() { Exit::Done } else { Exit::Source }
+}
+
+/// The files that diagnostics show a part of.
+struct Sources<'v> {
+    view: View<'v>,
+    paths: &'v [PathBuf],
+    open: HashMap<FileId, Source<'v>>,
+}
+
+impl<'v> Sources<'v> {
+    fn of(&mut self, file: FileId) -> &mut Source<'v> {
+        let (view, paths) = (self.view, self.paths);
+        self.open.entry(file).or_insert_with(|| Source::new(&paths[file.0 as usize], text(view, file)))
+    }
+
+    fn shown(&mut self, shown: Shown) -> Diagnostic {
+        let Shown { code, main, related, fix } = shown;
+        let mut diagnostic = self.of(main.file).error(main.span, main.message);
+        diagnostic.code = Some(code.as_str());
+        diagnostic.related = related.into_iter().map(|n| Related { place: self.of(n.file).place(n.span), message: n.message }).collect();
+        diagnostic.fix = fix.map(|Note { file, span, message: replacement }| {
+            let there = text(self.view, file).get(span.start as usize..span.end as usize).unwrap_or_default();
+            let message = if there.is_empty() { format!("write `{replacement}` here") } else { format!("write `{replacement}`") };
+            Fix { message, edits: vec![Edit { place: self.of(file).place(span), replacement }] }
+        });
+        diagnostic
+    }
+}
+
+fn text(view: View<'_>, file: FileId) -> &str {
+    view.parse_file(file).map_or("", |p| &p.text)
+}
+
+/// Why a program without faults can't be made.
+#[derive(Debug)]
+pub enum NoProgram {
+    /// Functions there is no code for.
+    Faults(Vec<Fault>),
+    NoMain,
+    /// The compiler's own mistake.
+    Broken(String),
+}
+
+/// Makes the executable of a program that has no [`faults`], for [`CODE_TARGET`]. `name` goes into its signature. The same
+/// files, in whatever order they were added, make the same bytes.
+pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
+    let broken = |e: &dyn std::fmt::Display| NoProgram::Broken(e.to_string());
+    let main = functions(view).find(|&d| view.def_key(d).name == "main").ok_or(NoProgram::NoMain)?;
+    view.generate();
+    let (mut objects, mut faults) = (Vec::new(), Vec::new());
+    for def in functions(view) {
+        match view.codegen(def).map(|made| &made.0) {
+            Ok(Ok(object)) => objects.push(object),
+            Ok(Err(NoCode::BackEnd(e))) => faults.extend(said(at_name(view, def), e.to_string())),
+            Ok(Err(NoCode::NoMir)) | Err(_) => faults.extend(said(at_name(view, def), MISTAKE)),
+        }
+    }
+    if !faults.is_empty() {
+        faults.sort_by_key(|f| (f.file, f.span.start));
+        return Err(NoProgram::Faults(faults));
+    }
+
+    let mut store = Artifacts::new(CODE_TARGET);
+    for object in &objects {
+        object.add_to(&mut store, &mut |store, def| view.symbol(store, def)).map_err(|e| broken(&e))?;
+    }
+    let mut ids: Vec<ArtifactId> = store.ids().collect();
+    let main_symbol = view.symbol(&mut store, main).map_err(|e| broken(&e))?;
+    let used = used(objects.iter().flat_map(|o| o.refers())).map_err(|e| broken(&e))?;
+    let runtime = runtime::add_to(&mut store, main_symbol, used).map_err(|e| broken(&e))?;
+    let start = store.intern(Rt::Start.name(), Origin::Rok).map_err(|e| broken(&e))?;
+    // The runtime's entry drops what `main` returns and gives 0. A `main` that returns a number is an entry itself: the
+    // system calls it as it does C's, and its number is the exit code.
+    let gives_number = view.signature(main).is_ok_and(|s| matches!(s.kind, SigKind::Fn { ret, .. } if ret != Ty::UNIT));
+    let entry = if gives_number { main_symbol } else { start };
+    ids.extend(runtime.into_iter().filter(|&id| !gives_number || store.get(id).is_none_or(|a| a.symbol != start)));
+
+    let code: usize = objects.iter().map(|o| o.bytes().len()).sum();
+    let threads = if code < CODE_FOR_THREADS { 1 } else { std::thread::available_parallelism().map_or(1, usize::from).min(8) };
+    let identifier = &name[..name.floor_char_boundary(255)];
+    let options = Options { entry, identifier, spare: SPARE, threads };
+    Image::link(&[&store], &ids, &options).map(|(image, _)| image).map_err(|e| broken(&e))
+}
+
+/// The runtime's functions among these, as a set. Only an assembler can make one, by calling them.
+fn used(refers: impl Iterator<Item = Refers>) -> Result<Used, crate::codegen::arm64::asm::AsmError> {
+    let mut called: Vec<Rt> = Vec::new();
+    for r in refers {
+        if let Refers::Runtime(rt) = r
+            && !called.contains(&rt)
+        {
+            called.push(rt);
+        }
+    }
+    let mut scratch = Artifacts::new(CODE_TARGET);
+    let mut asm = Asm::new(&mut scratch)?;
+    let symbol = scratch.intern("calls", Origin::Rok)?;
+    asm.function(&mut scratch, symbol, |a, _| called.iter().for_each(|&rt| a.call_runtime(rt)))?;
+    Ok(asm.used())
+}
+
+/// What a program that stopped itself wrote last: `panic: WHY at byte NODE of SYMBOL`. The runtime says "byte", but the
+/// number is a node of the function's tree (docs/codegen.md).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Stop<'a> {
+    why: &'a str,
+    node: u32,
+    symbol: &'a str,
+}
+
+/// How that line starts.
+pub(super) const PANIC: &str = "panic: ";
+
+impl<'a> Stop<'a> {
+    pub(super) fn read(line: &'a [u8]) -> Option<Stop<'a>> {
+        let line = std::str::from_utf8(line).ok()?.strip_prefix(PANIC)?.strip_suffix('\n')?;
+        // From the end: a message may hold any words.
+        let (rest, symbol) = line.rsplit_once(" of ")?;
+        let (why, node) = rest.rsplit_once(" at byte ")?;
+        Some(Stop { why, node: node.parse().ok()?, symbol })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_path_gets_a_name_inside_the_workspace() {
+        let all = ["a.rok", "/a.rok", "../a.rok", "../../a.rok", "x/../a.rok", "a:b.rok", "\\", "...rok", "é/a.rok"];
+        let mut program = Program::new();
+        for (i, path) in all.iter().enumerate() {
+            program.add(Path::new(path), format!("fn f{i}() {{}}"));
+        }
+        assert_eq!(program.view().files().len(), all.len());
+        assert_eq!(functions(program.view()).count(), all.len());
+        assert_eq!(name(Path::new("./src//a.rok")), "src/a.rok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_files_whose_names_look_the_same_are_two() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut program = Program::new();
+        for (path, text) in [(&b"\xff"[..], "fn a() {}"), (b"\xfe", "fn b() {}"), (b"\xfd", "fn c() {}")] {
+            program.add(Path::new(OsStr::from_bytes(path)), text.into());
+        }
+        assert_eq!(functions(program.view()).count(), 3);
+    }
+
+    #[test]
+    fn the_last_words_of_a_program_are_read_from_their_end() {
+        let stop = |why, node, symbol| Some(Stop { why, node, symbol });
+        assert_eq!(Stop::read(b"panic: integer overflow at byte 57 of f\n"), stop("integer overflow", 57, "f"));
+        assert_eq!(Stop::read(b"panic: 3 of 4 at byte 1 of x at byte 2 of rok._g\n"), stop("3 of 4 at byte 1 of x", 2, "rok._g"));
+        for no in ["", "panic: \n", "panic: x at byte 1 of f", "panic: x at byte -1 of f\n", "Panic: x at byte 1 of f\n"] {
+            assert_eq!(Stop::read(no.as_bytes()), None, "{no}");
+        }
+    }
+}

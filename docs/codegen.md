@@ -61,7 +61,8 @@ and its address passed, and a larger result is written where x8 points. What rok
   because MIR has no functions as values.
 - **Where a local lives** is known without a cost, but not between which two bytes of the code: `Asm` doesn't say where it is.
 - **A function's code** follows from its body, the target, and the names of the function and of what it calls. A definition's own name is in it, for
-  the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes.
+  the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes. The query
+  `codegen` makes one for each function ([query.md](query.md)), and `src/cli/program.rs` puts them into one store and links them.
 
 ## The machine layer
 
