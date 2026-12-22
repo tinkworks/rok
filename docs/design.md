@@ -516,8 +516,9 @@ Not decided by the owner, but taken as usual unless they object:
 - modules that a dev build optimizes still check overflow, and their generics are specialized;
 - the build folder is `build/` where `rok build` runs.
 
-Not decided yet: whether `print` needs a capability, how a private value behaves in `f"…"` (#65), what overflow, division by zero and failed conversions do in a GPU kernel, how a loop opts in to grouped
-float sums, and whether "foreign" in the rule about traits means another module or another project.
+Not decided yet: whether `print` needs a capability, how a private value behaves in `f"…"` (#65), what overflow,
+division by zero and failed conversions do in a GPU kernel, how a loop opts in to grouped float sums, and whether
+"foreign" in the rule about traits means another module or another project.
 
 ## Benchmarks
 
