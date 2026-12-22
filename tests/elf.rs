@@ -1,6 +1,7 @@
 //! The ELF writer (docs/link.md) through its public function: hand-assembled programs for x86-64 and arm64 Linux,
 //! run on this machine or under qemu, and read by binutils' and LLVM's tools. A part that needs a processor, qemu
-//! or a tool this machine doesn't have is skipped, and says so on stderr.
+//! or a tool this machine doesn't have is skipped, and says so on stderr. With `ROK_ELF_RUNS=all` in the environment, as in CI,
+//! a program that can't run is a failure.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -299,6 +300,7 @@ fn run(target: &Target, path: &Path) -> Option<(Vec<u8>, i32)> {
         command.arg(path);
         command
     } else {
+        assert!(std::env::var_os("ROK_ELF_RUNS").is_none_or(|v| v != "all"), "no {qemu}, and ROK_ELF_RUNS asks to run every program");
         eprintln!("skipped: running a {own} Linux program needs that machine or {qemu}, and this one has neither");
         return None;
     };
@@ -453,6 +455,36 @@ fn a_program_without_data_or_with_only_empty_data_runs() {
             if message.is_empty() {
                 inspect("readelf", &["-a", "-W"], &path);
                 inspect("llvm-readelf", &["--all"], &path);
+            }
+        }
+    }
+}
+
+/// The address, size and kind of each symbol, by the section headers.
+fn symbols(b: &[u8]) -> Vec<(u64, u64, u8)> {
+    let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let sections = usize::try_from(long(40)).unwrap();
+    // The fourth, after the empty one.
+    let symtab = sections + 4 * 64;
+    assert_eq!(b[symtab + 4], 2, "it is the symbol table");
+    let (start, size) = (usize::try_from(long(symtab + 24)).unwrap(), usize::try_from(long(symtab + 32)).unwrap());
+    (start..start + size).step_by(24).map(|at| (long(at + 8), long(at + 16), b[at + 4])).collect()
+}
+
+#[test]
+fn regression_an_empty_constant_with_a_large_alignment_is_inside_a_segment() {
+    for target in TARGETS {
+        for message in [&b""[..], b"x", &[b'x'; 0x1000]] {
+            for align in [32, 0x1000, target.page_size] {
+                let mut store = Artifacts::new(target);
+                let (mut ids, entry) = Hello { message, code: 7, before: None }.build(target, &mut store);
+                ids.push(store.constant(b"", align).unwrap().1);
+                let bytes = link(&[&store], &ids, &options(entry)).unwrap().0;
+                let &(address, size, kind) = symbols(&bytes).last().unwrap();
+                assert_eq!((size, kind, address % u64::from(align)), (0, 1, 0));
+                let loads = read(&bytes).segments.into_iter().filter(|s| s.0 == 1);
+                let holds = loads.filter(|s| (s.3..s.3 + s.5).contains(&address)).count();
+                assert_eq!(holds, 1, "{:?}, {} bytes before it, aligned to {align}: {address:#x}", target.arch, message.len());
             }
         }
     }

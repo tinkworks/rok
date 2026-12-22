@@ -132,6 +132,12 @@ impl Part<'_> {
     }
 }
 
+/// Bytes the artifact takes in the file: a multiple of `PLACE`. An empty constant that asks for a larger alignment
+/// takes some too, as its address could else be past the end of the segment before it.
+fn room(part: &Part<'_>) -> Option<u32> {
+    if part.size == 0 && part.align > PLACE { Some(PLACE) } else { round_up(part.size, PLACE) }
+}
+
 /// The parts of the file, in order. The segments start at 0, `text.start` and `constants.start`.
 #[derive(Default)]
 struct Plan {
@@ -218,7 +224,7 @@ impl<'a> Placed<'a> {
             if self.stores.origin(part.symbol) == Some(Origin::System) {
                 return Err(LinkError::Duplicate(self.stores.text(part.symbol)));
             }
-            part.place = round_up(part.size, PLACE).and_then(|size| cursor.take(size, part.align.max(PLACE))).ok_or(LARGE)?;
+            part.place = room(part).and_then(|size| cursor.take(size, part.align.max(PLACE))).ok_or(LARGE)?;
             self.define(part.symbol, part.place.start)?;
         }
         self.parts = parts;
@@ -227,7 +233,7 @@ impl<'a> Placed<'a> {
 
     fn place(&mut self, target: &Target, options: &Options<'_>) -> Result<(), LinkError> {
         let page = target.page_size;
-        let data = self.parts.iter().any(|part| part.kind == ArtifactKind::ReadOnlyData && part.size > 0);
+        let data = self.parts.iter().any(|part| part.kind == ArtifactKind::ReadOnlyData && room(part) != Some(0));
         let p = &mut self.plan;
         p.program_headers = if data { 5 } else { 4 };
         let mut cursor = Cursor(HEADER);

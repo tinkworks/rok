@@ -93,10 +93,13 @@ jobs:
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
+      # Runs the arm64 Linux programs of tests/elf.rs. ROK_ELF_RUNS makes a missing emulator an error there, not a skip.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-user
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+          ROK_ELF_RUNS: all
       # The repository's rok files are formatted (docs/fmt.md), but for those in tests/check/err: their comments point at
       # columns, and some have syntax errors on purpose. The tests built the binary.
       - if: ${{ !inputs.test }}
@@ -183,7 +186,7 @@ jobs:
           echo "$ran of at least $want _on_macos tests ran"
           ((ran >= want))
         env:
-          MIN: 28
+          MIN: 32
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

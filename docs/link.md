@@ -87,7 +87,7 @@ change to the linker.
 |---|---|
 | `__TEXT` | the headers; the functions in the order they are listed, each on 16 bytes; the spare room, zeros; a stub for each imported function; constants; `__rok_link` |
 | `__DATA_CONST` | a pointer for each import, which the system fills in (chained fixups) |
-| `__LINKEDIT` | the fixups, the symbol table, the names, the signature |
+| `__LINKEDIT` | the fixups, the symbol table, the indirect symbols, the names, the signature |
 
 - Everything is at the same offset in the file and in memory.
 - Imports are functions of libSystem, unless the caller's table says otherwise. One that the system doesn't have
@@ -98,6 +98,31 @@ change to the linker.
   instructions and has portable code without them. The UUID is a hash of those hashes.
 - The same artifacts in the same order give the same bytes, with any number of threads and stores. Only the names of what is
   linked or used are written, so names from earlier edits, and the order names came up in, change nothing.
+
+### Apple's tools
+
+`strip` and `install_name_tool` refuse a file ("not in an order that can be processed") unless the parts of `__LINKEDIT` come in the order of
+the table above, each starting where the one before ends, with the signature on the next multiple of 16 and at the file's end. The rule
+is in `checkout.c` of Apple's [cctools](https://github.com/apple-oss-distributions/cctools). So the fixups end with zeros up to a multiple of 8,
+which the symbols need (#157). Without them it depended on the length of the imports' names whether `strip` took a program.
+
+Tried on 2026-12-22 on macOS 26.6.2 with the Command Line Tools, on `hello` of `bench/compare`; plain `strip` also on its other programs:
+
+| Tool | Result |
+|---|---|
+| `strip`, `strip -x`, `strip -S` | Accepted. It signs the result anew, ad hoc, and that runs |
+| `codesign`: verify, `--force --sign -`, `--remove-signature` and sign again | Accepted, and the result runs |
+| `nm`, `otool -l`, `otool -tV`, `dyld_info`, `size`, `vtool -show-build` | Accepted |
+| `lipo -info`, `-create`, `-thin` | Accepted. The fat file runs, and what `-thin` takes out again is the same bytes |
+| `lldb` | Stops at `main` by name, shows the stack and disassembles |
+| `dsymutil` | Accepted, with the warning that there are no debug symbols |
+| `install_name_tool -change` | Accepted for a shorter path. It signs the result anew, and that runs |
+| `install_name_tool -add_rpath` | Refused: rok leaves no room after the load commands |
+
+- **A stripped program can't be patched:** a patch finds functions by name, so `Image::parse` refuses what `strip` or `strip -x` made.
+  `strip -S` leaves the names in.
+- **With entitlements** `strip` only warns, and leaves a signature that no longer matches, which `codesign --verify` refuses. Sign it again:
+  `codesign --force --sign - --preserve-metadata=entitlements FILE`.
 
 ### Imports (`src/link/libraries.rs`)
 
@@ -174,7 +199,7 @@ system's is `Undefined`. `Image` is the Mach-O writer's, so nothing patches, par
 |---|---|---|
 | first | R | the ELF header, the program headers, the build ID's note |
 | second | R E | the functions in the order they are listed, each on 16 bytes; the spare room. Between functions and in the spare room, `int3` (0xcc) on x86-64 and zeros (`udf`) on arm64, so code that runs off its end stops: on x86-64 zeros are `add [rax], al`, which writes to memory |
-| third | R | constants, left out when no constant has a byte |
+| third | R | constants, left out when all of them are empty and none asks for an alignment over 16 |
 
 The file ends with `.symtab`, `.strtab` and the section headers, which aren't loaded.
 
@@ -186,6 +211,8 @@ The file ends with `.symtab`, `.strtab` and the section headers, which aren't lo
   and 263 KB on arm64, 128 KiB of which is the spare room.
 - **Code is never writable, and the stack isn't executable:** `PT_GNU_STACK` asks for read and write. No segment
   is writable, as artifacts have no data that is written to.
+- **An empty constant** that asks for an alignment over 16 takes 16 bytes, so that its address is inside the segment. Any other
+  empty one takes none: its address can be the end of a segment.
 - **The entry** is where the system jumps, with the stack pointer at the argument count and the arguments above it.
   Nothing calls it, so it must not return: a runtime's start function calls `main` and ends the program with the
   system call `exit_group`. The tests write their own (`tests/elf.rs`).
@@ -228,9 +255,10 @@ grows with the functions.
 debug information; a `Target` for Linux in `src/target.rs` (`link::elf::X86_64_LINUX` and `AARCH64_LINUX` stand in
 for them); and an x86-64 back end, whose code this writer has only seen hand-assembled.
 
-**Not checked in CI:** no CI job runs the arm64 programs, as CI has no qemu: `tests/elf.rs` runs them under
-`qemu-aarch64` or on an arm64 Linux machine, and where there is neither it skips them and says so on stderr. The x86-64
-programs run in CI's `rust` job.
+**In CI** the `rust` job runs the programs of `tests/elf.rs` for both processors: x86-64 by itself, arm64 under
+`qemu-aarch64`, from Ubuntu's package `qemu-user`. That is an emulator of the processor and of Linux's system calls, with a loader of its own, so no
+arm64 kernel has loaded these files there. With `ROK_ELF_RUNS=all`, as CI sets it, a program that can't be run is a failure. Elsewhere it
+is skipped, which the test says on stderr.
 
 ## Patching (`src/link/patch.rs`)
 
@@ -286,6 +314,9 @@ against a full link. A pinned hash says the bytes are those of a program that ra
 file and ask `codesign --verify --strict` end in `_on_macos`; elsewhere they are ignored: CI's log lists
 them as `SKIP`, and `cargo test` prints why. CI's `macos` job runs them on Apple silicon when a path in
 `ci-verdict.toml` or a file with such a test changes, and fails if fewer ran than there are. They must pass on a Mac before the pinned hash changes.
+
+**`strip`:** `tests/strip/` links 500 random programs and checks on any host that the parts of `__LINKEDIT` are where `strip` looks for them. On a
+Mac it strips 30 others, which must then pass `codesign` and run.
 
 **Imports and entitlements:** `tests/macho/` reads the tables without the linker's code. What it reads is compared with
 `tests/fixtures/imports.txt`, which `otool` and `dyld_info` printed on a Mac, and the two forms of the entitlements with the hashes of
