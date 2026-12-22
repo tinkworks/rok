@@ -3,7 +3,7 @@
 /// Lines in the program.
 const LINES: usize = 100_000;
 
-/// A function of about ten lines that calls the one before it; every eighth item is a struct.
+/// A function of about ten lines that calls the one before it; every eighth item is a struct. It has no error.
 pub(crate) fn program() -> String {
     let mut out = String::new();
     let mut lines = 0;
@@ -12,7 +12,7 @@ pub(crate) fn program() -> String {
         let item = if i % 8 == 7 {
             format!("struct P{i} {{\n    x: i64,\n    y: [u64; 4],\n    ok: bool,\n}}\n\n")
         } else {
-            let prev = i.saturating_sub(1);
+            let prev = i.saturating_sub(if i.is_multiple_of(8) { 2 } else { 1 });
             format!(
                 "// f{i} folds b into a.
 fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
