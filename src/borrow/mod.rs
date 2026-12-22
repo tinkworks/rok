@@ -6,6 +6,8 @@
 //! at its start. No other body is read, and there are no regions to solve for.
 
 #[cfg(test)]
+mod compiled;
+#[cfg(test)]
 mod machine;
 mod report;
 mod state;
@@ -16,11 +18,12 @@ pub(crate) mod written;
 
 use std::cell::Cell as Shared;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::check::{Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, Layout, List, LocalId, Sig, Target, Ty, TypeKind, Types};
 use crate::query::{Cycle, DefId};
-use state::{Cell, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Way, either};
+use state::{Cell, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Waits, Way, either};
 
 /// What decides whether a value is copied, for the check and for lowering.
 pub(crate) trait Structs<'a> {
@@ -164,6 +167,8 @@ enum Found {
         root: Root,
         mutable: bool,
         elements: bool,
+        /// Of an argument: a later one did it, and can be worked out before the call instead.
+        early: bool,
     },
     /// A variable given another reference while the one it had is being used at `at`.
     Rebound {
@@ -258,6 +263,8 @@ struct Room {
     soonest: usize,
     /// How many places were found and are not used yet.
     waiting: usize,
+    /// How many `&mut`s are arguments whose call hasn't begun: those that have [`Waits`], and maybe more.
+    deferred: usize,
     /// Of each variable, the first expression after its `let`; of a parameter, the first of all.
     defined: Vec<usize>,
     /// The values without a variable that something refers to.
@@ -317,6 +324,7 @@ impl Room {
         all(&mut self.defined, locals, 0);
         self.soonest = usize::MAX;
         self.waiting = 0;
+        self.deferred = 0;
         all(&mut self.seen, if WATCHED { exprs } else { 0 }, false);
     }
 
@@ -334,9 +342,10 @@ fn weight(way: &Way) -> usize {
     way.iter().map(|(_, _, now)| 1 + now.refs.as_ref().map_or(0, |r| r.weight())).sum()
 }
 
-/// Which of `to` are usable and overlap one of `places`. Both are in the order of their roots, so they are walked together. Adds
+/// Which of `to` are usable and overlap one of `places`, or if `measured`, refer to all of one: what refers to an element says nothing
+/// of a length. Both are in the order of their roots, so they are walked together. Adds
 /// to `work` how much was compared.
-fn overlapping(places: &[(Root, PathId)], to: &[Referred], paths: &Paths, work: &Shared<usize>) -> Vec<usize> {
+fn overlapping(places: &[(Root, PathId)], to: &[Referred], measured: bool, paths: &Paths, work: &Shared<usize>) -> Vec<usize> {
     let (mut hit, mut first, mut done) = (Vec::new(), 0, to.len());
     for (i, t) in to.iter().enumerate().filter(|(_, t)| t.lost.is_none()) {
         while places.get(first).is_some_and(|p| p.0 < t.root) {
@@ -344,7 +353,7 @@ fn overlapping(places: &[(Root, PathId)], to: &[Referred], paths: &Paths, work: 
         }
         for p in places[first..].iter().take_while(|p| p.0 == t.root) {
             done += 1 + paths.apart(t.path, p.1);
-            if paths.overlap(t.path, p.1) {
+            if if measured { paths.holds(t.path, p.1) } else { paths.overlap(t.path, p.1) } {
                 hit.push(i);
                 break;
             }
@@ -581,21 +590,27 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     /// `by`, only those that may have been made from it: any other that overlaps was lost when the later of the two was made. Reading
     /// a place loses only `&mut`s.
     fn touch(&mut self, places: &[(Root, PathId)], by: Option<Slot>, lost: Lost) {
-        let reads = matches!(lost.how, How::Read | How::Updated | How::Borrowed { mutable: false });
+        self.touch_others(places, by, lost, None);
+    }
+
+    /// The same, but for the reference in the slot `but`.
+    fn touch_others(&mut self, places: &[(Root, PathId)], by: Option<Slot>, lost: Lost, but: Option<Slot>) {
+        let reads = matches!(lost.how, How::Read | How::Measured | How::Updated | How::Borrowed { mutable: false });
         let paths = std::mem::take(&mut self.room.paths);
         // What was compared counts, found or not, and nothing more is once that is too much.
         let (left, work) = (self.room.left, Shared::new(0usize));
-        self.change_refs(|_, refs| {
-            if reads && !refs.mutable || by.is_some_and(|b| !refs.from.contains(b)) || work.get() > left {
+        self.change_refs(|slot, refs| {
+            let waited = refs.waits == Waits::by(by);
+            if reads && (!refs.mutable || waited) || Some(slot) == but || by.is_some_and(|b| !refs.from.contains(b)) || work.get() > left {
                 return None;
             }
-            let hit = overlapping(places, &refs.to, &paths, &work);
+            let hit = overlapping(places, &refs.to, lost.how == How::Measured, &paths, &work);
             if hit.is_empty() {
                 return None;
             }
             let mut refs = refs.clone();
             for i in hit {
-                refs.to[i].lost = Some(lost);
+                refs.to[i].lost = Some(Lost { early: waited, ..lost });
             }
             Some(refs)
         });
@@ -618,6 +633,11 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
 
     /// Uses the reference in a slot: nothing may have made it unusable.
     fn use_ref(&mut self, slot: Slot, at: ExprId) -> Option<Rc<Refs>> {
+        self.use_arg(slot, at, 0..0)
+    }
+
+    /// The same for one of a call's arguments, those that are references being in `all`.
+    fn use_arg(&mut self, slot: Slot, at: ExprId, all: Range<Slot>) -> Option<Rc<Refs>> {
         if !self.room.state.reachable {
             return None;
         }
@@ -625,7 +645,8 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         self.spend(refs.to.len());
         let Some((t, lost)) = refs.to.iter().find_map(|t| Some((t, t.lost?))) else { return Some(refs) };
         let elements = self.room.paths.has_element(t.path);
-        self.wrong(Found::Lost { lost, made: t.made.unwrap_or(lost.at), at, root: t.root, mutable: refs.mutable, elements });
+        let early = lost.early && self.alone(slot, &refs, all);
+        self.wrong(Found::Lost { lost, made: t.made.unwrap_or(lost.at), at, root: t.root, mutable: refs.mutable, elements, early });
         let mut again = Refs::clone(&refs);
         again.to.iter_mut().for_each(|t| t.lost = None);
         let again = Rc::new(again);
@@ -652,18 +673,18 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             }
             if concerns {
                 let places: Vec<_> = to.iter().map(|t| (t.root, t.path)).collect();
-                self.touch(&places, Some(slot), Lost { at, how });
+                self.touch(&places, Some(slot), Lost::new(at, how));
             }
             let mut from = refs.from.clone();
             if is_local && refs.mutable {
                 from.insert(slot);
                 self.room.parent[slot as usize] = true;
             }
-            return Some(Refs { mutable, from, to });
+            return Some(Refs { mutable, waits: Waits::NO, from, to });
         }
         if concerns {
             let places: Vec<_> = refs.to.iter().map(|t| (t.root, self.room.paths.join(t.path, path))).collect();
-            self.touch(&places, Some(slot), Lost { at, how });
+            self.touch(&places, Some(slot), Lost::new(at, how));
         }
         None
     }
@@ -744,7 +765,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             Spot::Of { local, path } => {
                 let root = Root::Local(local.0);
                 if self.room.lent[local.0 as usize] {
-                    self.touch(&[(root, path)], None, Lost { at, how });
+                    self.touch(&[(root, path)], None, Lost::new(at, how));
                 }
                 let How::Borrowed { mutable } = how else { return None };
                 self.room.lent[local.0 as usize] = true;
@@ -832,6 +853,15 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     /// Moves a reference from a slot to a variable.
     fn keep(&mut self, local: LocalId, from: Slot) {
         self.room.turns[local.0 as usize] += 1;
+        if self.room.deferred > 0 {
+            // What was borrowed through the reference it had can't wait any longer: nothing says from here on what else was.
+            let end = Slot::try_from(self.room.state.cells.len()).expect("a body has fewer than 2^32 slots");
+            for s in self.first_free()..end {
+                let Some(refs) = self.room.state.refs(s).filter(|r| r.waits.through() == Some(local.0)).cloned() else { continue };
+                self.exclude(s, &refs);
+                self.room.state.set_refs(s, Some(Rc::new(Refs { waits: Waits::NO, ..Refs::clone(&refs) })));
+            }
+        }
         let refs = self.room.state.refs(from).cloned();
         self.room.state.clear(from);
         self.room.state.set_refs(local.0, refs);
@@ -877,11 +907,12 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                 self.room.state.clear(to);
             }
             ExprKind::Call { args, .. } => self.call(e, args, to),
+            ExprKind::CallBuiltin { which: Builtin::Len, args } => self.body.list(args).iter().for_each(|&a| self.measure(a, to)),
             ExprKind::CallBuiltin { which, args } => {
                 for &a in self.body.list(args) {
                     self.eval(a, to);
                 }
-                // `x.len()` and `x.copy()` borrow `x` and are done with it: nothing is moved.
+                // `x.copy()` borrows `x` and is done with it: nothing is moved.
                 self.room.state.clear(to);
                 if which == Builtin::AllocArray {
                     self.room.state.set_refs(to, Some(Rc::new(Refs::new(true, Root::Heap(e), PathId::default(), Some(e)))));
@@ -1034,20 +1065,44 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     }
 
     fn call(&mut self, e: ExprId, args: List, to: Slot) {
-        let mut slot = to;
-        for &a in self.body.list(args) {
-            self.eval(a, slot);
-            slot += u32::from(self.is_ref(self.body.expr(a).ty));
+        let args = self.body.list(args);
+        let (mut slot, mut deferred) = (to, 0);
+        for (i, &a) in args.iter().enumerate() {
+            let reference = match self.body.types.kind(self.body.expr(a).ty) {
+                TypeKind::Ref { mutable, .. } => Some(mutable),
+                _ => None,
+            };
+            if reference == Some(true)
+                && i + 1 < args.len()
+                && let Some(last) = args.last()
+                && self.wait(a, *last, slot)
+            {
+                deferred += 1;
+                self.room.deferred += 1;
+            } else {
+                self.eval(a, slot);
+            }
+            slot += u32::from(reference.is_some());
+        }
+        if deferred > 0 {
+            self.room.deferred -= deferred;
+            // The call begins. The last one first, so that of two that overlap the earlier is lost. They needn't be told that they don't
+            // wait any more: nothing is read from here to the call.
+            for s in (to..slot).rev() {
+                if let Some(refs) = self.room.state.refs(s).filter(|r| r.waits != Waits::NO).cloned() {
+                    self.exclude(s, &refs);
+                }
+            }
         }
         let ret = self.body.expr(e).ty;
         let (returns, mutable) = (self.is_ref(ret), self.is_mut_ref(ret));
         let mut out: Option<Refs> = None;
         for s in to..slot {
-            let Some(refs) = self.use_ref(s, e) else { continue };
+            let Some(refs) = self.use_arg(s, e, to..slot) else { continue };
             // What a function returns comes from a reference it was given, and a `&mut` only from a `&mut`.
             if returns && (refs.mutable || !mutable) {
                 self.spend(refs.weight() + out.as_ref().map_or(0, Refs::weight));
-                let refs = Refs { mutable, ..Refs::clone(&refs) };
+                let refs = Refs { mutable, waits: Waits::NO, ..Refs::clone(&refs) };
                 out = Some(match out {
                     Some(o) => o.join(&refs),
                     None => refs,
@@ -1058,9 +1113,115 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             self.room.state.clear(s);
         }
         if returns {
-            let none = Refs { mutable, from: Slots::default(), to: Vec::new() };
+            let none = Refs { mutable, waits: Waits::NO, from: Slots::default(), to: Vec::new() };
             self.room.state.set_refs(to, Some(Rc::new(out.unwrap_or(none))));
         }
+    }
+
+    /// Walks an argument that is a `&mut` with others after it, if it can wait for the call: `&mut` of a variable or of a part of what one
+    /// is or refers to, or the name of a `&mut` variable. Any other isn't walked, nor one for which waiting makes no difference to those up to
+    /// `last`. Until the call begins it is borrowed as a `&` is.
+    #[inline(never)]
+    fn wait(&mut self, arg: ExprId, last: ExprId, to: Slot) -> bool {
+        let mut e = arg;
+        while let ExprKind::Coerce(of) = self.kind(e) {
+            e = of;
+        }
+        let start = match self.kind(e) {
+            ExprKind::Local(local) => Some(local),
+            ExprKind::Ref { mutable: true, to: of } => self.named(of),
+            _ => None,
+        };
+        let Some(start) = start else { return false };
+        // An expression comes after those it is made of, and after what is written before it. If none of these names the variable or a
+        // reference, none is about what this refers to.
+        let later = self.body.exprs().get(e.index() + 1..=last.index()).unwrap_or_default();
+        let names = |l: LocalId| l == start || self.is_ref(self.body.locals[l.0 as usize].ty);
+        let found = later.iter().position(|x| matches!(x.kind, ExprKind::Local(l) if names(l)));
+        self.spend(found.unwrap_or(later.len()));
+        if found.is_none() {
+            return false;
+        }
+        let (refs, by) = if let ExprKind::Ref { to: of, .. } = self.kind(e) {
+            let spot = self.place(of, to);
+            if let Spot::Of { local, .. } = spot {
+                self.need(local, of);
+            }
+            self.may_change(spot, of, e, true);
+            let by = if let Spot::Behind { slot, .. } = spot { Some(slot) } else { None };
+            (self.access(spot, e, How::Borrowed { mutable: false }), by)
+        } else {
+            self.need(start, e);
+            (self.through(start.0, PathId::default(), e, How::Borrowed { mutable: false }), Some(start.0))
+        };
+        let mut walked = arg;
+        while let ExprKind::Coerce(of) = self.kind(walked) {
+            self.see(walked);
+            walked = of;
+        }
+        self.see(e);
+        self.room.state.set_refs(to, refs.map(|r| Rc::new(Refs { mutable: true, waits: Waits::by(by), ..r })));
+        true
+    }
+
+    /// The variable that a place is a part of, or that refers to what it is a part of. None if it starts at something else.
+    fn named(&self, mut place: ExprId) -> Option<LocalId> {
+        loop {
+            place = match self.kind(place) {
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => base,
+                ExprKind::Local(local) => return Some(local),
+                ExprKind::Deref(of) => return if let ExprKind::Local(local) = self.kind(of) { Some(local) } else { None },
+                _ => return None,
+            }
+        }
+    }
+
+    /// What `refs`, in this slot, may refer to excludes every other use from here on: what overlaps it is lost. It has waited for that.
+    #[inline(never)]
+    fn exclude(&mut self, slot: Slot, refs: &Refs) {
+        let places: Vec<_> = refs.to.iter().filter(|t| t.lost.is_none()).map(|t| (t.root, t.path)).collect();
+        let Some(at) = refs.to.first().and_then(|t| t.made).filter(|_| !places.is_empty()) else { return };
+        self.touch_others(&places, refs.waits.through(), Lost::new(at, How::Borrowed { mutable: true }), Some(slot));
+    }
+
+    /// Whether no other argument of the call refers to what `refs` does, or was lost for another reason.
+    #[cold]
+    fn alone(&self, slot: Slot, refs: &Refs, mut all: Range<Slot>) -> bool {
+        let work = Shared::new(0);
+        let places: Vec<_> = refs.to.iter().map(|t| (t.root, t.path)).collect();
+        all.all(|s| {
+            let Some(other) = self.room.state.refs(s).filter(|_| s != slot) else { return true };
+            let usable: Vec<_> = other.to.iter().map(|t| Referred { lost: None, ..t.clone() }).collect();
+            other.to.iter().all(|t| t.lost.is_none_or(|l| l.early))
+                && overlapping(&places, &usable, false, &self.room.paths, &work).is_empty()
+        })
+    }
+
+    /// The argument of `x.len()`. The length is no part of any element, so a reference to one may be in use, whatever kind it is.
+    #[inline(never)]
+    fn measure(&mut self, arg: ExprId, to: Slot) {
+        let mut e = arg;
+        while let ExprKind::Coerce(of) = self.kind(e) {
+            self.see(e);
+            e = of;
+        }
+        match self.kind(e) {
+            ExprKind::Local(local) => {
+                self.see(e);
+                self.need(local, e);
+                self.through(local.0, PathId::default(), e, How::Measured);
+            }
+            ExprKind::Ref { to: of, .. } if self.named(of).is_some() => {
+                self.see(e);
+                let spot = self.place(of, to);
+                if let Spot::Of { local, .. } = spot {
+                    self.need(local, of);
+                }
+                self.access(spot, e, How::Measured);
+            }
+            _ => self.eval(e, to),
+        }
+        self.room.state.clear(to);
     }
 
     /// The function gives the reference in a slot, if `v` is one, to its caller.
@@ -1105,7 +1266,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     fn lose_temps(&mut self, temps: usize, at: ExprId) {
         for i in temps..self.room.temps.len() {
             let root = Root::Temp(self.room.temps[i]);
-            self.touch(&[(root, PathId::default())], None, Lost { at, how: How::Statement });
+            self.touch(&[(root, PathId::default())], None, Lost::new(at, How::Statement));
         }
     }
 
@@ -1116,12 +1277,12 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             if place < scope {
                 break;
             }
-            self.touch(&[(Root::Temp(value), PathId::default())], None, Lost { at, how: How::Scope });
+            self.touch(&[(Root::Temp(value), PathId::default())], None, Lost::new(at, How::Scope));
         }
         for i in scope..self.room.scope.len() {
             let local = self.room.scope[i];
             if self.room.lent[local.0 as usize] {
-                self.touch(&[(Root::Local(local.0), PathId::default())], None, Lost { at, how: How::Scope });
+                self.touch(&[(Root::Local(local.0), PathId::default())], None, Lost::new(at, How::Scope));
             }
         }
     }

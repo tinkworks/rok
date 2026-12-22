@@ -54,16 +54,17 @@ without breaking a program, or **proposed**.
 
 6. **A `&mut` argument counts from the moment the call begins,** so the other arguments may still read what it refers
    to: `push(&mut s, s.len())`, `add(&mut x, x)` and, where `p` is a `&mut` already, `add(p, p.a)`. *Settled
-   2026-12-22; Rust allows this only where the `&mut` isn't written.* Not built yet: today these are `R0306`.
+   2026-12-22; Rust allows this only where the `&mut` isn't written.* The exact rule is ours, in
+   [What arguments may do](#what-arguments-may-do).
    - **What is read has to be done before the call.** `add(&mut x, &x)` stays wrong, for both references are needed in
      it.
    - **A change inside a change stays wrong:** `push(&mut s, pop(&mut s) * 2)`. *Settled 2026-12-22; as in Rust, whose
-     RFC 2025 leaves it out so that both changes stay visible.* The fix writes two lines: `let last = pop(&mut s);
-     push(&mut s, last * 2);`.
-   - **`xs.len()` may be read while an element of `xs` is borrowed,** since nothing can change the length meanwhile.
-     *Settled 2026-12-22.*
+     RFC 2025 leaves it out so that both changes stay visible.* The fix writes two lines: `let value = pop(&mut s) * 2;
+     push(&mut s, value);`.
+   - **`xs.len()` may be read while an element of `xs` is borrowed,** as `&mut` too, since nothing can change the length
+     meanwhile. *Settled 2026-12-22.*
    - **The limit:** if these together make borrow checking of the 100k-line program more than 2% slower, or the random
-     programs find a hole, the question goes back to the owner.
+     programs find a hole, the question goes back to the owner. Measured on 2026-12-22: no slower, and no hole.
 
 7. **A `&mut` used by its name is lent, never moved.** `let q = r;` and `f(r)` borrow what `r` refers to, and `r` can be
    used again after the last use of `q`. *Proposed.*
@@ -95,6 +96,73 @@ without breaking a program, or **proposed**.
 
 12. **Code that nothing reaches** can still break rule 3, which looks at no order, and none of the others.
     *Proposed.*
+
+### What arguments may do
+
+**The order.** Arguments are worked out from left to right, each once, and then the call begins. A value is copied, or moved, when its turn comes:
+`f(x, { x = 2; x })` gives `f` what `x` was before and 2. For a `&` or `&mut` its place is found when its turn comes, indexes
+and their checks included: `add(&mut xs[i], { i = 2; 1 })` changes the element that `i` said first.
+
+**A `&mut` waits.** An argument that is written as one of these is borrowed as a `&` until the call begins, and only then as `&mut`:
+
+- `&mut` of a variable, or of a field or an element of one: `&mut x`, `&mut p.items`, `&mut xs[i]`;
+- `&mut` of what a `&mut` variable refers to, or of a part of that: `&mut *r`, and `&mut p.items` where `p` is a `&mut`;
+- the name of a `&mut` variable: `r`.
+
+Any other excludes other uses from its own turn on: one that a function returned, as in `add(at(xs, 0), xs[0])`, a place behind that, as in
+`&mut *at(xs, 0)`, and one that an `if`, a block or a `loop` gives.
+
+**What the arguments after it may do,** until the call begins:
+
+- **Read** what it refers to, through the same variable: `add(&mut x, x)`, `add(r, *r)`, `f(&mut p, p.copy())`, in a block, a branch or
+  a call of its own, `add(&mut x, get(&x))`. Through another variable it is `R0306`: after `let r = &mut x;`, `add(r, x)` is wrong, since `r` itself
+  excludes `x`.
+- **Not keep a reference to it.** What is read has to be a value, or a reference that is used up when the call begins. `add(&mut x, &x)` is
+  wrong, and so is `add(&mut p.a, part(p))`, whose result may come from `p.a`. `add(&mut p.a, &p.b)` is right (rule 5).
+- **Not change it,** move it or borrow it as `&mut`. That is `R0306`, and a fix writes the argument on a line of its own before the call:
+
+  ```rust
+  let value = pop(&mut s) * 2;
+  push(&mut s, value);
+  ```
+
+  A tool can apply it. It is offered only if what the statement does before that argument can't notice that the argument now runs first: constants, variables that aren't
+  `mut`, and references to a variable or a field. So not after a `s` that is read before, an index, or another call, nor in the condition of a
+  `while` or on the right of `&&`.
+- **Leave.** After `break`, `continue` or `return` in an argument there is no call: `add(&mut x, if x > 5 { break } else { x })` is right.
+- **Give the variable another reference:** `add(r, { r = other; *r })` changes what `r` referred to first. That `&mut` then waits no longer, and excludes
+  other uses from there on.
+
+A reference that was there before may be used by the arguments and not after: `let s = &x; add(&mut x, *s);`.
+
+**Lengths.** `xs.len()` reads the length and nothing else, so it goes together with a reference to an element of `xs` or to a part of one:
+
+```rust
+let last = &mut xs[0];
+while xs.len() > *last { *last += 1; }
+```
+
+That is sound because the length isn't in any element: whoever has only an element can't change it. This is so for arrays and slices, whose length nothing
+changes, and stays so for a list, which can only grow through a `&mut` to the whole of it. While such a one is needed, `xs.len()` is `R0306`, for an array
+too. A reference that a function returned counts as one to the whole of what it was given (rule 9): after `let r = at(xs, 0);`, `xs.len()` is
+`R0306` while `r` is needed. **Only the built-in `len` of an array and a slice reads just the length,** `Builtin::Len` in the typed body. A function
+that takes `xs`, whatever its name and whatever it does, reads all of it, and so does `xs.copy()`.
+
+**Compared with Rust,** whose two-phase borrows are the same idea. Tried with rustc 1.100.1, 2026-12-22, on an array, a `Vec` and numbers:
+
+| | rok | Rust |
+|---|---|---|
+| `add(r, *r)`, `add(p, p.a)`, by name | right | right |
+| `let s = &x; add(&mut x, *s)`, `s.push(…)` with a `&s` from before | right | right by name and for a method |
+| `add(&mut x, x)`, `push(&mut s, s.len())`, with `&mut` written | right | wrong (E0503, E0502): it begins where it is written |
+| `add(&mut x, &x)` | wrong | wrong (E0502) |
+| `let r = &mut x; add(r, x)` | wrong | wrong (E0503) |
+| a change inside a change | wrong | wrong (E0499) |
+| `let e = &mut xs[0]; xs.len(); *e = 1;` | right | wrong (E0502) |
+
+**Cost.** Borrow checking the 100k-line program takes as long as before. If every call in it has a `&mut` that waits, it takes 5% more, about 50 ns a
+call ([bench/README.md](../bench/README.md)). A `&mut` whose later arguments name neither its variable nor a reference isn't made to wait,
+since nobody could tell.
 
 ### How bytes are counted
 
@@ -271,7 +339,8 @@ What a Rust programmer will notice:
 - A struct or an array over 64 bytes is moved, without `Copy` being written or left out anywhere.
 - `if c && { x = 1; true } { print_i64(x); }` is refused if `x` had no value before: what a condition gives is taken to be
   given on neither way.
-- `add(p, p.a)` and `*at(xs, 0) = *at(xs, 1)`, as rules 6 and 11 say.
+- `add(&mut x, x)` is right, and `xs.len()` while an element is borrowed, as rule 6 says.
+- `*at(xs, 0) = *at(xs, 1)` is wrong, as rule 11 says.
 - `r = &5;` outside a `let` doesn't keep the value, and rule 9 borrows from more than elided lifetimes would.
 
 ## How it is checked
@@ -296,6 +365,12 @@ unusable. That something did is no error: using an unusable reference is. So no 
 - Something done through a `&mut` variable `r`, or a borrow of what it refers to: only the references that may have been made from
   `r` and overlap the place. Any other is left alone, even if both may refer to the same thing by what is known.
 - Something done through a `&`, or through a reference that is in no variable: none.
+- `x.len()`: only the `&mut`s to all of `x` or to something that `x` is a part of.
+
+**A `&mut` that waits for its call** is lost by a change, as a `&` is, and by a read that isn't through the variable it was borrowed through
+(`None` stands for the variable that it refers to). When the arguments are done, each does what a `&mut` does where it is made: it makes the others that overlap
+unusable. Only then may the call use them. If its variable is given another reference in the meantime, it does so right then, for from then on
+nobody knows what else was made from the old one.
 
 The second rests on this: **two usable references, one of them a `&mut`, never overlap unless one was made from the other.** Say both come from
 `x`, or from one reference, on two ways. The later of the two was made by borrowing that again, and this made the earlier one unusable, since the earlier
@@ -327,15 +402,16 @@ body and shares no code with the checker. The numbers of bits, bounds and overfl
 The same programs, with a function that starts them, also go through lowering and the MIR's interpreter, which stops at a use of storage
 that has ended, and must do what a walk over their text does (`what_borrow_checking_accepts_runs_as_written` in `src/lower/tests.rs`). So
 a rule that the checker and lowering read differently shows. Of 1,000,000 programs
-(`cargo test --release --lib lower -- --ignored --nocapture`, 2026-12-22) 145,986 were accepted whole, 22,220 of them with moves. All
-1,167,888 runs returned, with the same output both ways.
+(`cargo test --release --lib lower -- --ignored --nocapture`, 2026-12-22) 81,376 were accepted whole, 12,162 of them with moves. All
+651,008 runs returned, with the same output both ways.
 
 `src/borrow/written.rs` writes random programs full of references. `cargo test --release --lib borrow -- --ignored
 --nocapture`, 2026-12-22, 1,000,000 programs, each function run 40 times with other inputs:
 
-- 556,983 functions were accepted, and none broke a rule in any run.
-- 854,014 were refused. 809,178 of them broke a rule in some run.
-- 44,836 broke none: of the 601,819 that did nothing wrong in 40 runs, 7.5% were refused. Most have one `R0306`.
+- 384,028 functions were accepted, and none broke a rule in any run. 104,917 of them have a call with a `&mut` and a later argument
+  that uses the same variable.
+- 918,624 were refused. 888,252 of them broke a rule in some run.
+- 30,372 broke none: of the 414,400 that did nothing wrong in 40 runs, 7.3% were refused. Most have one `R0306`.
 
 The programs refused without breaking a rule are ones where the reason can't be seen by one walk: conditions that are never true
 together, a call that returns the other argument, two indexes that differ, and values given in a condition. They are random, so this says
@@ -344,6 +420,11 @@ nothing about how often a person meets one. `cargo t` runs 3,000 of them.
 To see whether the tests would notice a mistake, 13 were put into the checker one at a time. The first time four got
 past `cargo test --lib borrow`. The generator now writes more of what they need, and named tests were added for the
 rest (`what_a_reference_was_made_from_is_known_on_every_way`). A review found two more (`what_a_condition_does_is_done_on_the_ways_that_run_it`).
+
+For what arguments may do, 12 more were put in one at a time, 10 into the checker and one each into lowering and the quick backend, and
+`cargo test --lib borrow` noticed each. The random programs noticed 8 of the 12; only named tests noticed the others, such as a length read while all of an array
+is borrowed. A 13th changed no answer. `src/borrow/compiled.rs` runs programs both in the MIR's interpreter and, compiled by the quick backend, in the emulator: there the
+last two showed, an argument that has the value from after a later one and a large struct that isn't copied for the call.
 
 They also find what nobody thought of. When references began to be forgotten after their last use, a random program showed that
 the place on the left of `*r += { *r = 0; a }` is needed after the last time that `r` is named.
