@@ -1,0 +1,250 @@
+//! The `quick` back end (docs/codegen.md) against the MIR's interpreter: the same programs in the interpreter, in the
+//! emulator on any host, and on a Mac on the processor too. They print the same, and stop at the same place for the same reason.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[expect(dead_code, reason = "the linker's tests use the rest")]
+mod emulator;
+#[expect(dead_code, reason = "written for the linker's tests, which use the rest")]
+mod program;
+mod trouble;
+
+use emulator::{Ended, How, Writes};
+use program::Rng;
+use rok::artifact::{ArtifactId, ArtifactKind, Artifacts, Origin};
+use rok::codegen::arm64::reg::{X19, X20};
+use rok::codegen::arm64::runtime::{self, Rt};
+use rok::codegen::quick::{Error, Home, Quick};
+use rok::link::{DEFAULT_SPARE, Image, Options};
+use rok::mir::{Limits, Program, Stop, Why, parse, run};
+use rok::query::DefId;
+use rok::target::Target;
+
+/// What the runtime says for a reason to stop.
+fn said(why: Why) -> &'static str {
+    match why {
+        Why::Overflow => "integer overflow",
+        Why::DivideByZero => "division by zero",
+        Why::Shift => "shift by too many bits",
+        Why::Conversion => "number doesn't fit the type it is converted to",
+        Why::Bounds { .. } => "index out of bounds",
+        Why::ArrayLength => "no memory for an array this large",
+    }
+}
+
+/// How the interpreter ends it. `None` if that takes too long.
+fn interpreted(p: &Program) -> Option<Ended> {
+    let limits = Limits { steps: 1_000_000, memory: 64 << 20 };
+    let ran = run(p, &Target::AARCH64_MACOS, limits, p.def("main").unwrap(), &[]);
+    match ran.result {
+        Ok(_) => Some(Ended { output: ran.output, errors: Vec::new(), how: How::Exit(0) }),
+        Err(Stop::Panic { why, def, node }) => {
+            let errors = format!("panic: {} at byte {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
+            Some(Ended { output: ran.output, errors: errors.into(), how: How::Trap(1) })
+        }
+        Err(Stop::Steps { .. } | Stop::Memory { .. }) => None,
+        Err(e) => panic!("{e:?}\n{}", p.print()),
+    }
+}
+
+/// The program's functions in a store.
+fn compiled(p: &Program) -> Result<(Artifacts, Quick), Error> {
+    let mut store = Artifacts::new(Target::AARCH64_MACOS);
+    let mut quick = Quick::new(&mut store)?;
+    let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
+    for (def, body) in &p.bodies {
+        quick.function(&mut store, symbols, *def, body)?;
+    }
+    Ok((store, quick))
+}
+
+fn built(p: &Program) -> Image {
+    let (mut store, quick) = compiled(p).unwrap_or_else(|e| panic!("{e}\n{}", p.print()));
+    let main = store.intern("main", Origin::Rok).unwrap();
+    runtime::add_to(&mut store, main, quick.used()).unwrap();
+    let entry = store.intern(Rt::Start.name(), Origin::Rok).unwrap();
+    let ids: Vec<ArtifactId> = store.ids().collect();
+    let options = Options { entry, identifier: "test", spare: DEFAULT_SPARE, threads: 1 };
+    let (image, _) = Image::link(&[&store], &ids, &options).unwrap();
+    image
+}
+
+/// Runs it in the emulator, and checks that every call that returns keeps what the convention says it does.
+fn emulated(image: &Image) -> Ended {
+    let mut calls: Vec<(u64, [u64; 32])> = Vec::new();
+    let mut last = (0, [0; 32]);
+    emulator::execute(image.bytes(), Writes::ALL, |pc, cpu| {
+        if calls.last().is_some_and(|(back, before)| *back == pc && before[31] == cpu.x[31]) {
+            let (_, before) = calls.pop().unwrap();
+            assert_eq!(cpu.x[19..30], before[19..30], "at {pc:#x}");
+        }
+        // A call is what sets the link register to the next instruction.
+        if cpu.x[30] == last.0 + 4 && pc != last.0 + 4 && last.1[31] == cpu.x[31] {
+            calls.push((last.0 + 4, last.1));
+        }
+        last = (pc, cpu.x);
+    })
+}
+
+fn files() -> Vec<(String, Program)> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mir");
+    let mut all: Vec<_> = fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).collect();
+    all.sort();
+    let name = |p: &PathBuf| p.file_stem().unwrap().to_str().unwrap().to_owned();
+    all.iter().map(|p| (name(p), parse(&fs::read_to_string(p).unwrap()).unwrap())).collect()
+}
+
+#[test]
+fn every_file_does_the_same_in_the_emulator() {
+    let files = files();
+    assert!(files.len() >= 5);
+    for (name, p) in &files {
+        let ended = if name == "sieve" { interpreted_longer(p) } else { interpreted(p).unwrap() };
+        assert_eq!(emulated(&built(p)), ended, "{name}");
+        assert_eq!(ended.how, How::Exit(0), "{name}");
+    }
+}
+
+/// `interpreted`, for what takes a few million steps.
+fn interpreted_longer(p: &Program) -> Ended {
+    let ran = run(p, &Target::AARCH64_MACOS, Limits::default(), p.def("main").unwrap(), &[]);
+    assert!(ran.result.is_ok(), "{ran:?}");
+    Ended { output: ran.output, errors: Vec::new(), how: How::Exit(0) }
+}
+
+/// Whether the emulator ends it otherwise than the interpreter, or anything panics on the way.
+fn differs(text: &str) -> bool {
+    let Ok(p) = parse(text) else { return false };
+    if p.def("main").is_none_or(|main| p.bodies.iter().all(|b| b.0 != main)) {
+        return false;
+    }
+    let ends = std::panic::catch_unwind(|| interpreted(&p).map(|expected| (expected, emulated(&built(&p)))));
+    ends.map_or(true, |ends| ends.is_some_and(|(expected, ended)| expected != ended))
+}
+
+/// Programs that end, with how.
+fn troubles(seeds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, String, Program, Ended)> {
+    seeds.filter_map(|seed| {
+        let size = [3, 10, 40][usize::try_from(seed % 3).unwrap()];
+        let text = trouble::program(&mut Rng(seed), size);
+        let p = parse(&text).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+        let ended = interpreted(&p)?;
+        Some((seed, text, p, ended))
+    })
+}
+
+#[test]
+fn programs_that_aim_at_trouble_do_the_same_in_the_emulator() {
+    let (mut returned, mut stopped) = (0, 0);
+    for (seed, text, p, expected) in troubles(0..3000) {
+        let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
+        if ended.as_ref().ok() != Some(&expected) {
+            let small = trouble::shrink(&text, &differs);
+            let p = parse(&small).unwrap();
+            let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
+            panic!("seed {seed}: {ended:?}\nand not {:?}\n{small}", interpreted(&p));
+        }
+        *if expected.how == How::Exit(0) { &mut returned } else { &mut stopped } += 1;
+    }
+    assert!(returned > 1000 && stopped > 200, "{returned} returned and {stopped} stopped");
+}
+
+/// Makes every function of a program anew in stores that hold other things, on several threads.
+#[test]
+fn a_function_has_the_same_code_wherever_it_is_made() {
+    let programs: Vec<Program> = troubles(0..60).map(|t| t.2).chain(files().into_iter().map(|f| f.1)).collect();
+    let code = |first: usize| {
+        let mut store = Artifacts::new(Target::AARCH64_MACOS);
+        let mut quick = Quick::new(&mut store).unwrap();
+        let mut all = vec![String::new(); programs.len()];
+        for i in (0..programs.len()).map(|i| (i + first) % programs.len()) {
+            let p = &programs[i];
+            let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
+            for (def, body) in &p.bodies {
+                let id = quick.function(&mut store, symbols, *def, body).unwrap();
+                let a = store.get(id).unwrap();
+                let relocs: Vec<_> = a.relocs.iter().map(|r| (r.offset, r.kind, store.name(r.target), r.addend)).collect();
+                let marks: Vec<_> = a.source_map.iter().map(|m| (m.code, m.source, store.name(m.of))).collect();
+                all[i] += &format!("{:?} {relocs:?} {marks:?} {:?} {:?} {}\n", a.bytes, a.prologue, a.epilogues, a.frame_size);
+            }
+        }
+        all
+    };
+    let expected = code(0);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (1..5).map(|t| scope.spawn({ let code = &code; move || code(t * 13) })).collect();
+        for t in threads {
+            assert!(t.join().unwrap() == expected);
+        }
+    });
+}
+
+/// `fib` as docs/mir.md shows it.
+#[test]
+fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
+    let (_, fib) = files().into_iter().find(|f| f.0 == "fib").unwrap();
+    let mut store = Artifacts::new(Target::AARCH64_MACOS);
+    let mut quick = Quick::new(&mut store).unwrap();
+    let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&fib.names[def.0 as usize], Origin::Rok);
+    let id = quick.function(&mut store, symbols, fib.bodies[0].0, &fib.bodies[0].1).unwrap();
+    assert_eq!(quick.homes(), [Home::Register(X19)]);
+    let a = store.get(id).unwrap();
+    assert!(a.calls_itself() && !a.calls_indirectly && a.kind == ArtifactKind::Code);
+    let p = a.prologue.unwrap();
+    let path = a.epilogues[0].end - p.end;
+    assert!((p.saved, a.frame_size) == (1, 48) && path <= 4 * 20, "{} instructions, {p:?}", path / 4);
+
+    let two = parse("fn g();\nfn f(_0: &[i64]) -> u64 {\ncall g()\n%0 = len _0\nreturn %0\n}\n").unwrap();
+    let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&two.names[def.0 as usize], Origin::Rok);
+    quick.function(&mut store, symbols, two.bodies[0].0, &two.bodies[0].1).unwrap();
+    assert_eq!(quick.homes(), [Home::Registers(X19, X20)]);
+}
+
+/// Links it into a file of its own, runs that, and gives what it did.
+#[cfg(unix)]
+fn native(name: &str, image: &Image) -> Ended {
+    use std::os::unix::process::ExitStatusExt as _;
+    /// What `brk` ends a process with.
+    const SIGTRAP: i32 = 5;
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("quick");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    rok::link::write(&path, image).unwrap();
+    let out = Command::new(&path).stdin(Stdio::null()).output().unwrap();
+    let how = match (out.status.code(), out.status.signal()) {
+        (Some(code), _) => How::Exit(code),
+        (None, Some(SIGTRAP)) => How::Trap(1),
+        _ => panic!("{name}: {}", out.status),
+    };
+    fs::remove_file(path).unwrap();
+    Ended { output: out.stdout, errors: out.stderr, how }
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
+fn hello_world_from_mir_runs_on_macos() {
+    let (_, hello) = files().into_iter().find(|f| f.0 == "hello").unwrap();
+    let ended = native("hello", &built(&hello));
+    assert_eq!(ended, Ended { output: b"Hello, world!\n".into(), errors: Vec::new(), how: How::Exit(0) });
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
+fn every_file_does_the_same_on_macos() {
+    for (name, p) in &files() {
+        assert_eq!(native(name, &built(p)), interpreted_longer(p), "{name}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
+fn programs_that_aim_at_trouble_do_the_same_on_macos() {
+    for (seed, text, p, expected) in troubles(0..300) {
+        assert_eq!(native(&format!("trouble{seed}"), &built(&p)), expected, "seed {seed}\n{text}");
+    }
+}
