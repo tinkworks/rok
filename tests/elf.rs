@@ -1,7 +1,7 @@
 //! The ELF writer (docs/link.md) through its public function: hand-assembled programs for x86-64 and arm64 Linux,
 //! run on this machine or under qemu, and read by binutils' and LLVM's tools. A part that needs a processor, qemu
-//! or a tool this machine doesn't have is skipped, and says so on stderr. With `ROK_ELF_RUNS=all` in the environment, as in CI,
-//! a program that can't run is a failure.
+//! or a tool this machine doesn't have is skipped, and says so on stderr. With `ROK_ELF_RUNS=all` in the environment, which CI
+//! sets when it installs qemu (`[check.elf]` in ci-verdict.toml), a program that can't run is a failure.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;

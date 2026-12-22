@@ -681,6 +681,9 @@ of the 100k-line program with a `main`, and 100 edits of it. Each writes its fil
   (`an_edit_in_one_body_makes_only_that_definitions_code_again`). `Image::patch` would save most of the 4 ms of linking, in a process
   that keeps the image. `rok build` starts anew each time, and has no store of results yet (#13), so a second build of a large
   program costs as much as the first.
+- **Since then the functions are sorted by their keys before they are linked,** so that moving one to another file changes no byte. That
+  costs about 0.8 ms of this program: "Link" took 4.7 to 5.3 ms without it and 5.6 to 6.2 ms with it, and all of an edit 11.6 to 12.3 ms and
+  12.4 to 12.7 ms, in three runs of each in turn on 2026-12-22 at 14:07 UTC, 1-minute load 13 to 14.
 - **The whole process takes longer than its parts:** memory that is used for the first time, reading the file, and the start.
   Before 2026-12-22 it also gave all memory back at its end, 9 of 37 ms.
 - **Next for a large program**, from a profile of the build on one thread: parsing runs on one thread although `parse_on` can use several

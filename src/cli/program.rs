@@ -498,13 +498,17 @@ pub enum NoProgram {
 }
 
 /// Makes the executable of a program that has no [`faults`], for [`CODE_TARGET`]. `name` goes into its signature. The same
-/// files, in whatever order they were added, make the same bytes.
+/// definitions make the same bytes, whichever files they are in and in whatever order.
 pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     let broken = |e: &dyn std::fmt::Display| NoProgram::Broken(e.to_string());
     let main = functions(view).find(|&d| view.def_key(d).name == "main").ok_or(NoProgram::NoMain)?;
     view.generate();
     let (mut objects, mut faults) = (Vec::new(), Vec::new());
-    for def in functions(view) {
+    // By key, which doesn't say where a definition is. So the constants, which come with the functions that use them, have one
+    // order too.
+    let mut in_order: Vec<DefId> = functions(view).collect();
+    in_order.sort_unstable_by_key(|&def| view.def_key(def));
+    for def in in_order {
         match view.codegen(def).map(|made| &made.0) {
             Ok(Ok(object)) => objects.push(object),
             Ok(Err(NoCode::BackEnd(e))) => faults.extend(said(at_name(view, def), e.to_string())),

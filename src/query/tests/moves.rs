@@ -164,11 +164,31 @@ fn moving_definitions_between_files_runs_no_query_and_gives_the_same_bytes() {
 }
 
 /// The same where names repeat, so that a move can change which definition one means, with edits on the way: whatever
-/// ran, the results are a cold build's.
+/// ran, the results are a cold build's. In four tests, as one took 21 s of its 30 s in CI (#138). No seed shares anything with
+/// another.
 #[test]
-fn model_moves_of_names_that_repeat_give_what_a_cold_build_gives() {
+fn model_moves_of_names_that_repeat_give_what_a_cold_build_gives_1() {
+    moves_of_names_that_repeat_give_what_a_cold_build_gives(0..15);
+}
+
+#[test]
+fn model_moves_of_names_that_repeat_give_what_a_cold_build_gives_2() {
+    moves_of_names_that_repeat_give_what_a_cold_build_gives(15..30);
+}
+
+#[test]
+fn model_moves_of_names_that_repeat_give_what_a_cold_build_gives_3() {
+    moves_of_names_that_repeat_give_what_a_cold_build_gives(30..45);
+}
+
+#[test]
+fn model_moves_of_names_that_repeat_give_what_a_cold_build_gives_4() {
+    moves_of_names_that_repeat_give_what_a_cold_build_gives(45..60);
+}
+
+fn moves_of_names_that_repeat_give_what_a_cold_build_gives(seeds: std::ops::Range<u64>) {
     let mut twice = 0;
-    for seed in 0..60 {
+    for seed in seeds {
         let mut rng = Rng(seed);
         let mut items: Vec<String> = Vec::new();
         for _ in 0..3 {
@@ -198,7 +218,8 @@ fn model_moves_of_names_that_repeat_give_what_a_cold_build_gives() {
             }
         }
     }
-    assert!(twice > 500, "{twice} definitions that aren't the first of their name");
+    println!("{twice} definitions that aren't the first of their name");
+    assert!(twice > 125, "{twice} definitions that aren't the first of their name");
 }
 
 /// The diagnostics as a user sees them, by path, line and column.
