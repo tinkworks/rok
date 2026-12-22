@@ -14,6 +14,11 @@ path = "bench/link.rs"
 harness = false
 
 [[bench]]
+name = "lsp"
+path = "bench/lsp.rs"
+harness = false
+
+[[bench]]
 name = "parse"
 path = "bench/parse.rs"
 harness = false
