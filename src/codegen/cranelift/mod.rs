@@ -131,6 +131,9 @@ impl Cranelift {
     ///
     /// A source mark holds the number of a node of the definition's tree, as the MIR does.
     pub fn function(&mut self, store: &mut Artifacts, symbols: Symbols<'_>, def: DefId, body: &Body) -> Result<Made, Error> {
+        if body.type_params > 0 {
+            return Err(Error::Unsupported("a function whose type parameters aren't filled in"));
+        }
         shape::supported(&body.types)?;
         let layouts = Layouts::new(body, store.target()).ok_or(Error::TooLarge)?;
         let own = symbols(store, def)?;

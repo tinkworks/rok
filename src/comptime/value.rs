@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use crate::check::{Layout, Marks, Scalar, ScalarKind, Ty, TypeKind};
+use crate::check::{Args, Instance, Layout, Marks, Scalar, ScalarKind, Ty, TypeKind};
 use crate::mir::Body;
 use crate::query::DefId;
 
@@ -49,7 +49,8 @@ impl Shape {
         Some(match data.kind {
             TypeKind::Scalar(s) if s.lanes == 1 => Shape::Scalar(s),
             TypeKind::Array { elem, len } => Shape::Array { elem: Shape::read(body, elem, depth + 1, parts)?.into(), len },
-            TypeKind::Struct(def) => {
+            // A value says which struct it is of, but not yet with which types.
+            TypeKind::Struct(Instance { def, args: Args::NONE }) => {
                 let fields = body.fields(ty)?.iter().map(|&f| Shape::read(body, f, depth + 1, parts));
                 Shape::Struct { def, fields: fields.collect::<Option<_>>()? }
             }

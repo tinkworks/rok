@@ -138,7 +138,7 @@ struct Pair {i64, i64}
     fn a_known_answer_pins_the_hash_across_hosts() {
         let program = parse(TEXT).unwrap();
         let (db, _) = db(&program, 0);
-        assert_eq!(program.bodies[1].1.fingerprint(&db).to_string(), "c72ef8cbdba5e1147f98a8611b4a4d88a670d80d0c210824923f8f301d437583");
+        assert_eq!(program.bodies[1].1.fingerprint(&db).to_string(), "f5f2267889e8e1b6b67fbe5490543f3170397ef4bc85ab440f833531ad706ddd");
     }
 
     #[test]

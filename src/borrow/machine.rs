@@ -11,7 +11,7 @@
 //! An array has its length in memory, before its elements, as if it could grow. So `x.len()` reads something that whoever may
 //! change the whole array may change, and that isn't in any element.
 
-use crate::check::{BinOp, Body, Builtin, ExprId, ExprKind, List, SigKind, Ty, TypeKind, Types, UnOp};
+use crate::check::{BinOp, Body, Builtin, ExprId, ExprKind, Instance, List, SigKind, Ty, TypeKind, Types, UnOp};
 use crate::query::{DefId, View};
 use crate::testgen::Rng;
 
@@ -168,7 +168,7 @@ impl<'v> Machine<'v> {
                 (0..len).for_each(|_| cells.extend(self.filled(types, elem, some)));
                 cells
             }
-            TypeKind::Struct(def) => {
+            TypeKind::Struct(Instance { def, .. }) => {
                 let sig = self.view.signature(def).unwrap();
                 sig.fields().iter().flat_map(|f| self.filled(&sig.types, f.ty, some)).collect()
             }
@@ -180,7 +180,7 @@ impl<'v> Machine<'v> {
         match types.kind(ty) {
             TypeKind::Scalar(_) => 1,
             TypeKind::Array { elem, len } => 1 + self.size(types, elem) * usize::try_from(len).unwrap(),
-            TypeKind::Struct(def) => {
+            TypeKind::Struct(Instance { def, .. }) => {
                 let sig = self.view.signature(def).unwrap();
                 sig.fields().iter().map(|f| self.size(&sig.types, f.ty)).sum()
             }
@@ -196,7 +196,7 @@ impl<'v> Machine<'v> {
                 let (size, align) = self.bytes(types, elem);
                 (size * len, align)
             }
-            TypeKind::Struct(def) => {
+            TypeKind::Struct(Instance { def, .. }) => {
                 let sig = self.view.signature(def).unwrap();
                 let (size, align) = sig.fields().iter().fold((0u64, 1), |(at, most), f| {
                     let (size, align) = self.bytes(&sig.types, f.ty);
@@ -332,7 +332,7 @@ impl<'v> Machine<'v> {
             },
             ExprKind::Field { base, index } => {
                 let (r, l) = self.place(f, base)?;
-                let TypeKind::Struct(def) = f.body.types.kind(f.body.expr(base).ty) else { panic!("a field of a struct") };
+                let TypeKind::Struct(Instance { def, .. }) = f.body.types.kind(f.body.expr(base).ty) else { panic!("a field of a struct") };
                 let sig = self.view.signature(def).unwrap();
                 let before: usize = sig.fields()[..index as usize].iter().map(|x| self.size(&sig.types, x.ty)).sum();
                 Ok((R { at: r.at + before, len: self.size(&f.body.types, ty), ..r }, l))
@@ -569,7 +569,7 @@ impl<'v> Machine<'v> {
             }
             ExprKind::Struct { inits } => {
                 let SigKind::Struct { fields } = (match body.types.kind(ty) {
-                    TypeKind::Struct(def) => &self.view.signature(def).unwrap().kind,
+                    TypeKind::Struct(Instance { def, .. }) => &self.view.signature(def).unwrap().kind,
                     _ => panic!("a struct"),
                 }) else {
                     panic!("a struct")

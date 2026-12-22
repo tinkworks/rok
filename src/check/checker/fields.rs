@@ -6,7 +6,7 @@ use crate::check::body::{ExprId, ExprKind, Init, List};
 use crate::check::code::{Code, Diagnostic, Fix, Place, Suggestion};
 use crate::check::resolve::Res;
 use crate::check::signature::Sig;
-use crate::check::types::{Ty, TypeKind, index};
+use crate::check::types::{Instance, Ty, TypeKind, index};
 use crate::check::{Env, names};
 use crate::query::{Cycle, DefId};
 use crate::syntax::{Kind, NodeId};
@@ -21,7 +21,7 @@ impl<'a, E: Env<'a>> Checker<'_, 'a, E> {
         let base = self.through(base);
         let (ty, ends) = (self.ty(base), self.ends(base));
         let Some(name) = self.ast.name(n).filter(|_| ty != Ty::ERROR) else { return Ok(self.error(n)) };
-        if let TypeKind::Struct(def) = self.table.kind(ty) {
+        if let TypeKind::Struct(Instance { def, .. }) = self.table.kind(ty) {
             let sig = self.signature(def)?;
             if let Some(i) = sig.fields().iter().position(|f| *f.name == *name) {
                 let ty = self.table.settled.import(&sig.types, sig.fields()[i].ty);
@@ -101,7 +101,7 @@ impl<'a, E: Env<'a>> Checker<'_, 'a, E> {
             let message = format!("`{}` needs {fields} {}", self.env.name(def), missing.join(", "));
             self.report(Diagnostic::new(Code::MissingField, Place::name(n), message).with(Some(def), Place::ITEM, "defined here"));
         }
-        let ty = self.table.intern(TypeKind::Struct(def));
+        let ty = self.table.intern(TypeKind::Struct(def.into()));
         let inits = List { start: index(start), len: index(self.inits.len() - start) };
         Ok(self.push(n, ty, ExprKind::Struct { inits }, ends))
     }

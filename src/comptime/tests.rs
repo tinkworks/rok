@@ -228,7 +228,7 @@ impl World {
                 let def = DefId(u32::try_from(self.structs.len()).unwrap());
                 self.structs.push(fields.iter().map(|f| f.0).collect());
                 let values: Vec<_> = fields.into_iter().map(|f| f.1).collect();
-                (self.b.kind(TypeKind::Struct(def)), Value::record(def, &values).unwrap())
+                (self.b.kind(TypeKind::Struct(def.into())), Value::record(def, &values).unwrap())
             }
         }
     }

@@ -1,0 +1,63 @@
+// Functions and structs with type parameters. What is given for one may be a value, such as a number, or none.
+struct Pair<T0, T1> {T0, T1}
+
+fn swap<T0, T1>(_0: Pair<T0, T1>) -> Pair<T1, T0> {
+  live _1: Pair<T1, T0>
+  live _2: T1
+  _2 = copy _0.1
+  live _3: T0
+  _3 = copy _0.0
+  _1 = make(_2, _3)
+  dead _3
+  dead _2
+  return _1
+}
+
+fn pick<T0>(_0: bool, _1: T0, _2: T0) -> T0 {
+  if _0 {
+    return _1
+  }
+  return _2
+}
+
+fn first<T0>(_0: &[T0]) -> T0 {
+  %0 = len _0
+  %1 = bounds 0u64, %0
+  live _1: T0
+  _1 = copy _0.*[%1]
+  return _1
+}
+
+fn first_of_both<T0>(_0: Pair<T0, T0>) -> T0 {
+  live _1: Pair<T0, T0>
+  _1 = call swap<T0, T0>(_0)
+  live _2: T0
+  _2 = copy _1.0
+  live _3: [T0; 2]
+  _3 = make(_2, _2)
+  %0 = ref _3
+  %1 = coerce %0 to &[T0]
+  live _4: T0
+  _4 = call first<T0>(%1)
+  return _4
+}
+
+fn main() {
+  live _0: Pair<i64, Pair<i64, u8>>
+  live _1: Pair<i64, u8>
+  _1 = make(5i64, 6u8)
+  _0 = make(4i64, _1)
+  live _2: Pair<Pair<i64, u8>, i64>
+  _2 = call swap<i64, Pair<i64, u8>>(_0)
+  %0 = load _2.0.0
+  print_i64 %0
+  %1 = load _2.1
+  print_i64 %1
+  %2 = call pick<i64>(false, 1i64, 2i64)
+  print_i64 %2
+  live _3: Pair<i64, i64>
+  _3 = make(7i64, 8i64)
+  %3 = call first_of_both<i64>(_3)
+  print_i64 %3
+  return
+}

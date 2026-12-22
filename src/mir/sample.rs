@@ -1,6 +1,9 @@
-//! Generated MIR for the tests: valid programs that end, with every operation in them somewhere.
+//! Generated MIR for the tests: valid programs that end, with every operation in them somewhere. Some have type
+//! parameters, and come with the program that says the same without them.
 
-use super::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Label, LocalId, Overflow, Program, Proj, index, is_value};
+use std::collections::HashMap;
+
+use super::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Instance, Label, LocalId, Overflow, Program, Proj, index, is_value};
 use crate::check::{Scalar, ScalarKind, Space, Ty, TypeKind, Types};
 use crate::query::DefId;
 use crate::syntax::NodeId;
@@ -14,6 +17,7 @@ struct World {
 }
 
 struct Item {
+    type_params: usize,
     parts: Vec<Ty>,
     ret: Ty,
     exits: Vec<Ty>,
@@ -37,6 +41,107 @@ impl Defs for World {
     }
 }
 
+impl World {
+    /// A type with these for its type parameters.
+    fn fill(&mut self, ty: Ty, given: &[Ty]) -> Ty {
+        let kind = match self.types.kind(ty) {
+            TypeKind::Param(n) => return given[n as usize],
+            TypeKind::Array { elem, len } => TypeKind::Array { elem: self.fill(elem, given), len },
+            TypeKind::Slice { elem } => TypeKind::Slice { elem: self.fill(elem, given) },
+            TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.fill(to, given) },
+            TypeKind::Struct(of) => TypeKind::Struct(self.fill_instance(of, given)),
+            _ => return ty,
+        };
+        self.types.add_kind(kind)
+    }
+
+    fn fill_instance(&mut self, of: Instance, given: &[Ty]) -> Instance {
+        let args: Vec<Ty> = self.types.args(of.args).to_vec().into_iter().map(|ty| self.fill(ty, given)).collect();
+        Instance { args: self.types.add_args(&args), ..of }
+    }
+
+    /// The parts, the result and the exits of a definition that is given types.
+    fn instance(&mut self, of: Instance) -> (Vec<Ty>, Ty, Vec<Ty>) {
+        let given = self.types.args(of.args).to_vec();
+        let Item { parts, ret, exits, .. } = &self.items[of.def.0 as usize];
+        let (parts, ret, exits) = (parts.clone(), *ret, exits.clone());
+        let parts = parts.into_iter().map(|ty| self.fill(ty, &given)).collect();
+        (parts, self.fill(ret, &given), exits.into_iter().map(|ty| self.fill(ty, &given)).collect())
+    }
+
+    /// A type as the text form has it.
+    fn written(&self, ty: Ty, names: &[String]) -> String {
+        match self.types.kind(ty) {
+            TypeKind::Scalar(Scalar { kind: ScalarKind::Bool, .. }) => "bool".into(),
+            TypeKind::Scalar(s) => {
+                let lanes = if s.lanes == 1 { String::new() } else { format!("x{}", s.lanes) };
+                format!("{}{}{lanes}", if s.kind == ScalarKind::Signed { 'i' } else { 'u' }, s.bits)
+            }
+            TypeKind::Array { elem, len } => format!("[{}; {len}]", self.written(elem, names)),
+            TypeKind::Struct(of) => self.written_instance(of, names),
+            kind => panic!("{kind:?} is given to a definition"),
+        }
+    }
+
+    fn written_instance(&self, of: Instance, names: &[String]) -> String {
+        let args: Vec<String> = self.types.args(of.args).iter().map(|&ty| self.written(ty, names)).collect();
+        let name = &names[of.def.0 as usize];
+        if args.is_empty() { name.clone() } else { format!("{name}<{}>", args.join(", ")) }
+    }
+}
+
+/// The program without type parameters: a definition for each instance.
+#[derive(Default)]
+struct Twin {
+    world: World,
+    names: Vec<String>,
+    /// The definition for each instance, whose types are of the other world, as all below.
+    places: HashMap<Instance, DefId>,
+    /// Functions that have no body yet.
+    todo: Vec<(Instance, DefId)>,
+    /// What the function that is made is given.
+    given: Vec<Ty>,
+}
+
+impl Twin {
+    fn ty(&mut self, world: &mut World, names: &[String], ty: Ty) -> Ty {
+        if ty.made_index().is_none() {
+            return ty;
+        }
+        let kind = match world.types.kind(ty) {
+            TypeKind::Param(n) => return self.ty(world, names, self.given[n as usize]),
+            TypeKind::Array { elem, len } => TypeKind::Array { elem: self.ty(world, names, elem), len },
+            TypeKind::Slice { elem } => TypeKind::Slice { elem: self.ty(world, names, elem) },
+            TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.ty(world, names, to) },
+            TypeKind::Struct(of) => {
+                let of = world.fill_instance(of, &self.given);
+                TypeKind::Struct(self.def(world, names, of).into())
+            }
+            kind @ TypeKind::Scalar(_) => kind,
+            _ => return ty,
+        };
+        self.world.types.add_kind(kind)
+    }
+
+    fn def(&mut self, world: &mut World, names: &[String], of: Instance) -> DefId {
+        if let Some(&def) = self.places.get(&of) {
+            return def;
+        }
+        let def = DefId(index(self.names.len()));
+        self.places.insert(of, def);
+        self.names.push(world.written_instance(of, names));
+        self.world.items.push(Item { type_params: 0, parts: Vec::new(), ret: Ty::UNIT, exits: Vec::new() });
+        let (parts, ret, exits) = world.instance(of);
+        let parts = parts.into_iter().map(|ty| self.ty(world, names, ty)).collect();
+        let exits = exits.into_iter().map(|ty| self.ty(world, names, ty)).collect();
+        if ret != Ty::ERROR {
+            self.todo.push((of, def));
+        }
+        self.world.items[def.0 as usize] = Item { type_params: 0, parts, ret: self.ty(world, names, ret), exits };
+        def
+    }
+}
+
 /// Types are the world's; the builder is asked for its own when an operation needs one.
 #[derive(Clone, Copy)]
 struct Var {
@@ -52,6 +157,13 @@ struct Var {
 struct Gen<'r> {
     rng: &'r mut Rng,
     world: World,
+    names: Vec<String>,
+    /// Whether definitions have type parameters.
+    generic: bool,
+    /// How many the one has that is made.
+    type_params: usize,
+    /// Where the bodies go that are made, if not into the program with type parameters.
+    twin: Option<Twin>,
     b: Builder,
     vars: Vec<Var>,
     /// The regions around, by number.
@@ -69,46 +181,100 @@ const DEEP: usize = 3;
 
 pub(super) fn program(seed: u64) -> Program {
     let mut rng = Rng(seed);
-    let mut g = Gen {
-        rng: &mut rng,
-        world: World::default(),
-        b: Builder::new(),
-        vars: Vec::new(),
-        regions: vec![0],
-        numbered: 0,
-        loops: Vec::new(),
-        calls: 0,
-        callable: 0,
-        nodes: 0,
-    };
-    let structs = g.rng.below(4);
-    let mut names = Vec::new();
-    for i in 0..structs {
-        let parts = (0..g.rng.below(5)).map(|_| g.storable(0)).collect();
-        g.world.items.push(Item { parts, ret: Ty::ERROR, exits: Vec::new() });
-        names.push(format!("S{i}"));
+    let mut g = Gen::new(&mut rng, false);
+    let (bodies, _) = g.program();
+    Program { names: g.names, bodies }
+}
+
+/// A program with type parameters, and the same without: made by the same steps, but with each type and each definition
+/// that is given types written out.
+pub(super) fn generic(seed: u64) -> (Program, Program) {
+    let mut rng = Rng(seed);
+    let mut g = Gen::new(&mut rng, true);
+    let (bodies, begins) = g.program();
+    let main = bodies[bodies.len() - 1].0;
+
+    let mut twin = Twin::default();
+    twin.def(&mut g.world, &g.names, main.into());
+    let structs = g.structs();
+    let mut own = Vec::new();
+    while let Some((of, def)) = twin.todo.pop() {
+        twin.given = g.world.types.args(of.args).to_vec();
+        g.twin = Some(twin);
+        let i = of.def.0 as usize;
+        // The same choices again.
+        (g.rng.0, g.nodes, g.numbered) = begins[i - structs];
+        own.push((def, g.function(i, structs)));
+        twin = g.twin.take().unwrap();
     }
-    let fns = 1 + g.rng.below(4);
-    for i in 0..fns {
-        let parts = (0..g.rng.below(4)).map(|_| g.any()).collect();
-        let ret = match g.rng.below(4) {
-            0 => Ty::UNIT,
-            1 => g.storable(0),
-            _ => g.int(),
-        };
-        // One that carries nothing, and one that does.
-        let exits = if g.rng.chance(30) { vec![Ty::UNIT, g.storable(0)] } else { Vec::new() };
-        g.world.items.push(Item { parts, ret, exits });
-        names.push(format!("f{i}"));
+    own.sort_unstable_by_key(|b| b.0);
+    (Program { names: g.names, bodies }, Program { names: twin.names, bodies: own })
+}
+
+/// What the choices in a function follow from.
+type Begin = (u64, u32, usize);
+
+impl<'r> Gen<'r> {
+    fn new(rng: &'r mut Rng, generic: bool) -> Self {
+        Gen {
+            rng,
+            world: World::default(),
+            names: Vec::new(),
+            generic,
+            type_params: 0,
+            twin: None,
+            b: Builder::new(),
+            vars: Vec::new(),
+            regions: vec![0],
+            numbered: 0,
+            loops: Vec::new(),
+            calls: 0,
+            callable: 0,
+            nodes: 0,
+        }
     }
-    g.world.items.push(Item { parts: Vec::new(), ret: Ty::UNIT, exits: Vec::new() });
-    names.push("main".into());
-    let mut bodies = Vec::new();
-    for def in structs..g.world.items.len() {
-        g.callable = def;
-        bodies.push((DefId(index(def)), g.function(def, structs)));
+
+    /// How many type parameters the next definition has.
+    fn next_type_params(&mut self) -> usize {
+        self.type_params = if self.generic { self.rng.below(3) } else { 0 };
+        self.type_params
     }
-    Program { names, bodies }
+
+    /// Every body, and how each began.
+    fn program(&mut self) -> (Vec<(DefId, super::Body)>, Vec<Begin>) {
+        let g = self;
+        let structs = g.rng.below(4);
+        for i in 0..structs {
+            let type_params = g.next_type_params();
+            let parts = (0..g.rng.below(5)).map(|_| g.storable(0)).collect();
+            g.world.items.push(Item { type_params, parts, ret: Ty::ERROR, exits: Vec::new() });
+            g.names.push(format!("S{i}"));
+        }
+        let fns = 1 + g.rng.below(4);
+        for i in 0..fns {
+            let type_params = g.next_type_params();
+            // One of each type parameter first: there is no other way to come by one.
+            let mut parts: Vec<Ty> = (0..type_params).map(|n| g.world.types.add_kind(TypeKind::Param(index(n)))).collect();
+            parts.extend((0..g.rng.below(4)).map(|_| g.any()).collect::<Vec<_>>());
+            let ret = match g.rng.below(4) {
+                0 => Ty::UNIT,
+                1 => g.storable(0),
+                _ => g.int(),
+            };
+            // One that carries nothing, and one that does.
+            let exits = if g.rng.chance(30) { vec![Ty::UNIT, g.storable(0)] } else { Vec::new() };
+            g.world.items.push(Item { type_params, parts, ret, exits });
+            g.names.push(format!("f{i}"));
+        }
+        g.world.items.push(Item { type_params: 0, parts: Vec::new(), ret: Ty::UNIT, exits: Vec::new() });
+        g.names.push("main".into());
+        let (mut bodies, mut begins) = (Vec::new(), Vec::new());
+        for def in structs..g.world.items.len() {
+            begins.push((g.rng.0, g.nodes, g.numbered));
+            bodies.push((DefId(index(def)), g.function(def, structs)));
+        }
+        (bodies, begins)
+    }
 }
 
 impl Gen<'_> {
@@ -126,7 +292,11 @@ impl Gen<'_> {
     }
 
     fn storable(&mut self, depth: usize) -> Ty {
-        let structs = self.world.items.iter().take_while(|i| i.ret == Ty::ERROR).count();
+        let structs = self.structs();
+        if self.type_params > 0 && self.rng.chance(40) {
+            let n = index(self.rng.below(self.type_params));
+            return self.world.types.add_kind(TypeKind::Param(n));
+        }
         match self.rng.below(7) {
             0 => Ty::BOOL,
             1 if depth < 2 => {
@@ -134,12 +304,23 @@ impl Gen<'_> {
                 let len = self.rng.below(4) as u64;
                 self.world.types.add_kind(TypeKind::Array { elem, len })
             }
-            2 | 3 if structs > 0 => {
-                let def = DefId(index(self.rng.below(structs)));
-                self.world.types.add_kind(TypeKind::Struct(def))
+            2 | 3 if structs > 0 && (depth < 3 || !self.generic) => {
+                let def = self.rng.below(structs);
+                let of = self.given(def, depth);
+                self.world.types.add_kind(TypeKind::Struct(of))
             }
             _ => self.int(),
         }
+    }
+
+    fn structs(&self) -> usize {
+        self.world.items.iter().take_while(|i| i.ret == Ty::ERROR).count()
+    }
+
+    /// A definition with a type for each of its type parameters.
+    fn given(&mut self, def: usize, depth: usize) -> Instance {
+        let given: Vec<Ty> = (0..self.world.items[def].type_params).map(|_| self.storable(depth + 1)).collect();
+        Instance { def: DefId(index(def)), args: self.world.types.add_args(&given) }
     }
 
     fn any(&mut self) -> Ty {
@@ -156,7 +337,13 @@ impl Gen<'_> {
     }
 
     fn ty(&mut self, ty: Ty) -> Ty {
-        self.b.ty(&self.world.types, ty, &self.world)
+        match &mut self.twin {
+            Some(t) => {
+                let ty = t.ty(&mut self.world, &self.names, ty);
+                self.b.ty(&t.world.types, ty, &t.world)
+            }
+            None => self.b.ty(&self.world.types, ty, &self.world),
+        }
     }
 
     fn kind(&self, ty: Ty) -> TypeKind {
@@ -166,14 +353,20 @@ impl Gen<'_> {
     // Functions.
 
     fn function(&mut self, def: usize, structs: usize) -> super::Body {
-        let Item { parts, ret, exits } = &self.world.items[def];
-        let (parts, ret, exits) = (parts.clone(), *ret, exits.clone());
+        let Item { type_params, parts, ret, exits } = &self.world.items[def];
+        let (type_params, parts, ret, exits) = (*type_params, parts.clone(), *ret, exits.clone());
+        self.callable = def;
+        self.type_params = type_params;
+        if self.twin.is_none() {
+            self.b.type_params(index(type_params));
+        }
         self.vars.clear();
         self.calls = 0;
-        for ty in parts {
+        for (i, ty) in parts.into_iter().enumerate() {
             let own = self.ty(ty);
             let local = self.b.param(own, NodeId(self.nodes));
-            self.vars.push(Var { local, ty, holds: true, region: 0, fixed: false });
+            // The one of each type parameter stays.
+            self.vars.push(Var { local, ty, holds: true, region: 0, fixed: i < type_params });
         }
         let own = self.ty(ret);
         self.b.returns(own);
@@ -182,7 +375,8 @@ impl Gen<'_> {
         if def + 1 == self.world.items.len() {
             // Every struct is used somewhere, so that the text names it, and each function is called.
             for i in 0..structs {
-                let ty = self.world.types.add_kind(TypeKind::Struct(DefId(index(i))));
+                let of = self.given(i, 0);
+                let ty = self.world.types.add_kind(TypeKind::Struct(of));
                 self.var(ty);
             }
             for f in structs..def {
@@ -252,7 +446,7 @@ impl Gen<'_> {
             6 | 7 if depth < 3 => self.branch(depth),
             8 | 9 if self.loops.len() < 2 && depth < 3 => self.count(depth),
             10 | 11 if self.loops.is_empty() && self.calls < 2 => {
-                let first = self.world.items.iter().take_while(|i| i.ret == Ty::ERROR).count();
+                let first = self.structs();
                 if self.callable > first {
                     let f = first + self.rng.below(self.callable - first);
                     self.call_statement(f);
@@ -351,14 +545,23 @@ impl Gen<'_> {
         self.end_vars(first);
     }
 
+    /// A function of the world as the builder's, with what it is given.
+    fn callee(&mut self, of: Instance) -> Instance {
+        if let Some(t) = &mut self.twin {
+            let of = self.world.fill_instance(of, &t.given);
+            return t.def(&mut self.world, &self.names, of).into();
+        }
+        let given: Vec<Ty> = self.world.types.args(of.args).to_vec().into_iter().map(|ty| self.ty(ty)).collect();
+        self.b.instance(of.def, &given)
+    }
+
     /// Calls a function, and does something with its result.
     fn call_statement(&mut self, f: usize) {
         self.calls += 1;
-        let Item { parts, ret, exits } = &self.world.items[f];
-        let (parts, ret, exits) = (parts.clone(), *ret, exits.clone());
+        let of = self.given(f, 0);
+        let (parts, ret, exits) = self.world.instance(of);
         // What is made for one argument mustn't come after the value of another begins.
         let args: Vec<Arg> = parts.iter().map(|&p| self.operand(p, 1)).collect();
-        let def = DefId(index(f));
         let handle = |g: &mut Self| {
             for (e, &ty) in (1..).zip(&exits) {
                 let first = g.vars.len();
@@ -376,7 +579,8 @@ impl Gen<'_> {
             }
         };
         if ret == Ty::UNIT || is_value(&self.world.types, ret) {
-            let v = self.b.call(def, &self.world, &args);
+            let own = self.callee(of);
+            let v = self.b.call(own, self.twin.as_ref().map_or(&self.world, |t| &t.world), &args);
             handle(self);
             match v {
                 Some(v) if ret == Ty::I64 => self.b.print_i64(v),
@@ -386,7 +590,8 @@ impl Gen<'_> {
         } else {
             let ty = self.ty(ret);
             let to = self.b.local(ty);
-            self.b.call_into(to, def, &self.world, &args);
+            let own = self.callee(of);
+            self.b.call_into(to, own, self.twin.as_ref().map_or(&self.world, |t| &t.world), &args);
             handle(self);
             self.vars.push(Var { local: to, ty: ret, holds: true, region: *self.regions.last().unwrap(), fixed: false });
         }
@@ -456,8 +661,8 @@ impl Gen<'_> {
         // What it is made of, first: the locals are ended in the reverse of their order, whatever they hold.
         let kind = self.kind(ty);
         let from = match kind {
-            TypeKind::Struct(def) => {
-                let parts = self.world.items[def.0 as usize].parts.clone();
+            TypeKind::Struct(of) => {
+                let (parts, ..) = self.world.instance(of);
                 Err(parts.into_iter().map(|p| self.operand(p, 1)).collect::<Vec<_>>())
             }
             TypeKind::Array { elem, len } if len > 0 && self.rng.chance(50) => Err((0..len).map(|_| self.operand(elem, 1)).collect()),
@@ -620,8 +825,8 @@ impl Gen<'_> {
             let (mut ty, mut hops) = (v.ty, Vec::new());
             while ty != want || hops.len() < least {
                 let (to, hop) = match self.kind(ty) {
-                    TypeKind::Struct(def) => {
-                        let parts = &self.world.items[def.0 as usize].parts;
+                    TypeKind::Struct(of) => {
+                        let (parts, ..) = self.world.instance(of);
                         if parts.is_empty() {
                             break;
                         }
