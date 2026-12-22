@@ -12,7 +12,7 @@ use super::call::Argument;
 use super::convention::Pass;
 use super::{Emit, Error, Shape};
 use crate::artifact::SymbolId;
-use crate::codegen::arm64::asm::{Label, Slot};
+use crate::codegen::arm64::asm::{Label, Operand as By, Slot};
 use crate::codegen::arm64::encode::{Load, Store, W64, mov};
 use crate::codegen::arm64::reg::{FP, Reg, RegSp, RegZr, SP, X0, X1, X17, ZR};
 use crate::mir::{InstId, LocalId, Op, Operand, Use};
@@ -130,6 +130,7 @@ pub(super) struct State {
     held: u32,
     /// The same for slots.
     dropped: Vec<Slot>,
+    pub(super) known: Known,
     /// Values that weren't used yet, the oldest first.
     waiting: Vec<(InstId, Val)>,
     /// Of every local so far, dead ones too.
@@ -142,6 +143,58 @@ pub(super) struct State {
     pub(super) result: Option<Slot>,
     /// The arguments of a call, and where they go.
     pub(super) arguments: Vec<(Argument, Pass, u64)>,
+}
+
+/// What was worked out from locals in registers, and so stays true until one of those changes: a repeated check or
+/// address costs nothing. It is forgotten where another way joins, and at the start of a loop.
+#[derive(Debug, Default)]
+pub(super) struct Known {
+    /// Registers that are below a length: that of a slice, or a number.
+    pub(super) checked: Vec<(Reg, By)>,
+    /// Addresses of elements, the newest first. Their registers are the first to make room.
+    elements: [Option<(Element, Reg)>; 2],
+    /// Those registers, by number.
+    registers: u32,
+}
+
+/// What the address of an element is made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Element {
+    pub(super) base: Base,
+    pub(super) index: Reg,
+    pub(super) size: u64,
+}
+
+impl Known {
+    /// Checks that are remembered. A search has to stay cheaper than what it saves.
+    const CHECKS: usize = 8;
+
+    fn clear(&mut self) {
+        self.checked.clear();
+        self.elements = [None; 2];
+        self.registers = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.checked.is_empty() && self.registers == 0
+    }
+
+    /// Whether the check was made before. If not, it is from now on.
+    pub(super) fn check(&mut self, index: Reg, len: By) -> bool {
+        if !stays(index) || matches!(len, By::Reg(r) if !stays(r)) {
+            return false;
+        }
+        let known = self.checked.contains(&(index, len));
+        if !known && self.checked.len() < Self::CHECKS {
+            self.checked.push((index, len));
+        }
+        known
+    }
+}
+
+/// Whether a register is a local's, or the frame's, and not a value's.
+pub(super) fn stays(r: Reg) -> bool {
+    VALUES & bit(r) == 0
 }
 
 const VALUES: u32 = 0x7f << 9;
@@ -167,6 +220,7 @@ impl State {
             self.values &= !self.without;
         }
         self.dropped.clear();
+        self.known.clear();
         self.waiting.clear();
         self.homes.clear();
         self.locals.clear();
@@ -197,14 +251,62 @@ impl State {
     }
 
     pub(super) fn release_since(&mut self, before: u32) {
-        self.values |= self.held & !before;
+        self.values |= self.held & !before & !self.known.registers;
         self.held &= before;
     }
 
     /// Gives a register back early, if this operation holds it.
     pub(super) fn release(&mut self, r: Reg) {
-        self.values |= self.held & bit(r);
+        self.values |= self.held & bit(r) & !self.known.registers;
         self.held &= !bit(r);
+    }
+
+    /// Where the element was found before, if its address is still there. The operation holds it then.
+    pub(super) fn found(&mut self, e: Element) -> Option<Reg> {
+        let r = self.known.elements.iter().flatten().find(|(known, _)| *known == e)?.1;
+        self.held |= bit(r);
+        Some(r)
+    }
+
+    /// The operation holds `r`, which has the element's address. It stays there for later ones.
+    pub(super) fn remember(&mut self, e: Element, r: Reg) {
+        let [newer, older] = self.known.elements;
+        self.known.elements = [Some((e, r)), newer];
+        self.known.registers |= bit(r);
+        self.give_up(older);
+    }
+
+    /// An address that is no longer known leaves its register, now or when the operation is done with it.
+    fn give_up(&mut self, known: Option<(Element, Reg)>) {
+        if let Some((_, r)) = known {
+            self.known.registers &= !bit(r);
+            self.values |= bit(r) & !self.held;
+        }
+    }
+
+    /// Forgets the addresses that `which` says: before a call, all, since their registers are lost.
+    pub(super) fn forget_elements(&mut self, which: impl Fn(&Element, Reg) -> bool) {
+        if self.known.registers == 0 {
+            return;
+        }
+        for i in 0..self.known.elements.len() {
+            if self.known.elements[i].is_some_and(|(e, r)| which(&e, r)) {
+                let known = self.known.elements[i].take();
+                self.give_up(known);
+            }
+        }
+    }
+
+    /// Code from here on is reached in more ways than one, or again.
+    pub(super) fn forget_known(&mut self) {
+        self.known.checked.clear();
+        self.forget_elements(|_, _| true);
+    }
+
+    /// A local's register changes.
+    fn changes(&mut self, r: Reg) {
+        self.known.checked.retain(|&(index, len)| index != r && len != By::Reg(r));
+        self.forget_elements(|e, _| e.base == Base::In(r) || e.index == r);
     }
 
     /// A register that keeps its content across calls.
@@ -226,6 +328,10 @@ impl Emit<'_, '_> {
 
     /// A register for a value. If there is none, the value that waits the longest makes room.
     pub(super) fn alloc(&mut self) -> Reg {
+        if self.s.values == 0 {
+            let held = self.s.held;
+            self.s.forget_elements(|_, r| held & bit(r) == 0);
+        }
         if self.s.values == 0 {
             let oldest = |v: &(InstId, Val)| matches!(v.1.first, Word::Own(_)) || matches!(v.1.second, Some(Word::Own(_)));
             match self.s.waiting.iter().position(oldest) {
@@ -316,21 +422,11 @@ impl Emit<'_, '_> {
                 // Nearly always the last.
                 let last = self.s.waiting.pop_if(|w| w.0 == id);
                 let older = |s: &mut State| Some(s.waiting.remove(s.waiting.iter().rposition(|w| w.0 == id)?));
-                let Some((_, mut v)) = last.or_else(|| older(self.s)) else {
+                let Some((_, v)) = last.or_else(|| older(self.s)) else {
                     self.fail(Error::Unsupported("MIR that isn't valid"));
                     return Val { first: Word::Number(0), second: None };
                 };
-                for w in std::iter::once(&mut v.first).chain(v.second.as_mut()) {
-                    match *w {
-                        Word::Own(r) => self.s.held |= bit(r),
-                        Word::Spilled(slot) => {
-                            self.s.dropped.push(slot);
-                            *w = Word::memory(Base::Stack, slot.offset(), Load::U64);
-                        }
-                        _ => {}
-                    }
-                }
-                v
+                Val { first: self.hold(v.first), second: v.second.map(|w| self.hold(w)) }
             }
             Use::Copy(l) | Use::Move(l) => self.local(l),
             Use::Const(c) => {
@@ -340,6 +436,21 @@ impl Emit<'_, '_> {
                     _ => self.text(c.bits),
                 }
             }
+        }
+    }
+
+    /// A word of a value that waited is this operation's now.
+    fn hold(&mut self, w: Word) -> Word {
+        match w {
+            Word::Own(r) => {
+                self.s.held |= bit(r);
+                w
+            }
+            Word::Spilled(slot) => {
+                self.s.dropped.push(slot);
+                Word::memory(Base::Stack, slot.offset(), Load::U64)
+            }
+            _ => w,
         }
     }
 
@@ -357,14 +468,14 @@ impl Emit<'_, '_> {
 
     /// What a local that is a value holds.
     pub(super) fn local(&mut self, l: LocalId) -> Val {
-        match (self.s.homes[l.index()], self.shape(self.local_ty(l))) {
-            (Home::Register(r), _) => Val { first: Word::Shared(r), second: None },
-            (Home::Registers(r, s), _) => Val { first: Word::Shared(r), second: Some(Word::Shared(s)) },
-            (Home::Memory(base, at), Shape::One(n)) => Val { first: Word::memory(base, at, n.load()), second: None },
-            (Home::Memory(base, at), _) => {
-                Val { first: Word::memory(base, at, Load::U64), second: Some(Word::memory(base, at + 8, Load::U64)) }
-            }
-            (Home::Behind(_) | Home::BehindMemory(..), _) => {
+        match self.s.homes[l.index()] {
+            Home::Register(r) => Val { first: Word::Shared(r), second: None },
+            Home::Registers(r, s) => Val { first: Word::Shared(r), second: Some(Word::Shared(s)) },
+            Home::Memory(base, at) => match self.shape(self.local_ty(l)) {
+                Shape::One(n) => Val { first: Word::memory(base, at, n.load()), second: None },
+                _ => Val { first: Word::memory(base, at, Load::U64), second: Some(Word::memory(base, at + 8, Load::U64)) },
+            },
+            Home::Behind(_) | Home::BehindMemory(..) => {
                 self.fail(Error::Unsupported("MIR that isn't valid"));
                 Val { first: Word::Number(0), second: None }
             }
@@ -540,14 +651,17 @@ impl Emit<'_, '_> {
 
     /// Before a local's registers change: a value that is still there gets a register of its own.
     pub(super) fn detach(&mut self, l: LocalId) {
-        if self.s.waiting.is_empty() {
-            return;
-        }
         let (first, other) = match self.s.homes[l.index()] {
             Home::Register(r) => (r, None),
             Home::Registers(r, s) => (r, Some(s)),
             _ => return,
         };
+        if !self.s.known.is_empty() {
+            self.s.changes(first);
+            if let Some(other) = other {
+                self.s.changes(other);
+            }
+        }
         for i in 0..self.s.waiting.len() {
             for second in [false, true] {
                 // Read again each time: making room may have moved it.
@@ -587,7 +701,8 @@ impl Emit<'_, '_> {
     }
 
     pub(super) fn set(&mut self, to: LocalId, value: Operand) {
-        if let Some(from) = self.whole(value) {
+        let memory = matches!(self.s.homes[to.index()], Home::Memory(..) | Home::Behind(_) | Home::BehindMemory(..));
+        if memory && let Some(from) = self.whole(value) {
             let size = self.size(self.local_ty(to));
             let (to, from) = (self.home(to), self.home(from));
             return self.move_bytes(to, from, size);
