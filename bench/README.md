@@ -421,6 +421,7 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 `memory/map.rs` times, in Rust, a map that keeps the order of its entries beside `HashMap`, each with SipHash and with a fast keyed
 hash, and what keys that were made to collide cost. `memory/text.rs` times ways to put values into a text, the check for UTF-8,
 cutting, and growing a list by 1.5 and by 2. [docs/memory.md](../docs/memory.md) has the results and what was chosen from them.
+The allocators compared there are in `spike/memory`, a workspace of its own.
 
 ```bash
 rustc -C opt-level=3 --edition 2024 -o /tmp/map bench/memory/map.rs && /tmp/map
