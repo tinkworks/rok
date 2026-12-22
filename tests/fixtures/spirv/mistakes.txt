@@ -21,3 +21,10 @@ a function that calls itself: a value that isn't made on every way here
 a block that doesn't end: a block that doesn't end
 a variable after other code: a variable that isn't at the start of its function
 a barrier for the whole device: operands that don't fit the instruction
+a function that calls the kernel: operands that don't fit the instruction
+two inputs for one built-in value: a variable that doesn't fit its memory
+a return from a continuing part: a function left from a loop's continuing part
+256 parameters: a type larger than SPIR-V's limits
+16,384 fields: a type larger than SPIR-V's limits
+256 structs in each other: a type larger than SPIR-V's limits
+1,024 regions in each other: more regions in each other than SPIR-V's limit

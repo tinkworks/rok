@@ -56,10 +56,10 @@ pub enum Error {
     NoKernel,
     /// Empty, or with a zero byte in it.
     BadName,
-    /// A size or length of 0.
+    /// A size or length of 0, or a struct for a buffer without fields.
     Empty,
-    /// More than SPIR-V's own limits allow: of ids, variables, fields, parameters, steps, or regions or structs in
-    /// each other.
+    /// More than SPIR-V's own limits allow: of ids, variables, fields, parameters, steps, bytes in a
+    /// name, or regions or structs in each other.
     TooLarge,
 }
 
@@ -190,7 +190,8 @@ impl Module {
 
     pub(super) fn id(&mut self) -> u32 {
         let id = self.next;
-        self.next += 1;
+        // `finish` refuses a module with this many.
+        self.next = self.next.saturating_add(1);
         id
     }
 
@@ -268,8 +269,11 @@ impl Module {
         self.aggregate(Type::Array { of: of.0, len, stride }, stride.is_some())
     }
 
-    /// A struct with each field's offset in a buffer.
+    /// A struct with each field's offset in a buffer. It needs a field: without one, nothing says that it is laid out.
     pub fn laid_out(&mut self, fields: &[(Ty, u32)]) -> Result<Ty, Error> {
+        if fields.is_empty() {
+            return Err(Error::Empty);
+        }
         self.fields(fields, false)
     }
 
@@ -542,4 +546,24 @@ fn string(text: &str) -> Vec<u32> {
     let mut bytes = text.as_bytes().to_vec();
     bytes.resize((bytes.len() / 4 + 1) * 4, 0);
     bytes.as_chunks().0.iter().map(|&word| u32::from_le_bytes(word)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_with_more_ids_than_the_limit_is_an_error() {
+        let with = |next| {
+            let mut module = Module::new([]);
+            module.kernel("k", [1, 1, 1])?.finish()?;
+            module.next = next;
+            // Counting on can't wrap around to an id that is there.
+            assert!(module.id() <= module.next);
+            module.next = next;
+            module.finish()
+        };
+        assert_eq!(with(limit::BOUND + 1), Err(Error::TooLarge));
+        assert_eq!(with(u32::MAX), Err(Error::TooLarge));
+    }
 }

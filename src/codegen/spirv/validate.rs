@@ -140,7 +140,7 @@ impl Checker {
             }
             Op::EntryPoint => {
                 if self.entry.is_some() || string(i.field(2)).is_none_or(|name| name.is_empty() || name.len() > limit::NAME_BYTES) {
-                    return i.error("a second kernel, or one without a name");
+                    return i.error("a second kernel, or one without a name or with one that is too long");
                 }
                 self.entry = Some((i.word(1), i.field(3).to_vec()));
             }

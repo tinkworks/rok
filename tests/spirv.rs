@@ -172,6 +172,7 @@ fn a_wrong_declaration_is_an_error() {
     assert_eq!(m.structure(&[u32_, laid]), Err(Error::HasLayout));
     assert_eq!(m.buffer(0, 0, plain, 16, Access::ReadOnly), Err(Error::NoLayout));
     assert_eq!(m.array(u32_, 0, None), Err(Error::Empty));
+    assert_eq!(m.laid_out(&[]), Err(Error::Empty));
     assert!(m.buffer(0, 0, laid, 16, Access::ReadOnly).is_ok());
     assert_eq!(m.buffer(0, 0, laid, 16, Access::ReadOnly), Err(Error::Twice));
     assert!(m.push_constants(&[(u32_, 0)]).is_ok());
@@ -242,8 +243,102 @@ fn a_module_up_to_the_limits_is_valid_and_one_past_them_is_an_error() {
     let shared = m.workgroup(deep).expect("a variable");
     let mut f = m.kernel("deep", [1, 1, 1]).expect("a kernel");
     let zero = f.constant(Num::I32, 0).expect("0");
-    assert!(f.access(shared, &[Step::Index(zero); 255]).is_ok());
+    let near = f.access(shared, &[Step::Index(zero); 255]).expect("255 steps");
     assert_eq!(f.access(shared, &[Step::Index(zero); 256]), Err(Error::TooLarge));
+    f.access(near, &[Step::Index(zero)]).expect("one more");
+    let yes = f.constant(Num::BOOL, 1).expect("true");
+    for _ in 0..1023 {
+        f.if_(yes).expect("a condition");
+    }
+    assert_eq!(f.if_(yes), Err(Error::TooLarge));
+    assert_eq!(f.loop_(), Err(Error::TooLarge));
+    for _ in 0..1023 {
+        f.end().expect("closed");
+    }
+    f.finish().expect("finished");
+    // The one more step, put into the first access.
+    let mut all = split(&m.finish().expect("a module").words);
+    let (first, second) = (find(&all, Op::AccessChain, 0), find(&all, Op::AccessChain, 1));
+    let last = all.remove(second);
+    all[first][1] = last[1];
+    grow(&mut all[first], last[4]);
+    assert_eq!(validate(&all.concat()).map_err(|error| error.what), Err("operands that don't fit the instruction"));
+}
+
+#[test]
+fn names_variables_and_ids_past_the_limits_are_errors() {
+    let what = |words: &[u32]| validate(words).map_err(|error| error.what);
+    let named = |len: usize| {
+        let mut m = Module::new([]);
+        m.kernel(&"k".repeat(len), [1, 1, 1])?.finish()?;
+        m.finish()
+    };
+    let mut all = split(&named(65_535).expect("a module").words);
+    assert_eq!(what(&all.concat()), Ok(()));
+    assert_eq!(named(65_536), Err(Error::TooLarge));
+    // Its last byte is the zero at the end.
+    let entry = find(&all, Op::EntryPoint, 0);
+    *all[entry].last_mut().expect("the name") |= u32::from(b'k') << 24;
+    grow(&mut all[entry], 0);
+    assert_eq!(what(&all.concat()), Err("a second kernel, or one without a name or with one that is too long"));
+
+    // Outside functions, then in one.
+    for (is_local, limit) in [(false, 65_535), (true, 524_287)] {
+        let mut m = Module::new([]);
+        let u32_ = m.num(Num::I32).expect("u32");
+        for _ in 0..if is_local { 0 } else { limit } {
+            m.workgroup(u32_).expect("a variable");
+        }
+        if !is_local {
+            assert_eq!(m.workgroup(u32_), Err(Error::TooLarge));
+        }
+        let mut f = m.kernel("k", [1, 1, 1]).expect("a kernel");
+        for _ in 0..if is_local { limit } else { 0 } {
+            f.local(u32_).expect("a variable");
+        }
+        if is_local {
+            assert_eq!(f.local(u32_), Err(Error::TooLarge));
+        }
+        f.finish().expect("finished");
+        let mut words = m.finish().expect("a module").words;
+        assert_eq!(what(&words), Ok(()));
+        let variable = 4 << 16 | Op::Variable as u32;
+        let at = words.windows(4).rposition(|i| i[0] == variable).expect("a variable");
+        let twin = [variable, words[at + 1], words[3], words[at + 3]];
+        words[3] += 1;
+        words.splice(at..at, twin);
+        assert_eq!(what(&words), Err("more variables than SPIR-V's limit"));
+    }
+
+    let mut words = vec![0; 4_194_304];
+    words[..4].copy_from_slice(&[0x0723_0203, 0x0001_0300, 0, 4_194_304]);
+    assert_eq!(what(&words), Err("more ids than SPIR-V's limit"));
+}
+
+/// Each took time with the square of its length once. A debug build would now need minutes for that, and nextest
+/// stops a test long before.
+#[test]
+fn long_modules_are_checked_in_time() {
+    const MANY: u32 = 40_000;
+    let mut m = Module::new([]);
+    for n in 0..MANY {
+        m.constant(Num::I32, n.into()).expect("a constant");
+    }
+    for _ in 0..MANY {
+        m.function(&[], None).expect("a function").finish().expect("finished");
+    }
+    let mut f = m.kernel("long", [1, 1, 1]).expect("a kernel");
+    let yes = f.constant(Num::BOOL, 1).expect("true");
+    f.loop_().expect("a loop");
+    for _ in 0..MANY {
+        f.if_(yes).expect("a condition");
+        f.continue_().expect("in a loop");
+        f.end().expect("closed");
+    }
+    f.break_().expect("in a loop");
+    f.end().expect("closed");
+    f.finish().expect("finished");
+    assert_eq!(validate(&m.finish().expect("a module").words), Ok(()));
 }
 
 /// SPIR-V allows it. rok's MIR refuses it too: whoever proved the index was wrong.
@@ -644,7 +739,7 @@ fn damage(random: &mut Random, all: &mut Instructions) {
     let bound = all[0][3] as usize;
     let at = 1 + random.below(all.len() - 1);
     let other = 1 + random.below(all.len() - 1);
-    match random.below(8) {
+    match random.below(10) {
         0 => drop(all.remove(at)),
         1 => all.insert(at, all[at].clone()),
         2 => all.swap(at, other),
@@ -661,6 +756,16 @@ fn damage(random: &mut Random, all: &mut Instructions) {
             if from[0] == all[at][0] && len > 1 {
                 let word = 1 + random.below(len - 1);
                 all[at][word] = from[word];
+            }
+        }
+        5 | 6 => {
+            // Another instruction with as many words, or another number in a type, a constant or a decoration.
+            let (from, len) = (all[other][0], all[at].len());
+            if from >> 16 == all[at][0] >> 16 && random.below(2) == 0 {
+                all[at][0] = from;
+            } else {
+                const NUMBERS: [u32; 12] = [0, 1, 2, 3, 4, 8, 12, 16, 24, 32, 64, 128];
+                all[at][len - 1] = NUMBERS[random.below(NUMBERS.len())];
             }
         }
         _ => {
@@ -740,7 +845,7 @@ fn spirv_val_agrees() {
     let mut seen: HashSet<Vec<u32>> = whole.iter().map(|module| module.concat()).collect();
     let before = seen.len();
     let mut wrong = Vec::new();
-    for _ in 0..400_000 {
+    for _ in 0..2_000_000 {
         let words = damaged(&mut random, &whole);
         if validate(&words).is_ok() && !seen.contains(&words) {
             let (says, why) = says_valid("damaged.spv", &words);
