@@ -11,9 +11,12 @@ use std::time::Duration;
 
 use super::saved::{DIR, Entry, Files, Folder, save_on};
 use super::{Failure, tape};
+use Run::{Killed, Load, Minute, Save};
 
 const NAME: &str = "bank::a";
 const MINUTE: u64 = 60;
+/// The number of the run that looks when all others have ended: it waits for no turn.
+const LAST: usize = 9;
 
 struct File {
     text: String,
@@ -37,10 +40,12 @@ struct World {
     faults: Vec<String>,
 }
 
-#[derive(Default)]
 struct Shared {
     world: Mutex<World>,
-    changed: Condvar,
+    /// Wakes the one that gives the turns.
+    waits: Condvar,
+    /// Wakes one run each: waking all of them for each step takes several times as long.
+    turns: Vec<Condvar>,
 }
 
 impl Shared {
@@ -48,17 +53,16 @@ impl Shared {
         self.world.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait<'a>(&self, world: MutexGuard<'a, World>) -> MutexGuard<'a, World> {
-        self.changed.wait(world).unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Waits for the turn of `run` and does one step.
     fn step<T>(&self, run: usize, step: impl FnOnce(&mut World) -> T) -> T {
         let mut world = self.lock();
+        if run == LAST {
+            return step(&mut world);
+        }
         world.waiting.insert(run);
-        self.changed.notify_all();
+        self.waits.notify_one();
         while world.turn != Some(run) {
-            world = self.wait(world);
+            world = self.turns[run].wait(world).unwrap_or_else(PoisonError::into_inner);
         }
         world.waiting.remove(&run);
         world.turn = None;
@@ -183,7 +187,7 @@ fn load(files: &dyn Files) -> io::Result<Vec<Entry>> {
 /// Does `runs` at once. `order` says which run goes on at each step, and the first one that can does after its end.
 /// Which could have gone on at each step, and which did.
 fn once(runs: &[Run], order: &[usize]) -> Result<Vec<(Vec<usize>, usize)>, String> {
-    let shared = Shared::default();
+    let shared = Shared { world: Mutex::default(), waits: Condvar::new(), turns: runs.iter().map(|_| Condvar::new()).collect() };
     let mut steps: Vec<(Vec<usize>, usize)> = Vec::new();
     std::thread::scope(|s| {
         for (nth, &run) in runs.iter().enumerate() {
@@ -205,14 +209,14 @@ fn once(runs: &[Run], order: &[usize]) -> Result<Vec<(Vec<usize>, usize)>, Strin
                 if let Err(e) = done {
                     world.faults.push(format!("{run:?}: {e}"));
                 }
-                shared.changed.notify_all();
+                shared.waits.notify_one();
             });
         }
         let mut world = shared.lock();
         loop {
             // Until each run that goes on waits for its next step, there is no choice yet.
             while world.turn.is_some() || world.waiting.len() + world.ended < runs.len() {
-                world = shared.wait(world);
+                world = shared.waits.wait(world).unwrap_or_else(PoisonError::into_inner);
             }
             if world.waiting.is_empty() {
                 return;
@@ -222,7 +226,7 @@ fn once(runs: &[Run], order: &[usize]) -> Result<Vec<(Vec<usize>, usize)>, Strin
             let next = order.get(steps.len()).copied().or(before).unwrap_or(could[0]);
             steps.push((could, next));
             world.turn = Some(next);
-            shared.changed.notify_all();
+            shared.turns[next].notify_one();
         }
     });
     // A last run, alone and a minute later, finds every failure that was saved, and leaves no temporary file.
@@ -230,20 +234,7 @@ fn once(runs: &[Run], order: &[usize]) -> Result<Vec<(Vec<usize>, usize)>, Strin
     world.now += MINUTE;
     let mut faults = std::mem::take(&mut world.faults);
     drop(world);
-    let found = std::thread::scope(|s| {
-        let last = s.spawn(|| load(&Seen { shared: &shared, run: 9, left: usize::MAX.into(), made: 0.into() }));
-        while !last.is_finished() {
-            let mut world = shared.lock();
-            if world.waiting.contains(&9) {
-                world.turn = Some(9);
-                shared.changed.notify_all();
-            }
-            drop(world);
-            std::thread::yield_now();
-        }
-        last.join().unwrap()
-    });
-    match found {
+    match load(&Seen { shared: &shared, run: LAST, left: usize::MAX.into(), made: 0.into() }) {
         Ok(found) => {
             for run in runs {
                 if let Run::Save(n) = run
@@ -282,23 +273,38 @@ fn all_orders(runs: &[Run], switches: usize) -> usize {
     tried
 }
 
+/// `all_orders` of each, with the number of orders that there are, so that none gets lost without a word.
+fn no_order_loses_a_failure_or_shows_half_of_one(all: &[(&[Run], usize, usize)]) {
+    for &(runs, switches, orders) in all {
+        assert_eq!(all_orders(runs, switches), orders, "{runs:?}");
+    }
+}
+
+// Several tests, because each has 30 s, and CI's machines take ten times as long as a desktop to change between threads.
+
 #[test]
-fn no_order_of_runs_loses_a_failure_or_shows_half_of_one() {
-    use Run::{Killed, Load, Minute, Save};
-    let mut tried = 0;
-    for (runs, switches) in [
-        (&[Save(1), Load][..], 9),
-        (&[Save(1), Save(1)], 4),
-        (&[Save(1), Save(2), Load], 2),
-        // Stopped for a minute, so that a run that starts takes its temporary file away.
-        (&[Save(1), Minute, Load], 3),
-        (&[Save(1), Save(1), Minute, Load], 2),
-        (&[Save(1), Load, Minute, Load], 2),
-    ] {
-        tried += all_orders(runs, switches);
-    }
-    for steps in 0..8 {
-        tried += all_orders(&[Killed(1, steps), Save(1), Load], 1);
-    }
-    assert!(tried > 1_000, "{tried}");
+fn no_order_of_two_runs_loses_a_failure() {
+    no_order_loses_a_failure_or_shows_half_of_one(&[(&[Save(1), Load], 9, 13), (&[Save(1), Save(1)], 4, 362)]);
+}
+
+#[test]
+fn no_order_of_two_that_save_and_one_that_reads_loses_a_failure() {
+    no_order_loses_a_failure_or_shows_half_of_one(&[(&[Save(1), Save(2), Load], 2, 474)]);
+}
+
+/// Stopped for a minute, so that a run that starts takes its temporary file away.
+#[test]
+fn no_order_with_a_run_that_was_stopped_for_long_loses_a_failure() {
+    no_order_loses_a_failure_or_shows_half_of_one(&[(&[Save(1), Minute, Load], 3, 114), (&[Save(1), Load, Minute, Load], 2, 806)]);
+}
+
+#[test]
+fn no_order_with_two_runs_that_were_stopped_for_long_loses_a_failure() {
+    no_order_loses_a_failure_or_shows_half_of_one(&[(&[Save(1), Save(1), Minute, Load], 2, 3_108)]);
+}
+
+#[test]
+fn no_order_with_a_run_that_is_killed_loses_a_failure() {
+    let orders: Vec<usize> = (0..8).map(|steps| all_orders(&[Killed(1, steps), Save(1), Load], 1)).collect();
+    assert_eq!(orders, [7, 37, 43, 49, 54, 59, 60, 60]);
 }
