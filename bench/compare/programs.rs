@@ -1,6 +1,9 @@
 //! The programs that are timed, each in Rust and in rok, with the output both must print.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// One text of a program in both languages, and what it prints.
 pub(crate) struct Version {
@@ -28,9 +31,31 @@ pub(crate) fn all() -> Vec<Program> {
         fixed("fib", include_str!("../fib.rs"), include_str!("programs/fib.rok"), "9227465\n"),
         fixed("sieve", include_str!("programs/sieve.rs"), include_str!("programs/sieve.rok"), "3001134\n"),
         fixed("structs", include_str!("programs/structs.rs"), include_str!("programs/structs.rok"), "606417\n"),
+        generated("1k lines", 1_000),
         generated("10k lines", 10_000),
         generated("100k lines", 100_000),
     ]
+}
+
+/// A program that a checker must refuse: a function returns what isn't its type. The same text in both languages.
+pub(crate) fn with_a_type_error() -> Version {
+    let text = "fn wrong() -> i64 {\n    true\n}\n\nfn main() {}\n".to_owned();
+    Version { rust: text.clone(), rok: text, output: String::new() }
+}
+
+/// Writes each program to `dir`, which must exist, in both languages and with what it prints: `<name>.rs`, `<name>.rok`
+/// and `<name>.out`, with `-` for a space in the name. Gives the paths written.
+pub(crate) fn write(programs: &[Program], dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for program in programs {
+        let Version { rust, rok, output } = &program.base;
+        for (extension, text) in [("rs", rust), ("rok", rok), ("out", output)] {
+            let path = dir.join(format!("{}.{extension}", program.name.replace(' ', "-")));
+            fs::write(&path, text)?;
+            written.push(path);
+        }
+    }
+    Ok(written)
 }
 
 /// A program of many small functions with exactly `lines` lines of rok, the same for the same `lines`.

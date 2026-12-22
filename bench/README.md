@@ -310,8 +310,9 @@ pass over all tokens that notes the lines without a loop for each, 1.14 ms inste
 
 ## rok against rustc
 
-`cargo bench --bench compare` times rok and rustc on six programs: compile, rebuild after an edit, run,
-size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
+`cargo bench --bench compare` times rok and rustc on seven programs: compile, check, rebuild after an edit, run,
+size and memory, on macOS and on Linux, where `rok build` makes no dev builds yet and its rows say so. Programs, method, the
+baselines of both, where rok spends its time on Linux, and a proposal for a check in CI: [compare/README.md](compare/README.md).
 
 ## Macros
 
