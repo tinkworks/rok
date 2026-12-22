@@ -211,25 +211,26 @@ help less and less; what they wait for has not been measured.
 well, and all of it with the live view. A round has all five, in an order in which each comes as often after every
 other. It prints, for each, the median of the differences to "nothing" in the same round, and a 95% interval by rank.
 
-2026-12-21, 23:54 to 23:58 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 9 to 14 (other
-builds were running), rustc 1.100.1, `cargo bench --bench monitor`, three runs of 600 rounds. "Nothing" took 22.0 to 23.0 ms:
+One check takes about 35 ms, and a build under 50 ms never publishes. So a second build does the check ten times, in
+about 350 ms: it makes its file, publishes four times or so, and removes it.
 
-| On | Median difference | 95% intervals, all three runs |
-|---|---|---|
-| Nothing again: what the machine can show | −0.05% to +0.11% | −0.30% to +0.31% |
-| One run in 64 timed | −0.01% to +0.24% | −0.22% to +0.49% |
-| And the record | +0.16% to +0.22% | −0.04% to +0.44% |
-| And the live view | +0.04% to +0.34% (9 to 74 µs) | −0.19% to +0.54% |
+2026-12-22, 02:35 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 8 to 10 (other
+builds were running), rustc 1.100.1, `cargo bench --bench monitor`, three runs. The intervals span all three:
 
-**So it costs under 1%.** Single rounds differ far more: the middle half of the differences lies between −0.4
-and +0.5 ms. For a program of one function (2,000 rounds) all of it adds 8.8 to 9.6 µs, nearly all for
-starting the thread: about 0.1% of the 8 ms goal for `fib`. An earlier version, which always waited for that
-thread to end, cost 1.1% to 1.3% in runs that took "nothing" and "all" in turn, and 22 to 43 µs for one
-function, 193 µs at a load near 30.
+| On | One check, 600 rounds: median | 95% intervals | Ten checks, 100 rounds: median | 95% intervals |
+|---|---|---|---|---|
+| Nothing again | −0.02% to +0.23% | −0.24% to +0.37% | −0.17% to +0.38% | −0.69% to +0.73% |
+| One run in 64 timed | +0.15% to +0.50% | −0.05% to +0.71% | +0.02% to +0.34% | −0.32% to +0.52% |
+| And the record | +0.15% to +0.45% | −0.05% to +0.68% | +0.03% to +0.38% | −0.44% to +0.64% |
+| And the live view | +0.31% to +0.36% | +0.05% to +0.53% | +0.10% to +0.53% | −0.24% to +1.03% |
 
-A check this short publishes nothing. Making the file, publishing once and removing it takes 90 to 95 µs,
-publishing 40 counters 2.7 to 2.8 µs, both on the live view's own thread, and listing one process 24 to 25 µs
-(medians). What a build long enough to publish loses to that thread was not measured.
+**A build that doesn't publish pays under 1%.** For one that does, every median is under 0.6%, but "nothing again" differs
+nearly as much, and one of the three intervals reaches 1.03%. So under 1% is likely there, not shown.
+
+For a program of one function (2,000 rounds) all of it adds 9.4 to 10.9 µs, nearly all for starting the thread: about 0.1%
+of the 8 ms goal for `fib`. Making the file, publishing once and removing it takes 89 to 142 µs, publishing 40 counters
+2.6 to 2.8 µs, both on the live view's own thread, and listing one process 24 to 28 µs (medians). Several
+threads were not measured, nor the queries' counters, which can't be switched off.
 
 ## Code generation
 

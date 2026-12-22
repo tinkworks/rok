@@ -29,29 +29,32 @@ enum On {
     Live,
 }
 
-fn cold(text: &str, on: On, folder: &Path) -> (Duration, Option<BuildRecord>) {
-    let text = text.to_string();
+/// `times` checks from nothing, in one build.
+fn cold(text: &str, times: usize, on: On, folder: &Path) -> (Duration, Option<BuildRecord>) {
+    let texts = vec![text.to_string(); times];
     let t = Instant::now();
-    let recorder = match on {
+    let mut recorder = match on {
         On::Nothing | On::Sampling => None,
         On::Record => Some(Recorder::start()),
         On::Live => Some(Recorder::start_live(folder.to_path_buf())),
     };
-    let mut db = Db::new();
-    db.set_threads(1);
-    db.set_sample_every(if matches!(on, On::Nothing) { 0 } else { DEFAULT_SAMPLE_EVERY });
-    let Some(mut r) = recorder else {
-        db.set_source(PATH, text).expect(IN);
-        black_box(db.sync().check());
-        return (t.elapsed(), None);
-    };
-    r.phase(Phase::Read, || db.set_source(PATH, text).expect(IN));
-    let view = r.phase(Phase::Parse, || db.sync());
-    let n = r.phase(Phase::Check, || black_box(view.check()));
-    r.count("definitions", n as u64);
-    r.queries(&Stats::default(), &view.stats());
-    let record = black_box(r.finish());
-    (t.elapsed(), Some(record))
+    for text in texts {
+        let mut db = Db::new();
+        db.set_threads(1);
+        db.set_sample_every(if matches!(on, On::Nothing) { 0 } else { DEFAULT_SAMPLE_EVERY });
+        let Some(r) = &mut recorder else {
+            db.set_source(PATH, text).expect(IN);
+            black_box(db.sync().check());
+            continue;
+        };
+        r.phase(Phase::Read, || db.set_source(PATH, text).expect(IN));
+        let view = r.phase(Phase::Parse, || db.sync());
+        let n = r.phase(Phase::Check, || black_box(view.check()));
+        r.count("definitions", n as u64);
+        r.queries(&Stats::default(), &view.stats());
+    }
+    let record = recorder.map(|r| black_box(r.finish()));
+    (t.elapsed(), record)
 }
 
 /// The value a fraction `at` of the way through the sorted samples.
@@ -90,7 +93,7 @@ fn compare(what: &str, pairs: &[(Duration, Duration)]) {
 
 /// Compares a build without monitoring with itself and with each part of it, over `n` rounds of all of them, so that
 /// every comparison sees the same machine.
-fn rounds(what: &str, n: usize, text: &str, folder: &Path) {
+fn rounds(what: &str, n: usize, text: &str, times: usize, folder: &Path) {
     let ways = [
         ("nothing", On::Nothing),
         ("nothing again", On::Nothing),
@@ -104,7 +107,9 @@ fn rounds(what: &str, n: usize, text: &str, folder: &Path) {
         // leaves the machine otherwise than one without.
         let step = 1 + i / ways.len() % (ways.len() - 1);
         for k in (0..ways.len()).map(|k| (i + k * step) % ways.len()) {
-            took[k] = cold(text, ways[k].1, folder).0;
+            let (time, record) = cold(text, times, ways[k].1, folder);
+            assert_eq!(record.and_then(|r| r.not_published), None, "the folder is ours");
+            took[k] = time;
         }
         took
     };
@@ -130,9 +135,11 @@ fn main() {
     let large = program();
     let small = "fn main() {}\n";
 
-    println!("{}", cold(&large, On::Live, &folder).1.map_or_default(|r| r.text()));
-    rounds("100,000 lines", 600, &large, &folder);
-    rounds("one function", 2000, small, &folder);
+    println!("{}", cold(&large, 1, On::Live, &folder).1.map_or_default(|r| r.text()));
+    rounds("100,000 lines", 600, &large, 1, &folder);
+    // Long enough to publish: at 50 ms, and then ten times a second.
+    rounds("100,000 lines ten times", 100, &large, 10, &folder);
+    rounds("one function", 2000, small, 1, &folder);
 
     println!("publishing, which a build under 50 ms never does:");
     let row = |i| Row { name: format!("query.type_check.{i}"), unit: Unit::Count, value: i };

@@ -154,6 +154,55 @@ fn a_reader_never_sees_half_of_two_snapshots() {
     });
 }
 
+#[test]
+fn a_dead_process_is_not_running_for_two_readers_at_once() {
+    let folder = folder("two-readers");
+    drop(Publisher::open(&folder).unwrap());
+    let path = folder.join("9-0.live");
+    // What a killed process leaves, with a right header and no lock.
+    let left = b"rok-live\x01\0\0\0\0\0\0\0";
+    let start = std::sync::Barrier::new(2);
+    for _ in 0..500 {
+        fs::write(&path, left).unwrap();
+        mode(&path, 0o600);
+        let look = || {
+            start.wait();
+            let listing = list(&folder).unwrap();
+            (listing.running.len(), listing.unreadable.len())
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(look);
+            assert_eq!((look(), other.join().unwrap()), ((0, 0), (0, 0)));
+        });
+        assert!(!path.exists());
+    }
+
+    // For certain: a reader stopped while it looks, whose lock is shared.
+    fs::write(&path, left).unwrap();
+    mode(&path, 0o600);
+    let stopped = fs::File::open(&path).unwrap();
+    stopped.lock_shared().unwrap();
+    assert!(matches!(read(&folder, 9), Err(ReadError::Nobody)));
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_older_file_of_this_process_does_not_take_a_newer_one_with_it() {
+    let folder = folder("same-name");
+    let old = Publisher::open(&folder).unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    let mut new = Publisher::open(&folder).unwrap();
+    new.publish(&numbered(1)).unwrap();
+    drop(old);
+    let me = std::process::id();
+    assert_eq!(read(&folder, me).unwrap().started, 1);
+    // Nor does one that can't be read hide one that can.
+    let first = folder.join(format!("{me}-0.live"));
+    fs::rename(&first, folder.join(format!("{me}-1.live"))).unwrap();
+    fs::create_dir(&first).unwrap();
+    assert_eq!(read(&folder, me).unwrap().started, 1);
+}
+
 fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }

@@ -216,9 +216,10 @@ impl Snapshot {
         json_string(&mut out, &self.phase);
         let _ = write!(
             out,
-            ",\"started_unix_ns\":{},\"taken_unix_ns\":{},\"elapsed_ns\":{},\"in_phase_ns\":{},\"left_out\":{},\"rows\":",
-            self.started,
-            self.taken,
+            ",\"started_unix_ms\":{},\"taken_unix_ms\":{},\"elapsed_ns\":{},\"in_phase_ns\":{},\"left_out\":{},\"rows\":",
+            // Nanoseconds since 1970 are more than JavaScript's numbers hold exactly.
+            self.started / 1_000_000,
+            self.taken / 1_000_000,
             nanos(self.elapsed),
             nanos(self.in_phase),
             self.left_out
@@ -436,15 +437,15 @@ pub(super) mod tests {
 
     #[test]
     fn text_and_json() {
-        let mut s = numbered(1500);
+        let mut s = Snapshot { started: 3_999_999, taken: 4_000_000, ..numbered(1500) };
         s.rows.truncate(2);
         s.rows[1].name = "a\u{1b}[31m\"".into();
         let text = "compiler 7  running 1.50µs  check for 1.50µs\n          1500  counter 0\n        1.50µs  a\\u{1b}[31m\\\"\n";
         assert_eq!(s.text(), text);
         assert_eq!(
             s.json(),
-            "{\"format\":1,\"pid\":7,\"process\":\"compiler\",\"phase\":\"check\",\"started_unix_ns\":1500,\
-             \"taken_unix_ns\":1500,\"elapsed_ns\":1500,\"in_phase_ns\":1500,\"left_out\":0,\"rows\":[\
+            "{\"format\":1,\"pid\":7,\"process\":\"compiler\",\"phase\":\"check\",\"started_unix_ms\":3,\
+             \"taken_unix_ms\":4,\"elapsed_ns\":1500,\"in_phase_ns\":1500,\"left_out\":0,\"rows\":[\
              {\"name\":\"counter 0\",\"unit\":\"count\",\"value\":1500},\
              {\"name\":\"a\\u001b[31m\\\"\",\"unit\":\"ns\",\"value\":1500}]}"
         );

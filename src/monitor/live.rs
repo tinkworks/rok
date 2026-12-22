@@ -166,8 +166,11 @@ impl Publisher {
 
 impl Drop for Publisher {
     fn drop(&mut self) {
-        // One that can't be removed is found again as a dead process's.
-        let _ = fs::remove_file(&self.path);
+        // If the folder was deleted meanwhile, a later file of this process may have the name. One that can't be
+        // removed is found again as a dead process's.
+        if is_at(&self.file, &self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -238,12 +241,15 @@ pub fn read(folder: &Path, pid: u32) -> Result<Snapshot, ReadError> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(ReadError::Nobody),
         owner => owner?,
     };
+    let mut why = ReadError::Nobody;
     for (_, path) in files(folder)?.iter().filter(|(p, _)| *p == pid) {
-        if let Some(snapshot) = read_file(&owner, pid, path)? {
-            return Ok(snapshot);
+        match read_file(&owner, pid, path) {
+            Ok(Some(snapshot)) => return Ok(snapshot),
+            Ok(None) => {}
+            Err(e) => why = e,
         }
     }
-    Err(ReadError::Nobody)
+    Err(why)
 }
 
 /// Opens the file of a running process. None if the process is gone, and then its file is too.
@@ -261,14 +267,19 @@ fn open_live(folder: &Metadata, path: &Path) -> Result<Option<File>, ReadError> 
         Ok(file) => file,
         Err(e) => return gone(e),
     };
-    match file.try_lock() {
+    // Shared, so that only the writer's lock is in the way: another reader's must not pass for a living process.
+    match file.try_lock_shared() {
         Err(TryLockError::WouldBlock) => Ok(Some(file)),
         // Without locks nobody can tell a dead process's file, so it is reported and stays.
         Err(TryLockError::Error(e)) => Err(ReadError::Io(e)),
         Ok(()) => {
-            // Under the lock, so that nobody else removes a new file of the same name.
+            // Another reader may remove it first. A new file of this name needs the dead process's id given out again,
+            // so none comes between the look and the removal.
             if is_at(&file, path) {
-                fs::remove_file(path)?;
+                match fs::remove_file(path) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
             }
             Ok(None)
         }

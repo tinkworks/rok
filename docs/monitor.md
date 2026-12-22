@@ -17,32 +17,36 @@ from the counters of [query.md](query.md), and the parts of the link, from `link
 `BuildRecord`, which prints as text or as JSON:
 
 ```text
-build              27.49ms  100.0%
-  read              4.12µs    0.0%
-  parse             8.54ms   31.1%
-  check            18.90ms   68.8%
-  other            47.46µs    0.2%
+build              42.20ms  100.0%
+  read              5.75µs    0.0%
+  parse             9.16ms   21.7%
+  check            25.67ms   60.8%
+  other             7.36ms   17.4%
 definitions          10526
 query                asked  reused       ran   cut off    run time
-  parse_file             1    0.0%         1         0     ~5.08ms
-  items                  1    0.0%         1         0     ~2.87ms
-  def_form           21052   50.0%     10526         0     ~8.69ms
-  signature          10526    0.0%     10526         0     ~9.80ms
-  resolve            10526    0.0%     10526         0     ~6.78ms
-  type_check         10526    0.0%     10526         0    ~19.35ms
-  codegen            10526    0.0%     10526         0    ~21.24ms
+  parse_file             1    0.0%         1         0     ~5.15ms
+  items                  1    0.0%         1         0     ~3.28ms
+  def_form           31578   66.6%     10526         0     ~8.33ms
+  signature          19737   46.6%     10526         0     ~1.15ms
+  resolve            10526    0.0%     10526         0     ~4.17ms
+  type_check         10526    0.0%     10526         0    ~30.98ms
 ```
 
 - Phases are wall time on the thread that runs the build. `other` is what is in no phase, so the lines add up.
 - A query's `run time` is an estimate from one run in 64, summed over all threads, and has in it the queries it
-  calls. So those lines don't add up, and with several threads one can exceed the build.
+  calls. So those lines don't add up, and with several threads one can exceed the build. The estimate can also be off
+  when a program repeats itself: above, `type_check` shows more than all of `check` took on one thread. The
+  likely reason is that every eighth item of that generated program is a struct, and 64 is a multiple of eight.
 - A process that builds many times, such as the language server, gives `queries` the counters from before the build.
 
 The example is one cold check of the 100k-line program in bench/README.md, which stops before the link, printed by
-`cargo bench --bench monitor` (2026-12-21, 23:45 UTC, Apple M3 Max, 1-minute load 24).
+`cargo bench --bench monitor` (2026-12-22, 02:45 UTC, Apple M3 Max, 1-minute load 10). Its `other` is mostly freeing
+the database.
 
-**Cost.** Two clock reads a phase, one query run in 64 timed, and one thread that sleeps. Together they took 0.04%
-to 0.34% of that check, with 95% intervals up to 0.54% ([bench](../bench/README.md), "Monitoring").
+**Cost.** Two clock reads a phase, one query run in 64 timed, and one thread that sleeps. Together they took 0.31%
+to 0.36% of a check of 35 ms, with 95% intervals up to 0.53%. That build is too short to publish. One of 350 ms, which
+does, lost 0.10% to 0.53%, with one interval up to 1.03%: likely under 1%, not shown
+([bench](../bench/README.md), "Monitoring").
 
 ## Reading a process while it runs
 
@@ -69,8 +73,9 @@ reader would stay as it is, since reading a mapped file with `pread` sees the sa
 
 **When.** The compiler starts a thread that waits 50 ms and then publishes every 100 ms. A shorter build ends first
 and touches no file: nobody could have looked at it. The thread also means that a slow disk doesn't hold up a phase,
-though the end of the build waits for a write that has begun. A build that can't publish goes on, and its record
-says why (`not_published`).
+though the end of the build waits for a write that has begun and for the file to go: at most 100 ms, even if the
+disk hangs, and the record counts it in `other`. A build that can't publish goes on, and its record says why
+(`not_published`).
 
 **The file,** format 1, little-endian:
 
@@ -90,9 +95,10 @@ length (`u8`) and UTF-8.
   the highest number. So a half-written slot, seen by a reader or left by a kill, costs one publication and never
   shows a mixture. If both are torn, because two publications passed during one read, the reader looks again, up to
   100 times, and then says `damaged`.
-- **Dead processes.** The writer holds a lock on its file (`flock`), and the system drops it however the process
-  ends. A file that can be locked is a dead process's: whoever lists or publishes next removes it. The process id in
-  the name decides nothing, as ids are given out again.
+- **Dead processes.** The writer holds an exclusive lock on its file (`flock`), and the system drops it however the
+  process ends. Readers try a shared one, so that they never take each other for the writer: a reader who gets it
+  has found a dead process's file, and removes it. The process id in the name decides nothing, as ids are given out
+  again.
 - **Other users.** The folder must be a real folder, not a link, closed to others (0700), or nothing is published or
   read. A file must be plain, closed to others and owned by the folder's owner; any other is reported and stays.
   Root doesn't publish in another user's folder, nor make one there: that user could then never publish.
@@ -101,8 +107,10 @@ length (`u8`) and UTF-8.
 - **No room.** Rows that don't fit in the slot are counted, and the reader says so.
 
 What it doesn't do: a process that runs while its cache folder is deleted is no longer seen; two processes with
-different `ROK_CACHE` don't see each other; and on a file system without locks nothing is published. Windows has no
-live view yet, only the record.
+different `ROK_CACHE` don't see each other; on a file system without locks nothing is published (NFS is not tried).
+A program that forks without starting another program shares its lock with the child, so it seems to run for as long
+as the child does. Under a file size limit (`ulimit -f`) below about 33 KB the system may kill a process that
+publishes. Windows has no live view yet, only the record.
 
 ## Open
 
@@ -123,8 +131,8 @@ would show them move.
 Nothing here is built. The aim is stacks from every running rok program, all the time, under 1% of its run time.
 
 **The budget decides the rate.** 1% is 10 ms of each second of a running thread. At 250 samples a second that leaves
-40 µs a sample, at 1,000 only 10 µs. On macOS a sampler thread that suspends one busy thread, walks its 31 frames and
-resumes it held it for 17 to 36 µs, with a median of 20 µs:
+40 µs a sample, at 1,000 only 10 µs. On macOS a sampler thread that suspends one busy thread, walks its 31 frames
+and resumes it held it for 17 to 36 µs, with a median of 20 µs:
 
 | Asked for | Samples taken a second | Time held | Work lost |
 |---|---|---|---|
@@ -134,9 +142,12 @@ resumes it held it for 17 to 36 µs, with a median of 20 µs:
 (2026-12-21, 23:32 UTC, Apple M3 Max, macOS 26.6.2, 1-minute load 9 to 10, six runs of 1.5 s each, with a C program
 written for this and not kept: `thread_suspend`, `thread_get_state`, a walk by frame pointer, `thread_resume`.)
 
-So **the proposal is 200 samples a second for each running thread,** and not the thousand of #15's upper end. Five
-seconds then give a thousand samples, enough to see what takes 1% of the time. The interval varies by a random part,
-so that a program that does something every 5 ms isn't always caught in the same place.
+So **the proposal is at most 200 samples a second for each running thread,** and not the thousand of #15's upper
+end. That is close to the limit: the time held stayed under 0.71%, and the most work lost in one run was 1.0%.
+Stacks can also be deeper than these 31 frames, and one sampler thread serves every thread, whose own time isn't
+counted here. So the sampler times itself, and takes fewer samples when they hold a thread for more than 0.5% of its
+time. Five seconds then give a thousand samples, enough to see what takes 1% of the time. The interval varies by a
+random part, so that a program that does something every 5 ms isn't always caught in the same place.
 
 ### Taking a sample
 
@@ -163,6 +174,18 @@ bounds, and higher than the one before, and stops otherwise. The bounds come fro
 the return address is in x30, not in a frame. Without care the sample loses its caller. The artifacts record both
 ranges (`src/artifact.rs`), so the sampler stores x30 beside the program counter, and whoever reads the sample
 decides with that table, later and outside the program.
+
+- **Code that isn't rok's,** such as libc's `write`, is in no table, and may have no frame: then only x30 names the
+  rok function that called it. The reader takes x30 as the caller if it points into rok code right after a call, and
+  isn't already the return address in the first frame record. When libc has made a frame, x30 may be left from a
+  call that has returned, so such a caller is marked as likely, not certain.
+- **On x86_64** there is no x30: a call puts the return address on the stack. Before `push rbp`, and after the
+  `pop`, it is the word at rsp, and between `push rbp` and `mov rbp, rsp` the one above it. So the sampler stores
+  the two words at rsp, if they are inside the stack's bounds, and the reader picks by the table. In code without a
+  table it applies the same test as for x30.
+- **Signed return addresses.** Libraries on arm64 Linux may sign theirs, and the signature sits in the address's top
+  bits. The sampler removes it before it counts equal stacks. On macOS the review of this design found none in an
+  arm64 process.
 
 **Naming comes last, and elsewhere.** The program stores addresses. The reader turns them into definitions from the
 executable's symbols and the address it was loaded at. A function patched in place while the program runs (#7) needs

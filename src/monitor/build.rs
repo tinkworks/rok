@@ -106,7 +106,7 @@ impl BuildRecord {
         out
     }
 
-    /// One JSON object, times in nanoseconds.
+    /// One JSON object, times in nanoseconds. A query's `estimated_ns` is null when no run was timed.
     pub fn json(&self) -> String {
         let mut out = format!("{{\"format\":1,\"total_ns\":{},\"phases\":", nanos(self.total));
         let time = |out: &mut String, (name, d): (&str, Duration)| {
@@ -121,10 +121,11 @@ impl BuildRecord {
         });
         out.push_str(",\"queries\":");
         json_list(&mut out, &self.queries, |out, (kind, s)| {
+            let estimated = if s.timed == 0 { "null".to_string() } else { nanos(s.estimated_time()).to_string() };
             let _ = write!(
                 out,
                 "{{\"name\":\"{}\",\"hits\":{},\"verified\":{},\"loaded\":{},\"executed\":{},\"cut_off\":{},\
-                 \"timed\":{},\"timed_ns\":{},\"estimated_ns\":{}}}",
+                 \"timed\":{},\"timed_ns\":{},\"estimated_ns\":{estimated}}}",
                 kind.name(),
                 s.hits,
                 s.verified,
@@ -132,8 +133,7 @@ impl BuildRecord {
                 s.executed,
                 s.cut_off,
                 s.timed,
-                s.timed_nanos,
-                nanos(s.estimated_time())
+                s.timed_nanos
             );
         });
         out.push_str(",\"not_published\":");
@@ -228,9 +228,12 @@ impl Recorder {
         self.show();
     }
 
-    /// A count of the whole build. The name is the compiler's own, never the program's.
+    /// Sets a count of the whole build. The name is the compiler's own, never the program's.
     pub fn count(&mut self, name: &'static str, n: u64) {
-        self.record.counts.push((name, n));
+        match self.record.counts.iter_mut().find(|(known, _)| *known == name) {
+            Some(count) => count.1 = n,
+            None => self.record.counts.push((name, n)),
+        }
         self.show();
     }
 
@@ -241,16 +244,17 @@ impl Recorder {
         }
     }
 
-    /// Ends the build. Others no longer see it.
+    /// Ends the build. Others no longer see it. The time it takes to stop showing it counts, as part of `other`; that
+    /// is at most 100 ms, even if the disk hangs.
     pub fn finish(self) -> BuildRecord {
         let mut record = self.record;
-        record.total = self.start.elapsed();
         #[cfg(unix)]
         if let Some(live) = self.live
             && let Err(e) = live.stop()
         {
             record.not_published = Some(e.to_string());
         }
+        record.total = self.start.elapsed();
         record
     }
 }
@@ -261,8 +265,8 @@ impl Recorder {
 mod live {
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use super::{BuildRecord, link_parts};
@@ -271,6 +275,9 @@ mod live {
 
     pub(super) const AFTER: Duration = Duration::from_millis(50);
     pub(super) const EVERY: Duration = Duration::from_millis(100);
+    /// How long the end of a build waits for a write that has begun, and for the file to go: a thousand times what they
+    /// take. Then the thread is left behind, and what it wrote is a dead process's file once this one ends.
+    pub(super) const PATIENCE: Duration = Duration::from_millis(100);
 
     #[derive(Debug)]
     struct State {
@@ -297,7 +304,8 @@ mod live {
     #[derive(Debug)]
     pub(super) struct Live {
         shared: Arc<Shared>,
-        thread: Option<JoinHandle<io::Result<()>>>,
+        /// What came of it, once the thread has removed its file.
+        ended: Option<Receiver<io::Result<()>>>,
     }
 
     impl Live {
@@ -305,9 +313,12 @@ mod live {
             let state = State { done: false, publishing: false, phase: "", since: start, rows: Vec::new() };
             let shared = Arc::new(Shared { state: Mutex::new(state), stopped: Condvar::new() });
             let theirs = Arc::clone(&shared);
-            let thread =
-                std::thread::Builder::new().name("rok-live".into()).spawn(move || publish(&theirs, &folder, start, after, every))?;
-            Ok(Live { shared, thread: Some(thread) })
+            let (tell, ended) = sync_channel(1);
+            std::thread::Builder::new().name("rok-live".into()).spawn(move || {
+                // Nobody listens after a short build.
+                let _ = tell.send(publish(&theirs, &folder, start, after, every));
+            })?;
+            Ok(Live { shared, ended: Some(ended) })
         }
 
         pub(super) fn enter(&self, phase: &'static str, at: Instant) {
@@ -322,7 +333,16 @@ mod live {
 
         #[cfg(test)]
         pub(super) fn is_finished(&self) -> bool {
-            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+            // The thread holds the other.
+            Arc::strong_count(&self.shared) == 1
+        }
+
+        /// One whose thread never comes back from a write.
+        #[cfg(test)]
+        pub(super) fn stuck() -> (Self, std::sync::mpsc::SyncSender<io::Result<()>>) {
+            let state = State { done: false, publishing: true, phase: "", since: Instant::now(), rows: Vec::new() };
+            let (tell, ended) = sync_channel(1);
+            (Live { shared: Arc::new(Shared { state: Mutex::new(state), stopped: Condvar::new() }), ended: Some(ended) }, tell)
         }
 
         pub(super) fn stop(mut self) -> io::Result<()> {
@@ -330,7 +350,7 @@ mod live {
         }
 
         fn end(&mut self) -> io::Result<()> {
-            let Some(thread) = self.thread.take() else { return Ok(()) };
+            let Some(ended) = self.ended.take() else { return Ok(()) };
             let publishing = {
                 let mut state = self.shared.lock();
                 state.done = true;
@@ -341,7 +361,11 @@ mod live {
                 // It has nothing to tidy up and ends by itself: a short build doesn't wait for it to be scheduled.
                 return Ok(());
             }
-            thread.join().unwrap_or_else(|_| Err(io::Error::other("the thread that shows it panicked")))
+            match ended.recv_timeout(PATIENCE) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "the disk took too long")),
+                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the thread that shows it panicked")),
+            }
         }
     }
 
@@ -414,6 +438,7 @@ mod tests {
             r.phase(Phase::Read, || db.set_source("a.rok", text.into()).unwrap());
             let view = r.phase(Phase::Parse, || db.sync());
             let n = r.phase(Phase::Check, || view.check());
+            r.count("definitions", 0);
             r.count("definitions", n as u64);
             r.queries(&before, &view.stats());
             r.finish()
@@ -424,14 +449,14 @@ mod tests {
     fn a_build_is_recorded_apart_from_the_one_before_it() {
         let [cold, edit] = builds();
         let query = |r: &BuildRecord, kind| r.queries.iter().find(|(k, _)| *k == kind).unwrap().1;
-        assert_eq!((query(&cold, QueryKind::Codegen).executed, query(&cold, QueryKind::Codegen).reused()), (2, 0));
-        assert_eq!((query(&edit, QueryKind::Codegen).executed, query(&edit, QueryKind::Codegen).reused()), (1, 1));
+        assert_eq!((query(&cold, QueryKind::TypeCheck).executed, query(&cold, QueryKind::TypeCheck).reused()), (2, 0));
+        assert_eq!((query(&edit, QueryKind::TypeCheck).executed, query(&edit, QueryKind::TypeCheck).reused()), (1, 1));
         assert_eq!(edit.counts, [("definitions", 2)]);
         for r in [&cold, &edit] {
             assert_eq!(r.phases.iter().map(|p| p.phase).collect::<Vec<_>>(), [Phase::Read, Phase::Parse, Phase::Check]);
             assert_eq!(r.phases.iter().map(|p| p.time).sum::<Duration>() + r.other(), r.total);
         }
-        assert!(edit.text().contains("codegen"), "{}", edit.text());
+        assert!(edit.text().contains("type_check"), "{}", edit.text());
     }
 
     #[test]
@@ -472,6 +497,10 @@ not shown live: no \"room\"
             r#""not_published":"no \"room\""}"#
         );
         assert_eq!(record.json(), json);
+        let untimed = QueryStats { timed: 0, timed_nanos: 0, ..resolve };
+        let record = BuildRecord { queries: vec![(QueryKind::Resolve, untimed)], ..record };
+        assert!(record.json().contains(r#""estimated_ns":null"#));
+        assert!(record.text().contains("  -\n"));
     }
 
     #[cfg(unix)]
@@ -518,6 +547,18 @@ not shown live: no \"room\"
             let r = Recorder::start_live_after(folder.clone(), Duration::from_hours(1), Duration::from_hours(1));
             drop(r);
             assert!(!folder.exists());
+        }
+
+        #[test]
+        fn a_disk_that_hangs_holds_the_end_up_only_so_long_and_that_counts() {
+            let mut r = Recorder::start();
+            let (live, _never) = crate::monitor::build::live::Live::stuck();
+            r.live = Some(live);
+            let start = Instant::now();
+            let record = r.finish();
+            assert!(start.elapsed() < Duration::from_mins(1));
+            assert!(record.total >= crate::monitor::build::live::PATIENCE, "{:?}", record.total);
+            assert_eq!(record.not_published.unwrap(), "the disk took too long");
         }
 
         #[test]
