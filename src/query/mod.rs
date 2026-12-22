@@ -47,6 +47,8 @@ mod tests {
     use crate::syntax::{Event, Kind, NodeId, Tree, lex, parse};
     use crate::testgen::typed;
 
+    mod moves;
+
     /// `SplitMix64`: enough randomness for test input, and no dependency.
     struct Rng(u64);
 
@@ -1290,11 +1292,10 @@ fn {b}() -> i64 {{ 1 }}
         let changed: Vec<usize> = (0..ka.len()).filter(|&i| ka[i] != kb[i]).map(|i| i / 2).collect();
         assert_eq!(changed, [6, 6], "only f6's results are named anew");
 
-        // The same text under another path is another definition: a result may name its file.
+        // The same definitions in another file are the same.
         let mut c = Db::new();
         c.set_source("src/other.rok", main).unwrap();
-        let kc = keys(&mut c, "src/other.rok");
-        assert!(ka.iter().zip(&kc).all(|(a, c)| a != c));
+        assert_eq!(ka, keys(&mut c, "src/other.rok"));
     }
 
     #[test]

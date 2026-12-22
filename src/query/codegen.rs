@@ -3,11 +3,11 @@
 
 use std::borrow::Cow;
 
-use super::db::{Db, DefId, KeyName, QueryKind};
+use super::db::{Db, DefId, QueryKind};
 use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
-use super::store::{Bytes, Codec, Persist, put_key};
+use super::store::{Codec, Persist, put_def, take_def};
 use crate::artifact::{ArtifactError, Artifacts, Origin, SymbolId};
 use crate::codegen::quick::{Error, Object, Quick};
 use crate::target::Target;
@@ -91,18 +91,6 @@ impl Persist for Generated {
     fn read(db: &Db, bytes: &[u8]) -> Option<Self> {
         Some(Generated(Ok(Object::read(db, bytes)?)))
     }
-}
-
-fn put_def(db: &Db, def: DefId, out: &mut Vec<u8>) {
-    put_key(out, KeyName::Def(db.def_key(def)));
-}
-
-/// Reads what [`put_def`] wrote, for a definition this database knows.
-fn take_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
-    let mut rest = Bytes(from);
-    let key = rest.key().filter(|k| matches!(k, KeyName::Def(_)))?;
-    *from = rest.0;
-    db.find_key(key).map(DefId)
 }
 
 impl Value for Object {
