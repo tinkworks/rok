@@ -476,7 +476,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
             }
             let gap = tokens.trivia_before(t);
             if gap.start != gap.end || rng.below(4) == 0 {
-                out.push_str(rng.pick(&[" ", "\n", "\n\n\t", " // c, )\n", "/* } */", "  /* a /* b */ */ "]));
+                out.push_str(rng.pick(&[" ", "\n", "\n\n\t", " // c, )\n", "/* } */", "  /* a /* b */ */ ", " /* \u{202E} */ "]));
             }
             out.push_str(tree.token_text(text, t));
         }
@@ -887,6 +887,47 @@ fn {b}() -> i64 {{ 1 }}
             })
             .collect();
         assert_eq!(names.len(), strings.len() + 2);
+    }
+
+    /// A text-direction character in a comment is an error of the file and of no definition: with it or without,
+    /// a definition's results are a cold build's, warm or from a store that the other text filled.
+    #[test]
+    fn an_error_in_a_comment_is_the_files_and_changes_no_result() {
+        for text in [
+            "fn f() { /* @ */ }\nfn g() { f(); }\n",
+            "fn f(/* @ */) { }\nfn g() { f(); }\n",
+            "fn f(a: i64, /* @ */) { }\nfn g() { f(1); }\n",
+            "struct S { x: i64 // @\n}\nfn g(s: S) -> i64 { s.x }\n",
+            // With an error that is the definition's too.
+            "fn f() { /* @ */ let x = ; }\nfn g() { f(); }\n",
+        ] {
+            let [bad, good] = ["\u{202E}", "x"].map(|c| text.replace('@', c));
+            for (from, to) in [(&bad, &good), (&good, &bad)] {
+                let store = Arc::new(MemStore::default());
+                let (mut warm, defs) = one_file(from);
+                warm.set_store(store.clone());
+                check(&mut warm, from);
+                let before = warm.stats();
+                check(&mut warm, to);
+                assert_eq!(delta(&warm, &before, QueryKind::TypeCheck).executed, 0, "{to}");
+                let files = BTreeMap::from([("a.rok".to_string(), to.clone())]);
+                let (mut fresh, mut stored) = (cold(&files), cold(&files));
+                stored.set_store(store);
+                let (warm, fresh, stored) = (warm.sync(), fresh.sync(), stored.sync());
+                stored.check();
+                for &def in &defs {
+                    let want = fresh.type_check(def).unwrap();
+                    assert_eq!(want.broken, text.contains("= ;") && def == defs[0], "{to}");
+                    for view in [warm, stored] {
+                        assert_eq!(view.type_check(def).unwrap(), want, "{to}");
+                        assert_eq!(view.signature(def).unwrap(), fresh.signature(def).unwrap(), "{to}");
+                    }
+                }
+                assert!(stored.stats().get(QueryKind::TypeCheck).loaded > 0);
+                let errors = |view: View<'_>| view.parse_file(FileId(0)).unwrap().tree.as_ref().unwrap().diagnostics().len();
+                assert_eq!(errors(warm), usize::from(*to == bad) + usize::from(text.contains("= ;")), "the file still says so");
+            }
+        }
     }
 
     /// A string's text is in the body, so an edit of nothing else makes a new one.

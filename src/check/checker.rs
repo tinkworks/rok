@@ -48,7 +48,9 @@ pub(crate) fn check<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId, sig: &
             }
         }
     }
-    let syntax = !ast.tree.diagnostics().is_empty();
+    #[cfg(test)]
+    super::tests::spoil(&mut body);
+    let syntax = ast.errors().next().is_some();
     if syntax {
         without_consequences(ast, &mut wrong);
     }
@@ -225,7 +227,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             todo: room.todo,
             guesses: room.guesses,
             wrong: Vec::new(),
-            clean: !sig.broken && names.diagnostics.is_empty() && ast.tree.diagnostics().is_empty(),
+            clean: !sig.broken && names.diagnostics.is_empty() && ast.errors().next().is_none(),
         }
     }
 
