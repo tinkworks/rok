@@ -12,6 +12,7 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Names and types](docs/types.md)
 - [The `rok` commands, `--json` and `rok mcp`](docs/cli.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
+- [The language server](docs/lsp.md)
 - [The query core](docs/query.md)
 - [The shared cache](docs/cache.md)
 - [The arm64 machine layer](docs/codegen.md)
