@@ -420,7 +420,7 @@ fn the_file_system_is_that_of_the_nearest_mount() {
                  devfs on /dev (devfs, local, nobrowse)\n\
                  /dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)\n\
                  /dev/disk5s1 on /Volumes/Build (hfs, local, nodev, nosuid, journaled)\n";
-    assert_eq!(file_system(macos, Path::new("/System/Volumes/Data/Users/a")).as_deref(), Some("apfs"));
+    assert_eq!(file_system(macos, Path::new("/System/Volumes/Data/some/folder")).as_deref(), Some("apfs"));
     assert_eq!(file_system(macos, Path::new("/Volumes/Build/rok")).as_deref(), Some("hfs"));
     assert_eq!(file_system("", Path::new("/x")), None);
 }
