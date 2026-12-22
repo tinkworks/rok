@@ -22,7 +22,8 @@ pub enum Rt {
     /// x0, x1: a string's address and length. Writes it and a newline to the output.
     Print,
     /// x0, x1: a value, and its length if it is a string. x2: which [`Shown`] it is. x3, x4: the place and the name of the
-    /// definition, as `Panic` has them in x3 and x2. Writes them on a line of the error output. If that fails, the program goes on.
+    /// definition, as `Panic` has them in x3 and x2. Writes them on a line of the error output. If that gives an
+    /// error, the program goes on.
     Debug,
     /// x0, x1: how many elements, and the bytes of each. Gives the address of that much memory, all zeros, on pages of
     /// its own that are never given back. Or 0, if the size is over 64 bits or the system refuses it:
@@ -102,7 +103,10 @@ pub enum Shown {
 
 /// A set of the runtime's functions. Each thread's assembler has one; the program needs all of them together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Used(u16);
+pub struct Used(u32);
+
+/// Each has a bit of its own.
+const _: () = assert!(Rt::ALL.len() <= u32::BITS as usize);
 
 impl Used {
     pub(super) fn insert(&mut self, rt: Rt) {
@@ -312,7 +316,8 @@ fn say(a: &mut Asm, text: &str) {
     a.call_runtime(Rt::Write);
 }
 
-/// `debug at node N of NAME: VALUE`. A write that fails changes nothing: a program doesn't end because nobody looks.
+/// `debug at node N of NAME: VALUE`. A write that gives an error changes nothing. As with `print`, the system ends a program that writes
+/// to a pipe whose reader has gone, by `SIGPIPE`.
 fn debug(a: &mut Asm) {
     let (value, len, kind, node, name) = (X19, X20, X21, X22, X23);
     for (to, from) in [(value, X0), (len, X1), (kind, X2), (node, X3), (name, X4)] {

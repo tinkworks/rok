@@ -1170,6 +1170,15 @@ fn main() -> i64 {
 }
 ";
 
+    /// Shows more than an answer in JSON keeps, and then stops itself.
+    const FLOOD: &str = "fn main() {
+    let mut i = 0;
+    while i < 5000 { debug(i); i += 1; }
+    let big = 9223372036854775807;
+    debug(big + i);
+}
+";
+
     /// Its bytes, for the files in this order.
     fn linked(files: &[(&str, &str)]) -> Vec<u8> {
         let mut program = Program::new();
@@ -1419,7 +1428,7 @@ fn main() -> i64 {
         use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
         use std::time::{Duration, Instant};
 
-        use super::{BOUNDS, DEBUG, OVERFLOW, all, dir};
+        use super::{BOUNDS, DEBUG, FLOOD, OVERFLOW, all, dir};
 
         const TRAPPED: Option<i32> = Some(128 + 5);
 
@@ -1493,14 +1502,24 @@ fn main() -> i64 {
             ignore = "needs macOS on Apple silicon: it runs the linked file"
         )]
         fn a_stopped_program_says_where_on_macos() {
-            let d = Folder::new("mac-stopped", &[("bounds.rok", BOUNDS), ("overflow.rok", OVERFLOW), ("shown.rok", DEBUG)]);
+            let files = [("bounds.rok", BOUNDS), ("flood.rok", FLOOD), ("overflow.rok", OVERFLOW), ("shown.rok", DEBUG)];
+            let d = Folder::new("mac-stopped", &files);
             let (code, stdout, stderr) = said(&d.rok(&["run", "bounds.rok"]));
             assert_eq!((code, stdout), (TRAPPED, "7\n".repeat(10)));
             assert_eq!(
                 stderr,
                 "bounds.rok:3:5: error: the program stopped in `at`: index out of bounds\n3 |     items[i]\n  |     ^^^^^^^^\n"
             );
-            assert!(said(&d.rok(&["run", "overflow.rok"])).2.starts_with("overflow.rok:1:63: error: the program stopped in `main`"));
+            // However much it wrote before.
+            let stderr = said(&d.rok(&["run", "flood.rok"])).2;
+            let (shown, why) = stderr.split_at(stderr.find("flood.rok:5:11: error: ").unwrap());
+            assert!(shown.lines().count() == 5000 && shown.ends_with("flood.rok:3:22: debug: 4999\n"));
+            assert!(why.starts_with("flood.rok:5:11: error: the program stopped in `main`: integer overflow\n"), "{why}");
+            let json = said(&d.rok(&["run", "--json", "flood.rok"])).1;
+            for part in [r#""line":5,"column":11}"#, "the program stopped in `main`: integer overflow", r#""program_exit":133,"#] {
+                assert!(json.contains(part), "{part} is not in {json}");
+            }
+            assert!(!json.contains(r#""output_omitted":0"#));
             let json = said(&d.rok(&["run", "--json", "overflow.rok"])).1;
             for part in
                 [r#""exit":133,"#, r#""line":1,"column":63}"#, r#""program_exit":133,"stdout":"é\n","stderr":"panic: integer overflow"#]
@@ -1510,6 +1529,11 @@ fn main() -> i64 {
             // `rok run` puts the place in front of what `debug` shows.
             let shown = "shown.rok:6:5: debug: é: 1\n2\nshown.rok:2:5: debug: 18446744073709551615\nshown.rok:2:5: debug: 7\nshown.rok:9:5: debug: true\n";
             assert_eq!(said(&d.rok(&["run", "shown.rok"])), (Some(3), "é\n".into(), shown.into()));
+            // Nobody reads that any more: rok still does, so the program goes on.
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let unseen = d.command(env!("CARGO_BIN_EXE_rok")).args(["run", "shown.rok"]).stderr(writer).output().unwrap();
+            assert_eq!(said(&unseen), (Some(3), "é\n".into(), String::new()));
             let json = said(&d.rok(&["run", "--json", "shown.rok"])).1;
             assert!(json.contains(&format!("\"stderr\":\"{}\"", shown.replace('\n', "\\n"))), "{json}");
             let stderr = said(&d.command(d.built("shown")).output().unwrap()).2;

@@ -186,18 +186,20 @@ pub(crate) struct Ended {
     pub(crate) how: How,
 }
 
-/// What the system does with writes to the output.
+/// What the system does with writes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Writes {
     /// The most bytes it takes at once.
     pub(crate) most: usize,
-    /// How many writes work before all fail, and what those give.
+    /// How many writes to the output work before all fail, and what those give.
     pub(crate) works: usize,
     pub(crate) then: i64,
+    /// What each write to the error output gives if none works.
+    pub(crate) errors: Option<i64>,
 }
 
 impl Writes {
-    pub(crate) const ALL: Self = Self { most: usize::MAX, works: usize::MAX, then: -1 };
+    pub(crate) const ALL: Self = Self { most: usize::MAX, works: usize::MAX, then: -1, errors: None };
 }
 
 /// The lowest `bits` of `x`, with copies of the highest of them above.
@@ -609,7 +611,9 @@ pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Mac
                             output.extend_from_slice(bytes);
                             bytes.len() as u64
                         }
+                        2 if writes.errors.is_some() => writes.errors.unwrap().cast_unsigned(),
                         2 => {
+                            let bytes = &bytes[..bytes.len().min(writes.most)];
                             errors.extend_from_slice(bytes);
                             bytes.len() as u64
                         }

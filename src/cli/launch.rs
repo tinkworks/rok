@@ -42,7 +42,8 @@ pub(super) struct Ended {
     pub(super) code: u8,
     signal: Option<i32>,
     stopped: Option<Stopped>,
-    /// The line about why it stopped, if that was the last thing it wrote to its error output. Not printed yet.
+    /// As text, the last line of its error output if that says why it stopped, not printed yet. Else its last line, cut if it is longer
+    /// than [`LONGEST`].
     last: Vec<u8>,
     stdout: Kept,
     stderr: Kept,
@@ -59,6 +60,14 @@ impl Ended {
         }
         fields.push(("timed_out", matches!(self.stopped, Some(Stopped::Limit(_))).into()));
         fields
+    }
+
+    /// Why it stopped itself, if it did. A trap ends it then: before another signal, such as that of a full stack, the last line may be
+    /// one that the program wrote with `debug`.
+    fn stop(&self) -> Option<Stop<'_>> {
+        /// `SIGILL` and `SIGTRAP`.
+        const TRAPS: [i32; 2] = [4, 5];
+        self.signal.filter(|signal| TRAPS.contains(signal)).and_then(|_| Stop::read(&self.last))
     }
 }
 
@@ -147,7 +156,7 @@ fn print(bytes: Vec<u8>) {
     let _ = io::stderr().lock().write_all(&bytes);
 }
 
-/// The longest line that is held back, in bytes.
+/// The longest line that is held back, or kept as the last one, in bytes. A panic is far shorter, unless its function's name is that long.
 const LONGEST: usize = 4096;
 
 /// Holds back a line that says why a program stopped, for as long as nothing comes after it, and the start of one that
@@ -212,11 +221,16 @@ impl<'a> Held<'a> {
     }
 }
 
-/// The first bytes of an output, and how many more there were.
+/// The first bytes of an output, how many more there were, and its last line: that says why a program stopped, however much
+/// it wrote before.
 #[derive(Default)]
 struct Kept {
     first: Vec<u8>,
     omitted: usize,
+    /// With its line break if that came. Of a line longer than [`LONGEST`], only so much, and never the break.
+    last: Vec<u8>,
+    /// Whether that line is over, so that the next byte begins another.
+    over: bool,
 }
 
 impl Kept {
@@ -231,11 +245,27 @@ impl Kept {
                     let room = n.min(KEPT - kept.first.len());
                     kept.first.extend_from_slice(&bytes[..room]);
                     kept.omitted = kept.omitted.saturating_add(n - room);
+                    kept.end_with(&bytes[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return kept,
             }
         }
+    }
+
+    /// Takes the next bytes, at least one, into the last line.
+    fn end_with(&mut self, bytes: &[u8]) {
+        let (&end, before) = bytes.split_last().expect("a read of nothing is the end");
+        let start = before.iter().rposition(|&b| b == b'\n').map(|i| i + 1);
+        if start.is_some() || self.over {
+            self.last.clear();
+        }
+        let line = &before[start.unwrap_or(0)..];
+        self.last.extend_from_slice(&line[..line.len().min(LONGEST - self.last.len())]);
+        if self.last.len() < LONGEST {
+            self.last.push(end);
+        }
+        self.over = end == b'\n';
     }
 }
 
@@ -286,7 +316,7 @@ fn watch(mut child: Child, limit: Option<Duration>, places: Places<'_>, context:
         let (stderr, line) = stderr.join().unwrap_or_default();
         (stdout.join().unwrap_or_default(), stderr, line)
     });
-    let last = if text { line } else { stderr.first.split_inclusive(|&b| b == b'\n').next_back().unwrap_or_default().to_vec() };
+    let last = if text { line } else { stderr.last.clone() };
     let mut held = Held::new(places);
     let mut first = held.pass(&stderr.first);
     first.append(&mut held.line);
@@ -296,7 +326,7 @@ fn watch(mut child: Child, limit: Option<Duration>, places: Places<'_>, context:
 
 /// Says why a program was stopped, unless whoever stopped it knows: at which line, if it stopped itself.
 pub(super) fn explain(ended: &Ended, program: &mut Program, context: &mut Context) {
-    if ended.signal.is_some() && Stop::read(&ended.last).is_some_and(|stop| program.stopped(&stop, context)) {
+    if ended.stop().is_some_and(|stop| program.stopped(&stop, context)) {
         return;
     }
     if context.text {
@@ -423,6 +453,57 @@ mod tests {
     #[test]
     fn a_long_output_is_cut_and_counted() {
         let kept = Kept::read(io::repeat(b'x').take(KEPT as u64 + 5000));
-        assert_eq!((kept.first.len(), kept.omitted), (KEPT, 5000));
+        assert_eq!((kept.first.len(), kept.omitted, kept.last.len()), (KEPT, 5000, LONGEST));
+    }
+
+    /// Gives at most so many bytes at once.
+    struct Pieces<'a>(&'a [u8], usize);
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+            let n = self.1.min(to.len());
+            self.0.read(&mut to[..n])
+        }
+    }
+
+    /// However the bytes are cut, and however many came before.
+    #[test]
+    fn the_last_line_is_kept_whatever_came_before() {
+        let (flood, long) = ("debug at node 3 of f: 1\n".repeat(KEPT / 10), "x".repeat(LONGEST - 1));
+        for (before, last) in [
+            ("", ""),
+            ("", "a"),
+            ("", "a\n"),
+            ("a\n", "\n"),
+            ("a\n", "b"),
+            ("a\n\n", "panic: x\n"),
+            ("a\n", &format!("{long}\n")),
+            (&format!("{long}yy\n"), "panic: x\n"),
+            (&flood, "panic: x\n"),
+        ] {
+            let all = format!("{before}{last}");
+            for cut in [1, 2, 3, 7, 4096] {
+                let kept = Kept::read(Pieces(all.as_bytes(), cut));
+                let same = (kept.last == last.as_bytes(), kept.first.len() + kept.omitted == all.len());
+                assert_eq!(same, (true, true), "{cut}: {}", String::from_utf8_lossy(&kept.last));
+            }
+        }
+        // One that is too long is never taken for a whole one.
+        for cut in [1, 7, 4096] {
+            let kept = Kept::read(Pieces(format!("a\n{long}yy\n").as_bytes(), cut));
+            assert!(kept.last == format!("{long}y").as_bytes(), "{cut}");
+        }
+    }
+
+    /// A text shown by `debug` can look like a panic. Only what traps has written one.
+    #[test]
+    fn only_a_trap_has_a_reason() {
+        let of = |signal| {
+            let last = b"panic: integer overflow at node 5 of main\n".to_vec();
+            Ended { code: 1, signal, stopped: None, last, stdout: Kept::default(), stderr: Kept::default() }
+        };
+        for (signal, stopped) in [(None, false), (Some(4), true), (Some(5), true), (Some(9), false), (Some(10), false), (Some(11), false)] {
+            assert_eq!(of(signal).stop().is_some(), stopped, "{signal:?}");
+        }
     }
 }

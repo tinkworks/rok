@@ -87,7 +87,8 @@ at once: a program that runs doesn't need its file. So nothing is left, however 
 millisecond between.
 
 The program has the terminal: its input and output are rok's own, and rok only passes on its error output, with file, line and column at the start of each line that
-`debug` writes: `sum.rok:3:5: debug: 12`. Ctrl-C ends both.
+`debug` writes: `sum.rok:3:5: debug: 12`. Ctrl-C ends both. The two outputs come by different ways, so a line of `debug` can show up
+after what was printed later. A program run by itself keeps the order.
 
 **No program outlives rok** when rok ends in an ordinary way: by itself, by a signal that a terminal, a shell or a service manager
 sends to stop it, or because its caller is gone. After `SIGKILL`, which nobody can catch, and signals that report a crash, such as
@@ -125,7 +126,7 @@ The same program run by itself holds no line, and prints
 panic: index out of bounds at node 13 of at
 ```
 
-13 is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), and only rok can turn it into a line, from
+13 is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), as in a line of `debug`, `debug at node 57 of stamped: 12`, and only rok can turn it into a line, from
 the same source. A function whose name starts with `_` has `rok.` in front there, as in a debugger, so that it can't be taken for one
 of the system's. If a program is ended by another signal, rok says which.
 

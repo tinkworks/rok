@@ -223,6 +223,46 @@ fn debug_shows_the_same_in_the_emulator() {
     assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
 }
 
+/// Every type that `debug` takes, between two lines of output.
+const SHOWN: &str = "fn main() -> i64 {
+    print(\"a\");
+    debug(-12); debug(18446744073709551615u64); debug(true); debug(\"text\");
+    print(\"b\");
+    7
+}
+";
+
+/// The program, and what it does if nobody gets its error output.
+fn unseen() -> (Image, Ended) {
+    let p = lowered(SHOWN);
+    let ran = run(&p, &Target::AARCH64_MACOS, Limits { steps: 1000, memory: 1 << 20 }, p.def("main").unwrap(), &[]);
+    assert_eq!((ran.result.is_ok(), ran.output.as_slice()), (true, &b"a\nb\n"[..]));
+    let (mut store, quick) = compiled(&p).unwrap();
+    let main = store.intern("main", Origin::Rok).unwrap();
+    runtime::add_to_with_number(&mut store, main, 0, quick.used()).unwrap();
+    let entry = store.intern(Rt::Start.name(), Origin::Rok).unwrap();
+    let ids: Vec<ArtifactId> = store.ids().collect();
+    let options = Options { entry, identifier: "test", spare: DEFAULT_SPARE, threads: 1 };
+    (Image::link(&[&store], &ids, &options).unwrap().0, Ended { output: ran.output, errors: Vec::new(), how: How::Exit(7) })
+}
+
+/// A line of `debug` that can't be written changes nothing else, nor does a panic's: that still stops the program.
+#[test]
+fn a_debug_that_cannot_be_written_changes_nothing_in_the_emulator() {
+    let (image, expected) = unseen();
+    let whole = emulator::execute(image.bytes(), Writes::ALL, |_, _| {});
+    for most in [1, 3] {
+        assert_eq!(emulator::execute(image.bytes(), Writes { most, ..Writes::ALL }, |_, _| {}), whole);
+    }
+    let stops = parse("fn main() {\ndebug 1i64\n%0 = checked_add 9223372036854775807i64, 1i64 @4\ndebug %0\nreturn\n}\n").unwrap();
+    // An error, and a write of nothing.
+    for error in [-1, 0] {
+        let writes = Writes { errors: Some(error), ..Writes::ALL };
+        assert_eq!(emulator::execute(image.bytes(), writes, |_, _| {}), expected);
+        assert_eq!(emulator::execute(built(&stops).bytes(), writes, |_, _| {}).how, How::Trap(1));
+    }
+}
+
 #[test]
 fn every_file_does_the_same_in_the_emulator() {
     let files = files();
@@ -747,17 +787,26 @@ fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
 /// Links it into a file of its own, runs that, and gives what it did. Tests run at the same time, so no two may use one name.
 #[cfg(unix)]
 fn native(name: &str, image: &Image) -> Ended {
+    native_with(name, image, Stdio::piped())
+}
+
+/// The same with this as its error output.
+#[cfg(unix)]
+fn native_with(name: &str, image: &Image, errors: Stdio) -> Ended {
     use std::os::unix::process::ExitStatusExt as _;
     /// What `brk` ends a process with.
     const SIGTRAP: i32 = 5;
+    const SIGPIPE: i32 = 13;
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("quick");
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join(name);
     rok::link::write(&path, image).unwrap();
-    let out = Command::new(&path).stdin(Stdio::null()).output().unwrap();
+    let out = Command::new(&path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(errors).spawn().unwrap().wait_with_output().unwrap();
     let how = match (out.status.code(), out.status.signal()) {
         (Some(code), _) => How::Exit(code),
         (None, Some(SIGTRAP)) => How::Trap(1),
+        // As a shell counts it.
+        (None, Some(SIGPIPE)) => How::Exit(128 + SIGPIPE),
         _ => panic!("{name}: {}", out.status),
     };
     fs::remove_file(path).unwrap();
@@ -771,6 +820,21 @@ fn hello_world_from_mir_runs_on_macos() {
     let (_, hello) = files().into_iter().find(|f| f.0 == "hello").unwrap();
     let ended = native("hello-world", &built(&hello));
     assert_eq!(ended, Ended { output: b"Hello, world!\n".into(), errors: Vec::new(), how: How::Exit(0) });
+}
+
+/// An error changes nothing. A pipe whose reader has gone ends the program, as with `print`: the system does that.
+#[test]
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
+fn a_debug_that_cannot_be_written_on_macos() {
+    let (image, expected) = unseen();
+    // A file that is open for reading only.
+    let closed = fs::File::open("/dev/null").unwrap();
+    assert_eq!(native_with("debug-closed", &image, closed.into()), expected);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let ended = Ended { output: b"a\n".to_vec(), how: How::Exit(128 + 13), ..expected };
+    assert_eq!(native_with("debug-gone", &image, writer.into()), ended);
 }
 
 #[test]

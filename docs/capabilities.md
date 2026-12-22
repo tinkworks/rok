@@ -66,7 +66,8 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
    - **Built so far:** `i64`, `u64`, `bool` and string literals. A struct, an array or a reference is an error that says what to write instead. A string is
      shown as it is, without quotes, so one with a line break takes several lines. `rok run` writes `sum.rok:3:5: debug: 12`, the place first, as in an error,
      so that a terminal or an editor can open it; a program that is run by itself still writes the node. If the line can't be written, the
-     program goes on. The Cranelift back end, which release builds will use, refuses a function with a `debug`. The error with its fix comes when `rok build` can
+     program goes on, but when the reader of a pipe has gone, as in `prog 2>&1 | head`, the system ends it by `SIGPIPE`, as it does for `print`. Under
+     `rok run` it goes on then too, since rok reads what it shows. The Cranelift back end, which release builds will use, refuses a function with a `debug`. The error with its fix comes when `rok build` can
      make a release build. In a constant that is computed while compiling it is refused, as `print` is ([comptime.md](comptime.md)).
 
 ### Giving less
