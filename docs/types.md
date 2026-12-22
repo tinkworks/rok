@@ -4,6 +4,9 @@ What name resolution and type checking accept, for the milestone-1 subset ([synt
 hand to the next stages. The code is `src/check/` (#5), run as queries ([query.md](query.md)). The table of
 errors is `src/check/code.rs`; `tests/check/` has a small program for each.
 
+Contracts aren't checked yet: a function is checked as if it had none, but a parameter that a condition reads is used
+([contracts.md](contracts.md)).
+
 Each rule below is marked:
 
 - **settled**: the owner decided it, on the date given.
