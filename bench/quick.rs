@@ -121,7 +121,7 @@ fn throughput() {
 }
 
 /// The programs of tests/mir, with larger numbers, and the same in Rust.
-const PROGRAMS: [(&str, &str, &str, &str, &str); 2] = [
+const PROGRAMS: [(&str, &str, &str, &str, &str); 4] = [
     (
         "fib(35)",
         include_str!("../tests/mir/fib.mir"),
@@ -151,6 +151,66 @@ fn main() { println!(\"{}\", fib(std::hint::black_box(35))); }",
 }
 fn main() { println!(\"{}\", sieve(std::hint::black_box(50_000_000))); }",
     ),
+    (
+        "bodies, 200,000 turns",
+        include_str!("../tests/mir/bodies.mir"),
+        ", 100i64",
+        ", 200000i64",
+        "#[derive(Clone, Copy)]
+struct Vec3 { x: i64, y: i64, z: i64 }
+#[derive(Clone, Copy)]
+struct Body { at: Vec3, by: Vec3, mass: i64 }
+fn add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn step(all: &mut [Body]) {
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = 0;
+        while j < all.len() {
+            if i != j {
+                let dx = all[j].at.x - all[i].at.x;
+                let dy = all[j].at.y - all[i].at.y;
+                let dz = all[j].at.z - all[i].at.z;
+                all[i].by.x = all[i].by.x + dx * all[j].mass / 4096;
+                all[i].by.y = all[i].by.y + dy * all[j].mass / 4096;
+                all[i].by.z = all[i].by.z + dz * all[j].mass / 4096;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < all.len() { all[k].at = add(all[k].at, all[k].by); k += 1; }
+}
+fn main() {
+    let zero = Vec3 { x: 0, y: 0, z: 0 };
+    let mut all = [Body { at: zero, by: zero, mass: 1 }; 8];
+    for i in 0..8 {
+        let n = i as i64;
+        all[i] = Body { at: Vec3 { x: n * 1000, y: n * n * 700, z: 5000 - n * 900 }, by: zero, mass: n + 1 };
+    }
+    for _ in 0..std::hint::black_box(200_000) { step(&mut all); }
+    println!(\"{}\", all.iter().map(|b| b.at.x + b.at.y + b.at.z).sum::<i64>());
+}",
+    ),
+    (
+        "collatz(1000000)",
+        include_str!("../tests/mir/collatz.mir"),
+        ", 1000i64",
+        ", 1000000i64",
+        "fn main() {
+    let (mut steps, limit) = (0i64, std::hint::black_box(1_000_000i64));
+    let mut i = 1;
+    while i < limit {
+        let mut n = i;
+        while n > 1 {
+            if n % 2 == 0 { n /= 2; } else { n = n * 3 + 1; }
+            steps += 1;
+        }
+        i += 1;
+    }
+    println!(\"{steps}\");
+}",
+    ),
 ];
 
 fn link(p: &Program) -> Image {
@@ -178,7 +238,7 @@ fn programs() {
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench-quick");
     fs::create_dir_all(&folder).expect("the folder can be made");
     for (what, text, small, large, rust) in PROGRAMS {
-        assert!(text.contains(small));
+        assert_eq!(text.matches(small).count(), 1, "{what}");
         let own = folder.join("rok");
         write(&own, &link(&parse(&text.replace(small, large)).expect("it is valid"))).expect("it is written");
         let (min, median, output) = time(&own);
