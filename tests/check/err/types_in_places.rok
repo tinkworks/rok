@@ -40,5 +40,5 @@ fn g(xs: &mut [i64], n: &i64) {
 //  ^^^ R0213 a slice can't be assigned as a whole: assign to its elements
     let j = { *xs };
 //            ^^^ R0213 a slice has no size of its own, so it can't be a value: put `&` or `&mut` before it
-    let k = &*xs;
+    let _k = &*xs;
 }

@@ -23,7 +23,7 @@ fn f(c: bool) -> i64 {
         let e = [return 1, { return 2; }][0];
 //              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ R0211 nothing says what the elements of this array are: give the `let` a type
     }
-    let d: [i64; 1] = [return 1];
-    let g: &[bool] = &[return 1; 2];
+    let _d: [i64; 1] = [return 1];
+    let _g: &[bool] = &[return 1; 2];
     1
 }
