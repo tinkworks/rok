@@ -45,8 +45,8 @@ struct Gen<'r> {
     vars: Vec<Var>,
     next: usize,
     loops: usize,
-    /// It gives back a `&mut i64`.
-    returns: bool,
+    /// Whether it gives back a reference to an integer, and whether that is a `&mut`.
+    returns: Option<bool>,
     /// Only integers and references to them, made from each other again and again.
     narrow: bool,
     out: String,
@@ -143,7 +143,12 @@ impl Gen<'_> {
             }
             7 => {
                 let d = depth - 1;
-                let (a, b) = (self.exact(mutable, to, d), self.exact(mutable, to, d));
+                // Both sides `&mut` where a `&` is asked for: the whole is weakened.
+                let sides = mutable || self.rng.chance(40);
+                let (a, b) = (self.exact(sides, to, d), self.exact(sides, to, d));
+                if self.rng.chance(30) {
+                    return format!("loop {{ if {} {{ break {a}; }} break {b}; }}", self.condition());
+                }
                 return format!("if {} {{ {a} }} else {{ {b} }}", self.condition());
             }
             _ => {}
@@ -166,7 +171,10 @@ impl Gen<'_> {
 
     /// Mostly something that a function may return.
     fn returned(&mut self) -> String {
-        match self.rng.below(6) {
+        let mutable = self.returns == Some(true);
+        match self.rng.below(if mutable { 6 } else { 8 }) {
+            6 => "s0".into(),
+            7 => self.reference(false, INT, 2),
             0 => self.reference(true, INT, 2),
             1 => self.var(|t| t == T::Ref(true, INT)).unwrap_or_default(),
             _ => self.rng.pick(&["r0", "&mut q0.a", "field(q0)", "larger(r0, field(q0))", "&mut whole(q0).c[1]"]).into(),
@@ -301,7 +309,7 @@ impl Gen<'_> {
                 let (c, out) = (self.condition(), self.rng.pick(&["break", "continue"]));
                 self.put(&format!("if {c} {{ {out}; }}\n"));
             }
-            15 if self.returns => {
+            15 if self.returns.is_some() => {
                 let (c, v) = (self.condition(), self.returned());
                 self.put(&format!("if {c} {{ return {v}; }}\n"));
             }
@@ -313,28 +321,34 @@ impl Gen<'_> {
     }
 }
 
-/// `COMMON`, a function `g` that returns a `&mut i64`, and `f`, which may use it. Each with its own statements.
+/// `COMMON`, a function `g` that returns a `&mut i64` or a `&i64`, and `f`, which may use it. Each with its own statements.
 pub(super) fn written(seed: u64) -> String {
     let mut rng = Rng(seed);
     let mut text = COMMON.to_string();
     let narrow = rng.chance(50);
-    for returns in [true, false] {
+    // A `&i64` is often a `&mut` that is weakened as it leaves.
+    let mutable = rng.chance(50);
+    for returns in [Some(mutable), None] {
         let vars = [("x0", T::Int), ("p0", T::P), ("q0", T::Ref(true, P)), ("r0", T::Ref(true, INT)), ("s0", T::Ref(false, INT))];
         let vars = vars.map(|(name, ty)| Var { name: name.into(), ty }).to_vec();
         let mut g = Gen { rng: &mut rng, vars, next: 0, loops: 0, returns, narrow, out: String::new() };
-        g.put(if returns { "fn g(" } else { "fn f(" });
+        g.put(if returns.is_some() { "fn g(" } else { "fn f(" });
         g.put("c0: bool, c1: bool, c2: bool, mut x0: i64, mut p0: P, mut q0: &mut P, mut r0: &mut i64, mut s0: &i64)");
-        g.put(if returns { " -> &mut i64 {\nlet c0i = 1;\n" } else { " {\nlet c0i = 0;\n" });
+        g.put(match returns {
+            Some(true) => " -> &mut i64 {\nlet c0i = 1;\n",
+            Some(false) => " -> &i64 {\nlet c0i = 1;\n",
+            None => " {\nlet c0i = 0;\n",
+        });
         for _ in 0..=g.rng.below(if narrow { 9 } else { 5 }) {
-            if !returns && g.rng.chance(12) {
+            if returns.is_none() && g.rng.chance(12) {
                 let (q, r, s) = (g.reference(true, P, 1), g.reference(true, INT, 1), g.reference(false, INT, 1));
                 let name = g.name();
                 g.put(&format!("let mut {name} = g(c1, c2, c0, x0, p0, {q}, {r}, {s});\n"));
-                g.vars.push(Var { name, ty: T::Ref(true, INT) });
+                g.vars.push(Var { name, ty: T::Ref(mutable, INT) });
             }
             g.stmt(2);
         }
-        if returns {
+        if returns.is_some() {
             let v = g.returned();
             g.put(&format!("{v}\n"));
         }

@@ -95,6 +95,89 @@ fn a_large_value_is_moved_and_a_small_one_is_copied() {
     }
 }
 
+/// Each place that an expression can be in, with one in it that has an error of its own. rok#123 passed over the
+/// whole of a function whose value was weakened.
+#[test]
+fn an_error_is_found_wherever_it_is_written() {
+    let common = format!("{COMMON} fn shared(x: &i64, y: &i64) -> i64 {{ *x + *y }} fn slice(x: &[i64]) -> i64 {{ x[0] }}");
+    let int = "{ let a = 1; a = 2; a }";
+    let exact = "{ let a = 1; a = 2; print_i64(a); r }";
+    // `NUM` is an integer, `REF` the `&mut i64` called `r`.
+    let places = [
+        // The function's value: as it is, weakened, and through blocks, branches and loops.
+        ("-> &mut i64", "REF"),
+        ("-> &i64", "REF"),
+        ("-> &i64", "{ REF }"),
+        ("-> &i64", "if c { REF } else { r }"),
+        ("-> &i64", "if c { r } else { REF }"),
+        ("-> &i64", "if c { r } else if d { REF } else { r }"),
+        ("-> &i64", "loop { break REF; }"),
+        ("-> &i64", "return REF;"),
+        ("-> &i64", "if c { return REF; } r"),
+        ("-> &[i64]", "let i = NUM; q.c[i] = 1; &mut q.c"),
+        ("-> &i64", "let i = NUM; print_i64(i); r"),
+        ("-> i64", "NUM"),
+        ("-> P", "P { a: NUM, b: 1, c: [1, 2] }"),
+        // Arguments, weakened or not.
+        ("", "print_i64(shared(REF, &1));"),
+        ("", "print_i64(shared(&1, REF));"),
+        ("", "mix(REF, &1);"),
+        ("", "print_i64(slice(&mut [1, NUM]));"),
+        ("", "print_i64(shared(if c { REF } else { r }, &1));"),
+        ("", "print_i64(shared(loop { break REF; }, &1));"),
+        ("", "print_i64(NUM);"),
+        ("", "let b: &mut [i64] = alloc_array(NUM); b[0] = 1;"),
+        // Statements.
+        ("", "let b: &i64 = REF; print_i64(*b);"),
+        ("", "let b: &i64; b = REF; print_i64(*b);"),
+        ("", "let b: &i64 = if c { REF } else { r }; print_i64(*b);"),
+        ("", "NUM;"),
+        ("", "q.a = NUM;"),
+        ("", "q.c[NUM] = 1;"),
+        ("", "q.a += NUM;"),
+        ("", "q.c[NUM] += 1;"),
+        ("", "*REF = 1;"),
+        ("", "return; NUM;"),
+        // In other expressions.
+        ("", "print_i64(P { a: 1, b: NUM, c: [1, 2] }.b);"),
+        ("", "print_i64(P { a: 1, b: 1, c: [NUM; 2] }.c[0]);"),
+        ("", "print_i64([1, 2][NUM]);"),
+        ("", "print_i64((&[1, 2])[NUM]);"),
+        ("", "print_i64(*&NUM);"),
+        ("", "print_i64(*REF);"),
+        ("", "print_i64(-NUM + 1);"),
+        ("", "print_i64(1 + NUM);"),
+        ("", "print_i64(i64(u64(NUM)));"),
+        ("", "print_i64(if NUM == 1 { 1 } else { 2 });"),
+        ("", "print_i64(if c && NUM == 1 { 1 } else { 2 });"),
+        ("", "print_i64(if c || d || NUM == 1 { 1 } else { 2 });"),
+        ("", "if c { NUM; }"),
+        ("", "if c { } else if NUM == 1 { }"),
+        ("", "while NUM == 1 { }"),
+        ("", "while c { NUM; }"),
+        ("", "loop { NUM; if c { continue; } break; }"),
+    ];
+    for (ret, text) in places {
+        let text = text.replace("NUM", int).replace("REF", exact);
+        let mut db = db(&format!("{common} fn f(c: bool, d: bool, q: &mut P, r: &mut i64) {ret} {{ {text} }}"));
+        let found = errors(db.sync(), "f");
+        // Some say another thing about `r` too.
+        assert!(found.contains(&"R0301 a".to_string()), "{ret} {{ {text} }}: {found:?}");
+    }
+}
+
+/// The programs of the review of rok#102 that were let through.
+#[test]
+fn what_leaves_a_function_weakened_is_looked_at_too() {
+    let of = |text: &str| errors(db(text).sync(), "f");
+    assert_eq!(of("fn f(x: &mut i64) -> &i64 { let a = 1; a = 2; let b: i64; print_i64(a + b); x }"), ["R0301 a", "R0303 b"]);
+    assert_eq!(of("fn f(a: [i64; 2]) -> &[i64] { &a }"), ["R0308 &a"]);
+    assert_eq!(of("fn f(mut a: i64) -> &i64 { &mut a }"), ["R0308 &mut a"]);
+    assert_eq!(of("fn f(mut a: i64) -> &i64 { let r = &mut a; r }"), ["R0308 r"]);
+    assert_eq!(of("fn f(mut a: [i64; 2]) -> &mut [i64] { let r = &mut a; r }"), ["R0308 r"]);
+    assert_eq!(of("fn f(x: &mut [i64; 2]) -> &[i64] { x }"), NONE);
+}
+
 /// Rule 2 of docs/borrow.md: whether a parameter of this type can be used twice.
 #[test]
 fn what_is_copied_takes_up_to_64_bytes_with_its_padding() {
@@ -244,10 +327,32 @@ fn judge(seeds: std::ops::Range<u64>) {
     // By the error's code: how many functions with that one error alone broke a rule, and how many none.
     let mut alone: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut broke: BTreeMap<String, u32> = BTreeMap::new();
+    let mut weak: BTreeMap<String, u32> = BTreeMap::new();
     for seed in seeds {
         let text = written(seed);
         let mut db = db(&text);
         let view = db.sync();
+        // Where a reference is weakened: what is around it.
+        for def in ["g", "f"].map(|name| named(view, name)) {
+            let body = view.type_check(def).unwrap().body().unwrap();
+            let weakened = |e: ExprId| matches!(body.expr(e).kind, ExprKind::Coerce(_));
+            if weakened(body.root) {
+                *weak.entry("root".into()).or_default() += 1;
+            }
+            for e in body.exprs() {
+                let kind = format!("{:?}", e.kind);
+                let name = kind.split([' ', '(']).next().unwrap_or_default();
+                body.parts(e.kind, |p| {
+                    if weakened(p) {
+                        *weak.entry(name.to_string()).or_default() += 1;
+                    }
+                });
+                if let ExprKind::Coerce(of) = e.kind {
+                    let kind = format!("{:?}", body.expr(of).kind);
+                    *weak.entry(format!("of {}", kind.split([' ', '(']).next().unwrap_or_default())).or_default() += 1;
+                }
+            }
+        }
         // `f` calls `g`, so it is judged only if `g` is right.
         for name in ["g", "f"] {
             let errors = errors(view, name);
@@ -275,6 +380,10 @@ fn judge(seeds: std::ops::Range<u64>) {
     println!("accepted {accepted}; refused {refused}, {spared} of which broke no rule in {RUNS} runs");
     println!("rules broken by refused functions: {broke:?}");
     println!("with one error alone, how many broke a rule and how many none: {alone:?}");
+    println!("where a reference is weakened: {weak:?}");
+    for place in ["root", "Let", "Assign", "Call", "Return", "of Block", "of If", "of Loop", "of Call", "of Ref", "of Local"] {
+        assert!(weak.get(place).is_some_and(|&n| n > 10), "{place}: {weak:?}");
+    }
     assert!(accepted > 1000 && refused > 1000, "{accepted} {refused}");
     assert!(broke.len() == 4 && broke.values().all(|&n| n > 10), "{broke:?}");
 }

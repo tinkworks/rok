@@ -290,9 +290,9 @@ would also catch a lowering that disagrees about order.
 `src/borrow/written.rs` writes random programs full of references. `cargo test --release --lib borrow -- --ignored
 --nocapture`, 2026-12-22, 1,000,000 programs, each function run 40 times with other inputs:
 
-- 724,020 functions were accepted, and none broke a rule in any run.
-- 783,964 were refused. 737,275 of them broke a rule in some run.
-- 46,689 broke none: of the 770,709 that did nothing wrong in 40 runs, 6.1% were refused. Most have one `R0306`.
+- 702,260 functions were accepted, and none broke a rule in any run.
+- 789,209 were refused. 739,931 of them broke a rule in some run.
+- 49,278 broke none: of the 751,538 that did nothing wrong in 40 runs, 6.6% were refused. Most have one `R0306`.
 
 The programs refused without breaking a rule are ones where the reason can't be seen by one walk: conditions that are never true
 together, a call that returns the other argument, and two indexes that differ. They are random, so this says
@@ -301,6 +301,11 @@ nothing about how often a person meets one. `cargo t` runs 3,000 of them.
 To see whether the tests would notice a mistake, 13 were put into the checker one at a time. The first time four got
 past `cargo test --lib borrow`. The generator now writes more of what they need, and named tests were added for the
 rest (`what_a_reference_was_made_from_is_known_on_every_way`).
+
+**Random programs find only what they contain.** At first none returned a `&mut` as a `&`, and a review found that such a function wasn't
+walked at all. So in debug builds and tests the walk now notes each expression that it comes to, and stops the compiler if the body has one
+that it passed over. The programs weaken references in every place where they can be, which the test counts, and
+`an_error_is_found_wherever_it_is_written` puts a mistake in each place that an expression can have.
 
 ## Open
 

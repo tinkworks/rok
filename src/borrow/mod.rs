@@ -114,7 +114,7 @@ pub(crate) fn check<'a>(checked: &Checked, env: &mut impl Env<'a>) -> Result<Che
         return Ok(out);
     };
     let mut room = ROOM.take();
-    room.clear(body.locals.len());
+    room.clear(body.locals.len(), body.exprs().len());
     let mut c = Checker { body, env, room, cycle: None };
     c.function();
     let Checker { room, cycle, .. } = c;
@@ -222,6 +222,9 @@ struct Loop {
     nexts: Option<Way>,
 }
 
+/// Whether each walk is checked to have come to every expression: in debug builds and in tests.
+const WATCHED: bool = cfg!(any(debug_assertions, test));
+
 /// Room that a thread uses again for each body.
 #[derive(Default)]
 struct Room {
@@ -255,6 +258,8 @@ struct Room {
     /// Types that are structs or arrays, and whether they are copied.
     copied: Vec<(Ty, bool)>,
     found: Vec<Found>,
+    /// Of each expression, whether the walk came to it, if that is [`WATCHED`].
+    seen: Vec<bool>,
 }
 
 thread_local! {
@@ -262,7 +267,7 @@ thread_local! {
 }
 
 impl Room {
-    fn clear(&mut self, locals: usize) {
+    fn clear(&mut self, locals: usize, exprs: usize) {
         fn all<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
             v.clear();
             v.resize(n, x);
@@ -285,6 +290,7 @@ impl Room {
         self.spine.clear();
         self.copied.clear();
         self.found.clear();
+        all(&mut self.seen, if WATCHED { exprs } else { 0 }, false);
     }
 
     /// Whether a slot still means something once `scope` variables are left, and references up to `to`.
@@ -315,12 +321,45 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             }
         }
         let to = self.first_free();
-        if let ExprKind::Block { stmts, value } = self.body.expr(self.body.root).kind {
+        // The function's block, whose value may be weakened on the way out: `&mut T` as `&T`. Its variables end only
+        // once the value was looked at, so that a reference to one is said to be returned.
+        let mut root = self.body.root;
+        self.see(root);
+        while let ExprKind::Coerce(of) = self.kind(root) {
+            root = of;
+            self.see(root);
+        }
+        let value = if let ExprKind::Block { stmts, value } = self.kind(root) {
             self.statements(stmts, to);
-            if let Some(v) = value {
-                self.eval(v, to);
-                self.returned(v, to);
-            }
+            value
+        } else {
+            Some(root)
+        };
+        if let Some(v) = value {
+            self.eval(v, to);
+            self.returned(v, to);
+        }
+        self.saw_all();
+    }
+
+    /// The walk came to this expression.
+    fn see(&mut self, e: ExprId) {
+        if WATCHED {
+            self.room.seen[e.index()] = true;
+        }
+    }
+
+    /// The walk came to every expression there is: one that is passed over is one whose errors nobody hears of. It asks
+    /// the body itself what is in it, so a new kind of expression can't be forgotten here.
+    fn saw_all(&self) {
+        if !WATCHED {
+            return;
+        }
+        let mut todo = vec![self.body.root];
+        while let Some(e) = todo.pop() {
+            let kind = self.kind(e);
+            assert!(self.room.seen[e.index()], "borrow checking passed over {e:?}, {kind:?}");
+            self.body.parts(kind, |p| todo.push(p));
         }
     }
 
@@ -516,15 +555,18 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         let start = self.room.chain.len();
         let mut at = e;
         while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = self.kind(at) {
+            self.see(at);
             self.room.chain.push(at);
             at = base;
         }
+        self.see(at);
         let mut path = PathId::default();
         let mut spot = match self.kind(at) {
             ExprKind::Local(local) => Spot::Of { local, path },
             ExprKind::Deref(of) => {
                 let mutable = self.is_mut_ref(self.body.expr(of).ty);
                 if let ExprKind::Local(l) = self.kind(of) {
+                    self.see(of);
                     self.need(l, of);
                     Spot::Behind { slot: l.0, path, turn: self.room.turns[l.0 as usize], mutable }
                 } else {
@@ -661,6 +703,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
 
     /// Walks an expression. If it gives a reference, that is then in `to`; it may use the slots after it.
     fn eval(&mut self, e: ExprId, to: Slot) {
+        self.see(e);
         match self.kind(e) {
             ExprKind::Error | ExprKind::Int { .. } | ExprKind::Bool(_) | ExprKind::Str(_) => {}
             ExprKind::Local(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) => self.value_of(e, to),
@@ -738,8 +781,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             ExprKind::While { cond, body } => self.repeat(e, Some(cond), body, to),
             ExprKind::Loop { body, .. } => self.repeat(e, None, body, to),
             ExprKind::Break(value) => {
-                let Some(l) = self.room.loops.last() else { return };
-                let into = l.to;
+                let into = self.room.loops.last().map_or(to, |l| l.to);
                 if let Some(v) = value {
                     self.eval(v, into);
                 }
@@ -809,6 +851,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     fn coerce(&mut self, e: ExprId, of: ExprId, to: Slot) {
         let mutable = self.is_mut_ref(self.body.expr(e).ty);
         if let ExprKind::Local(local) = self.kind(of) {
+            self.see(of);
             return self.lend(local, mutable, of, to);
         }
         self.eval(of, to);
@@ -824,6 +867,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         let start = self.room.spine.len();
         let mut at = e;
         while let ExprKind::Binary { left, .. } = self.kind(at) {
+            self.see(at);
             self.room.spine.push(at);
             at = left;
         }
@@ -943,6 +987,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         let (start, scope, was) = (self.room.state.mark(), self.room.scope.len(), self.room.state.reachable);
         let mut taken = None;
         while let ExprKind::If { cond, then, other } = self.kind(e) {
+            self.see(e);
             let temps = self.room.temps.len();
             self.eval(cond, to);
             self.end_statement(temps, cond);
