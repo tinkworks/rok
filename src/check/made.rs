@@ -11,6 +11,11 @@ impl Ty {
         self.0.checked_sub(BUILT_IN).map(|i| i as usize)
     }
 
+    /// The type at a place of [`Types::made`].
+    pub(crate) fn made(i: usize) -> Ty {
+        Ty(BUILT_IN.saturating_add(super::types::index(i)))
+    }
+
     pub(crate) fn number(self) -> u32 {
         self.0
     }
@@ -58,7 +63,7 @@ impl Types {
             self.more.push(data);
             self.more.len() - 1
         });
-        Ty(BUILT_IN.saturating_add(super::types::index(i)))
+        Ty::made(i)
     }
 
     pub(crate) fn add_kind(&mut self, kind: TypeKind) -> Ty {

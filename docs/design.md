@@ -32,8 +32,8 @@ as the only heap. No generics, traits, `String` or other heap yet. `f64` comes i
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
 aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write`, `exit` and, for
-`alloc_array`, `mmap` stubs. Borrow checking and building the MIR ([mir.md](mir.md)) are #5's last step, so #6 starts from a finished MIR. Queries, the
-definition store and in-place patching are there from the start, however simple.
+`alloc_array`, `mmap` stubs. Borrow checking and building the MIR ([mir.md](mir.md)) are #5's last step, so #6 starts
+from a finished MIR. Queries, the definition store and in-place patching are there from the start, however simple.
 
 Programs: hello world, `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
 functions for throughput. The milestone is met when, on the same machine and harness as the baseline:

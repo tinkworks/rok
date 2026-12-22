@@ -342,9 +342,99 @@ fn a_rule_is_kept_or_named() {
     assert_eq!(body("call n(); on_exit 1 {; }; return"), "line 6: the end of what handles an exit is reached");
     assert_eq!(body("on_exit 1 {; return; }; return"), "line 4: no call is before this");
     assert_eq!(body("exit 1"), "line 4: the function has no exit 1");
+    let exits = |lines: &str| wrong(&format!("fn n() exits (_, i64);\nfn main() exits (_, i64) {{\n{}\n}}\n", lines.replace("; ", "\n")));
+    assert_eq!(exits("exit 2"), "line 3: exit 2 without the value it carries");
+    assert_eq!(exits("exit 1, 5i64"), "line 3: exit 1 carries nothing");
+    assert_eq!(exits("exit 2, true"), "line 3: bool where i64 is needed");
+    assert_eq!(exits("call n(); on_exit 1, _0: i64 {; return; }"), "line 4: exit 1 carries nothing");
+    assert_eq!(exits("call n(); on_exit 1 {; return; }; on_exit 2 {; return; }; return"), "line 7: what exit 2 carries goes nowhere");
+    assert_eq!(exits("call n(); on_exit 1 {; return; }; on_exit 2, _0: bool {; return; }; return"), "line 7: i64 where bool is needed");
+    let after = "call n(); on_exit 1 {; return; }; on_exit 2, _0: i64 {; return; }; print_i64 _0; return";
+    assert_eq!(exits(after), "line 10: _0 is used outside its storage");
+    // Places.
+    let array = |i: &str| body(&format!("live _0: [i64;4]; _0 = fill 1i64; %0 = load _0[{i}]; print_i64 %0; return"));
+    assert_eq!(array("4u64"), "line 6: element 4 of an array of 4");
+    assert_eq!(array("18446744073709551615u64"), "line 6: element 18446744073709551615 of an array of 4");
     assert_eq!(body("print \"a\""), "line 3: the function's end is reached");
     assert_eq!(wrong("fn f(_0: &i64) {\n  _0.* = 1i64\n  return\n}\n"), "line 2: a place behind a `&` is written to");
     assert_eq!(wrong("fn f(_0: &i64) {\n  %0 = ref mut _0.*\n  discard %0\n  return\n}\n"), "line 2: a `&mut` into what is behind a `&`");
+}
+
+/// What one function says of another is checked where it is called.
+#[test]
+fn a_function_is_called_as_what_it_is() {
+    let p = parse("fn f(_0: i64) exits (_, i64) {\n  exit 2, _0\n}\nfn main() {\n  return\n}\n").unwrap();
+    for (says, ok) in [("fn f(i64) exits (_, i64);", true), ("fn f(i64) exits 2;", false), ("fn f(i64) exits (_, u64);", false)] {
+        let named = if says.contains("(_") { format!(", _0: {}", if says.contains("u64") { "u64" } else { "i64" }) } else { String::new() };
+        let text = format!(
+            "{says}\nfn main() {{\n  print \"\"\n  call f(1i64)\n  on_exit 1 {{\n return\n }}\n  on_exit 2{named} {{\n return\n }}\n  return\n}}\n"
+        );
+        let caller = parse(&text).unwrap();
+        let found = validate_calls(&caller.bodies[0].1, &|d| Code::body(&p, d));
+        let want = Invalid { at: Some(InstId(1)), why: "definition 0 is called as something it isn't".into() };
+        assert_eq!(found, if ok { Ok(()) } else { Err(want) }, "{says}");
+    }
+}
+
+/// Structs of one field each, and the types these are of.
+struct Chain(Vec<Ty>, Types);
+impl Defs for Chain {
+    fn types(&self, _: DefId) -> Option<&Types> {
+        Some(&self.1)
+    }
+    fn part(&self, def: DefId, i: usize) -> Option<Ty> {
+        self.0.get(def.0 as usize).copied().filter(|_| i == 0)
+    }
+    fn ret(&self, _: DefId) -> Ty {
+        Ty::UNIT
+    }
+}
+
+/// Neither depth nor size makes a table or the validator take more than its share.
+#[test]
+fn what_is_deep_or_long_is_no_trouble() {
+    const N: u32 = 10_000;
+    // Structs in each other, the outermost first, on a stack smaller than a worker's.
+    let mut types = Types::default();
+    let outer = types.add_kind(TypeKind::Struct(DefId(0)));
+    let mut fields: Vec<Ty> = (1..N).map(|i| types.add_kind(TypeKind::Struct(DefId(i)))).collect();
+    fields.push(Ty::I64);
+    let defs = Chain(fields, types.clone());
+    let made = move || {
+        let mut b = Builder::new();
+        let ty = b.ty(&types, outer, &defs);
+        b.param(ty, NodeId(0));
+        b.finish()
+    };
+    let body = std::thread::Builder::new().stack_size(256 << 10).spawn(made).unwrap().join().unwrap();
+    assert_eq!((body.structs.len(), body.structs[0].of.def, body.fields(Ty::made(0))), (N as usize, DefId(N - 1), Some(&[Ty::I64][..])));
+
+    // An `else if` for every number, each with a local, is as deep as it is long.
+    let mut b = Builder::new();
+    let x = b.param(Ty::I64, NodeId(0));
+    for i in 0..50_000 {
+        let l = b.local(Ty::I64);
+        b.set(l, Arg::i64(i));
+        let is = b.compare(CmpOp::Eq, Arg::Copy(x), Arg::Copy(l));
+        b.dead(l);
+        b.begin_if(is);
+        b.print_i64(Arg::Copy(x));
+        b.begin_else();
+    }
+    (0..50_000).for_each(|_| b.end());
+    assert_eq!(validate(&b.finish()), Ok(()));
+
+    // As many loops in each other as locals around them would take the square of that.
+    let mut b = Builder::new();
+    let nested = |b: &mut Builder, n: u32| {
+        (0..n).for_each(|_| _ = b.param(Ty::I64, NodeId(0)));
+        (0..n).for_each(|_| _ = b.begin_loop());
+        (0..n).for_each(|_| b.end());
+        b.take()
+    };
+    assert_eq!(validate(&nested(&mut b, 1000)), Ok(()));
+    let why = validate(&nested(&mut b, 40_000)).unwrap_err().why;
+    assert_eq!(why, "too many locals are live in regions nested too deep");
 }
 
 /// What a local holds is followed through loops, exactly: a turn may take it away if the next puts something back
@@ -774,6 +864,56 @@ fn reference(_0: i64) -> &i64 {
     assert!(matches!(wide, Err(Stop::Panic { why: Why::Overflow, .. })), "{wide:?}");
     assert!(matches!(call("reference", &[&[0; 8]]), Err(Stop::Wrong { .. })));
     assert!(matches!(call("make", &[&[7]]), Err(Stop::Wrong { .. })));
+    // An argument is as a program would have made it.
+    let dirty = [1, 9, 9, 9, 4, 0, 0, 0, 0, 8, 9, 9];
+    assert_eq!(call("make", &[&[7], &dirty]), Ok([made, given].concat()));
+    let neither = [1, 0, 0, 0, 4, 0, 0, 0, 2, 8, 0, 0];
+    assert!(matches!(call("make", &[&[7], &neither]), Err(Stop::Wrong { .. })));
+}
+
+/// An exit carries what is no value too, through a function between, and out of the first function.
+#[test]
+fn an_exit_carries_a_value() {
+    let text = "struct E {i64, bool}
+fn fails(_0: i64) -> i64 exits (E) {
+  %0 = lt _0, 0i64
+  if %0 {
+    live _1: E
+    _1 = make(_0, true)
+    exit 1, _1
+  }
+  return _0
+}
+fn between(_0: i64) -> i64 exits (E) {
+  %0 = call fails(_0)
+  on_exit 1, _1: E {
+    _1.1 = false
+    exit 1, _1
+  }
+  return %0
+}
+fn main() {
+  live _0: i64
+  _0 = 3i64
+  loop '0 {
+    _0 = _0
+    %0 = call between(_0)
+    on_exit 1, _1: E {
+      %1 = load _1.0
+      print_i64 %1
+      break '0
+    }
+    print_i64 %0
+    %2 = checked_sub _0, 2i64
+    _0 = %2
+  }
+  return
+}
+";
+    assert_eq!(output(text), "3\n1\n-1\n");
+    let p = parse(text).unwrap();
+    let left = run(&p, &Target::AARCH64_MACOS, small(), p.def("between").unwrap(), &[&(-7i64).to_le_bytes()]);
+    assert_eq!((left.result, left.carried), (Err(Stop::Exit(1)), [(-7i64).to_le_bytes(), [0; 8]].concat()));
 }
 
 /// The rules for what operands and places are read in which order, where it can be seen.
