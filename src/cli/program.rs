@@ -182,11 +182,13 @@ fn refused(view: View<'_>, def: DefId) -> Option<Fault> {
     match *why {
         Refused::Unset(node) => said(view.node_span(def, node), "this variable may have no value yet"),
         Refused::Shared(node) => said(view.node_span(def, node), "this is behind a `&`, so it can't be changed: that takes a `&mut`"),
-        Refused::TooDeep(def) => {
-            said(at_name(view, def), format!("structs are in each other more than {} deep", crate::lower::MAX_NESTING))
+        Refused::Outlives(node) => said(view.node_span(def, node), "this reference may be kept longer than what it refers to"),
+        Refused::TooDeep(def) => said(at_name(view, def), format!("this has a type more than {} deep", crate::lower::MAX_NESTING)),
+        Refused::TooDeepHere(node) => {
+            said(view.node_span(def, node), format!("the type of this is more than {} deep", crate::lower::MAX_NESTING))
         }
-        Refused::NoType(node) => said(view.node_span(def, node), MISTAKE),
-        Refused::NoBody | Refused::Uses(_) => said(at_name(view, def), MISTAKE),
+        Refused::TooLarge => said(at_name(view, def), "this function is too large to compile"),
+        Refused::NoBody => said(at_name(view, def), MISTAKE),
     }
 }
 
