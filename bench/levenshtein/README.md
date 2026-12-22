@@ -104,10 +104,11 @@ program changed in one place, same machine and method, 23:42 to 23:43 UTC, load 
 
 (The last two rows' checked times are from 23:36 to 23:39 UTC, load 7 to 10.)
 
-For rok, whose bounds are always checked, and overflow in dev builds. Compare a release build with unchecked Rust:
+For rok, whose bounds are always checked, and overflow in dev builds:
 
-1. **Compare rok with "Rust, checked".** Its price here is 0 to 23% if the compiler proves the bounds, and 1.6 to 2 times if
-   it doesn't. Proving `j < len` in such a loop also proves that `j + 1` can't overflow.
+1. **Compare a release build with "Rust", and a build that checks overflow with "Rust, checked".** The price of the
+   checks here is 0 to 23% if the compiler proves the bounds, and 1.6 to 2 times if it
+   doesn't. Proving `j < len` in such a loop also proves that `j + 1` can't overflow.
 2. **A checked add inside an `if` can't become a conditional add,** because it may stop the program. `plain.rok`, turned
    into Rust line by line and compiled with overflow checks, took 954 ms on `words`: its inner loop kept a real branch on
    "equal", and read the left cell back from memory instead of keeping it in a register.

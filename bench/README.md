@@ -363,8 +363,8 @@ rules so far"). Best of 15, each the mean of 2,000 calls, 2026-12-21, on an Appl
 rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /tmp/cost
 ```
 
-| What, over 4,096 values | One way | The other |
+| What | One way | The other |
 |---|---|---|
-| Sum of `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
-| Dot product of `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
+| Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
+| Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
 | Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |

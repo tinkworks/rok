@@ -2,7 +2,7 @@
 
 rok is a new Rust-like language. Its compiler aims to be faster than rustc and at least as fast as
 Blood, both to compile and to run. This page says what we build first and why. Written 2026-12-21;
-the tags in brackets, such as [R2], point to [inspiration.md](inspiration.md). A number a project
+the tags in brackets, such as [R2], point to [inspiration.md](inspiration.md). A number a projec
 publishes about itself is marked **claim**; a number we took ourselves is marked **measured**.
 
 ## Goals
@@ -92,12 +92,12 @@ In the owner's words:
 5. **Frame pointers in every build.** They cost one register. The run-time cost on x86_64-linux, against rustc
    without them, is to be measured; the limit is set from that measurement. On aarch64-darwin there is
    nothing to measure: Apple's arm64 ABI requires a frame record ("Writing ARM64 code for Apple
-   platforms"), so rustc keeps frame pointers there already. They make the 1 ms step-out
+   platforms"), so rustc keeps frame pointers there already. They make the 1 ms step-ou
    and cheap stack sampling possible. The owner: "if we find later it's a
    bottleneck to performance goals we can revisit before 1.0".
 6. **Compiler plugins: checkers first, then generators.** Like Kotlin's FIR checkers [O9], a checker reads
    resolved, typed definitions and reports diagnostics; it runs as a query and is cached per definition.
-   Declaration generators (Kotlin's FIR extensions) come next. No IR rewriting before 1.0: it would cost
+   Declaration generators (Kotlin's FIR extensions) come next. No IR rewriting before 1.0: it would cos
    compile time and break the debugger's mapping, the shared cache and the monitoring. Plugins are rok
    code run in the compiler, pure by capability: a plugin's signature can't ask for `Fs`, `Net` or `Clock`,
    so its output depends only on its inputs, and its hash is part of the cache key. The compiler runs them
@@ -112,7 +112,7 @@ In the owner's words:
 9. **Self-hosting when it is no slower.** rok switches to compiling itself only once the rok-built compiler
    is at least as fast as the Rust-built one, cold and incremental. Until then self-compilation runs in CI.
 
-What these cost, and why the owner accepted it: frame pointers and the always-on sampling take a few percent
+What these cost, and why the owner accepted it: frame pointers and the always-on sampling take a few percen
 of run time; debug data and the cache's disk reads take some compile time, kept lazy and small; Windows'
 virus scanning makes the shared store slower there than on macOS or Linux; plugins add queries but no
 rewrites. The verification and test features cost nothing outside `rok test` and `rok verify`.
@@ -125,7 +125,7 @@ More, the same day:
 > Also ensure that llms have a very easy time writing and understanding and debugging rok code. Probably
 > need mcp with v2 spec for all rok tools
 
-> Macros are something I think I want to support
+> Macros are something I think I want to suppor
 
 10. **One way to write it: `rok fmt` with no options.** It prints the lossless syntax tree back in one
     canonical layout. Editors format on save through the language server, and `rok fmt --check` fails CI.
@@ -135,12 +135,12 @@ More, the same day:
     reused in the editor, and plugin checkers show live. It also serves `rok fmt` and the debugger.
 12. **One `rok` binary, and its commands and MCP tools match one to one:** build, run, test, verify, fmt,
     lsp, debug, top, cache, expand, fix and explain. Every command has `--json` output, and `rok mcp`
-    serves the same commands as MCP tools with the same names and schemas, from one table, so they can't
+    serves the same commands as MCP tools with the same names and schemas, from one table, so they can'
     drift. The debugger and the monitoring are tools too, so an agent can set breakpoints, step and read
     profiles. It targets the newest stable MCP revision.
 13. **Easy for LLMs to write, read and debug.** Types are required on every signature, struct field and
     public item, and inferred only inside function bodies, so code reads without running the compiler and
-    type checking stays local. Every error has a stable code, a JSON form and a suggested fix that
+    type checking stays local. Every error has a stable code, a JSON form and a suggested fix tha
     `rok fix` applies, and `rok explain <code>` describes it. The language reference and an `llms.txt` are
     generated from the compiler, so they can't drift from it.
 14. **Macros: typed syntax macros and compile-time functions.** Hygienic pattern macros match and produce
@@ -178,7 +178,7 @@ For GPUs, numeric work and games:
    structure [T1, T2, T3]; fusing loops, vectorizing and differentiating want it too.
 2. **Scalar and vector types are data** (#5): interned as kind, bits and lanes, with size and alignment read
    from the type. Nothing assumes a value is 8 bytes. `quick` rejects what it can't emit yet.
-3. **MIR pointers carry an address space** (#5). It is always `host` for now, and inferred: users don't
+3. **MIR pointers carry an address space** (#5). It is always `host` for now, and inferred: users don'
    write it.
 4. **One set of float rules** (#5, #6): strict IEEE by default in the CPU back ends and the interpreter. Fused
    multiply-add is explicit, and "may reorder" is a flag on an operation. There is no global fast-math. GPU
@@ -187,14 +187,14 @@ For GPUs, numeric work and games:
    size and callees, for one definition, instance and target. Source-map offsets are relative to the definition
    and hold no path, so moving text above it changes nothing. Machine code for this executable is one kind.
 6. **An artifact's cache key names what made it** (#4, #13): beside the compiler version, options and plugin
-   hashes, it has the back end, the `Target`, the instance's arguments and the artifact kind. A front-end result
+   hashes, it has the back end, the `Target`, the instance's arguments and the artifact kind. A front-end resul
    is keyed by the compiler version and by what its query read, options and plugin hashes included, so parsing and
    checking are reused across targets and back ends, and between `rok build` and `rok lsp`. What the interpreter
    computes is the exception: it uses the target's memory layout, so its results name the `Target` too.
 
 For mobile, and for rok inside other programs:
 
-7. **One `Target` record** (#13): architecture, OS, device or simulator, minimum OS, SDK, page size, object
+7. **One `Target` record** (#13): architecture, OS, device or simulator, minimum OS, SDK, page size, objec
    format, and CPU or GPU features with a fixed baseline per architecture. Code is keyed by all of it; a front-end
    query only if it asks, for a layout or a target condition. Only the command line reads the host, once, to fill
    in the default.
@@ -223,7 +223,7 @@ print.
 GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the maths
 are all rok, with only the vendors' drivers outside. A program can choose a vendor's maths library for speed; rok's
 own is the default. Until rok compiles itself (goal 9), the compiler is Rust. `quick` comes first and Cranelift after
-it, for optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelift
+it, for optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelif
 once rok's optimizer matches its run time, the system linker everywhere a platform doesn't demand it, as App Store
 builds may.
 
@@ -256,16 +256,17 @@ logging rules; and testing `secret` code for timing on the machine code.
 
 15. **Lightweight tasks, with no `async`.** Code is written as plain blocking code, and any function that has the
     capability for it can wait. A task lives in a scope that waits for it or cancels it, so none leak, and it may
-    borrow from that scope. A cancelled task's wait returns an error, so it leaves through ordinary returns and
-    drops its values; a panic in a task aborts the whole program. There is one scheduler per core, over kqueue,
-    io_uring (epoll where that is blocked) and IOCP. Each task has its own stack: the compiler works out its size
-    where it can, from the frame sizes and callees each artifact records, and a guard page catches overflow. So a
-    function checks nothing on entry, unless its frame is larger than the guard page: then it touches each page of
-    the frame in order, so it can't step over the guard (#6). Before the design is final, a benchmark against
-    tokio [N6] has to confirm it, on throughput, latency, and memory with 100,000 idle connections, naming the page
-    size. A first prototype is as fast as tokio and holds 100,000 idle connections in 206 MB with small packed stacks,
-    1,574 MB with ordinary ones, and 163 MB in tokio (**measured**, #57). So a task gets a small stack where its size is
-    proved, and a larger one elsewhere; rok can say which tasks need a large one, and why.
+    borrow from that scope. A cancelled task's wait returns an error, so it leaves through ordinary returns and drops
+    its values; a panic in a task aborts the whole program. There is one scheduler per core, over kqueue, io_uring
+    (epoll where that is blocked) and IOCP. Each task has its own stack: the compiler works out its size where it can,
+    from the frame sizes and callees each artifact records, and a guard page catches overflow. So a function checks
+    nothing on entry, unless its frame is larger than the guard page: then it touches each page of the frame in order,
+    so it can't step over the guard (#6). Before the design is final, a benchmark against tokio [N6] has to confirm
+    it, on throughput, latency, and memory with 100,000 idle connections, naming the page size. A first prototype is
+    as fast as tokio on an even load, and holds 100,000 idle connections in 206 MiB with small packed stacks, 1,574
+    MiB with ordinary ones, and 163 MiB in tokio (**measured** on an M3 Max, #133). So a task gets a small stack where
+    its size is proved, and a larger one elsewhere: packed small stacks have no guard page, so only a proved size may
+    use one; rok can say which tasks need a large one, and why.
 16. **Encryption from proven algorithms, and TLS in rok.** The core arithmetic uses algorithms from projects with
     machine-checked proofs, such as fiat-crypto and s2n-bignum [N1, N2]; we don't invent any. Their proofs cover
     their own code: fiat-crypto's generated arithmetic, and s2n-bignum's machine code. They don't cover code we
@@ -280,7 +281,7 @@ logging rules; and testing `secret` code for timing on the machine code.
 18. **Logging that hides by default.** Fixed text shows, and every logged value is hidden unless its type or the log
     line marks it public. That is stricter than Swift's unified logging [N4], which hides strings and objects by
     default but shows numbers. As with Rust's secrecy crate [N5], a type can carry the rule, so it holds wherever
-    the value goes. A hidden value can show as a code that is stable for one run, made with a random key for that
+    the value goes. A hidden value can show as a code that is stable for one run, made with a random key for tha
     run, so two lines can be matched and the value can't be guessed from it. The debugger, `rok top`, crash reports
     and the MCP tools follow the same rules, so an agent reading them sees no secret either. Logging needs a
     capability, as waiting and starting a task do, so plugins and compile-time functions stay pure.
@@ -311,11 +312,11 @@ monomorphize, generate code) as a memoized query, and revalidates them red-green
   dependencies use.
 - **Incremental rebuilds:** linking, the one step that isn't incremental. LLD by default on x86_64
   Linux cut a ripgrep incremental debug rebuild by 40% (**claim**, [R3]).
-- **What users say:** in Rust's 2025 survey, incremental rebuilds were the top complaint, and 55% wait
+- **What users say:** in Rust's 2025 survey, incremental rebuilds were the top complaint, and 55% wai
   over 10 s for one. It names rebuilt workspace crates, linking from scratch and derive macros expanded
   again every build [R4].
 
-The Cranelift back end makes debug builds faster where much code is generated: tinkworks/brrrlift
+The Cranelift back end makes debug builds faster where much code is generated: tinkworks/brrrlif
 **measured** a clean build 26.5% faster on a 52-crate workspace, and an incremental rebuild no faster
 [R6, R7]. rustc-perf shows steady gains of about 3% a period, not steps [R5, R8]. The 2026 roadmap aims
 at a TPDE back end, relinking instead of rebuilding, and incremental linking with Wild [R9].
@@ -325,7 +326,7 @@ procedural macros run on every build, monomorphization of every generic, a trait
 projections and blanket impls, whole-body lifetime inference, crates as the unit of compilation,
 build scripts, full debuginfo, and an external linker.
 
-## What rok does about it
+## What rok does about i
 
 ### Memory
 
@@ -375,14 +376,14 @@ build scripts, full debuginfo, and an external linker.
 
 ## The language's rules so far
 
-The owner chose these on 2026-12-21, from options we proposed. The one marked **(for now)** may be relaxed later without
+The owner chose these on 2026-12-21, from options we proposed. The one marked **(for now)** may be relaxed later withou
 breaking code. The subset under First milestone says what is built first; most of this comes later.
 
 **Numbers**
 
 - **Overflow stops the program in dev builds and wraps in release builds,** as in Rust. `rok test` and the compiler's
   interpreter always check. The owner first chose a stop in every build, and changed it on seeing the cost: on an M3
-  Max, summing 4,096 `i64`s in Rust took 1,098 ns with a check on each step and 264 ns without
+  Max, summing 4,096 `i64`s in Rust took 1,098 ns with a check on each step and 264 ns withou
   ([bench](../bench/README.md#what-the-rules-cost)). `+%` wraps in both.
 - **What has no answer stops in every build:** dividing by zero, the smallest `i64` divided by -1, an index out of
   bounds, and a conversion that doesn't fit. A shift by the type's width or more stops in dev builds. A GPU can't stop
@@ -393,10 +394,9 @@ breaking code. The subset under First milestone says what is built first; most o
   `f32`s in Rust took 2,907 ns in strict order and 204 ns in groups of 32
   ([bench](../bench/README.md#what-the-rules-cost)).
 - **A conversion is automatic only when no value can be lost,** such as `i32` to `i64`. Any other is written out and
-  says what happens. `u64(x)` stops the program if the value doesn't fit, and `i64(1.9)` stops because of the fraction:
-  `round`, `floor` and `trunc` say how to drop it. `u64.wrap(x)`
-  keeps the low bits and `u64.clamp(x)` gives the nearest value that fits. `f32(x)` rounds to the nearest `f32`, and
-  stops only if the value is too large.
+  says what happens. `u64(x)` stops the program if the value doesn't fit, and `i64(1.9)` stops because of the
+  fraction: `round`, `floor` and `trunc` say how to drop it. `u64.wrap(x)` keeps the low bits and `u64.clamp(x)` gives
+  the nearest value that fits. `f32(x)` rounds to the nearest `f32`, and stops only if the value is too large.
 - **`let x = 0;` is an `i64` from its own line (for now).** Comparing it with a `u64` later is an error that suggests
   `0u64`.
 - **Lengths and positions are `i64`,** so `let mut i = 0; while i < items.len()` needs no conversion. A negative
@@ -408,8 +408,8 @@ breaking code. The subset under First milestone says what is built first; most o
   before it calls `v`.
 - **A name can be reused** in the same function, as in Rust.
 - **An ignored result is an error,** unless written `let _ = compute(x);`.
-- **An unused variable is an error.** The message shows everything else that has to change with it, with one fix. `rok
-  whatif` answers what would fail if a line or a variable were removed (#119).
+- **An unused variable is an error.** The message shows everything else that has to change with it, with one fix. A
+  command also answers what would fail if a line or a variable were removed (#119).
 - **`items.len()`** is the length of an array or a slice.
 - **Values go into text with `f"Hello, {name}"`.** In a plain string, braces are plain characters.
 
@@ -440,8 +440,7 @@ breaking code. The subset under First milestone says what is built first; most o
   lifetime appears in a signature. The checking cost is to be measured.
 - **Generics are written as in Rust:** `fn largest<T: Ordered>(items: &[T]) -> T?`.
 - **Closures are written as in Rust:** `users.filter(|u| u.age > 18)`. In one passed to `each`, `continue` goes to the
-  next item and `return` leaves the enclosing function. A closure that is stored or handed to a task can't `return`
-  that way.
+  next item and `return` leaves the enclosing function.
 - **Iterators with `next()`** cover what `each` can't, such as merging two sorted files. The short form stays the normal
   way.
 - **A reference to a temporary value keeps it alive,** as in Rust: after `let r = &5;` the value lives as long as `r`
@@ -449,8 +448,8 @@ breaking code. The subset under First milestone says what is built first; most o
 - **Methods** are written in `impl User { }` blocks.
 - **A call shows what may change:** `sort(&mut items)`. A method call doesn't: `items.push(5)`, where `items` is
   declared `let mut` or is an `&mut` parameter.
-- **Arguments can be named, and parameters can have defaults** (#118): `connect(host, timeout: 30)`. Names and
-  defaults are part of the signature's hash.
+- **Arguments can be named, and parameters can have defaults** (#118): `connect(host, timeout: 30)`. Names are part of
+  the signature's hash; defaults have a query of their own, so a changed one recompiles only the calls that use it.
 - **The compiler refuses data races.** A task gets its own data, data nobody changes, or data behind a lock or channel.
 
 **Errors, missing values and contracts**
@@ -481,19 +480,19 @@ breaking code. The subset under First milestone says what is built first; most o
 **Programs and projects**
 
 - **A folder is a module.** Its files see each other with nothing to declare, and other folders are imported by name.
-  
+
 - **A name is private to its module** unless marked `pub`.
 - **`main` lists what the program may touch:** `fn main() needs Fs, Net`. Anything else is refused.
-- **Printing needs `Out`,** which `main` always has, so hello world lists nothing. `debug(x)` works anywhere without it:
-  it writes to a separate stream, a release build refuses it, and it never shows a secret. A line from it may not appear
-  when rok reuses a result.
+- **Printing needs `Out`,** which `main` always has, so hello world lists nothing. `debug(x)` works anywhere withou
+  it: it writes to a separate stream, a release build refuses it, and it never shows a secret. In milestone 1, which
+  has no `needs`, any function can print.
 - **A system library is declared where it is used** (#41): `extern framework "Metal" { fn … }` names the library and the
   functions called.
 - **A macro looks like a function over pieces of code** (#30): `macro assert(cond: expr) -> stmts { … }`, called as
   `assert!(total == 10)`.
 - **Dev builds can optimize the parts you pick:** libraries, and the modules a project lists, are compiled with
   optimizations and kept in the shared cache, so the code being edited still compiles at once.
-- **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder without
+- **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder withou
   one, still builds.
 
 **Commands**
@@ -507,26 +506,34 @@ breaking code. The subset under First milestone says what is built first; most o
 
 Not decided by the owner, but taken as usual unless they object:
 
-- `<<` drops the bits it shifts out, and in a release build a shift uses the count modulo the type's width, as Rust
+- `<<` drops the bits it shifts out, and in a release build a shift uses the count modulo the type's width, as Rus
   does;
 - `let x: f64 = 1;` is allowed, because 1 is exact;
 - fixed arrays have the same 64-byte limit for copying as structs;
 - `_name` is for a variable that is unused on purpose;
-- `else` is for the rest in `when`, and `_` for an ignored part. A line break ends a case, and a bare name such as
-  `Cash` is always a case, never a new variable;
+- `else` is for the rest in `when`, and `_` for an ignored part. A case ends at a line break, unless the line is
+  inside brackets or the next one starts with a binary operator or `.`; so a case can't start with one of those, and a
+  pattern or condition that would is put in parentheses. A bare name such as `Cash` is always a case, never a new
+  variable;
 - a name that touches a quote is an error, so that string prefixes can be added;
-- the words these rules use, such as `when`, `impl`, `pub`, `fails`, `needs`, `requires`, `ensures` and `property`,
-  are reserved now; `result`, `old` and `ok` are special only in their place;
+- the words these rules use are to be reserved before milestone 1 ends: `when`, `impl`, `pub`, `fails`, `needs`,
+  `requires`, `ensures`, `property`, `model`, `none`, `macro`, `extern`, `kernel` and `view`; `result`, `old` and `ok`
+  are special only in their place;
 - all files share one set of names in milestone 1;
+- a line from `debug` may not appear when rok reuses a result;
+- a closure that is stored or handed to a task can't `return` from the function around it;
+- the command that answers what a removal would break is called `rok whatif`;
 - a reference that is returned borrows from every reference the function was given;
 - a contract that doesn't type check is an error in the editor, `rok test` and `rok verify`, but `rok build` still
   builds;
 - modules that a dev build optimizes still check overflow, and their generics are specialized;
 - the build folder is `build/` where `rok build` runs.
 
-Not decided yet: how a private value behaves in `f"…"` (#65), what overflow,
-division by zero and failed conversions do in a GPU kernel, how a loop opts in to grouped float sums, and whether
-"foreign" in the rule about traits means another module or another project.
+Not decided yet: whether `debug` works in a `kernel fn`, who may declare an `extern framework` and which capability a
+call to one needs, whether `f64(i)` stops when a large `i64` isn't exact, whether `round` gives an integer or a float,
+how a private value behaves in `f"…"` (#65), what overflow, division by zero and failed conversions do in a GPU
+kernel, how a loop opts in to grouped float sums, and whether "foreign" in the rule about traits means another module
+or another project.
 
 ## Benchmarks
 
@@ -544,7 +551,7 @@ division by zero and failed conversions do in a GPU kernel, how a loop opts in t
 5. The Benchmarks Game set: n-body, spectral-norm, fannkuch-redux, mandelbrot, binary-trees, fasta,
    k-nucleotide, and regex-redux later.
 6. Blood's own workloads (a grep, a find, a jq and an awk) on its published inputs and method:
-   hyperfine with 3 warm-ups and 9 runs, the median, outputs hash-checked [B2, B3]. This is the direct
+   hyperfine with 3 warm-ups and 9 runs, the median, outputs hash-checked [B2, B3]. This is the direc
    test of "at least as fast as Blood".
 7. Levenshtein distance over many word pairs, in plain, bit-parallel, SIMD and Metal rows that are never mixed (#77).
 8. For each: wall time, peak memory, stripped binary size, and the start-up time of an empty `main`.
