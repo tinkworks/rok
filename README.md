@@ -22,4 +22,5 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Property and model tests](docs/testing.md)
 - [The debugger](docs/debug.md)
 - [Monitoring](docs/monitor.md)
+- [The GPU: a design](docs/gpu.md)
 - [Benchmarks and the rustc baseline](bench/README.md)
