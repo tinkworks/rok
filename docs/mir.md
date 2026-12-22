@@ -250,7 +250,8 @@ an edit in a callee's body doesn't make its callers' MIR again, and a new field 
 - `a[2]` of an array of three has no `bounds`.
 
 **When storage ends:** a variable with its block, and a temporary, which is a value that `&` or `[]` needed a place for,
-with its statement or, at a block's end, with the block. What a `let` borrows lives as long as its variable, as in Rust (the
+with its statement or, at a block's end, with the block. One in the condition of an `if` or a `while`, or on the right of
+`&&` or `||`, ends before what that decides begins. What a `let` borrows lives as long as its variable, as in Rust (the
 owner, 2026-12-21): the value of an `&` that is the `let`'s own value, or that ends a block or each side of an `if` that is, and
 what such a place is a part of. `storage.rs` has the rule:
 

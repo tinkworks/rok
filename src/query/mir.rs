@@ -36,6 +36,8 @@ impl Value for Lowered {
             Err(Refused::Unset(node)) => (2, None, node.0),
             Err(Refused::Shared(node)) => (3, None, node.0),
             Err(Refused::Outlives(node)) => (4, None, node.0),
+            Err(Refused::TooDeepHere(node)) => (5, None, node.0),
+            Err(Refused::TooLarge) => (6, None, 0),
         };
         let mut bytes = vec![why];
         bytes.extend_from_slice(&node.to_le_bytes());

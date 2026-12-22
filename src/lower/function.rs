@@ -106,9 +106,9 @@ pub(super) fn lower(body: &Body, def: DefId, sigs: &Sigs<'_>) -> Result<mir::Bod
     if let Some(why) = refused {
         return Err(why);
     }
-    let made = r.b.finish();
+    let made = r.b.try_finish().map_err(|_| Refused::TooLarge);
     ROOM.set(Some(r));
-    Ok(made)
+    made
 }
 
 fn compare_op(op: BinOp) -> Option<CmpOp> {

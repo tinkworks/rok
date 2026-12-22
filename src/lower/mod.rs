@@ -20,8 +20,12 @@ use crate::syntax::NodeId;
 pub enum Refused {
     /// It is no function with a body, or it or something it uses has an error.
     NoBody,
-    /// A type that this definition uses is deeper than [`MAX_NESTING`].
+    /// A type is deeper than [`MAX_NESTING`]: this struct's, or one that this definition writes.
     TooDeep(DefId),
+    /// So is the type that this expression or variable has.
+    TooDeepHere(NodeId),
+    /// The body has more in it than a debug build can check.
+    TooLarge,
     /// A variable is read here and may have no value yet. Borrow checking will report it.
     Unset(NodeId),
     /// What is behind a `&` is written to here, or borrowed as `&mut`. Borrow checking will report it.

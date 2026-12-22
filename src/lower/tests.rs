@@ -326,6 +326,8 @@ fn refused(text: &str) -> &'static str {
     match view.mir(function(view, "f")).unwrap().0.as_ref().unwrap_err() {
         Refused::NoBody => "no body",
         Refused::TooDeep(_) => "too deep",
+        Refused::TooDeepHere(_) => "too deep here",
+        Refused::TooLarge => "too large",
         Refused::Unset(_) => "unset",
         Refused::Shared(_) => "shared",
         Refused::Outlives(_) => "outlives",
@@ -401,8 +403,30 @@ fn a_type_may_be_so_deep_and_no_deeper() {
         (60, 200, &by_reference),
         (5_000, 0, &by_value),
     ] {
-        assert_eq!(refused(&program(n, arrays, user)), "too deep", "{n} of {arrays}");
+        assert!(refused(&program(n, arrays, user)).starts_with("too deep"), "{n} of {arrays}");
     }
+}
+
+/// Types that nobody wrote are as limited, and what is found names the type.
+#[test]
+fn an_inferred_type_may_be_no_deeper() {
+    let lets = |n: usize| (1..=n).map(|i| format!("let a{i} = [a{}]; ", i - 1)).collect::<Vec<_>>().concat();
+    let max = usize::try_from(MAX_NESTING).unwrap();
+    assert!(mir(&format!("fn f() {{ let a0 = 1; {} }}", lets(max))).contains("fn f("));
+    for n in [max + 1, 5_000] {
+        let text = format!("fn f() {{ let a0 = 1; {} }}", lets(n));
+        let mut db = db(&[&text]);
+        let view = db.sync();
+        let f = function(view, "f");
+        let Err(Refused::TooDeepHere(node)) = view.mir(f).unwrap().0 else { panic!("{n} deep") };
+        let (_, span) = view.node_span(f, node).unwrap();
+        assert!(text[span.start as usize..].starts_with(&format!("let a{} =", max + 1)));
+    }
+    let (structs, outermost, _) = nested(max + 1, 0);
+    let mut db = db(&[format!("{structs}fn f() {{ g(); }}\nfn g() -> {outermost} {{ loop {{}} }}")]);
+    let view = db.sync();
+    let Err(Refused::TooDeep(def)) = view.mir(function(view, "f")).unwrap().0 else { panic!("it isn't too deep") };
+    assert_eq!(view.def_key(def).name, outermost);
 }
 
 /// Rust's rule for the values that a `let` borrows, and what `f` prints.
@@ -462,6 +486,18 @@ fn what_a_let_borrows_lives_as_long_as_its_variable() {
         ("fn f(a: &mut [i64; 2]) -> &mut i64 { &mut a[1] }", ""),
         ("fn f(a: i64) -> &i64 { &a }", "outlives"),
         ("fn f() -> &i64 { &5 }", "outlives"),
+        // Weakened on the way out: the function's value isn't its block then.
+        ("fn f(a: [i64; 2]) -> &[i64] { &a }", "outlives"),
+        ("fn f(a: i64) -> &i64 { &mut a }", "outlives"),
+        ("fn f(a: i64) -> &i64 { let r = &mut a; r }", "outlives"),
+        ("fn f(mut a: [i64; 2]) -> &mut [i64] { let r = &mut a; r }", "outlives"),
+        ("fn f(a: i64) -> &i64 { return &mut a; }", "outlives"),
+        ("fn f(a: i64, c: bool) -> &i64 { if c { &mut a } else { return &mut a; } }", "outlives"),
+        ("fn f(a: i64) -> &i64 { loop { break &mut a; } }", "outlives"),
+        ("fn f(a: i64) -> &i64 { { { &*&mut a } } }", "outlives"),
+        ("fn f(a: [i64; 2]) -> &[i64] { let r: &[i64] = loop { break { &mut a }; }; &*r }", "outlives"),
+        ("fn f(a: &mut [i64; 2]) -> &[i64] { let r = if a[0] > 0 { &mut *a } else { a }; { r } }", ""),
+        ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; let r: &i64 = { &mut 5 }; r }", "outlives"),
         ("fn f() -> &i64 { let r = &5; return r; }", "outlives"),
         ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; loop { if *r > 0 { return r; } r = &b; } }", "outlives"),
         ("fn f(a: &i64) -> &i64 { let b = 1; if *a > 0 { a } else { &b } }", "outlives"),
@@ -566,6 +602,24 @@ impl Writes {
         self.text(depth, 3, &all)
     }
 
+    /// To some `i64`s, mostly by a type that has to be weakened.
+    fn slice(&mut self, depth: usize) -> String {
+        const ALL: &[&str] = &[
+            "r",
+            "&*r",
+            "&mut *r",
+            "&a",
+            "&mut a",
+            "&mut c",
+            "{ T r }",
+            "{ T &mut c }",
+            "if B { &mut c } else { &mut a }",
+            "return r;",
+            "&s.c",
+        ];
+        self.text(depth, 3, ALL)
+    }
+
     fn statement(&mut self, depth: usize) -> String {
         let refers = [
             "w = R; ",
@@ -615,10 +669,24 @@ impl Writes {
     /// Every other one keeps references.
     fn program(seed: u64) -> String {
         let mut it = Writes(Rng(seed), 0, seed % 2 == 1);
+        // What a function returns may be its own.
+        let own = if it.2 {
+            let (one, all) = (it.statement(2) + &it.reference(2), it.statement(2) + &it.slice(2));
+            let (one, all) = (one.replace("return;", "return w;"), all.replace("return;", "return r;"));
+            let locals = "let mut x = 1; let mut y = 2; let mut b = true; let mut c = [7, 8]; let mut s = S { a: 1, b: 2, c: a };";
+            format!(
+                "fn own(mut w: &i64, k: i64, mut a: [i64; 2], mut r: &mut [i64]) -> &i64 {{ {locals} {one} }}
+fn some(mut w: &i64, k: i64, mut a: [i64; 2], mut r: &mut [i64]) -> &[i64] {{ {locals} {all} }}
+"
+            )
+        } else {
+            String::new()
+        };
+        let calls = if it.2 { "p(*own(w, y, a, &mut c)); two(some(w, x, c, r)[0], some(w, x, c, &mut a)[1]); " } else { "" };
         let body: String = (0..6).map(|_| it.statement(3) + "\n    ").collect();
         format!(
             "struct S {{ a: i64, b: i64, c: [i64; 2] }}
-fn p(x: i64) -> i64 {{ print_i64(x); x }}
+{own}fn p(x: i64) -> i64 {{ print_i64(x); x }}
 fn two(x: i64, y: i64) -> i64 {{ print_i64(x); print_i64(y); x }}
 fn set(x: &mut i64, to: i64) -> i64 {{ *x = to; to }}
 fn at(xs: &mut [i64], i: i64) -> &mut i64 {{ print_i64(i); &mut xs[i] }}
@@ -628,7 +696,7 @@ fn pick(x: &i64, y: &i64) -> &i64 {{ if *x > *y {{ x }} else {{ y }} }}
 fn main() {{
     let mut x = 1; let mut y = 2; let mut b = true; let mut a = [5, 6]; let mut c = [7, 8];
     let mut s = S {{ a: 1, b: 2, c: [3, 4] }}; let mut r: &mut [i64] = &mut c; let k = 9; let mut w = &k;
-    {body}p(*w); p(x + y); sum(s); two(a[0], a[1]); two(c[0], c[1]); two(r[0], r[1]);
+    {body}{calls}p(*w); p(x + y); sum(s); two(a[0], a[1]); two(c[0], c[1]); two(r[0], r[1]);
 }}"
         )
     }
@@ -641,7 +709,7 @@ fn what_is_written_while_operands_wait_changes_none_of_them() {
         let text = Writes::program(seed);
         let mut db = db(&[&text]);
         let view = db.sync();
-        if let Err(Refused::Outlives(_)) = view.mir(function(view, "main")).unwrap().0 {
+        if defs(view).any(|d| matches!(view.mir(d).unwrap().0, Err(Refused::Outlives(_)))) {
             outlives += 1;
             continue;
         }
@@ -664,7 +732,7 @@ fn what_is_written_while_operands_wait_changes_none_of_them() {
             eval.output
         );
     }
-    assert!(returned > 500 && outlives > 50, "{returned} returned, {outlives} refused");
+    assert!(returned > 300 && outlives > 50, "{returned} returned, {outlives} refused");
 }
 
 /// Every generated function that can be called from outside does in the interpreter what eval.rs says it does: what it

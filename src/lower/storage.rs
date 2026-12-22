@@ -2,7 +2,7 @@
 //! whether a reference may outlive what it refers to. Borrow checking will report the second at the use that is
 //! wrong; until lowering comes after it, this refuses by where things are written, whatever order they run in.
 
-use crate::check::{Body, ExprId, ExprKind, Ty, TypeKind};
+use crate::check::{BinOp, Body, ExprId, ExprKind, LocalId, Ty, TypeKind};
 use crate::syntax::NodeId;
 
 /// The values without a variable that live as long as the variable a `let` makes of `init`, in order: Rust's rule for
@@ -50,74 +50,120 @@ const NEVER: u32 = u32::MAX;
 /// one. A variable's reference is as short-lived as any that the variable is ever given.
 pub(super) fn outlived(body: &Body) -> Option<NodeId> {
     let exprs = body.exprs();
-    let is_ref = |ty| matches!(body.types.kind(ty), TypeKind::Ref { .. });
+    let is_ref = |e: ExprId| matches!(body.types.kind(body.expr(e).ty), TypeKind::Ref { .. });
     let (ends, homes) = ends(body);
-    let mut kept = vec![NEVER; body.locals.len()];
-    // Of a reference, the end of what it refers to; of a place, its own; of any other value, that of the
-    // temporary it would be put in.
-    let mut lasts = vec![NEVER; exprs.len()];
-    loop {
-        let mut settled = true;
-        for (i, e) in exprs.iter().enumerate() {
-            let of = |e: ExprId| lasts[e.index()];
-            let leaves = |v: ExprId, end: u32| is_ref(body.expr(v).ty) && of(v) <= end;
-            let mut given = None;
-            let last = match e.kind {
-                ExprKind::Local(l) if is_ref(e.ty) => kept[l.0 as usize],
-                ExprKind::Local(l) => homes[l.0 as usize],
-                ExprKind::Field { base: x, .. }
-                | ExprKind::Index { base: x, .. }
-                | ExprKind::Deref(x)
-                | ExprKind::Coerce(x)
-                | ExprKind::Ref { to: x, .. } => of(x),
-                ExprKind::Let { local, init: Some(value) } => {
-                    given = Some((local, value));
-                    NEVER
-                }
-                ExprKind::Assign { to, value } => {
-                    if let ExprKind::Local(l) = body.expr(to).kind {
-                        given = Some((l, value));
+    let mut lasts = Lasts::new(exprs.len() + body.locals.len());
+    let variable = |l: LocalId| exprs.len() + l.0 as usize;
+    // What a variable is given, if that is a reference.
+    let given = |kind: ExprKind| {
+        let (l, value) = match kind {
+            ExprKind::Let { local, init: Some(value) } => (local, value),
+            ExprKind::Assign { to, value } => {
+                let ExprKind::Local(l) = body.expr(to).kind else { return None };
+                (l, value)
+            }
+            _ => return None,
+        };
+        is_ref(value).then_some((l, value))
+    };
+    for (i, e) in exprs.iter().enumerate() {
+        let gives_ref = matches!(body.types.kind(e.ty), TypeKind::Ref { .. });
+        if let Some((l, value)) = given(e.kind) {
+            lasts.follows(variable(l), value.index());
+        }
+        match e.kind {
+            ExprKind::Local(l) if gives_ref => lasts.follows(i, variable(l)),
+            ExprKind::Local(l) => lasts.is(i, homes[l.0 as usize]),
+            ExprKind::Field { base: x, .. }
+            | ExprKind::Index { base: x, .. }
+            | ExprKind::Deref(x)
+            | ExprKind::Coerce(x)
+            | ExprKind::Ref { to: x, .. } => lasts.follows(i, x.index()),
+            _ if e.ty == Ty::NEVER => {}
+            ExprKind::Block { value: Some(v), .. } if gives_ref => lasts.follows(i, v.index()),
+            ExprKind::If { then, other: Some(other), .. } if gives_ref => {
+                lasts.follows(i, then.index());
+                lasts.follows(i, other.index());
+            }
+            ExprKind::Loop { breaks, .. } if gives_ref => {
+                for &b in body.list(breaks) {
+                    if let ExprKind::Break(Some(v)) = body.expr(b).kind {
+                        lasts.follows(i, v.index());
                     }
-                    NEVER
-                }
-                ExprKind::Return(Some(v)) if leaves(v, NEVER - 1) => return Some(body.expr(v).node),
-                ExprKind::Block { value: Some(v), .. } if leaves(v, index(i)) => return Some(body.expr(v).node),
-                ExprKind::Loop { breaks, .. } if is_ref(e.ty) => {
-                    let mut last = NEVER;
-                    for &b in body.list(breaks) {
-                        let ExprKind::Break(Some(v)) = body.expr(b).kind else { continue };
-                        if leaves(v, index(i)) {
-                            return Some(body.expr(v).node);
-                        }
-                        last = last.min(of(v));
-                    }
-                    last
-                }
-                _ if e.ty == Ty::NEVER => NEVER,
-                ExprKind::Block { value: Some(v), .. } if is_ref(e.ty) => of(v),
-                ExprKind::If { then, other: Some(other), .. } if is_ref(e.ty) => of(then).min(of(other)),
-                // It may come from any reference that the function was given.
-                ExprKind::Call { args, .. } if is_ref(e.ty) => {
-                    body.list(args).iter().filter(|&&a| is_ref(body.expr(a).ty)).fold(NEVER, |last, &a| last.min(of(a)))
-                }
-                ExprKind::CallBuiltin { .. } if is_ref(e.ty) => NEVER,
-                _ => ends[i],
-            };
-            if let Some((l, value)) = given.filter(|&(_, v)| is_ref(body.expr(v).ty)) {
-                let (l, last) = (l.0 as usize, of(value));
-                if last < homes[l] {
-                    return Some(body.expr(value).node);
-                }
-                if last < kept[l] {
-                    kept[l] = last;
-                    settled = false;
                 }
             }
-            lasts[i] = last;
+            // It may come from any reference that the function was given.
+            ExprKind::Call { args, .. } if gives_ref => {
+                body.list(args).iter().filter(|&&a| is_ref(a)).for_each(|a| lasts.follows(i, a.index()));
+            }
+            ExprKind::CallBuiltin { .. } if gives_ref => {}
+            _ => lasts.is(i, ends[i]),
         }
-        if settled {
-            return None;
+    }
+    let lasts = lasts.settle();
+
+    // A reference has to outlast `end`.
+    let leaves = |v: ExprId, end: u32| (is_ref(v) && lasts[v.index()] <= end).then(|| body.expr(v).node);
+    let wrong = exprs.iter().enumerate().find_map(|(i, e)| match e.kind {
+        ExprKind::Return(Some(v)) => leaves(v, NEVER - 1),
+        ExprKind::Block { value: Some(v), .. } => leaves(v, index(i)),
+        ExprKind::Loop { breaks, .. } => body.list(breaks).iter().find_map(|&b| {
+            let ExprKind::Break(Some(v)) = body.expr(b).kind else { return None };
+            leaves(v, index(i))
+        }),
+        kind => given(kind).and_then(|(l, v)| leaves(v, homes[l.0 as usize].saturating_sub(1))),
+    });
+    // Whatever the function's value is wrapped in, a parameter ends with it.
+    wrong.or_else(|| leaves(body.root, NEVER - 1))
+}
+
+/// Of a reference, the end of what it refers to; of a place, its own; of any other value, that of the temporary it
+/// would be put in. Each is the soonest of those it follows, found in one walk however they follow each other.
+struct Lasts {
+    own: Vec<u32>,
+    /// The first of those that follow each, in `follow`.
+    first: Vec<u32>,
+    /// One that follows, and the next.
+    follow: Vec<(u32, u32)>,
+}
+
+impl Lasts {
+    fn new(n: usize) -> Lasts {
+        Lasts { own: vec![NEVER; n], first: vec![NEVER; n], follow: Vec::new() }
+    }
+
+    fn is(&mut self, i: usize, end: u32) {
+        self.own[i] = end;
+    }
+
+    fn follows(&mut self, i: usize, what: usize) {
+        self.follow.push((index(i), self.first[what]));
+        self.first[what] = index(self.follow.len() - 1);
+    }
+
+    fn settle(self) -> Vec<u32> {
+        let mut known: Vec<u32> = (0..index(self.own.len())).filter(|&i| self.own[i as usize] != NEVER).collect();
+        // The soonest first, so that the first to reach one is what it is.
+        known.sort_unstable_by_key(|&i| self.own[i as usize]);
+        let mut lasts = vec![NEVER; self.own.len()];
+        let mut todo = Vec::new();
+        for start in known {
+            let end = self.own[start as usize];
+            todo.push(start);
+            while let Some(i) = todo.pop() {
+                let last = &mut lasts[i as usize];
+                if *last != NEVER {
+                    continue;
+                }
+                *last = end;
+                let mut next = self.first[i as usize];
+                while let Some(&(i, after)) = self.follow.get(next as usize) {
+                    todo.push(i);
+                    next = after;
+                }
+            }
         }
+        lasts
     }
 }
 
@@ -148,6 +194,10 @@ fn ends(body: &Body) -> (Vec<u32>, Vec<u32>) {
                 extended(body, init, &mut values);
                 longer.extend(values.into_iter().map(|v| (v, homes[local.0 as usize])));
             }
+            // What these need ends before what they decide begins.
+            ExprKind::If { cond: x, .. }
+            | ExprKind::While { cond: x, .. }
+            | ExprKind::Binary { op: BinOp::And | BinOp::Or, right: x, .. } => ends[x.index()] = index(x.index()),
             _ => {}
         }
     }

@@ -26,6 +26,12 @@ pub(super) struct Sigs<'a> {
     by_def: HashMap<DefId, usize>,
 }
 
+/// The first type that is too deep: a struct, or one of the table that was looked through.
+enum Deep {
+    Struct(DefId),
+    Of(usize),
+}
+
 type Get<'g, 'a> = &'g mut dyn FnMut(DefId) -> Result<&'a Sig, Cycle>;
 
 /// A table of types that is looked through.
@@ -40,8 +46,16 @@ struct Table<'a> {
 pub(super) fn collect<'a>(body: &Body, def: DefId, get: Get<'_, 'a>) -> Result<Result<Sigs<'a>, Refused>, Cycle> {
     let mut all = Sigs::default();
     all.add(def, get)?;
-    if let Err(why) = all.structs(def, &body.types, get)? {
-        return Ok(Err(why));
+    if let Err(deep) = all.structs(&body.types, get)? {
+        let here = |i| {
+            let has = |ty: Ty| ty.made_index() == Some(i);
+            let local = body.locals.iter().find(|l| has(l.ty)).map(|l| l.node);
+            local.or_else(|| body.exprs().iter().find(|e| has(e.ty)).map(|e| e.node))
+        };
+        return Ok(Err(match deep {
+            Deep::Struct(def) => Refused::TooDeep(def),
+            Deep::Of(i) => here(i).map_or(Refused::TooDeep(def), Refused::TooDeepHere),
+        }));
     }
     for e in body.exprs() {
         if let ExprKind::Call { def: callee, .. } = e.kind {
@@ -49,9 +63,9 @@ pub(super) fn collect<'a>(body: &Body, def: DefId, get: Get<'_, 'a>) -> Result<R
             let i = all.add(callee, get)?;
             let sig = all.all[i].sig;
             if i == known
-                && let Err(why) = all.structs(def, &sig.types, get)?
+                && let Err(deep) = all.structs(&sig.types, get)?
             {
-                return Ok(Err(why));
+                return Ok(Err(Refused::TooDeep(if let Deep::Struct(def) = deep { def } else { callee })));
             }
         }
     }
@@ -77,11 +91,12 @@ impl<'a> Sigs<'a> {
         Ok(i)
     }
 
-    /// Adds the structs in a table of types, and those in them, for `user`. Without recursion, and only so deep: later
-    /// stages may recurse over a type.
-    fn structs(&mut self, user: DefId, types: &Types, get: Get<'_, 'a>) -> Result<Result<(), Refused>, Cycle> {
-        // The parser lets no type without a struct be too deep, and most tables have none.
-        if !types.made().iter().any(|t| matches!(t.kind, TypeKind::Struct(_))) {
+    /// Adds the structs in a table of types, and those in them. Without recursion, and only so deep: later stages may
+    /// recurse over a type.
+    fn structs(&mut self, types: &Types, get: Get<'_, 'a>) -> Result<Result<(), Deep>, Cycle> {
+        // Most tables have no struct, and then no type is deeper than there are types.
+        let few = types.made().len() <= MAX_NESTING as usize;
+        if few && !types.made().iter().any(|t| matches!(t.kind, TypeKind::Struct(_))) {
             return Ok(Ok(()));
         }
         let mut open = vec![Table { types, of: None, depths: Vec::new() }];
@@ -100,7 +115,8 @@ impl<'a> Sigs<'a> {
                     if self.all[i].depth == 0 {
                         // As many are open as are inside each other.
                         if open.len() > MAX_NESTING as usize {
-                            return Ok(Err(Refused::TooDeep(user)));
+                            let outermost = open.iter().find_map(|t| t.of).map_or(def, |i| self.all[i].def);
+                            return Ok(Err(Deep::Struct(outermost)));
                         }
                         open.push(Table { types: &self.all[i].sig.types, of: Some(i), depths: Vec::new() });
                         continue;
@@ -113,7 +129,11 @@ impl<'a> Sigs<'a> {
                 _ => 0,
             };
             if depth > MAX_NESTING {
-                return Ok(Err(Refused::TooDeep(user)));
+                return Ok(Err(match (t.kind, table.of) {
+                    (TypeKind::Struct(def), _) => Deep::Struct(def),
+                    (_, Some(i)) => Deep::Struct(self.all[i].def),
+                    (_, None) => Deep::Of(table.depths.len()),
+                }));
             }
             table.depths.push(depth);
         }
