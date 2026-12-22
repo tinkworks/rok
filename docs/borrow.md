@@ -52,9 +52,18 @@ without breaking a program, or **proposed**.
    is refused, for nothing here knows two indexes to differ, not even two literals. *Refusal.* The library has
    `xs.swap(0, 1)`, and `xs.with_two(i, j, |a, b| { … })`, which checks that they differ ([generics.md](generics.md)).
 
-6. **Arguments are borrowed from left to right and all needed when the call begins.** `add(&mut x, x)` is wrong, and so is
-   `add(&mut x, &x)`: read `x` into a variable first. *Proposed; as in Rust.* The same holds for `add(p, p.a)` where `p` is a `&mut`
-   already, which Rust accepts, for it begins such a borrow only with the call. *Refusal.*
+6. **A `&mut` argument counts from the moment the call begins,** so the other arguments may still read what it refers
+   to: `push(&mut s, s.len())`, `add(&mut x, x)` and, where `p` is a `&mut` already, `add(p, p.a)`. *Settled
+   2026-12-22; Rust allows this only where the `&mut` isn't written.* Not built yet: today these are `R0306`.
+   - **What is read has to be done before the call.** `add(&mut x, &x)` stays wrong, for both references are needed in
+     it.
+   - **A change inside a change stays wrong:** `push(&mut s, pop(&mut s) * 2)`. *Settled 2026-12-22; as in Rust, whose
+     RFC 2025 leaves it out so that both changes stay visible.* The fix writes two lines: `let last = pop(&mut s);
+     push(&mut s, last * 2);`.
+   - **`xs.len()` may be read while an element of `xs` is borrowed,** since nothing can change the length meanwhile.
+     *Settled 2026-12-22.*
+   - **The limit:** if these together make borrow checking of the 100k-line program more than 2% slower, or the random
+     programs find a hole, the question goes back to the owner.
 
 7. **A `&mut` used by its name is lent, never moved.** `let q = r;` and `f(r)` borrow what `r` refers to, and `r` can be
    used again after the last use of `q`. *Proposed.*

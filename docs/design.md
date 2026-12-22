@@ -401,8 +401,10 @@ later without breaking code. The subset under First milestone says what is built
   ([bench](../bench/README.md#what-the-rules-cost)).
 - **A conversion is automatic only when no value can be lost,** such as `i32` to `i64`. Any other is written out and
   says what happens. `u64(x)` stops the program if the value doesn't fit, and `i64(1.9)` stops because of the
-  fraction: `round`, `floor` and `trunc` say how to drop it. `u64.wrap(x)` keeps the low bits and `u64.clamp(x)` gives
-  the nearest value that fits. `f32(x)` rounds to the nearest `f32`, and stops only if the value is too large.
+  fraction: `i64(x.round())`, `floor` and `trunc` say how to drop it. These three give a float, so they never fail.
+  `u64.wrap(x)` keeps the low bits and `u64.clamp(x)` gives the nearest value that fits. `f32(x)` rounds to the
+  nearest `f32` and stops only if the value is too large, and `f64(n)` rounds a whole number that no `f64` holds
+  exactly.
 - **`let x = 0;` is an `i64` from its own line (for now).** Comparing it with a `u64` later is an error that suggests
   `0u64`.
 - **Lengths and positions are `i64`,** so `let mut i = 0; while i < items.len()` needs no conversion. A negative
@@ -456,7 +458,8 @@ later without breaking code. The subset under First milestone says what is built
 - **A struct that holds a reference is a `view struct`,** and lives no longer than the function that made the data
   runs, so no lifetime appears in a signature. The checking cost is to be measured.
 - **Structs and enums get `==`, printing and use as a map key by themselves** if every part has them, and `Pair<A, B>`
-  if `A` and `B` do.
+  if `A` and `B` do. In another folder, printing shows only the `pub` fields and writes `..` for the rest:
+  `User { name: "Ann", .. }`.
 - **Generics are written as in Rust:** `fn largest<T: Ordered>(items: &[T]) -> &T?`, which gives a `&T` that may be
   missing. A function that copies a `T` says so, `T: Ordered + Copy`. A type at a call is `parse<u64>(text)`, and a
   parameter that takes a function is `test: fn(User) -> bool`.
@@ -469,8 +472,10 @@ later without breaking code. The subset under First milestone says what is built
 - **A reference to a temporary value keeps it alive,** as in Rust: after `let r = &5;` the value lives as long as `r`
   is used.
 - **Methods** are written in `impl User { }` blocks.
-- **A call shows what may change:** `sort(&mut items)`, or `sort(items)` where `items` is a `&mut` already. A method
-  call doesn't: `items.push(5)`, where `items` is declared `let mut` or is an `&mut` parameter.
+- **A call shows what may change:** `sort(&mut items)`, or `sort(items)` where `items` is a `&mut` already. The other
+  arguments may read what the call changes, `push(&mut s, s.len())`, but a change inside a change is an error whose
+  fix writes two lines. A method call doesn't: `items.push(5)`, where `items` is declared `let mut` or is an `&mut`
+  parameter.
 - **Arguments can be named, and parameters can have defaults** (#118): `connect(host, timeout: 30)`.
 - **A `Map` has no fixed order.**
 - **`text.len()` counts bytes,** as in Rust; characters, and what a person sees as one, have functions with other
@@ -513,7 +518,8 @@ later without breaking code. The subset under First milestone says what is built
   and each use says it again: `http.get(url)`. Folders of one project may use each other.
 - **A project's code is in `src/`,** so `src/net/http` is `net.http`. `src/main.rok` is the program, and each file in
   `src/bin/` is one more.
-- **A name is private to its module** unless marked `pub`, and so is each field of a `pub` struct.
+- **A name is private to its module** unless marked `pub`, and so is each field of a `pub` struct. A folder inside the
+  module is another module and sees no more of it than any other.
 - **`main` lists what the program may touch:** `fn main() needs Fs, Net`. Anything else is refused. A call names what
   it uses: `Fs.read_text(path)`. A listed capability that isn't used is an error in `rok check`, the editor and tests,
   but the program still runs.
@@ -591,11 +597,8 @@ Not decided by the owner, but taken as usual unless they object:
 - modules that a dev build optimizes still check overflow, and their generics are specialized;
 - the build folder is `build/` where `rok build` runs.
 
-Not decided yet: whether `debug` works in a `kernel fn`, which capability a call to an `extern framework` needs,
-whether `f64(i)` stops when a large `i64` isn't exact, whether `round` gives an integer or a float, whether printing
-shows a struct's private fields in another folder (#65), what a call's arguments may read of a value that the call
-changes, how a stopped program avoids macOS's crash report, and how a loop opts in to grouped float
-sums.
+Not decided yet: whether `debug` works in a `kernel fn`, which capability a call to an `extern framework` needs, how a
+stopped program avoids macOS's crash report, and how a loop opts in to grouped float sums.
 
 ## Benchmarks
 

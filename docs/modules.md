@@ -35,7 +35,7 @@ pub fn get(port: i64) -> Response {
 ```
 
 1. **A folder is a module.** All `.rok` files directly in it share their names. A folder inside it is another module, with no special rights: `net.http`
-   sees no more of `net` than anyone. *Owner; no special rights: ours.*
+   sees no more of `net` than anyone. *Owner, 2026-12-22.*
 2. **`use net.http;` names a folder,** always from `src/`, never relative to the file: `src/net/http` is `net.http`. So moving the file that has the line
    never changes it. The files directly in `src/` have no folder name, so no other folder and no program in `src/bin/` can use them: what is shared goes in
    a folder. *Owner; the last part follows from it.*
@@ -61,7 +61,7 @@ pub fn get(port: i64) -> Response {
 
 1. **Everything is private to its folder unless marked `pub`:** functions, structs, enums, traits, macros. *Owner.*
 2. **A field too.** From other folders a private field can't be read, written, or given in a literal. So a struct with one is made only by its own folder,
-   which can keep it right. *Owner.* Whether printing by itself shows a private field is a question in generics.md (#109).
+   which can keep it right. *Owner.* Printing by itself leaves it out in other folders and writes `..` for it ([generics.md](generics.md)).
 3. The cases of a `pub` enum and the methods of a `pub` trait are as visible as it is. A method in an `impl` block has its own `pub`. *Ours (#104, #105, #109).*
 4. **A `pub` signature may name only `pub` types.** Else a caller would hold something it can't name. *Ours.*
 5. `pub` means "for the whole project". There is no level between private and that. What *other* projects see is a separate list, later

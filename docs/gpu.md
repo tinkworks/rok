@@ -155,7 +155,7 @@ A GPU can't stop a program. So the kernel makes a note, and the program stops wh
     | Overflow | wraps | owner |
     | Dividing by zero | gives 0, and so does `%` | owner: not checked; 0 and the next row ours |
     | The smallest number by -1 | gives the smallest number, as overflow wraps; `%` gives 0 | ours |
-    | A shift by the width or more | the count's low bits | owner's rule for release builds |
+    | A shift by the width or more | the count's low bits | ours, as in every release build |
     | A float that doesn't fit an integer | gives the nearest number that fits, and 0 for NaN | owner: not checked; the values ours |
 
     For division and conversion Metal and Vulkan promise nothing, so a kernel puts these numbers in place itself ("guarded"). A
