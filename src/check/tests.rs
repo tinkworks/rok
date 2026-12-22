@@ -142,6 +142,10 @@ fn verify(view: View<'_>, body: &Body) {
                     Builtin::Print => fits(arg, Ty::STR) && e.ty == Ty::UNIT,
                     Builtin::PrintI64 => fits(arg, Ty::I64) && e.ty == Ty::UNIT,
                     Builtin::AllocArray => (int(ty(arg)) || ty(arg) == Ty::NEVER) && shown(e.ty).starts_with("&mut ["),
+                    Builtin::Len => {
+                        let slice = |to| matches!(t.kind(to), TypeKind::Slice { .. });
+                        matches!(t.kind(ty(arg)), TypeKind::Ref { mutable: false, to, .. } if slice(to)) && e.ty == Ty::I64
+                    }
                     Builtin::ToI64 | Builtin::ToU64 => false,
                 }
             }
@@ -246,10 +250,13 @@ fn dump(view: View<'_>, body: &Body, e: ExprId) -> String {
 fn a_body_says_what_the_text_leaves_unsaid() {
     let others = "struct P { x: i64, ok: bool }\nfn g(p: &P, xs: &[i64]) -> u64 { 0 }\n";
     for (text, want) in [
-        ("fn f(p: &mut P, b: &mut [i64]) { p.x += b[1]; g(p, b); }", "{(*_0).0 Add= (*_1)[1i64]; g(<&P>_0, <&[i64]>_1); }"),
         (
-            "fn f() { let a = [1, 2]; g(&P { ok: true, x: -(1) }, &a); }",
-            "{_0: [i64; 2] = [1i64, 2i64]; g(&P{1: true, 0: -1i64}, <&[i64]>&_0); }",
+            "fn f(p: &mut P, b: &mut [i64]) { p.x += b[1]; let _ = g(p, b); }",
+            "{(*_0).0 Add= (*_1)[1i64]; _2: u64 = g(<&P>_0, <&[i64]>_1); }",
+        ),
+        (
+            "fn f() { let a = [1, 2]; let _ = g(&P { ok: true, x: -(1) }, &a); }",
+            "{_0: [i64; 2] = [1i64, 2i64]; _1: u64 = g(&P{1: true, 0: -1i64}, <&[i64]>&_0); }",
         ),
         ("fn f(u: u64) -> bool { 1 + 2 < u && (1 << 3) != u }", "{And(Lt(Add(1u64, 2u64), _0), Ne(Shl(1u64, 3i64), _0))}"),
         (
@@ -264,6 +271,11 @@ fn a_body_says_what_the_text_leaves_unsaid() {
             "fn f() { let x = 1; let x = !x; print(\"\\x41\"); let y: &[bool] = alloc_array(x); }",
             "{_0: i64 = 1i64; _1: i64 = Not(_0); print!(\"A\"); _2: &[bool] = <&[bool]>alloc_array!(_1); }",
         ),
+        (
+            "fn f(a: [bool; 2], b: &mut [P], c: &[i64]) { print_i64(a.len() + b.len() + c.len()); let _ = [1].len(); let _ = 2; }",
+            "{print_i64!(Add(Add(len!(<&[bool]>&_0), len!(<&[P]>_1)), len!(_2))); _3: i64 = len!(<&[i64]>&[1i64]); _4: i64 = 2i64; }",
+        ),
+        ("fn f(b: &mut [bool]) { let _ = (return).len(b.len()); }", "{_1: ! = {return; len!(<&[bool]>_0); }; }"),
         ("fn f(mut a: P) { ; while a.ok { continue; } a = P { x: 1, ok: false } }", "{while _0.1 {continue; }; _0 = P{0: 1i64, 1: false}}"),
     ] {
         let mut db = db(&[text, others]);
@@ -411,11 +423,20 @@ fn nonsense_never_panics_and_is_never_let_through() {
 fn a_fix_makes_the_error_go_away() {
     for (text, fixed) in [
         ("fn f(n: u64) { let i = 0; while i < n {} }", "fn f(n: u64) { let i = 0u64; while i < n {} }"),
-        ("fn f(n: u64) { let i = (0x1_f); n == i * i + 1; i == n; }", "fn f(n: u64) { let i = (0x1_fu64); n == i * i + 1; i == n; }"),
+        (
+            "fn f(n: u64) { let i = (0x1_f); let _ = n == i * i + 1; let _ = i == n; }",
+            "fn f(n: u64) { let i = (0x1_fu64); let _ = n == i * i + 1; let _ = i == n; }",
+        ),
         (
             "fn f(n: u64) -> u64 { let mut i = if n == 1 { 2 } else { 3 }; i = n; i }",
             "fn f(n: u64) -> u64 { let mut i: u64 = if n == 1 { 2 } else { 3 }; i = n; i }",
         ),
+        ("fn f(n: u64) { let i = 0; while i + 64 < n {} }", "fn f(n: u64) { let i = 0u64; while i + 64 < n {} }"),
+        ("fn f(xs: &[i64]) { (xs[0] + 1); }", "fn f(xs: &[i64]) { let _ = (xs[0] + 1); }"),
+        ("fn f(c: bool) { if c { 1 } else { 2 }; }", "fn f(c: bool) { let _ = if c { 1 } else { 2 }; }"),
+        ("fn f(c: bool) { if c {} /* é */ f(c); u64(1); }", "fn f(c: bool) { if c {} /* é */ f(c); let _ = u64(1); }"),
+        ("fn f(x: i64) -> i64 { x + 1; }", "fn f(x: i64) -> i64 { x + 1 }"),
+        ("fn f(xs: &[i64]) -> i64 { xs.len }", "fn f(xs: &[i64]) -> i64 { xs.len() }"),
     ] {
         let mut db = db(&[text]);
         let view = db.sync();
@@ -428,6 +449,21 @@ fn a_fix_makes_the_error_go_away() {
         db.set_source("m0.rok", after).unwrap();
         assert_eq!(errors(db.sync()), []);
     }
+}
+
+/// Each error looks at what came before it, so this is the worst there is.
+#[test]
+fn many_variables_of_the_wrong_type_are_each_reported_once() {
+    let n = 1000;
+    let (mut lets, mut uses) = (String::new(), String::new());
+    for i in 0..n {
+        write!(lets, "let v{i} = 0; ").unwrap();
+        write!(uses, "while v{i} + 1 < n {{}} ").unwrap();
+    }
+    let mut db = db(&[format!("fn f(n: u64) {{ {lets}{uses} }}")]);
+    let found = errors(db.sync());
+    assert_eq!(found.len(), n);
+    assert!(found.iter().all(|e| e.1.starts_with("R0201 both sides of `<`")), "{found:?}");
 }
 
 /// Neither how long a chain is nor how deep the parser lets it nest may overflow the stack.

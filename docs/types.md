@@ -24,43 +24,53 @@ Each rule below is marked:
    that they are written as calls is proposed, since the grammar has no `as`.*
 3. **Integer literals** take the type that their place, or the other operand, needs. If nothing says, it is `i64`. A
    `let` settles its variable's type on its own line: `let x = 0;` is an `i64` whatever is done with `x` later. An
-   error that comes of this points at the `let` too and has the fix, `0u64`. *Settled 2026-12-21.* A literal
-   that doesn't fit its type is an error. *Proposed.*
+   error that comes of this points at the `let` too and has the fix, `0u64`. *Settled 2026-12-21.* It has no such
+   fix if something before it needs the `i64`, as `i < items.len()` does: another type would only move the error, so
+   it says to convert, `i64(n)`. A literal that doesn't fit its type is an error. *Proposed.*
 4. **Shadowing.** A later `let` hides an earlier one, and a variable hides a function. *Settled 2026-12-21.* Two
    parameters or two fields with one name are an error. *Refusal.*
 5. **One set of names for all files** in milestone 1: there are no modules. *Settled 2026-12-21.* A function and a
    struct may share a name; two functions or two structs may not, and the first, by path and then by order, has
    it. *Proposed.* A definition can't have a built-in's name: `print`, `print_i64`, `alloc_array`, `i64`, `u64`,
-   `bool`. *Refusal.*
+   `bool`. It can be called `len`, which is only ever found after a `.`. *Refusal.*
 6. **Order of evaluation** is left to right as written, always. In `a[i()] = v()`, `i()` runs first; the fields of a
    struct literal run in the order they are given. *Settled 2026-12-21.*
-7. **An ignored result** is to be an error unless it is written `let _ = compute(x);`, and `_` in a `let` is to be no
-   name: never read, and allowed more than once. A call that returns nothing, or never returns, is fine. *Settled
-   2026-12-21, not built yet: today a result can be ignored, and `_` is a name like any other.* That `x + 1;` is
-   the same error is proposed. An unused variable is no error, and there are no warnings yet. *Open.*
-8. **Length.** `items.len()` is to give the length of an array or a slice. *Settled 2026-12-21, not built yet.* That it
-   is an `i64` is proposed: `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer
-   than the largest `i64`, since memory isn't.
-9. **Operators.** Both operands have one type. Arithmetic is on integers; `&`, `|`, `^` and `!` are on `bool` too;
-   `-x` is not on `u64`; `&&` and `||` are on `bool` alone. How far to shift is of either integer type. *Proposed.*
-   `==` and `!=` compare integers and `bool`s, `<` and the like integers: not structs, arrays, strings or
-   references. An operator doesn't read through a reference: write `*x`. *Refusal.*
-10. **Indexes** and the length given to `alloc_array` are of either integer type, for the programs in
+7. **An ignored result** is an error unless it is written `let _ = compute(x);`, which is the error's fix. A call that
+   returns nothing, or never returns, is fine. *Settled 2026-12-21.* Any other value that a `;` drops, as in
+   `x + 1;`, is the same error; an assignment gives no value. An `if`, a `loop` or a block with a value is one value:
+   `let _ = if … { 1 } else { 2 };`. Without a `;` it has to be `()` as a statement (rule 18), and the error, a
+   mismatch, says how to ignore the value but has no fix, for that takes two edits. When a body's last `;` drops just what
+   the function should return, that is the one error, and its fix takes the `;` out. *Proposed.* An unused variable is no
+   error, and there are no warnings yet. *Open.*
+8. **`_` is no name.** `let _ = …;` computes a value that nothing can read, as often as you like in one function.
+   *Settled 2026-12-21.* `_` anywhere else is an error: read, assigned to (`_ = f()`), after `mut`, as the name of a
+   parameter, a field, a function or a struct, as a type, and in a `let` without a value. *Refusal.* `_x` and `__`
+   are names like any other. When the value of a `let _` goes away is for the borrow checker to settle, once a
+   value has something to do then. *Open.*
+9. **Length.** `items.len()` is the length of an array or a slice, also through a reference. *Settled 2026-12-21.* It is
+   an `i64`: `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer than the
+   largest `i64`, since memory isn't. It borrows what it is called on, as `&items` does. *Proposed.* It is the only method.
+   `items.len` alone is an error, with the fix. *Refusal.*
+10. **Operators.** Both operands have one type. Arithmetic is on integers; `&`, `|`, `^` and `!` are on `bool` too;
+    `-x` is not on `u64`; `&&` and `||` are on `bool` alone. How far to shift is of either integer type. *Proposed.*
+    `==` and `!=` compare integers and `bool`s, `<` and the like integers: not structs, arrays, strings or
+    references. An operator doesn't read through a reference: write `*x`. *Refusal.*
+11. **Indexes** and the length given to `alloc_array` are of either integer type, for the programs in
     [design.md](design.md) index by `i64`. A negative one stops the program like any out of bounds. *Proposed.*
-11. **References.** `&mut T` is accepted as `&T`, and one to an array as one to a slice. `.` and `[]` read through
+12. **References.** `&mut T` is accepted as `&T`, and one to an array as one to a slice. `.` and `[]` read through
     one. A parameter, a result and a `let` can be a reference; a field or an element can't, and neither can what a
     reference points to. `&` of a value that isn't in a variable is allowed. *Proposed; that they aren't stored is
     settled in design.md.*
-12. **Slices** have no size, so one is always behind a reference. *Proposed.*
-13. **String literals** can be kept in a `let` and given to `print`. Their type has no name, so no signature can
+13. **Slices** have no size, so one is always behind a reference. *Proposed.*
+14. **String literals** can be kept in a `let` and given to `print`. Their type has no name, so no signature can
     have it. *Refusal, until there is a standard library.*
-14. **`alloc_array(n)`** gives a `&mut [T]`, `T` being what its place needs, and `i64` if nothing says. `let a: &mut
+15. **`alloc_array(n)`** gives a `&mut [T]`, `T` being what its place needs, and `i64` if nothing says. `let a: &mut
     [bool] = alloc_array(n);` takes a byte an element. *Proposed.*
-15. **An array type's length** and that of `[x; n]` is an integer literal: there are no constants yet. *Refusal.*
-16. **Functions aren't values**: one can only be called. *Refusal.*
-17. **Blocks.** An `if` without `else`, a loop's body, and an `if` or block that is a statement without `;` are `()`.
+16. **An array type's length** and that of `[x; n]` is an integer literal: there are no constants yet. *Refusal.*
+17. **Functions aren't values**: one can only be called. *Refusal.*
+18. **Blocks.** An `if` without `else`, a loop's body, and an `if` or block that is a statement without `;` are `()`.
     Only `loop` gives a value, by `break`. Code after a `return` is checked and allowed. *Proposed.*
-18. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
+19. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
     how large one is depends on the target, so whether it is too large is for the back end to say. *Proposed.*
 
 A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may
@@ -103,9 +113,10 @@ written by its definition's name.
 - **The body**, flat arrays of expressions, lists and variables with typed indices. An expression comes after its
   parts, and the last is the function's block. Control flow stays nested. Everything implied is written: reading
   through a reference is a `Deref`, passing a `&mut [i64; 3]` as a `&[i64]` a `Coerce`, and every literal has its
-  type. Parts are named in the order they run. `Loop` lists the `break`s that leave it.
+  type. `x.len()` is a call of the built-in `Len` with a `&[T]`, whatever `x` is, so nothing else needs to know of
+  methods. A `let _` is a `Let` of a variable that nothing reads. Parts are named in the order they run. `Loop` lists the `break`s that leave it.
 - **The diagnostics**, each with a code, a place, a message, second places, and perhaps a fix: the text to put
-  at a place. A place is a node and which part of it, never an offset, so an edit elsewhere and formatting
+  at a place, or in front of one (`Part::Before`). A place is a node and which part of it, never an offset, so an edit elsewhere and formatting
   leave the result as it is; `View::show` finds the places in the files as they are now. In another definition a
   place is its name or a node of its header, whose number its body can't change.
 - **`broken`**: it has an error here or a syntax error. `Checked::body` gives nothing then, so no code is made of it.

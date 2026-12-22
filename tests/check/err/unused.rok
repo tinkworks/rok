@@ -1,0 +1,117 @@
+struct P {
+    x: i64,
+}
+
+fn compute(x: i64) -> i64 {
+    x
+}
+
+fn nothing() {}
+
+fn f(n: i64, p: P, xs: &[i64]) {
+    compute(n);
+//  ^^^^^^^^^^ R0219 what `compute` returns is never used: write `let _ = …` if that is meant
+//  + let _ =
+    n + 1;
+//  ^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    n == 2;
+//  ^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    n;
+//  ^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    p.x;
+//  ^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    -1;
+//  ^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    "text";
+//  ^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    P { x: 1 };
+//  ^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    &n;
+//  ^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    alloc_array(3);
+//  ^^^^^^^^^^^^^^ R0219 what `alloc_array` returns is never used: write `let _ = …` if that is meant
+//  + let _ =
+    xs.len();
+//  ^^^^^^^^ R0219 what `len` returns is never used: write `let _ = …` if that is meant
+//  + let _ =
+    i64(n);
+//  ^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    (compute(n) + 1);
+//  ^^^^^^^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    {
+//  ^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+        compute(n)
+    };
+    if n == 1 { compute(1) } else { 2 };
+//  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    loop { break n; };
+//  ^^^^^^^^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+    let k = {
+        compute(3);
+//      ^^^^^^^^^^ R0219 what `compute` returns is never used: write `let _ = …` if that is meant
+//      + let _ =
+        4
+    };
+    *xs;
+//  ^^^ R0213 a slice has no size of its own, so it can't be a value: put `&` or `&mut` before it
+    [];
+//  ^^ R0211 nothing says what the elements of this array are: give the `let` a type
+    let a = nothing() + 1;
+//          ^^^^^^^^^ R0203 `+` takes integers, found `()`
+}
+
+fn as_a_value(n: i64, c: bool) {
+// ---------- this function returns nothing
+    if c { compute(n) }
+//         ^^^^^^^^^^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
+//                    - without an `else`, an `if` gives no value
+    while c { compute(n) }
+//            ^^^^^^^^^^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
+//                       - a loop's body gives no value
+    if c { compute(n) } else { n }
+//         ^^^^^^^^^^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
+//                               - a statement that ends here has to be `()`
+    loop { break compute(n); }
+//  ^^^^^^^^^^^^^^^^^^^^^^^^^^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
+//                           - a statement that ends here has to be `()`
+    { n }
+//    ^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
+//      - a statement that ends here has to be `()`
+    compute(n)
+//  ^^^^^^^^^^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
+}
+
+fn one_semicolon_too_many(n: i64) -> i64 {
+//                                ------ expected because of this return type
+    nothing();
+    compute(n);
+//            - without this `;` the value before it is returned
+//            +
+}
+//^ R0202 the body ends without a value: expected `i64`
+
+fn another_type(n: i64) -> bool {
+//                      ------- expected because of this return type
+    n + 1;
+//  ^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  + let _ =
+}
+//^ R0202 the body ends without a value: expected `bool`
+
+fn no_statement() -> i64 {
+//                ------ expected because of this return type
+}
+//^ R0202 the body ends without a value: expected `i64`

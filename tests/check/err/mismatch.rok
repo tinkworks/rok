@@ -66,13 +66,13 @@ fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
 //           --- `print_i64` takes an `i64`
 //            ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
     if true { 1 }
-//            ^ R0201 expected `()`, found an integer
+//            ^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
 //              - without an `else`, an `if` gives no value
     if true { 1 } else { 2 }
-//            ^ R0201 expected `()`, found an integer
-//                         - without a `;` here, this has to be `()`
+//            ^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
+//                         - a statement that ends here has to be `()`
     loop { n }
-//         ^ R0201 expected `()`, found `i64`
+//         ^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
 //           - a loop's body gives no value
     let o = loop {
         if true { break 1; }

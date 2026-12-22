@@ -2,6 +2,7 @@
 //! struct doesn't contain itself, for then it would have no size.
 
 use super::Env;
+use super::ast::NO_NAME;
 use super::code::{Code, Diagnostic, Place};
 use super::signature::{Field, Sig};
 use super::types::{Ty, TypeKind, Types};
@@ -9,7 +10,9 @@ use crate::query::{Cycle, DefId};
 
 pub(super) fn check<'a>(env: &mut impl Env<'a>, def: DefId, sig: &'a Sig, wrong: &mut Vec<Diagnostic>) -> Result<(), Cycle> {
     for (i, f) in sig.fields().iter().enumerate().filter(|(_, f)| !f.name.is_empty()) {
-        if let Some(first) = sig.fields()[..i].iter().find(|g| g.name == f.name) {
+        if &*f.name == NO_NAME {
+            wrong.push(Diagnostic::new(Code::NoName, Place::name(f.node), "a field needs a name, and `_` isn't one".into()));
+        } else if let Some(first) = sig.fields()[..i].iter().find(|g| g.name == f.name) {
             let d = Diagnostic::new(Code::NamedTwice, Place::name(f.node), format!("two fields are named `{}`", f.name));
             wrong.push(d.with(None, Place::name(first.node), "the first is here"));
         }

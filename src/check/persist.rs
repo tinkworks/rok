@@ -120,7 +120,7 @@ macro_rules! variants {
 variants!(ScalarKind { 0 => Bool, 1 => Signed, 2 => Unsigned, });
 variants!(Space { 0 => Host, });
 variants!(Namespace { 0 => Value, 1 => Type, });
-variants!(Part { 0 => Whole, 1 => Name, 2 => End, 3 => Item, });
+variants!(Part { 0 => Whole, 1 => Name, 2 => End, 3 => Item, 4 => Before, });
 variants!(Res { 0 => Error, 1 => Local(i), 2 => Def(def), 3 => Builtin(which), });
 variants!(TypeKind {
     0 => Error,

@@ -48,6 +48,6 @@ pub(crate) trait Env<'a> {
 
 /// Names that a user's definition can't have, and that a misspelt one may mean.
 pub(crate) fn builtin_names<'n>(ns: Namespace) -> impl Iterator<Item = &'n str> {
-    let values = Builtin::ALL.iter().map(|b| b.name()).filter(move |_| ns == Namespace::Value);
+    let values = Builtin::ALL.iter().filter(move |b| ns == Namespace::Value && !b.is_method()).map(|b| b.name());
     values.chain(types::BUILTIN_TYPES.iter().copied().filter(move |_| ns == Namespace::Type))
 }

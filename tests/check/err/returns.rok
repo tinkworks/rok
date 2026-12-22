@@ -1,6 +1,8 @@
 fn no_value(x: i64) -> i64 {
 //                  ------ expected because of this return type
     x + 1;
+//       - without this `;` the value before it is returned
+//       +
 }
 //^ R0202 the body ends without a value: expected `i64`
 
@@ -29,7 +31,7 @@ fn empty() -> u64 {
 fn none() {
 // ---- this function returns nothing
     1
-//  ^ R0201 expected `()`, found an integer
+//  ^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
 }
 
 fn also_none(c: bool) {

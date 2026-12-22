@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use super::ast::Ast;
+use super::ast::{Ast, NO_NAME};
 use super::body::Builtin;
 use super::code::{Code, Diagnostic, Part, Place};
 use super::signature::unknown_type;
@@ -87,7 +87,10 @@ pub(crate) fn resolve<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId) -> R
     if ast.item().is_some_and(|i| ast.kind(i) == Kind::Fn) {
         for p in ast.members(Kind::ParamList, Kind::Param) {
             let name = ast.name(p);
-            if let Some(first) = r.room.scope.iter().find(|b| ast.name(b.node) == name) {
+            if name == Some(NO_NAME) {
+                r.no_name(p, "a parameter needs a name, and `_` isn't one");
+                r.locals += 1;
+            } else if let Some(first) = r.room.scope.iter().find(|b| ast.name(b.node) == name) {
                 // The name stays the first's.
                 let d =
                     Diagnostic::new(Code::NamedTwice, Place::name(p), format!("two parameters are named `{}`", name.unwrap_or_default()));
@@ -117,7 +120,9 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
         let is_fn = self.ast.kind(item) == Kind::Fn;
         let what = if is_fn { "function" } else { "struct" };
         let error = |message| Diagnostic::new(Code::DefinedTwice, Place::ITEM, message);
-        if if is_fn { Builtin::named(name).is_some() } else { builtin_type(name).is_some() } {
+        if name == NO_NAME {
+            self.wrong.push(Diagnostic::new(Code::NoName, Place::ITEM, format!("a {what} needs a name, and `_` isn't one")));
+        } else if if is_fn { Builtin::named(name).is_some() } else { builtin_type(name).is_some() } {
             self.wrong.push(error(format!("`{name}` is built in: give this {what} another name")));
         } else if let Some(first) = self.env.first_named_as(def).filter(|&first| first != def) {
             let d = error(format!("a {what} named `{name}` is defined already"));
@@ -125,10 +130,24 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
         }
     }
 
+    #[cold]
+    fn no_name(&mut self, node: NodeId, message: &str) {
+        self.wrong.push(Diagnostic::new(Code::NoName, Place::name(node), message.into()));
+    }
+
     fn bind(&mut self, node: NodeId) {
-        if let Some(name) = self.ast.name(node) {
-            let at = self.ast.span(Place::name(node));
-            self.room.scope.push(Binding { hash: names::hash(name), node, at, local: self.locals });
+        match self.ast.name(node) {
+            // A variable that can't be found.
+            Some(NO_NAME) => {
+                if self.ast.is_mut(node) {
+                    self.no_name(node, "`_` keeps no value, so it can't be `mut`: write `let _`");
+                }
+            }
+            Some(name) => {
+                let at = self.ast.span(Place::name(node));
+                self.room.scope.push(Binding { hash: names::hash(name), node, at, local: self.locals });
+            }
+            None => {}
         }
         self.locals += 1;
     }
@@ -158,6 +177,17 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
 
     fn value(&mut self, node: NodeId) {
         let Some(name) = self.ast.name(node) else { return };
+        if name == NO_NAME {
+            let assigned = self.ast.token(self.ast.tree.token_range(node).1) == Kind::Eq;
+            let message = if assigned {
+                "`_` isn't a variable: to ignore a value, write `let _ = …`"
+            } else {
+                "`_` isn't a name, so there is nothing to read from it"
+            };
+            self.no_name(node, message);
+            self.room.refs.push((node, Res::Error));
+            return;
+        }
         let hash = names::hash(name);
         // Newest first: a `let` hides the ones before it.
         let local = self.room.scope.iter().rev().find(|b| b.hash == hash && self.ast.text_at(b.at) == name);
@@ -177,7 +207,7 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
         if let Some(seen) = self.room.seen.iter().find(|s| s.hash == hash && s.ns == ns && self.ast.name(s.node) == Some(name)) {
             return seen.res;
         }
-        let res = match self.env.lookup(ns, name) {
+        let res = match if name == NO_NAME { None } else { self.env.lookup(ns, name) } {
             Some(def) => Res::Def(def),
             None => Builtin::named(name).filter(|_| ns == Namespace::Value).map_or(Res::Error, Res::Builtin),
         };

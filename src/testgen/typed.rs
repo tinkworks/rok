@@ -35,7 +35,7 @@ struct Func {
     ret: T,
 }
 
-/// A word to put in place of `start..end` of a file's text.
+/// A word to put in place of `start..end` of a file's text; an empty one takes it out.
 pub(crate) struct Mistake {
     pub(crate) file: usize,
     pub(crate) start: usize,
@@ -237,11 +237,35 @@ impl Gen {
         }
     }
 
+    /// The length of an array or a slice.
+    fn length(&mut self) -> bool {
+        let long = |t: &T| matches!(t, T::Array(..) | T::Slice(_));
+        let has = |t: &T| long(t) || matches!(t, T::Ref(_, to) if long(to));
+        let mut all: Vec<String> = self.visible().filter(|v| has(&v.1)).map(|v| v.0.clone()).collect();
+        if all.is_empty() {
+            return false;
+        }
+        let var = all.swap_remove(self.rng.below(all.len()));
+        self.put(&format!("{var}."));
+        let start = self.out.len();
+        self.put("len()");
+        let word = self.rng.pick(&["size()", "len", "len(0)"]);
+        self.mistakes.push((start, self.out.len(), word));
+        true
+    }
+
     fn number(&mut self, t: &T, d: usize, place: Place) {
+        if *t == T::I64 && self.rng.chance(25) && self.length() {
+            return;
+        }
         match self.rng.below(5) {
             0 => {
                 self.put(if *t == T::I64 { "i64(" } else { "u64(" });
                 let of = if self.rng.chance(50) { T::I64 } else { T::U64 };
+                if of == T::I64 && *t == T::U64 {
+                    // A literal with a `-` alone would be an error.
+                    self.put("0 + ");
+                }
                 self.expr(&of, d, Place::Free);
                 self.put(")");
             }
@@ -346,7 +370,7 @@ impl Gen {
 
     fn stmt(&mut self, depth: usize) {
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 9 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 10 }) {
             0..=2 => {
                 let t = self.param_type();
                 // Sometimes one that hides another.
@@ -401,9 +425,27 @@ impl Gen {
                 }
                 self.put("; } ");
             }
+            8 => {
+                let t = self.param_type();
+                let start = self.out.len();
+                if matches!(t, T::Ref(..)) || self.rng.chance(30) {
+                    self.put(&format!("let _: {} = ", t.show()));
+                    self.expr(&t, d, Place::Typed);
+                } else {
+                    self.put("let _ = ");
+                    self.mistakes.push((start, self.out.len(), ""));
+                    self.expr(&t, d, Place::Free);
+                }
+                self.put("; ");
+            }
             _ => {
                 if !self.funcs.is_empty() {
                     let f = self.rng.below(self.funcs.len());
+                    if self.funcs[f].ret != T::Unit {
+                        let start = self.out.len();
+                        self.put("let _ = ");
+                        self.mistakes.push((start, self.out.len(), ""));
+                    }
                     self.call(f, d);
                     self.put("; ");
                 }

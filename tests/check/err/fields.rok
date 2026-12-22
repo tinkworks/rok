@@ -13,7 +13,8 @@ fn f(p: &Point, n: i64, xs: &[i64]) -> Point {
     n.x;
 //    ^ R0105 `i64` has no field `x`
     xs.len;
-//     ^^^ R0105 `[i64]` has no field `len`
+//     ^^^ R0105 `[i64]` has no field `len`: write `len()`
+//     +++ len()
     1.max;
 //    ^^^ R0105 an integer has no field `max`
     let a = Point { height: 1 };

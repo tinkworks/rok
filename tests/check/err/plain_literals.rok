@@ -34,17 +34,17 @@ fn f(n: u64, xs: &[i64]) {
 //  - both sides must have one type
 //      ^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
     let said = 0i64;
-    n == said;
-//  - both sides must have one type
-//       ^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let _ = n == said;
+//          - both sides must have one type
+//               ^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
     let p = 5;
-    n == p * said;
-//  - both sides must have one type
-//       ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
-    n == p + 1i64;
-//  - both sides must have one type
-//       ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
-    n == { p };
-//  - both sides must have one type
-//         ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let _ = n == p * said;
+//          - both sides must have one type
+//               ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let _ = n == p + 1i64;
+//          - both sides must have one type
+//               ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let _ = n == { p };
+//          - both sides must have one type
+//                 ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
 }

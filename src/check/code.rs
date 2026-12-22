@@ -59,6 +59,10 @@ codes! {
     NotAssignable = "R0216", "only a variable, or a part of one, can be assigned to";
     OutsideLoop = "R0217", "`break` or `continue` outside a loop";
     BreakValue = "R0218", "only `loop` gives the value of a `break`";
+    // Statements, `_` and methods.
+    UnusedValue = "R0219", "a value is computed and nothing uses it";
+    NoName = "R0220", "`_` is used as a name";
+    UnknownMethod = "R0221", "the type has no such method";
 }
 
 /// Which tokens of a node are meant.
@@ -72,6 +76,8 @@ pub enum Part {
     End,
     /// The definition's own name, whatever the node, so that it stays when the body changes.
     Item,
+    /// Nothing, right before its first token: where a fix puts something in.
+    Before,
 }
 
 /// A place in a definition: by node, never by offset, so that it outlives edits elsewhere and formatting.

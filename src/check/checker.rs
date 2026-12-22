@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use super::ast::{Ast, is_type};
+use super::ast::{Ast, NO_NAME, is_type};
 use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List, Local, LocalId, Lossy, UnOp};
 use super::code::{Code, Diagnostic, Fix, Part, Place};
 use super::infer::{ALLOC, EMPTY, INT, Table, open};
@@ -282,10 +282,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         while let Some(e) = todo.pop() {
             match self.expr(e).kind {
                 ExprKind::Local(l) => {
-                    let guess = self.guesses.iter().find(|g| g.0 == l)?;
-                    found = Some(*guess);
+                    found = Some(self.guesses[self.guessed(l)?]);
                 }
-                ExprKind::Int { negative: false, .. } if !self.ast.token_text(self.ast.first_token(self.expr(e).node)).ends_with("64") => {}
+                ExprKind::Int { negative: false, .. } if !self.suffixed(e) => {}
                 ExprKind::Binary { op: BinOp::Shl | BinOp::Shr, left, .. } => todo.push(left),
                 ExprKind::Binary { left, right, .. } => todo.extend([right, left]),
                 _ => return None,
@@ -294,10 +293,85 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         found
     }
 
+    /// Where a variable is in `guesses`, which has them in order.
+    fn guessed(&self, local: LocalId) -> Option<usize> {
+        self.guesses.binary_search_by_key(&local, |g| g.0).ok()
+    }
+
+    /// Whether a literal says that it is an `i64`.
+    fn suffixed(&self, literal: ExprId) -> bool {
+        self.ast.token_text(self.ast.first_token(self.expr(literal).node)).ends_with("i64")
+    }
+
+    /// Whether something so far needs a variable to be the `i64` that its `let` made it, `init` being its first
+    /// value. Making it a `u64` would only move the error there.
+    #[cold]
+    fn needed_as_i64(&self, local: LocalId, init: ExprId) -> bool {
+        /// Why an expression is an `i64`.
+        #[derive(Clone, Copy, PartialEq)]
+        enum By {
+            /// Something that stays one.
+            Itself,
+            /// Literals, and variables that are one because of a literal.
+            Literals,
+            /// This variable.
+            Local,
+        }
+        let from = init.index() + 1;
+        let mut all: Vec<By> = Vec::with_capacity(self.exprs.len() - from);
+        for (i, e) in self.exprs[from..].iter().enumerate() {
+            let by = |e: ExprId| match e.index().checked_sub(from) {
+                Some(i) => all[i],
+                None if matches!(self.expr(e).kind, ExprKind::Int { negative: false, .. }) && !self.suffixed(e) => By::Literals,
+                None => By::Itself,
+            };
+            let meets = |a: ExprId, b: ExprId| by(a) == By::Local && by(b) == By::Itself && self.ty(b) == Ty::I64;
+            let list = |l: List| self.lists[l.start as usize..][..l.len()].iter().any(|&e| by(e) == By::Local);
+            let (this, needed) = match e.kind {
+                ExprKind::Local(l) if l == local => (By::Local, false),
+                ExprKind::Local(l) if self.guessed(l).is_some() => (By::Literals, false),
+                ExprKind::Int { negative: false, .. } if !self.suffixed(ExprId::new(from + i)) => (By::Literals, false),
+                ExprKind::Binary { op: BinOp::Shl | BinOp::Shr, left, .. } => (by(left), false),
+                ExprKind::Binary { left, right, .. } => {
+                    let this = match (by(left), by(right)) {
+                        (By::Itself, _) | (_, By::Itself) => By::Itself,
+                        (By::Literals, By::Literals) => By::Literals,
+                        _ => By::Local,
+                    };
+                    (if e.ty == Ty::BOOL { By::Itself } else { this }, meets(left, right) || meets(right, left))
+                }
+                ExprKind::AssignOp { op: BinOp::Shl | BinOp::Shr, .. } => (By::Itself, false),
+                ExprKind::Assign { to: a, value: b } | ExprKind::AssignOp { to: a, value: b, .. } => {
+                    (By::Itself, meets(a, b) || meets(b, a))
+                }
+                ExprKind::Unary { op: UnOp::Neg, of } => (By::Itself, by(of) == By::Local),
+                ExprKind::Call { args, .. } | ExprKind::CallBuiltin { which: Builtin::PrintI64, args } => (By::Itself, list(args)),
+                ExprKind::Struct { inits } => {
+                    (By::Itself, self.inits[inits.start as usize..][..inits.len()].iter().any(|i| by(i.value) == By::Local))
+                }
+                ExprKind::Return(Some(value)) => (By::Itself, by(value) == By::Local),
+                ExprKind::Let { init: Some(value), .. } => {
+                    let written = self.ast.kids(e.node).get(0).is_some_and(|k| is_type(self.ast.kind(k)));
+                    (By::Itself, written && by(value) == By::Local)
+                }
+                _ => (By::Itself, false),
+            };
+            if needed {
+                return true;
+            }
+            all.push(this);
+        }
+        false
+    }
+
     /// Reports an `i64` that would be the `u64` it should be if its `let` said so, with the word that does.
     /// Whether it was one.
     fn guessed_wrong(&mut self, e: ExprId, at: NodeId, message: String) -> bool {
         let Some((local, init)) = self.guess(e) else { return false };
+        if self.needed_as_i64(local, init) {
+            self.guesses.retain(|g| g.0 != local);
+            return false;
+        }
         let node = self.locals[local.0 as usize].node;
         let name = self.ast.name(node).unwrap_or_default();
         let init = self.expr(init);
@@ -326,7 +400,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
     fn hint(&mut self, e: ExprId, want: Ty) -> String {
         let found = self.ty(e);
         let reference = |mutable, to| TypeKind::Ref { space: Space::Host, mutable, to };
+        let block = matches!(self.expr(e).kind, ExprKind::Block { .. } | ExprKind::If { .. } | ExprKind::Loop { .. });
         match (self.table.kind(found), self.table.kind(want)) {
+            (_, TypeKind::Unit) if block => ": to ignore it, write `let _ = …;`".into(),
             _ if found.is_int() && want.is_int() => format!(": `{}(…)` converts it", if want == Ty::I64 { "i64" } else { "u64" }),
             (TypeKind::Ref { to, .. }, _) if to == want => ": put `*` before it to read the value".into(),
             (_, TypeKind::Ref { mutable, .. }) => {
@@ -515,9 +591,12 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 let block_like = |c| matches!(self.ast.kind(c), Kind::IfExpr | Kind::WhileExpr | Kind::LoopExpr | Kind::Block);
                 let last = self.ast.token(self.ast.tree.token_range(n).1 - 1);
                 if last != Kind::Semi && child.is_some_and(block_like) {
-                    self.coerce(e, Ty::UNIT, Some((None, Place { node: n, part: Part::End }, "without a `;` here, this has to be `()`")))
+                    self.coerce(e, Ty::UNIT, Some((None, Place { node: n, part: Part::End }, "a statement that ends here has to be `()`")))
                 } else {
-                    self.default(e);
+                    let ty = self.default(e);
+                    if ty != Ty::UNIT && !quiet(ty) {
+                        self.unused(child.unwrap_or(n), e);
+                    }
                     e
                 }
             }
@@ -537,6 +616,23 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         self.set(n, e);
         Ok(())
+    }
+
+    /// Reports a statement whose value nothing uses. One that control never comes out of has none.
+    #[cold]
+    fn unused(&mut self, node: NodeId, e: ExprId) {
+        if self.ends(e) || !self.sized(e) {
+            return;
+        }
+        let what = match self.expr(e).kind {
+            ExprKind::Call { def, .. } => format!("what `{}` returns", self.env.name(def)),
+            ExprKind::CallBuiltin { which, .. } => format!("what `{}` returns", which.name()),
+            _ => "this value".into(),
+        };
+        let message = format!("{what} is never used: write `let _ = …` if that is meant");
+        let mut d = Diagnostic::new(Code::UnusedValue, Place::whole(node), message);
+        d.fix = Some(Fix { at: Place { node, part: Part::Before }, with: "let _ = ".into() });
+        self.report(d);
     }
 
     /// The array's length is no expression that runs: drops what was made for it.
@@ -830,6 +926,10 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
 
     fn field(&mut self, n: NodeId) -> Result<ExprId, Cycle> {
         let base = self.operand(n, self.ast.kids(n).get(0));
+        if self.ast.token(self.ast.tree.token_range(n).1) == Kind::LParen {
+            // What a method is called on: `method` goes on from here.
+            return Ok(base);
+        }
         let base = self.through(base);
         let (ty, ends) = (self.ty(base), self.ends(base));
         let Some(name) = self.ast.name(n).filter(|_| !quiet(ty)) else { return Ok(self.error(n)) };
@@ -841,9 +941,13 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             }
             self.unknown_field(n, name, def, sig);
         } else {
-            let message = format!("{} has no field `{name}`", self.describe(ty));
+            let mut d = Diagnostic::new(Code::UnknownField, Place::name(n), format!("{} has no field `{name}`", self.describe(ty)));
+            if name == Builtin::Len.name() && matches!(self.table.kind(ty), TypeKind::Array { .. } | TypeKind::Slice { .. }) {
+                d.message.push_str(": write `len()`");
+                d.fix = Some(Fix { at: Place::name(n), with: "len()".into() });
+            }
             self.abandon(base);
-            self.report(Diagnostic::new(Code::UnknownField, Place::name(n), message));
+            self.report(d);
         }
         Ok(self.error(n))
     }
@@ -892,7 +996,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let first = |i: usize, name: &str| sig.fields().iter().position(|f| *f.name == *name) == Some(i);
         let fields = sig.fields().iter().zip(&given).enumerate();
         let missing: Vec<_> = fields
-            .filter(|(i, (f, g))| g.is_none() && !f.name.is_empty() && first(*i, &f.name))
+            .filter(|(i, (f, g))| g.is_none() && !f.name.is_empty() && &*f.name != NO_NAME && first(*i, &f.name))
             .map(|(_, (f, _))| format!("`{}`", f.name))
             .collect();
         // One that was misspelt is missing too: that was reported.
@@ -926,6 +1030,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let slot = callee.map_or(NOTHING, |c| self.slots[(c.0 - self.first) as usize]);
         let (args, mut ends) = arg_list.map_or((List::default(), false), |a| self.list(a));
         let at = Place::whole(arg_list.unwrap_or(n));
+        if let Some(callee) = callee.filter(|&c| self.ast.kind(c) == Kind::FieldExpr) {
+            return self.method(n, callee, args, ends, at);
+        }
         if slot & CALLEE == 0 || slot == NOTHING {
             let e = self.operand(n, callee);
             ends |= self.ends(e);
@@ -965,6 +1072,67 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             _ => (Ty::ERROR, ExprKind::Error),
         };
         Ok(self.push(n, ty, kind, ends))
+    }
+
+    /// `x.name(…)`. The one method there is gives the length of an array or a slice.
+    #[inline(never)]
+    fn method(&mut self, n: NodeId, callee: NodeId, args: List, ends: bool, at: Place) -> Result<ExprId, Cycle> {
+        let base = self.operand(n, Some(callee));
+        let ends = ends || self.ends(base);
+        let ty = self.default(base);
+        if ty == Ty::NEVER {
+            // The call never happens, but what comes before it does.
+            let start = self.lists.len();
+            self.lists.push(base);
+            for i in 0..args.len() {
+                let arg = self.lists[args.start as usize + i];
+                self.default(arg);
+                self.lists.push(arg);
+            }
+            let stmts = List { start: index(start), len: index(args.len() + 1) };
+            return Ok(self.push(n, Ty::NEVER, ExprKind::Block { stmts, value: None }, true));
+        }
+        let name = self.ast.name(callee).unwrap_or_default();
+        let to = if let TypeKind::Ref { to, .. } = self.table.kind(ty) { to } else { ty };
+        let kind = self.table.kind(to);
+        if let TypeKind::Array { elem, .. } | TypeKind::Slice { elem } = kind
+            && name == Builtin::Len.name()
+        {
+            if !self.count(args, 0, at, name, None) {
+                return Ok(self.push(n, Ty::I64, ExprKind::Error, ends));
+            }
+            let reference = |to| TypeKind::Ref { space: Space::Host, mutable: false, to };
+            let whole = if to == ty {
+                let ty = self.table.intern(reference(ty));
+                self.push(self.expr(base).node, ty, ExprKind::Ref { mutable: false, to: base }, ends)
+            } else {
+                base
+            };
+            let slice = self.table.intern(TypeKind::Slice { elem });
+            let slice = self.table.intern(reference(slice));
+            let of = self.coerce(whole, slice, None);
+            let args = List { start: index(self.lists.len()), len: 1 };
+            self.lists.push(of);
+            return Ok(self.push(n, Ty::I64, ExprKind::CallBuiltin { which: Builtin::Len, args }, ends));
+        }
+        self.drop_args(args);
+        if ty != Ty::ERROR && !name.is_empty() {
+            let shown = self.describe(to);
+            let field =
+                if let TypeKind::Struct(def) = kind { self.signature(def)?.fields().iter().any(|f| *f.name == *name) } else { false };
+            self.report(if field {
+                let message = format!("`{name}` is a field of {shown}, not a function: leave out the `()` to read it");
+                Diagnostic::new(Code::NotAFunction, Place::whole(callee), message)
+            } else {
+                let has = if matches!(kind, TypeKind::Array { .. } | TypeKind::Slice { .. }) {
+                    "the only one is `len()`"
+                } else {
+                    "only arrays and slices have one, `len()`"
+                };
+                Diagnostic::new(Code::UnknownMethod, Place::name(callee), format!("{shown} has no method `{name}`: {has}"))
+            });
+        }
+        Ok(self.push(n, Ty::ERROR, ExprKind::Error, ends))
     }
 
     fn arg(&mut self, args: List, i: usize, want: Ty, why: Why) {
@@ -1008,7 +1176,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 let to = self.table.intern(TypeKind::Slice { elem: ALLOC });
                 self.table.intern(TypeKind::Ref { space: Space::Host, mutable: true, to })
             }
-            Builtin::ToI64 | Builtin::ToU64 => unreachable!("a conversion is no call"),
+            Builtin::ToI64 | Builtin::ToU64 | Builtin::Len => unreachable!("not called by its name alone"),
         }
     }
 
@@ -1139,6 +1307,11 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let written = kids.get(0).filter(|&k| is_type(self.ast.kind(k)));
         let init = if written.is_some() { kids.get(1) } else { kids.get(0) };
         let mut init = init.map(|i| self.operand(n, Some(i)));
+        let nothing = init.is_none() && self.ast.name(n) == Some(NO_NAME);
+        if nothing {
+            let message = "`_` isn't a name, so nothing can give it a value later: write `let _ = …`".into();
+            self.report(Diagnostic::new(Code::NoName, Place::name(n), message));
+        }
         let ty = if let Some(t) = written {
             let resolved = self.names;
             let mut named = |node, _: &str| if let Some(Res::Def(def)) = resolved.get(node) { Some(def) } else { None };
@@ -1153,7 +1326,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             }
             if self.sized(e) { self.default(e) } else { Ty::ERROR }
         } else {
-            if self.ast.name(n).is_some() {
+            if !nothing && self.ast.name(n).is_some() {
                 let message = "nothing says what type this variable has: give it a type or a value".into();
                 self.report(Diagnostic::new(Code::UnknownElement, Place::name(n), message));
             }
@@ -1283,13 +1456,33 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
 
     // The end.
 
+    /// The last statement of a body that ends without a value, if only its `;` keeps it from giving the right one:
+    /// that nothing uses it is the same mistake, and no longer reported.
+    #[cold]
+    fn dropped(&mut self, block: NodeId) -> Option<NodeId> {
+        let last = self.ast.tree.children_rev(block).next().filter(|&s| self.ast.kind(s) == Kind::ExprStmt)?;
+        let value = self.ast.kids(last).get(0)?;
+        let i = self.wrong.iter().position(|d| d.code == Code::UnusedValue && d.at.node == value)?;
+        let slot = self.slots[(last.0 - self.first) as usize];
+        if self.ty(ExprId::new(slot as usize)) != self.ret {
+            return None;
+        }
+        self.wrong.remove(i);
+        Some(last)
+    }
+
     fn finish(mut self, block: NodeId, params: u32, wrong: &mut Vec<Diagnostic>) -> Body {
         let root = self.operand(block, Some(block));
         let no_value = matches!(self.expr(root).kind, ExprKind::Block { value: None, .. }) && self.ty(root) == Ty::UNIT;
         let root = if no_value && self.ret != Ty::UNIT && self.ret != Ty::ERROR {
             let message = format!("the body ends without a value: expected {}", self.describe(self.ret));
-            let d = Diagnostic::new(Code::NoValue, Place { node: block, part: Part::End }, message);
-            self.report(because(d, self.returns()));
+            let mut d = because(Diagnostic::new(Code::NoValue, Place { node: block, part: Part::End }, message), self.returns());
+            if let Some(last) = self.dropped(block) {
+                let semi = Place { node: last, part: Part::End };
+                d = d.with(None, semi, "without this `;` the value before it is returned");
+                d.fix = Some(Fix { at: semi, with: String::new() });
+            }
+            self.report(d);
             root
         } else {
             self.coerce(root, self.ret, self.returns())

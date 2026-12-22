@@ -8,7 +8,8 @@
 //! ```
 //!
 //! `^` is under an error's place, up to the end of its line, and `-` under a second place, which belongs to
-//! that error. `+` is under what its fix would replace, with the new text. They are compared as sets: the order
+//! that error. `+` is under what its fix would replace, with the new text, if any; one that
+//! only puts text in is marked at the character after it. They are compared as sets: the order
 //! says nothing.
 //! There is no room under a line's first two columns: a place there is marked under the third.
 //! `//# b.rok` starts another file of the same program.
@@ -57,7 +58,7 @@ fn expected(files: &[(String, String)]) -> BTreeSet<Said> {
             let start = line.len() - marks.len();
             let mark = &marks[..1];
             let words = marks.trim_start_matches(mark);
-            out.insert((name.clone(), code + 1, (start, line.len() - words.len()), format!("{mark}{words}")));
+            out.insert((name.clone(), code + 1, (start, line.len() - words.len()), format!("{mark}{words}").trim_end().to_string()));
         }
     }
     out
@@ -71,7 +72,7 @@ fn found(view: View<'_>) -> BTreeSet<Said> {
         let end = text[start..end].find('\n').map_or(end, |i| start + i).max(start + 1);
         let line = text[..start].matches('\n').count() + 1;
         let columns = ((start - line_start).max(2), (end - line_start).max(3));
-        (view.path(note.file).to_string(), line, columns, format!("{mark} {}", note.message))
+        (view.path(note.file).to_string(), line, columns, format!("{mark} {}", note.message).trim_end().to_string())
     };
     let mut out = BTreeSet::new();
     for &def in view.files().iter().flat_map(|&f| view.items(f).defs.iter()) {

@@ -3,6 +3,9 @@
 use super::code::{Part, Place};
 use crate::syntax::{Kind, NodeId, Span, Tree};
 
+/// What is written where a name would be, to give none. It can only follow `let`.
+pub(super) const NO_NAME: &str = "_";
+
 #[derive(Clone, Copy)]
 pub(crate) struct Ast<'a> {
     pub(super) tree: &'a Tree,
@@ -118,6 +121,7 @@ impl<'a> Ast<'a> {
         let one = match place.part {
             Part::Whole => None,
             Part::Name => self.name_token(place.node),
+            Part::Before => return (whole.0, whole.0),
             Part::End => whole.1.checked_sub(1).filter(|&t| t >= whole.0),
             Part::Item => {
                 let item = self.item().unwrap_or(self.tree.root());
