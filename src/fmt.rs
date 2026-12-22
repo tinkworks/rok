@@ -381,12 +381,18 @@ fn word(k: Kind) -> bool {
             | Kind::StructKw
             | Kind::TrueKw
             | Kind::WhileKw
-    )
+            | Kind::Char
+            | Kind::FStr
+            | Kind::FStrStart
+            | Kind::FStrMid
+            | Kind::FStrEnd
+    ) || k.is_reserved()
 }
 
 /// Every kind of punctuation, and a word of each kind: the tokens of a file without errors.
-const PUNCTUATION: &str = "( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %= & && &= | || |= ^ ^= !";
-const WORDS: &str = "x 1 1.5 \"\" break continue else false fn if let loop mut return struct true while";
+const PUNCTUATION: &str = "( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %= & && &= | || |= ^ ^= ! .. ?";
+const WORDS: &str = "x 1 1.5 \"\" 'a' f\"\" f\"{x}{x}\" break continue else false fn if let loop mut return struct true while \
+    const dyn enum extern for impl in move none pub self Self throw throws trait type use when where with";
 
 const SLOTS: usize = 1 << 15;
 
@@ -433,6 +439,10 @@ fn spacing() -> &'static [u8] {
 /// The space between a token of kind `p` and text `pt` and the next, of kind `k` and text `kt`, on a
 /// line; `attached` after a prefix operator and before a call's `(` or an index's `[`.
 fn flat_space(p: Kind, pt: &str, k: Kind, kt: &str, attached: bool) -> bool {
+    // Nothing between the braces of an f-string and its value, but where two braces would be the text `{`.
+    if matches!(p, Kind::FStrStart | Kind::FStrMid) || matches!(k, Kind::FStrMid | Kind::FStrEnd) {
+        return k == Kind::LBrace;
+    }
     let none = matches!(k, Kind::Comma | Kind::Semi | Kind::Colon | Kind::Dot | Kind::RParen | Kind::RBracket | Kind::Eof)
         || matches!(p, Kind::LParen | Kind::LBracket | Kind::Dot)
         || attached
@@ -2016,6 +2026,34 @@ mod tests {
             }
         }
         assert!((Kind::Eof as u8) < 128, "`slot` has seven bits for a kind");
+    }
+
+    /// So a file with forms that the parser doesn't read yet can't lose a token here once it does.
+    #[test]
+    fn no_two_tokens_become_others() {
+        let text = format!("{PUNCTUATION} {WORDS}");
+        let tokens = syntax::lex(&text).unwrap();
+        let all: Vec<(Kind, &str)> =
+            (0..tokens.len() - 1).map(|t| (tokens.kind(t), &text[tokens.span(t).start as usize..tokens.span(t).end as usize])).collect();
+        let part = |k: Kind| matches!(k, Kind::FStrStart | Kind::FStrMid | Kind::FStrEnd);
+        for &(p, pt) in all.iter().filter(|(p, _)| !part(*p)) {
+            for &(k, kt) in &all {
+                let space = if flat_space(p, pt, k, kt, false) { " " } else { "" };
+                if part(k) && matches!(p, Kind::LBrace | Kind::RBrace) {
+                    continue;
+                }
+                // The end of a string is one after a value only.
+                let line = if part(k) { format!("f\"{{x {pt}{space}}}\"") } else { format!("{pt}{space}{kt}") };
+                let read = syntax::lex(&line).unwrap();
+                let first = if part(k) { 2 } else { 0 };
+                assert_eq!((read.kind(first), read.kind(first + 1)), (p, if part(k) { Kind::FStrEnd } else { k }), "{line}");
+            }
+        }
+        for &(k, kt) in all.iter().filter(|(k, _)| !part(*k) && *k != Kind::RBrace) {
+            let space = if flat_space(Kind::FStrStart, "f\"{", k, kt, false) { " " } else { "" };
+            let read = syntax::lex(&format!("f\"{{{space}{kt}")).unwrap();
+            assert_eq!((read.kind(0), read.kind(1)), (Kind::FStrStart, k), "{kt}");
+        }
     }
 
     #[test]

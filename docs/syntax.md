@@ -32,12 +32,16 @@ float         = digit (digit | '_')* '.' digit (digit | '_')* suffix?
 suffix        = (letter | digit | '_')+                  such as `i64`, judged by the type checker
 string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
 escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'     one to six hex digits
+char          = "'" (escape | "\'" | any character but "'", '\', '\n' and '\r') "'"
+fstring       = 'f"' text ('{' token* '}' text)* '"'          several tokens, on one line
+text          = (escape | '{{' | '}}' | any character but '"', '\', '{', '}', '\n' and '\r')*
 keyword       = break continue else false fn if let loop mut return struct true while
-punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
-                & && &= | || |= ^ ^= !
+                and the reserved words
+punctuation   = ( ) { } [ ] , ; : . .. -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
+                & && &= | || |= ^ ^= ! ?
 ```
 
-Operators are read greedily: `a<<=b` is `a`, `<<=`, `b`. Any other character, a non-ASCII one
+Operators are read greedily: `a<<=b` is `a`, `<<=`, `b`, and `0..n` is `0`, `..`, `n`. Any other character, a non-ASCII one
 included, is an error token of one character, but a run of `#` is one token.
 
 How the lexer is fast, in [bench](../bench/README.md): it first marks, 64 bytes at a time, which bytes
@@ -45,7 +49,25 @@ can be in a word and which are whitespace, in a loop the compiler vectorizes; fr
 for every byte a token starts at. It then takes the tokens bit by bit, so that no token waits on the
 one before it and whitespace costs nothing. Each token's kind and length come from its first eight bytes
 without a branch: a table of the first two bytes for punctuation, the word mask for a word's length and
-a perfect hash for keywords. Comments, strings, floats, shifts and errors are rare and read byte by byte.
+a perfect hash for keywords. Comments, strings, characters, floats, shifts and errors are rare and read byte by byte.
+
+### Words
+
+Every word that the next steps need is a keyword or a plain name now, so that no later step changes the lexer.
+
+- **Reserved**, beside the keywords that the grammar below uses: `const` `dyn` `enum` `extern` `for` `impl` `in` `move`
+  `none` `pub` `self` `Self` `throw` `throws` `trait` `type` `use` `when` `where` `with`. Each is a token of its own
+  kind (`Kind::is_reserved`). As a name it is one error, `R0026`, that says so and suggests another one, such as `type_`;
+  the parser goes on as if it were the name. An older keyword gives the same error where only a name can be meant, as
+  in `let true = 1`.
+- **Special only in their place**, and names anywhere else: `as` `ensures` `framework` `kernel` `macro` `model` `needs`
+  `ok` `old` `op` `check` `property` `requires` `result` `secret` `view`. The lexer gives an `Ident`, and the parser asks
+  for its text where the word can stand, with the next token if it needs it: `kernel` before `fn`, `view` before
+  `struct`, `enum`, `trait` or `type`, `secret` before a type, and `macro`, `property` and `model` before a name, where
+  an item is expected.
+- **After `->`,** `needs`, `requires` and `ensures` start a clause if something other than the body or another clause
+  follows: `-> requires a > 0 {` is an error about the missing type. `-> requires {` and `-> secret requires a {` name
+  a type. So a type may have any of these names.
 
 ### Strings
 
@@ -59,12 +81,11 @@ Choices, close to Rust's, that the owner can still change:
 - A string ends on its line. There is no raw line break in one, and no `\` at the end of a line to go
   on with the next. An unfinished string is one token up to the line's end (`\n` or `\r`), so a missing
   quote can't swallow the rest of the file, and a file can be split at a line without cutting a string.
-- A plain string has no values in it: `{` and `}` are text. `f"Hello, {name}"` is to be the string with
-  values, later; how it treats private values is decided with logging (#65).
-- So every name directly before a quote (`f"…"`, `r"…"`, `foo"…"`) is reserved, as in Rust's 2021 edition:
+- A plain string has no values in it: `{` and `}` are text. `f"Hello, {name}"` is the string with values, below.
+- Every other name directly before a quote (`r"…"`, `foo"…"`) is reserved, as in Rust's 2021 edition:
   one error, "reserved string prefix", over the name. The name and the string are one `Str` token, and the
   escapes in it are not judged. With a space or a comment between them they are a name and a string.
-  `r#"…"#`, with any number of `#`, is reserved in the same way, on one line, and so is `#"…"#` with no name,
+  `r#"…"#` and `f#"…"#`, with any number of `#`, are reserved in the same way, on one line, and so is `#"…"#` with no name,
   as in `return#"a"#`: the error is over the `#`s. An unfinished string after a
   name is only that, "unterminated string": in `print(abc");` it is the opening quote that is missing.
 - A keyword is no prefix, unlike in Rust: `return"a"` is `return "a"`, and `rok fmt` puts the space in. No
@@ -73,11 +94,31 @@ Choices, close to Rust's, that the owner can still change:
   errors in strings and comments, as with rustc's lints: they can make code look like something else.
   In a string, write the escape: `\u{202E}`.
 
+**Characters.** `'a'` is one token, `Char`, with one character or one escape between its quotes, and `\'` for a quote.
+`''` and `'some text'` are one token and one error each, `R0015`. Without a closing quote on the line, only the
+first character, or the word it is in, goes with the quote, so `don't` takes little with it.
+
+**Strings with values.** `f"a {x} b"` is several tokens: `f"a {`, those of the value, and `} b"`; between two values
+there is one such as `}, {`. Their kinds are `FStrStart`, `FStrMid` and `FStrEnd`, and a string without a value is one
+`FStr`. A parser that is at a start reads an expression, then a middle and an expression again, or an end.
+
+- `{{` and `}}` are braces in the text. A `}` alone is an error, `R0016`. Escapes are those of a plain string.
+- A value may be any expression, with strings and with strings with values in it: `f"{names.join(", ")}"`. The lexer counts
+  the open braces, and only inside such a string; more than 256 are one error, over the rest of the line.
+- It ends on its line, as every string does, values included. So nothing that begins a line is inside of one, and a file
+  can be cut there. An unfinished one is one error, also if it is the `}` that is missing: in `f"{x"` the last quote starts a
+  string. The error is over all of it, and the last token has the kind that it seemed to be.
+- No item starts in the braces, whatever stands there: the parser skips such a string whole when it recovers, since what
+  is behind an `fn` in one isn't lexed as it would be behind an item's.
+- A comment in the braces is an error, `R0016`, and a token: it could hide the closing quote.
+
 The token keeps the literal's source text. `unescape` gives what it stands for, borrowed if there is no
 escape. It has an answer for a literal with errors too: a bad escape stands for U+FFFD, and a prefix
 for nothing.
 
 ## Grammar
+
+What isn't built yet is not in it: "Not built yet", below.
 
 `?` is optional, `*` is any number, `( )` groups. A comma-separated list may end with a comma.
 
@@ -146,11 +187,29 @@ The type checker's codes start at `R0101`.
 | Codes | About |
 |---|---|
 | `R0001`, `R0003` to `R0005` | the file, its characters and its comments |
-| `R0010` to `R0014` | strings |
+| `R0010` to `R0016` | strings and characters |
 | `R0020` to `R0025` | an item, a name, a type, a statement, an expression or a list's element is expected |
+| `R0026` | a reserved word is used as a name |
 | `R0030` to `R0034` | punctuation that is missing |
 | `R0040`, `R0041` | a struct literal in a condition; code nested too deeply |
 | `R0050` to `R0052` | contracts |
+| `R0060` | a form that isn't built yet |
+
+The other ranges, as the designs give them, so that branches side by side don't take the same number:
+
+| Codes | About | Design |
+|---|---|---|
+| `R01` | names: modules, `use`, `pub` | [modules.md](modules.md) |
+| `R02` | types and calls, named arguments included | [types.md](types.md), [modules.md](modules.md) |
+| `R03` | borrowing and moves | [borrow.md](borrow.md) |
+| `R04` | cases, missing values and failures | [cases.md](cases.md) |
+| `R05` | capabilities | [capabilities.md](capabilities.md) |
+| `R06` | generics, traits and closures | [generics.md](generics.md) |
+| `R07` | secrets and logging | [secrets.md](secrets.md) |
+| `R08` | kernels | [gpu.md](gpu.md) |
+| `R0901` | a mistake in the compiler | |
+| `R10` | memory and text | [memory.md](memory.md) |
+| `R11` | projects: `rok.toml` and folders | [modules.md](modules.md) |
 
 The parser never stops. At an error it records a diagnostic and goes on:
 
@@ -180,6 +239,28 @@ The parser never stops. At an error it records a diagnostic and goes on:
 - Lists stop at a token that belongs to their parent: a parameter list at `{`, `}` or `;`.
 
 So every token is in the tree whatever the input, and printing the tree gives the text back.
+
+### Not built yet
+
+A form that the designs have and the parser doesn't is one error, `R0060`, at the word or token that starts it, and an
+`Error` node over the form. What is around it is parsed as ever. If a file of a program has this error, `rok check` reports
+only the errors of syntax, in all of the program's files, and as text says so at the end; `rok fix` changes nothing. Such a
+form may define names, and without them others would seem to be missing. `rok fmt` leaves the file alone, as with every
+error of syntax.
+
+- **Items**: `enum`, `trait`, `impl`, `extern`, `use`, `const`, `type`, `macro`, `property`, `model`, and an item after `pub`,
+  `view`, `kernel` or `extern`. One node, from its first word to the end of its block or its `;`, or up to the next item if it
+  has neither. An item in a block belongs to the block's node: braces are counted.
+- **On a function's first line**: `throws`, `needs` and `where`, up to the next contract or the body; `self`, `&self`
+  and `&mut self`.
+- **Types**: `T?`, `(T)` as in `(&i64)?`, `dyn T`, `impl T`, `Self`, `secret T`, and `fn (…)`, unless the `fn` begins a
+  line. That one always starts an item, since nobody may look past the keyword a piece ends with.
+- **Expressions**: `f"…"`, `'a'`, `none`, `self`, `Self`, `when`, `for` and `with` with their block, `throw`, `a..b` with
+  either end left out, `x?`, `name!(…)`, and closures, which `|` or `||` starts where an expression can. So `|` and `||`
+  right after `return` or `break` start a closure and are no longer an "or".
+
+Forms with no new word or token keep the errors they had: type arguments (`Vec<T>`), `if let`, `x else y`, named
+arguments and default values. The step that builds a form takes its case out of the parser's functions named `unbuilt_…`.
 
 A tree keeps its first 10,000 diagnostics about code and its first 10,000 about comments, in the order of where they
 start, and `Tree::omitted` counts the rest, so that a wrong file can't leave millions in memory. They are apart so that
@@ -231,8 +312,9 @@ allows, and gives the same tree, spans and diagnostics for any number:
   line comment or a string. A token added later that can hold a raw line break needs a check of its own.
 - **Guess, then check.** Every piece is lexed and parsed at once, as if its cut were good. Its last token
   is the next piece's keyword, seen but not taken, so an open block ends there with the same error. A cut is
-  bad only if the piece before it ends in an open comment, or if its parser, 256 levels deep, takes the
-  keyword as an error. Both are known when that piece is done. What the parser drops after an unfinished
+  bad only if the piece before it ends in an open comment, or if its parser takes the keyword: 256 levels deep, as an
+  error; after `pub`, `view`, `kernel` or `extern` alone on the line before, as part of the item that they began; or in the
+  open block of an item such as `impl`, where an `fn` may begin a line. All are known when that piece is done. What the parser drops after an unfinished
   string needs no check: it looks back at one token, and an item starts by taking its keyword.
 - **Join.** The caller's thread adds the pieces in order: it copies the arrays and adds an offset to spans
   and indexes, since nothing in them points outside the piece. A piece with a bad cut is parsed again, up to
@@ -241,8 +323,7 @@ allows, and gives the same tree, spans and diagnostics for any number:
 - **Memory.** Joining copies, so the peak is about twice that of one thread: 1.0 GB against 0.53 for a
   47 MB program on 4 threads (2026-12-21, Apple M3 Max).
 - **When the grammar grows.** A rule that takes `fn` or `struct` anywhere but at the top level (nested
-  functions, `impl` blocks, attributes, macros) needs a check like the one at 256 levels, and a case in the
-  tests. No rule may look past an item's keyword; `nth` asserts it. None may look back past
+  functions, attributes, macros) needs a check like those, which set `overran`, and a case in the tests (`trouble`). No rule may look past an item's keyword; `nth` asserts it. None may look back past
   one either: the piece doesn't have what is before it.
 
 ## One item again
@@ -257,8 +338,8 @@ allows, and gives the same tree, spans and diagnostics for any number:
   parser start afresh there if they get there between two items: the text between the two places is parsed as
   a piece, and the piece's two checks (no open comment, keyword not taken) say whether they do. If not, it is
   parsed again as a bad cut is: up to the first item after the comment, then to the end of the text.
-- **The old tree** says what is an item, by its nodes. A keyword that the parser took as an error, 256 levels
-  deep, isn't one.
+- **The old tree** says what is an item, by its nodes. A keyword in an `Error` node, such as one 256 levels deep, after
+  `pub` or in an `impl` block, isn't one. A step that gives these a node of their own has to tell `starts_item` in `edit.rs`.
 - **In place**: the new tokens, nodes and diagnostics replace the old ones, and what is after them is shifted.
   That is the part that grows with the file, but it is a loop over flat arrays. An edit that leaves the number of
   tokens and nodes as it was shifts only the spans, and one that keeps the length nothing.
@@ -273,6 +354,8 @@ What the grammar must keep for this is what the pieces need, above. How long it 
   recovery, spans, nesting of 100,000 levels and chains of 100,000 links.
 - `src/syntax/mod.rs` `contracts`: clauses, their words as names, each misplaced clause as one error, and the
   examples of [contracts.md](contracts.md). The generated programs of `props` have contracts too.
+- `src/syntax/mod.rs` `unbuilt`: every reserved word in every place of a name, every other special word as a name
+  everywhere, each form that isn't built yet as one error that hides no other, and a word alone on the line before an item.
 - `src/syntax/string.rs` `tests`: each rule and error of strings with its span, and every short literal,
   damaged ones included, against a second reading of the rules that shares no code.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset

@@ -14,7 +14,7 @@ pub(crate) const SECURITY: &str = "/System/Library/Frameworks/Security.framework
 const METAL: &str = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal";
 /// No system has it.
 const MISSING: &str = "/System/Library/Frameworks/RokMissing.framework/Versions/A/RokMissing";
-const LIB_SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
+pub(crate) const LIB_SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
 
 const fn version(major: u16, minor: u8, patch: u8) -> Version {
     Version { major, minor, patch }
@@ -38,7 +38,7 @@ pub(crate) fn function(name: &str) -> Import<'_> {
     Import { name, kind: ImportKind::Function, since: ALWAYS }
 }
 
-fn data(name: &str) -> Import<'_> {
+pub(crate) fn data(name: &str) -> Import<'_> {
     Import { kind: ImportKind::Data, ..function(name) }
 }
 
