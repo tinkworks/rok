@@ -48,8 +48,8 @@ export with it: check a new text with Lean before storing it, which makes CI che
 
 What that costs: the archive for x86-64 Linux has 661 MB, and about 3 GB unpacked. On GitHub's Linux runners elan took 9
 to 20 s to download and unpack a release, 16 s for 4.37.1: the ten installs in the public log of leanprover/lean-action's
-run 50979793577 of 2026-12-22 (`gh run view 50979793577 -R leanprover/lean-action --log`). rok's own step isn't measured there
-yet. It isn't cached: it would take a good part of what GitHub keeps for a repository, and a download is as quick.
+run 50979793577 of 2026-12-22 (`gh run view 50979793577 -R leanprover/lean-action --log`). rok's own step took 12 s in CI run
+51081001715 of 2026-12-22. It isn't cached: it would take a good part of what GitHub keeps for a repository, and a download is as quick.
 
 ## The model
 

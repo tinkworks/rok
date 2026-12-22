@@ -413,7 +413,7 @@ open Lean
 
 unsafe def main : IO Unit := do
   enableInitializersExecution
-  initSearchPath (← findSysroot)
+  initSearchPath (← findSysroot (← IO.appPath).toString)
   let env ← importModules #[{module := `Rok}] {} (loadExts := true)
   for t in (Parser.getTokenTable env).values do
     if t.all fun c => c.isAlphanum || c == '_' then IO.println t

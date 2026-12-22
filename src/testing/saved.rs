@@ -325,7 +325,8 @@ impl Disk {
             Ok(m) if m.is_file() => File::open(path).map(Some),
             Ok(_) => Err(io::Error::other("not a file")),
             // A link to nothing isn't a file that was removed.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_err() => Ok(None),
+            // A file that another run just saved isn't one either.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) => Ok(None),
             Err(e) => Err(e),
         }
     }
