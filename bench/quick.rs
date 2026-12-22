@@ -185,14 +185,17 @@ fn programs() {
         println!("{what}: quick min {min:.1?}  median {median:.1?}");
         let source = folder.join("rust.rs");
         fs::write(&source, rust).expect("it is written");
-        for level in ["0", "3"] {
-            let to = folder.join(format!("rust{level}"));
-            let made =
-                Command::new("rustc").args(["--edition=2024", "-C", &format!("opt-level={level}"), "-o"]).args([&to, &source]).status();
+        // `-O0` checks for overflow, as `quick` does, and `-O3` only if it is told to.
+        for (how, level, checks) in [("-O0", "0", "on"), ("-O3, with checks", "3", "on"), ("-O3", "3", "off")] {
+            let to = folder.join(format!("rust{level}{checks}"));
+            let made = Command::new("rustc")
+                .args(["--edition=2024", "-C", &format!("opt-level={level}"), "-C", &format!("overflow-checks={checks}"), "-o"])
+                .args([&to, &source])
+                .status();
             assert!(made.expect("rustc starts").success());
             let (min, median, theirs) = time(&to);
             assert_eq!(theirs, output);
-            println!("{what}: rustc -O{level} min {min:.1?}  median {median:.1?}");
+            println!("{what}: rustc {how} min {min:.1?}  median {median:.1?}");
         }
     }
     let hello = parse(include_str!("../tests/mir/hello.mir")).expect("it is valid");

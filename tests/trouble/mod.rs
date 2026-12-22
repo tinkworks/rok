@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::program::Rng;
+use super::Rng;
 
 const INTS: [&str; 8] = ["i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8"];
 /// Every struct and its fields: from none to 328 bytes, on both sides of what registers take.
@@ -20,13 +20,15 @@ const STRUCTS: [(&str, &[&str]); 9] = [
     ("Large", &["[i64; 40]", "Three", "u16"]),
     ("Odd", &["[Three; 3]", "u16"]),
 ];
-const ARRAYS: [(&str, &str, u64); 6] = [
+const ARRAYS: [(&str, &str, u64); 8] = [
     ("[i64; 40]", "i64", 40),
     ("[Three; 3]", "Three", 3),
     ("[u16; 5]", "u16", 5),
     ("[i64; 2]", "i64", 2),
     ("[u8; 200]", "u8", 200),
     ("[Twelve; 11]", "Twelve", 11),
+    ("[Nested; 9]", "Nested", 9),
+    ("[Large; 3]", "Large", 3),
 ];
 const SLICES: [(&str, &str, &str); 3] =
     [("&mut [i64]", "i64", "[i64; 40]"), ("&[Twelve]", "Twelve", "[Twelve; 11]"), ("&mut [u16]", "u16", "[u16; 5]")];
@@ -151,7 +153,7 @@ impl Gen<'_> {
         name
     }
 
-    fn local(&mut self, ty: &'static str) -> String {
+    fn local(&mut self, ty: &str) -> String {
         let name = format!("_{}", self.locals);
         self.live.push(self.locals);
         self.locals += 1;
@@ -483,7 +485,7 @@ impl Gen<'_> {
     }
 
     fn statement(&mut self, depth: usize) {
-        match self.rng.below(12) {
+        match self.rng.below(15) {
             0 | 1 => self.waiting(depth),
             2 if depth < 6 => self.branch(depth),
             3 if depth < 6 && self.loops.len() < 3 => self.count(depth),
@@ -517,11 +519,90 @@ impl Gen<'_> {
                 let v = self.operand("str", 0);
                 self.line(&format!("print {v}"));
             }
-            _ => {
+            11 => {
                 let ty = self.any();
                 self.declare(ty);
             }
+            12 => self.again(),
+            13 => self.deep(),
+            _ => self.grid(),
         }
+    }
+
+    /// Makes an array anew where it is: a parameter's is behind an address, which may be on the stack, as its element's may be.
+    fn again(&mut self) {
+        let (ty, elem, _) = ARRAYS[self.rng.below(ARRAYS.len())];
+        let v = self.operand(elem, 1);
+        let old = self.target(ty);
+        let name = old.clone().unwrap_or_else(|| self.local(ty));
+        self.line(&format!("{name} = fill {v}"));
+        if old.is_none() {
+            self.vars.push(Var { name, ty, fixed: false });
+        }
+    }
+
+    /// References to references, to a number or to a slice.
+    fn deep(&mut self) {
+        let slice = self.chance(50);
+        let mut ty = if slice { "&mut [i64]" } else { "i64" }.to_owned();
+        let mut last = self.declare(if slice { "&mut [i64]" } else { "i64" });
+        let n = 1 + self.rng.below(12);
+        for _ in 0..n {
+            let r = self.value(&format!("ref mut {last}"));
+            ty = format!("&mut {ty}");
+            last = self.local(&ty);
+            self.line(&format!("{last} = {r}"));
+        }
+        let all = last + &".*".repeat(n);
+        let place = |g: &mut Self| {
+            if !slice {
+                return all.clone();
+            }
+            let v = g.value(&format!("load {all}"));
+            let len = g.value(&format!("len {v}"));
+            let i = g.index(&len);
+            format!("{all}.*[{i}]")
+        };
+        let from = place(self);
+        let v = self.value(&format!("load {from}"));
+        let to = place(self);
+        self.line(&format!("{to} = {v}"));
+        if slice {
+            // The slice itself, from as deep.
+            let v = self.value(&format!("ref mut {all}.*"));
+            self.set_new("&mut [i64]", &v);
+        }
+    }
+
+    /// An element of an array of arrays of arrays to another, each index known only when it runs.
+    fn grid(&mut self) {
+        let elem = ["Twelve", "Three", "Nested", "Large"][self.rng.below(4)];
+        let mut ty = elem.to_owned();
+        let mut last = self.operand(elem, 1);
+        for _ in 0..3 {
+            ty = format!("[{ty}; 2]");
+            let name = self.local(&ty);
+            self.line(&format!("{name} = fill {last}"));
+            last = name;
+        }
+        if self.chance(60) {
+            let r = self.value(&format!("ref mut {last}"));
+            let slice = format!("&mut [{}]", &ty[1..ty.len() - 4]);
+            let v = self.value(&format!("coerce {r} to {slice}"));
+            let name = self.local(&slice);
+            self.line(&format!("{name} = {v}"));
+            last = name + ".*";
+        }
+        let place = |g: &mut Self| (0..3).fold(last.clone(), |at, _| format!("{at}[{}]", g.index("2u64")));
+        let v = self.operand(elem, 1);
+        let (to, from) = (place(self), place(self));
+        self.line(&format!("{to} = {v}"));
+        let to = place(self);
+        self.line(&format!("{to} = copy {from}"));
+        let from = place(self);
+        let name = self.local(elem);
+        self.line(&format!("{name} = copy {from}"));
+        self.vars.push(Var { name, ty: elem, fixed: false });
     }
 
     /// Makes many values, does something else, and only then uses them, in an order of its own.
