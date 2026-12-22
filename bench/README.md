@@ -223,8 +223,8 @@ Without borrow checking:
 
 ## Code generation
 
-`codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. There is no
-emitter yet, so the benchmark plays one that knows already what to emit: 9,211 functions, one for each of the 100k-line
+`codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. The
+benchmark plays an emitter that knows already what to emit: 9,211 functions, one for each of the 100k-line
 program's, with a frame of four slots, eight source marks, loads and stores around checked operations, bounds checks,
 branches and a call. That makes 2,906,668 bytes, 727,000 instructions, with 27,632 relocations. Each of 200 runs starts with an empty
 store.
@@ -249,6 +249,33 @@ It then runs small programs that do one operation 240 million times, plain and c
 empty loop. docs/codegen.md has the table, from the first run. The other two, at a load up to 24, differ by up to 0.17 ns, but for four
 values that were disturbed: a chain of checked i64 multiplications at 3.14 ns, plain ones side by side at 0.99 and checked at 0.55, and a chain of
 plain divisions at 2.85.
+
+### The quick back end
+
+`quick.rs` times `quick` (#6), from MIR to artifacts: the 9,211 functions of the 100k-line program, 248,697 operations, which become
+2,300,780 bytes of code, 1,825,808 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
+empty at the start of each of 200 runs; starting the threads is in the time.
+
+2026-12-22, 02:17 to 02:18 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.6 to 7.6 (other builds running),
+rustc 1.100.1, `cargo bench --bench quick` (the release profile), three runs:
+
+| Threads | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| Median, ms | 7.2 to 7.5 | 3.9 to 4.0 | 2.1 to 2.3 | 1.3 | 1.2 to 1.3 | 1.1 to 1.2 |
+| Fastest, ms | 7.0 to 7.2 | 3.8 to 3.9 | 2.0 | 1.1 | 1.0 to 1.2 | 1.0 to 1.1 |
+
+**The goal of 3 ms for 100k lines is met on four threads, and not on one.** The machine layer alone would take more than a third of the time on one,
+at the speed above. One function alone takes 2.1 to 2.3 µs, with a new store.
+
+Then it links and runs programs, the best of ten runs. `fib` and `sieve` are those of `tests/mir` with larger numbers, and the same functions
+in Rust. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only with `-C overflow-checks=on`; rok's release builds won't:
+
+| | quick | `rustc -O0` | `rustc -O3`, with checks | `rustc -O3` |
+|---|---|---|---|---|
+| `fib(35)` | 38 to 39 ms | 58 to 59 ms | 32 to 33 ms | 26 to 27 ms |
+| `sieve(50000000)` | 174 to 184 ms | 554 to 573 ms | 157 to 171 ms | 157 to 166 ms |
+
+Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
 
 ## Levenshtein
 
