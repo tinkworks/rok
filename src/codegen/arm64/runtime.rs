@@ -33,7 +33,7 @@ pub enum Rt {
     PanicConvert,
     PanicMemory,
     /// x0, x1: a message's address and length. x2: the name of the definition it happened in, a length in 4 bytes and
-    /// the text. x3: the place in its source, in bytes. Writes all that to the error output and stops by a signal.
+    /// the text. x3: the place in its source, as a node of its tree. Writes all that to the error output and stops by a signal.
     Panic,
     /// Says on the error output that the output can't be written, and exits with `WRITE_FAILED`.
     WriteFailed,
@@ -98,6 +98,15 @@ impl Used {
 
     pub fn has(self, rt: Rt) -> bool {
         self.0 >> rt as u32 & 1 == 1
+    }
+}
+
+/// What stored code refers to is known without an assembler.
+impl FromIterator<Rt> for Used {
+    fn from_iter<I: IntoIterator<Item = Rt>>(all: I) -> Self {
+        let mut used = Self::default();
+        all.into_iter().for_each(|rt| used.insert(rt));
+        used
     }
 }
 
@@ -254,7 +263,7 @@ fn panic_with(a: &mut Asm, message: &str) {
     a.call_runtime(Rt::Panic);
 }
 
-/// `panic: MESSAGE at byte N of NAME`. A write that fails changes nothing: the program ends anyway.
+/// `panic: MESSAGE at node N of NAME`. A write that fails changes nothing: the program ends anyway.
 fn panic(a: &mut Asm) {
     let (message, len, name, place) = (X19, X20, X21, X22);
     for (to, from) in [(message, X0), (len, X1), (name, X2), (place, X3)] {
@@ -271,7 +280,7 @@ fn panic(a: &mut Asm) {
     a.put(mov(W64, X1, message));
     a.put(mov(W64, X2, len));
     a.call_runtime(Rt::Write);
-    say(a, " at byte ");
+    say(a, " at node ");
     a.constant(X0, ERRORS);
     a.put(mov(W64, X1, place));
     a.constant(X2, b' '.into());
