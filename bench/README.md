@@ -100,9 +100,9 @@ running), rustc 1.100.1, `cargo bench --bench debug`, three runs:
 | A breakpoint, after the first | 8.8 to 9.0 µs | 10.6 to 11.7 µs | | 1.00 | |
 | The first breakpoint, once | 2.7 to 2.9 ms | | | | |
 
-**The controller takes about a thousandth of the 1 ms goal,** so the system's part decides. One step over in each run took
-1.7 to 1.8 ms, and one 19 ms in the busiest run: the slowest ones. The likely reason is that the first step in a file finds where its 304,787 lines start. That
-isn't confirmed.
+**The controller takes about a thousandth of the 1 ms goal,** so the system's part decides. The slowest step over
+of two runs took 1.7 and 1.8 ms, and of the busiest run 19 ms. The likely reason for the 1.7 ms is that the first step in a
+file finds where its 304,787 lines start. That isn't confirmed.
 
 **The system's part, estimated.** Apple's `debugserver` (Command Line Tools), asked over a local socket about a C program that
 calls one small function for ever, 2,000 times each, three rounds, 2026-12-21, 23:59 UTC, same machine, load 9.6 to 12.1, with
