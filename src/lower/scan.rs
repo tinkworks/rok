@@ -9,16 +9,14 @@ pub(super) const ASSIGNS: u8 = 1;
 pub(super) const CALLS: u8 = 2;
 
 /// Fills `writes`, by expression, with what may happen in it, and `changed`, by variable, with what may write to
-/// that variable: nothing, for most. Whether the body makes a reference to anything.
-pub(super) fn scan(body: &Body, writes: &mut Vec<u8>, changed: &mut Vec<u8>) -> bool {
+/// that variable: nothing, for most.
+pub(super) fn scan(body: &Body, writes: &mut Vec<u8>, changed: &mut Vec<u8>) {
     writes.clear();
     changed.clear();
     changed.resize(body.locals.len(), 0);
-    let mut refers = false;
     for e in body.exprs() {
         let mut is = match e.kind {
             ExprKind::Ref { mutable, to } => {
-                refers = true;
                 if mutable {
                     change(body, to, ASSIGNS | CALLS, changed);
                 }
@@ -34,7 +32,6 @@ pub(super) fn scan(body: &Body, writes: &mut Vec<u8>, changed: &mut Vec<u8>) -> 
         body.parts(e.kind, |p| is |= writes[p.index()]);
         writes.push(is);
     }
-    refers
 }
 
 /// Notes what may write to the variable that a place is a part of, if it is in one and not behind a reference.

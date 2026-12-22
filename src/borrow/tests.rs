@@ -11,21 +11,23 @@ use crate::query::{Db, View};
 /// The definitions of a program, where `Owner` stands in for a type that owns memory: there is none yet.
 struct Standin<'v>(View<'v>, DefId);
 
+impl<'v> Structs<'v> for Standin<'v> {
+    fn signature(&mut self, def: DefId) -> Result<&'v Sig, Cycle> {
+        self.0.signature(def)
+    }
+
+    fn owns(&self, def: DefId) -> bool {
+        self.0.def_key(def).name == "Owner"
+    }
+}
+
 impl<'v> Env<'v> for Standin<'v> {
     fn name(&self, def: DefId) -> &'v str {
         self.0.def_key(def).name
     }
 
-    fn signature(&mut self, def: DefId) -> Result<&'v Sig, Cycle> {
-        self.0.signature(def)
-    }
-
     fn ast(&mut self) -> Result<Option<Ast<'v>>, Cycle> {
         Ok(self.0.def_form(self.1)?.ast())
-    }
-
-    fn owns(&self, def: DefId) -> bool {
-        self.name(def) == "Owner"
     }
 }
 

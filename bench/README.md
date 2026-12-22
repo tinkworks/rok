@@ -311,20 +311,20 @@ unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 s
 ## Lowering
 
 `lower.rs` times lowering ([../docs/mir.md](../docs/mir.md)) of the 100k-line program: the `mir` query of all 10,526
-definitions, type checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
-took 2.8 ms on one thread in the same minutes, so finding out what to build, and the queries, take 5 ms.
+definitions, type and borrow checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
+took 2.8 ms on one thread in an earlier run, so finding out what to build, and the queries, take about 5.5 ms.
 
-2026-12-22, 01:50 to 01:53 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 5 to 6 (other builds
+2026-12-22, 02:57 to 02:59 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 7.7 to 8 (other builds
 running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), three runs of 60 each:
 
 | Threads | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| Median, ms | 7.7 to 7.9 | 6.3 to 6.4 | 3.7 to 3.9 | 1.9 to 2.1 | 1.4 to 1.6 |
-| Fastest, ms | 7.4 | 4.6 | 3.3 | 1.8 | 1.3 |
+| Median, ms | 8.3 to 8.4 | 6.3 to 6.7 | 3.5 to 3.9 | 2.1 to 2.2 | 1.7 to 1.8 |
+| Fastest, ms | 7.9 | 5.0 | 3.4 | 1.9 | 1.6 |
 
-- **Hello world**, inside one process: 2.8 to 2.9 µs from its text to its MIR, and 3.1 to 3.3 µs to its output in
+- **Hello world**, inside one process: 3.0 to 3.1 µs from its text to its MIR, and 3.4 to 3.5 µs to its output in
   the interpreter (medians of 1000).
-- **An edit in one body** of that program, up to all its MIR, on one thread: 6.7 to 7.0 ms. That parses the file, which is
+- **An edit in one body** of that program, up to all its MIR, on one thread: 7.0 to 7.4 ms. That parses the file, which is
   the whole program, and checks every memo.
 
 ## Link

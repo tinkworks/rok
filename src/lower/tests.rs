@@ -1,11 +1,13 @@
 //! Programs from their text to what they do in the interpreter, against Rust and against eval.rs.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::eval::{End, Eval, V, bytes, value};
 use super::*;
-use crate::check::{SigKind, Ty, TypeKind};
-use crate::mir::{Code as _, Limits, Run, Stop, Why, print, run, validate, validate_calls};
+use crate::borrow::written;
+use crate::check::{Code as CheckCode, SigKind, Ty, TypeKind};
+use crate::mir::{Code, Limits, Run, Stop, Why, print, run, validate, validate_calls};
 use crate::query::{Db, Namespace, View};
 use crate::target::Target;
 use crate::testgen::{Rng, typed};
@@ -27,6 +29,82 @@ fn function(view: View<'_>, name: &str) -> DefId {
     defs(view).find(|&d| view.def_key(d).ns == Namespace::Value && view.def_key(d).name == name).unwrap()
 }
 
+/// The MIR of what borrow checking refuses only because a `&mut` is still needed. What such a program does is as well
+/// defined as any's, and it says more about the order in which things are read and written than a right one can.
+struct Unasked<'v> {
+    bodies: HashMap<DefId, crate::mir::Body>,
+    view: View<'v>,
+}
+
+impl<'v> Unasked<'v> {
+    fn new(view: View<'v>) -> Self {
+        let mut bodies = HashMap::new();
+        for d in defs(view) {
+            let borrows = view.borrow_check(d).unwrap();
+            let harmless = |code| matches!(code, CheckCode::StillBorrowed | CheckCode::NotMut);
+            if !borrows.diagnostics.is_empty()
+                && borrows.diagnostics.iter().all(|d| harmless(d.code))
+                && let Some(body) = view.type_check(d).unwrap().body()
+                && let Ok(body) = lower(body, d, &mut |d| view.signature(d)).unwrap().0
+            {
+                bodies.insert(d, body);
+            }
+        }
+        Unasked { bodies, view }
+    }
+}
+
+impl Code for Unasked<'_> {
+    fn body(&self, def: DefId) -> Option<&crate::mir::Body> {
+        self.bodies.get(&def).or_else(|| self.view.body(def))
+    }
+}
+
+/// Runs a function of a program in the interpreter and by eval.rs. Whether it returned, or `None` if one of them had
+/// enough before it came to an end. They print, return and stop alike, and nothing uses storage that has ended.
+fn agree(view: View<'_>, code: &dyn Code, def: DefId, args: Vec<V>) -> Option<bool> {
+    let sig = view.signature(def).unwrap();
+    let SigKind::Fn { params, ret } = &sig.kind else { panic!("no function") };
+    let as_bytes = |ty, v: &V| {
+        let mut out = Vec::new();
+        bytes(view, &sig.types, ty, v, &mut out);
+        out
+    };
+    let given: Vec<Vec<u8>> = params.iter().zip(&args).map(|(p, v)| as_bytes(p.ty, v)).collect();
+    let given: Vec<&[u8]> = given.iter().map(Vec::as_slice).collect();
+    let limits = Limits { steps: 50_000, memory: 8 << 20 };
+    let ran = run(code, &Target::AARCH64_MACOS, limits, def, &given);
+    let mut eval = Eval::new(view, code);
+    let want = eval.run(def, args);
+    let (found, printed) = (ran.result, String::from_utf8(ran.output).unwrap());
+    let text = || view.files().iter().map(|&f| view.parse_file(f).unwrap().text.to_string()).collect::<String>();
+    let same = match (&found, &want) {
+        (Err(Stop::Steps { .. } | Stop::Memory { .. }), _) | (_, Err(End::Limit)) => {
+            let n = printed.len().min(eval.output.len());
+            assert_eq!(printed[..n], eval.output[..n], "{}", text());
+            return None;
+        }
+        (Ok(found), Ok(want)) => *found == as_bytes(*ret, want),
+        (&Err(Stop::Panic { why, def, node }), &Err(End::Stop(w, d, n))) => (why, def, node) == (w, d, n),
+        (Err(Stop::NoBody(d)), Err(End::NoBody(e))) => d == e,
+        _ => false,
+    };
+    assert!(
+        same && printed == eval.output,
+        "{:?}: {found:?} after {printed:?}, not {want:?} after {:?}\n{}\n{}",
+        view.def_key(def),
+        eval.output,
+        text(),
+        print(&[(def, code.body(def).unwrap())], &|d| view.def_key(d).name.to_string())
+    );
+    Some(found.is_ok())
+}
+
+/// Recursion in eval.rs takes more stack than a test's thread has.
+fn with_stack(work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().stack_size(256 << 20).spawn(work).unwrap().join().unwrap();
+}
+
 /// Runs `main` of a program that has no error.
 fn start(text: &str) -> Run {
     let mut db = db(&[text]);
@@ -34,6 +112,8 @@ fn start(text: &str) -> Run {
     for d in defs(view) {
         let checked = view.type_check(d).unwrap();
         assert!(!checked.broken, "{:?}\n{text}", checked.diagnostics);
+        let borrows = view.borrow_check(d).unwrap();
+        assert!(!borrows.broken, "{:?}\n{text}", borrows.diagnostics);
         if view.def_key(d).ns == Namespace::Value {
             assert_eq!(view.mir(d).unwrap().0.as_ref().map(validate), Ok(Ok(())), "{text}");
         }
@@ -205,15 +285,24 @@ fn everything_runs_from_left_to_right() {
             "21 43",
         ),
         ("let mut c = [1, 2]; let d = [c, { c = [5, 6]; c }]; two(d[0][0], d[1][0]);", "15"),
-        // The reference that a place starts at is found first, too.
-        ("let mut a = [1]; let mut b = [2]; let mut r = &mut a; r[0] = { r = &mut b; 8 }; two(a[0], b[0]);", "82"),
-        ("let mut a = [1, 1]; let mut b = [2, 2]; let mut r = &mut a; r[{ r = &mut b; 1 }] += 5; two(a[1], b[1]);", "62"),
-        ("let mut a = 1; let mut b = 2; let mut r = &mut a; *r += { r = &mut b; 4 }; two(a, b);", "52"),
         // `&&` doesn't write to what it is assigned to before it is done.
         ("let mut x = 1; let s = S { b: x, a: { x = 5; x }, c: [x, { x = 6; x }] }; two(s.a, s.b); two(s.c[0], s.c[1]); p(x);", "51 56 6"),
         ("let mut b = false; b = t(1) && b; if b { p(9); } b = f(2) || !b; if b { p(3); }", "1 2 3"),
     ] {
         assert_eq!(order(body), want, "{body}");
+    }
+    // The reference that a place starts at is found first, too. Borrow checking refuses these for now.
+    for (body, want) in [
+        ("let mut a = [1]; let mut b = [2]; let mut r = &mut a; r[0] = { r = &mut b; 8 }; two(a[0], b[0]);", "82"),
+        ("let mut a = [1, 1]; let mut b = [2, 2]; let mut r = &mut a; r[{ r = &mut b; 1 }] += 5; two(a[1], b[1]);", "62"),
+        ("let mut a = 1; let mut b = 2; let mut r = &mut a; *r += { r = &mut b; 4 }; two(a, b);", "52"),
+    ] {
+        let mut db = db(&[program(body)]);
+        let view = db.sync();
+        let main = function(view, "main");
+        assert!(view.body(main).is_none(), "{body}");
+        let ran = run(&Unasked::new(view), &Target::AARCH64_MACOS, Limits::default(), main, &[]);
+        assert_eq!((ran.result, String::from_utf8(ran.output).unwrap().trim_end()), (Ok(Vec::new()), want), "{body}");
     }
 }
 
@@ -328,9 +417,7 @@ fn refused(text: &str) -> &'static str {
         Refused::TooDeep(_) => "too deep",
         Refused::TooDeepHere(_) => "too deep here",
         Refused::TooLarge => "too large",
-        Refused::Unset(_) => "unset",
-        Refused::Shared(_) => "shared",
-        Refused::Outlives(_) => "outlives",
+        Refused::Mistake(_) => "a mistake",
     }
 }
 
@@ -352,7 +439,7 @@ fn what_has_an_error_or_uses_one_is_never_lowered() {
 }
 
 #[test]
-fn what_borrow_checking_will_report_is_refused_until_it_does() {
+fn what_borrow_checking_refuses_is_never_lowered() {
     for unset in [
         "let x: i64; print_i64(x);",
         "let x: i64; if c { x = 1; } print_i64(x);",
@@ -364,12 +451,12 @@ fn what_borrow_checking_will_report_is_refused_until_it_does() {
         "let x: i64; let r = &x;",
         "let x: i64; if c { x = 1; } else if c { x = 2; } print_i64(x);",
     ] {
-        assert_eq!(refused(&format!("fn f(c: bool) {{ {unset} }}")), "unset", "{unset}");
+        assert_eq!(refused(&format!("fn f(c: bool) {{ {unset} }}")), "no body", "{unset}");
     }
     for shared in ["*r = [1];", "r[0] = 1;", "r[0] += 1;", "let q = &mut r[0];"] {
-        assert_eq!(refused(&format!("fn f(r: &[i64; 1]) {{ {shared} }}")), "shared", "{shared}");
+        assert_eq!(refused(&format!("fn f(r: &[i64; 1]) {{ {shared} }}")), "no body", "{shared}");
     }
-    assert_eq!(mir("fn f(r: &i64) { return; *r = 1; let x: i64; x; }"), "fn f(_0: &i64) {\n  return\n}\n", "never reached");
+    assert_eq!(mir("fn f(r: &mut i64) { return; *r = 1; let x: i64; x; }"), "fn f(_0: &mut i64) {\n  return\n}\n", "never reached");
 }
 
 /// `n` structs in each other with `arrays` around each, the type of the outermost, and a way from it to the number inside.
@@ -450,31 +537,32 @@ fn what_a_let_borrows_lives_as_long_as_its_variable() {
         ("let r = &(if t(1) { 2 } else { 3 } + { let q = &p(4); *q }); p(*r);", "1 4 6"),
         // A temporary of the same statement that isn't borrowed by the `let` itself ends with it.
         ("let x = *at(&mut [5, 6], 1); p(x);", "1 6"),
-        ("let r = &*at(&mut [5, 6], 1);", "outlives"),
-        ("let r = at(&mut [5, 6], 1); p(*r);", "outlives"),
-        ("let r = loop { break &5; }; p(*r);", "outlives"),
-        ("let r = { let x = 1; &x }; p(*r);", "outlives"),
-        ("let mut r = &1; r = &2; p(*r);", "outlives"),
-        ("let r: &i64; r = &2; p(*r);", "outlives"),
-        ("let a = 1; let mut r = &a; { let b = 2; r = &b; } p(*r);", "outlives"),
-        ("let a = 1; let mut r = &a; { let b = 2; let q = &b; r = q; } p(*r);", "outlives"),
-        ("let a = 1; let mut r = &a; { let b = &2; r = b; } p(*r);", "outlives"),
-        (
-            "let a = 1; let mut r = &a; loop { let b = 2; let mut q = &a; loop { r = q; q = &b; if t(1) { break; } } break; } p(*r);",
-            "outlives",
-        ),
-        ("p(*{ let x = 1; &x });", "outlives"),
-        ("p(*{ &1 });", "outlives"),
-        ("p(*loop { let x = 1; break &x; });", "outlives"),
+        ("let r = &*at(&mut [5, 6], 1); p(*r);", "gone"),
+        // Kept for longer than what they refer to, and not used after that.
+        ("let r = &*at(&mut [5, 6], 1); p(2);", "1 2"),
+        ("let a = 1; let mut r = &a; p(*r); { let b = 2; r = &b; p(*r); } r = &a; p(*r);", "1 2 1"),
+        ("let r: &[i64] = { let mut b = [1, 2]; &mut b }; p(3);", "3"),
+        ("let r = at(&mut [5, 6], 1); p(*r);", "gone"),
+        ("let r = loop { break &5; }; p(*r);", "gone"),
+        ("let r = { let x = 1; &x }; p(*r);", "gone"),
+        ("let mut r = &1; r = &2; p(*r);", "gone"),
+        ("let r: &i64; r = &2; p(*r);", "gone"),
+        ("let a = 1; let mut r = &a; { let b = 2; r = &b; } p(*r);", "gone"),
+        ("let a = 1; let mut r = &a; { let b = 2; let q = &b; r = q; } p(*r);", "gone"),
+        ("let a = 1; let mut r = &a; { let b = &2; r = b; } p(*r);", "gone"),
+        ("let a = 1; let mut r = &a; loop { let b = 2; let mut q = &a; loop { r = q; q = &b; if t(1) { break; } } break; } p(*r);", "gone"),
+        ("p(*{ let x = 1; &x });", "gone"),
+        ("p(*{ &1 });", "gone"),
+        ("p(*loop { let x = 1; break &x; });", "gone"),
         // These don't.
         ("let a = 1; let b = 2; let mut r = &a; if t(3) { r = &b; } p(*r);", "3 2"),
         ("let mut a = [1, 2]; { let r = at(&mut a, 1); *r = 5; } p(a[1]);", "1 5"),
         ("let a = 1; let r = { let q = &a; q }; p(*r);", "1"),
         ("let a = 1; let r = loop { let q = &a; break q; }; p(*r);", "1"),
     ] {
-        if want == "outlives" {
+        if want == "gone" {
             let text = program(body).replace("fn f(x", "fn no(x").replace("fn main()", "fn f()");
-            assert_eq!(refused(&text), "outlives", "{body}");
+            assert_eq!(refused(&text), "no body", "{body}");
         } else {
             assert_eq!(order(body), want, "{body}");
         }
@@ -482,31 +570,31 @@ fn what_a_let_borrows_lives_as_long_as_its_variable() {
     for (body, why) in [
         ("fn f(a: &i64) -> &i64 { a }", ""),
         ("fn f(a: &i64) -> &i64 { let mut r = a; loop { r = f(r); if *r > 0 { return r; } } }", ""),
-        ("fn f() -> &mut [i64] { let a: &mut [i64] = alloc_array(3); a }", ""),
+        ("fn f() -> &mut [i64] { let a: &mut [i64] = alloc_array(3); a }", "from no parameter"),
         ("fn f(a: &mut [i64; 2]) -> &mut i64 { &mut a[1] }", ""),
-        ("fn f(a: i64) -> &i64 { &a }", "outlives"),
-        ("fn f() -> &i64 { &5 }", "outlives"),
+        ("fn f(a: i64) -> &i64 { &a }", "gone"),
+        ("fn f() -> &i64 { &5 }", "gone"),
         // Weakened on the way out: the function's value isn't its block then.
-        ("fn f(a: [i64; 2]) -> &[i64] { &a }", "outlives"),
-        ("fn f(a: i64) -> &i64 { &mut a }", "outlives"),
-        ("fn f(a: i64) -> &i64 { let r = &mut a; r }", "outlives"),
-        ("fn f(mut a: [i64; 2]) -> &mut [i64] { let r = &mut a; r }", "outlives"),
-        ("fn f(a: i64) -> &i64 { return &mut a; }", "outlives"),
-        ("fn f(a: i64, c: bool) -> &i64 { if c { &mut a } else { return &mut a; } }", "outlives"),
-        ("fn f(a: i64) -> &i64 { loop { break &mut a; } }", "outlives"),
-        ("fn f(a: i64) -> &i64 { { { &*&mut a } } }", "outlives"),
-        ("fn f(a: [i64; 2]) -> &[i64] { let r: &[i64] = loop { break { &mut a }; }; &*r }", "outlives"),
+        ("fn f(a: [i64; 2]) -> &[i64] { &a }", "gone"),
+        ("fn f(a: i64) -> &i64 { &mut a }", "gone"),
+        ("fn f(a: i64) -> &i64 { let r = &mut a; r }", "gone"),
+        ("fn f(mut a: [i64; 2]) -> &mut [i64] { let r = &mut a; r }", "gone"),
+        ("fn f(a: i64) -> &i64 { return &mut a; }", "gone"),
+        ("fn f(a: i64, c: bool) -> &i64 { if c { &mut a } else { return &mut a; } }", "gone"),
+        ("fn f(a: i64) -> &i64 { loop { break &mut a; } }", "gone"),
+        ("fn f(a: i64) -> &i64 { { { &*&mut a } } }", "gone"),
+        ("fn f(a: [i64; 2]) -> &[i64] { let r: &[i64] = loop { break { &mut a }; }; &*r }", "gone"),
         ("fn f(a: &mut [i64; 2]) -> &[i64] { let r = if a[0] > 0 { &mut *a } else { a }; { r } }", ""),
-        ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; let r: &i64 = { &mut 5 }; r }", "outlives"),
-        ("fn f() -> &i64 { let r = &5; return r; }", "outlives"),
-        ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; loop { if *r > 0 { return r; } r = &b; } }", "outlives"),
-        ("fn f(a: &i64) -> &i64 { let b = 1; if *a > 0 { a } else { &b } }", "outlives"),
-        ("fn f(a: &i64) -> &i64 { let b = 1; g(a, &b) }\nfn g(a: &i64, b: &i64) -> &i64 { a }", "outlives"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; let r: &i64 = { &mut 5 }; r }", "gone"),
+        ("fn f() -> &i64 { let r = &5; return r; }", "gone"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; loop { if *r > 0 { return r; } r = &b; } }", "gone"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; if *a > 0 { a } else { &b } }", "gone"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; g(a, &b) }\nfn g(a: &i64, b: &i64) -> &i64 { a }", "gone"),
     ] {
         if why.is_empty() {
             assert!(mir(body).starts_with("fn f("), "{body}");
         } else {
-            assert_eq!(refused(body), why, "{body}");
+            assert_eq!(refused(body), "no body", "{body}: {why}");
         }
     }
 }
@@ -702,68 +790,55 @@ fn main() {{
     }
 }
 
+/// Most of these are refused, since they change what is still borrowed: here they are lowered all the same.
 #[test]
 fn what_is_written_while_operands_wait_changes_none_of_them() {
-    let (mut returned, mut outlives) = (0, 0);
-    for seed in 0..800 {
-        let text = Writes::program(seed);
-        let mut db = db(&[&text]);
-        let view = db.sync();
-        if defs(view).any(|d| matches!(view.mir(d).unwrap().0, Err(Refused::Outlives(_)))) {
-            outlives += 1;
-            continue;
-        }
-        let ran = start(&text);
-        let mut eval = Eval::new(view);
-        let want = eval.run(function(view, "main"), Vec::new());
-        let printed = String::from_utf8(ran.output).unwrap();
-        let same = match (&ran.result, &want) {
-            (Ok(_), Ok(_)) => {
-                returned += 1;
-                true
+    with_stack(|| {
+        let (mut returned, mut gone, mut right) = (0, 0, 0);
+        for seed in 0..800 {
+            let text = Writes::program(seed);
+            let mut db = db(&[&text]);
+            let view = db.sync();
+            let code = Unasked::new(view);
+            let functions = || defs(view).filter(|&d| view.def_key(d).ns == Namespace::Value);
+            if functions().any(|d| code.body(d).is_none()) {
+                gone += 1;
+                continue;
             }
-            (&Err(Stop::Panic { why, def, node }), &Err(End::Stop(w, d, n))) => (why, def, node) == (w, d, n),
-            _ => false,
-        };
-        assert!(
-            same && printed == eval.output,
-            "seed {seed}: {:?} after {printed:?}, not {want:?} after {:?}\n{text}",
-            ran.result,
-            eval.output
-        );
-    }
-    assert!(returned > 300 && outlives > 50, "{returned} returned, {outlives} refused");
+            right += i32::from(functions().all(|d| view.body(d).is_some()));
+            for d in functions() {
+                assert_eq!(validate(code.body(d).unwrap()), Ok(()), "{text}");
+            }
+            returned += i32::from(agree(view, &code, function(view, "main"), Vec::new()) == Some(true));
+        }
+        println!("{returned} returned, {gone} use what is gone, {right} are right");
+        assert!(returned > 300 && gone > 50, "{returned} returned, {gone} use what is gone");
+    });
 }
 
 /// Every generated function that can be called from outside does in the interpreter what eval.rs says it does: what it
 /// prints and returns, where and why it stops. None uses storage that has ended.
 #[test]
 fn generated_programs_do_what_a_walk_over_their_text_does() {
-    // Recursion in eval.rs takes more stack than a test's thread has.
-    let work = || {
-        let (mut returned, mut stopped, mut limited, mut lowered, mut refused) = (0, 0, 0, 0, 0);
+    with_stack(|| {
+        let (mut returned, mut stopped, mut lowered, mut refused) = (0, 0, 0, 0);
         for seed in 0..300 {
-            let files = typed(seed).files;
-            let mut db = db(&files);
+            let mut db = db(&typed(seed).files);
             let view = db.sync();
+            let code = Unasked::new(view);
             let mut rng = Rng(seed);
             for def in defs(view) {
-                let SigKind::Fn { params, ret } = &view.signature(def).unwrap().kind else { continue };
-                let types = &view.signature(def).unwrap().types;
-                let body = match &view.mir(def).unwrap().0 {
-                    Ok(body) => body,
-                    Err(Refused::Shared(_) | Refused::Outlives(_)) => {
-                        refused += 1;
-                        continue;
-                    }
+                let sig = view.signature(def).unwrap();
+                let SigKind::Fn { params, .. } = &sig.kind else { continue };
+                let Some(body) = code.body(def) else {
                     // The generator writes `u64(-1)` now and then, which is an error at once.
-                    Err(Refused::NoBody) if view.type_check(def).unwrap().broken => continue,
-                    Err(other) => panic!("seed {seed}: {other:?}\n{}", files.concat()),
+                    refused += i32::from(!view.type_check(def).unwrap().broken);
+                    continue;
                 };
                 lowered += 1;
                 assert_eq!(validate(body), Ok(()));
-                assert_eq!(validate_calls(body, &|d| view.body(d)), Ok(()));
-                if params.iter().any(|p| matches!(types.kind(p.ty), TypeKind::Ref { .. })) {
+                assert_eq!(validate_calls(body, &|d| code.body(d)), Ok(()));
+                if params.iter().any(|p| matches!(sig.types.kind(p.ty), TypeKind::Ref { .. })) {
                     continue;
                 }
                 for _ in 0..3 {
@@ -772,52 +847,110 @@ fn generated_programs_do_what_a_walk_over_their_text_does() {
                         (_, 0) => rng.next(),
                         _ => rng.next() % 5,
                     };
-                    let args: Vec<V> = params.iter().map(|p| value(view, types, p.ty, &mut scalar)).collect();
-                    let as_bytes = |ty, v: &V| {
-                        let mut out = Vec::new();
-                        bytes(view, types, ty, v, &mut out);
-                        out
-                    };
-                    let given: Vec<Vec<u8>> = params.iter().zip(&args).map(|(p, v)| as_bytes(p.ty, v)).collect();
-                    let given: Vec<&[u8]> = given.iter().map(Vec::as_slice).collect();
-                    let limits = Limits { steps: 50_000, memory: 8 << 20 };
-                    let ran = run(&view, &Target::AARCH64_MACOS, limits, def, &given);
-                    let mut eval = Eval::new(view);
-                    let want = eval.run(def, args);
-                    let (found, printed) = (ran.result, String::from_utf8(ran.output).unwrap());
-                    let same = match (&found, &want) {
-                        (Err(Stop::Steps { .. } | Stop::Memory { .. }), _) | (_, Err(End::Limit)) => {
-                            limited += 1;
-                            let n = printed.len().min(eval.output.len());
-                            assert_eq!(printed[..n], eval.output[..n], "seed {seed}\n{}", files.concat());
-                            continue;
-                        }
-                        (Ok(found), Ok(want)) => {
-                            returned += 1;
-                            *found == as_bytes(*ret, want)
-                        }
-                        (&Err(Stop::Panic { why, def, node }), &Err(End::Stop(w, d, n))) => {
-                            stopped += 1;
-                            (why, def, node) == (w, d, n)
-                        }
-                        (Err(Stop::NoBody(d)), Err(End::NoBody(e))) => d == e,
-                        _ => false,
-                    };
-                    assert!(
-                        same && printed == eval.output,
-                        "seed {seed}, {:?}: {found:?} after {printed:?}, not {want:?} after {:?}\n{}\n{}",
-                        view.def_key(def),
-                        eval.output,
-                        files.concat(),
-                        print(&[(def, body)], &|d| view.def_key(d).name.to_string())
-                    );
+                    let args = params.iter().map(|p| value(view, &sig.types, p.ty, &mut scalar)).collect();
+                    match agree(view, &code, def, args) {
+                        Some(true) => returned += 1,
+                        Some(false) => stopped += 1,
+                        None => {}
+                    }
                 }
             }
         }
+        println!("{lowered} lowered, {refused} refused; {returned} returned, {stopped} stopped");
         assert!(
             lowered > 500 && returned > 500 && stopped > 50,
-            "{lowered} lowered, {refused} refused; {returned} returned, {stopped} stopped, {limited} limited"
+            "{lowered} lowered, {refused} refused; {returned} returned, {stopped} stopped"
         );
-    };
-    std::thread::Builder::new().stack_size(256 << 20).spawn(work).unwrap().join().unwrap();
+    });
+}
+
+/// Random programs full of references and moves: what borrow checking accepts is lowered to valid MIR and does what
+/// eval.rs says, and nothing in it uses storage that has ended or was moved out of.
+#[test]
+fn what_borrow_checking_accepts_runs_as_written() {
+    with_stack(|| run_accepted(0..1500));
+}
+
+/// The same with many more: `cargo test --release --lib lower -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes minutes"]
+fn what_borrow_checking_accepts_runs_as_written_at_length() {
+    with_stack(|| run_accepted(1_000_000..2_000_000));
+}
+
+fn run_accepted(seeds: std::ops::Range<u64>) {
+    let (mut accepted, mut refused, mut returned, mut stopped, mut limited, mut moves) = (0, 0, 0, 0, 0, 0);
+    for seed in seeds {
+        let text = written::written(seed) + written::START;
+        let mut db = db(&[&text]);
+        let view = db.sync();
+        let functions = || defs(view).filter(|&d| view.def_key(d).ns == Namespace::Value);
+        for d in functions() {
+            assert!(!view.type_check(d).unwrap().broken, "seed {seed}\n{text}");
+        }
+        if functions().any(|d| view.borrow_check(d).unwrap().broken) {
+            refused += 1;
+            continue;
+        }
+        accepted += 1;
+        for d in functions() {
+            let body = view.mir(d).unwrap().0.as_ref().unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{text}"));
+            assert_eq!(validate(body), Ok(()), "seed {seed}\n{text}");
+            assert_eq!(validate_calls(body, &|d| view.body(d)), Ok(()), "seed {seed}\n{text}");
+        }
+        let f = function(view, "f");
+        moves += i32::from(print(&[(f, view.body(f).unwrap())], &|d| view.def_key(d).name.to_string()).contains("move "));
+        for way in 0..8 {
+            let args = vec![V::Bits(way & 1), V::Bits(way >> 1 & 1), V::Bits(way >> 2), V::Bits((seed + way) % 4)];
+            match agree(view, &view, function(view, "start"), args) {
+                Some(true) => returned += 1,
+                Some(false) => stopped += 1,
+                None => limited += 1,
+            }
+        }
+    }
+    println!("{accepted} programs accepted, {moves} with moves, {refused} refused");
+    println!("of the runs, {returned} returned, {stopped} stopped the program, {limited} took too long");
+    assert!(accepted > 300 && returned > 2000 && moves > 30, "{accepted} accepted, {returned} returned, {moves} with moves");
+}
+
+/// A variable that is moved into an operand and given another value while that waits: the first is what is used.
+#[test]
+fn what_was_moved_is_what_the_variable_held_then() {
+    let big = "struct Big { n: i64, rest: [i64; 8] }
+fn big(n: i64) -> Big { Big { n: n, rest: [0; 8] } }
+fn both(a: Big, n: i64, b: Big) { print_i64(a.n); print_i64(n); print_i64(b.n); }";
+    let printed = |body: &str| output(&format!("{big}\nfn main() {{ let mut o = big(1); {body} }}")).trim_end().replace('\n', " ");
+    assert_eq!(printed("both(o, { o = big(2); 3 }, o);"), "1 3 2");
+    assert_eq!(printed("let two = [o, { o = big(2); big(5) }, o]; print_i64(two[0].n * 100 + two[1].n * 10 + two[2].n);"), "152");
+    assert_eq!(printed("o = o; print_i64(o.n);"), "1");
+    assert_eq!(printed("let mut i = 0; while i < 3 { let p = o; o = big(p.n + 1); i += 1; } print_i64(o.n);"), "4");
+    let mut db = db(&[format!("{big}\nfn f(o: Big) -> Big {{ let p = o; p }}\nfn g(o: [i64; 8]) -> [i64; 8] {{ let p = o; p }}")]);
+    let view = db.sync();
+    let of = |name| print(&[(function(view, name), view.body(function(view, name)).unwrap())], &|_| "x".into());
+    assert!(of("f").contains("_1 = move _0"), "{}", of("f"));
+    assert!(!of("g").contains("move _0"), "{}", of("g"));
+}
+
+/// docs/borrow.md, "Which values a `let` keeps": one that isn't, in a condition or on the right of `&&`, ends before
+/// what that decides begins.
+#[test]
+fn a_temporary_in_a_condition_ends_before_what_it_decides() {
+    let common = "fn is(x: &i64) -> bool { *x == 5 }\nfn go() {}";
+    for (body, then) in [
+        ("if is(&5) { go(); }", "call go()"),
+        ("if c { } else if is(&5) { go(); }", "call go()"),
+        ("while is(&5) { go(); }", "call go()"),
+        ("let b = c && is(&5); go(); b;", "call go()"),
+        ("if c || is(&5) { go(); }", "call go()"),
+        ("if is(&{ go(); 5 }) { }", "if"),
+    ] {
+        let text = mir(&format!("fn f(c: bool) {{ {body} }}\n{common}"));
+        let f = text.split("\nfn ").next().unwrap();
+        // The local that holds the 5.
+        let set = f.lines().find(|l| l.trim_end().ends_with("= 5i64")).unwrap_or_else(|| panic!("{f}"));
+        let local = set.trim().split(' ').next().unwrap();
+        let at = |what: &str| f.rfind(what).unwrap_or_else(|| panic!("no {what} in {f}"));
+        assert!(at(&format!("dead {local}")) < at(then), "{body}\n{f}");
+    }
 }

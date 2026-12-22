@@ -224,7 +224,7 @@ what is worth storing.
 ## Lowering
 
 `src/lower/` makes the MIR of a definition from its typed body (docs/types.md). `View::mir` asks for it: a query that
-reads the definition's `type_check` and the `signature`s of what it calls and of every struct inside a type it uses. So
+reads the definition's `borrow_check`, its `type_check` and the `signature`s of what it calls and of every struct inside a type it uses. So
 an edit in a callee's body doesn't make its callers' MIR again, and a new field does. `View` is the interpreter's
 `Code`, so a program runs from its text (`src/lower/tests.rs`).
 
@@ -244,8 +244,10 @@ an edit in a callee's body doesn't make its callers' MIR again, and a new field 
 - What fits in no register, an `if`, a `loop` with a value, `&&` and `||` are made in the local they go to. When that is
   a variable that is assigned to, `&&` and `||` get a local of their own, since the variable may be read in them.
 - What a function returns isn't kept in a local: each branch returns, and so does each `break` of a `loop` that is returned.
-- **Copy or move** is decided in one place, `Lower::is_copied`. A struct made only of simple data is copied (the owner,
-  2026-12-21), and in milestone 1 every struct is. What lowering made for one use is moved.
+- **Copy or move** of a variable is decided by `borrow::copied`, which borrow checking uses too: a struct or an array of more
+  than 64 bytes is moved ([borrow.md](borrow.md), rule 2). What lowering made for one use is moved, whatever its size.
+- A variable that is moved into an operand and given another value while that waits, as in `f(a, { a = g(); 1 })`, is moved to a
+  local of its own first.
 - A value never owns what has to be dropped; only locals may.
 - `a[2]` of an array of three has no `bounds`.
 
@@ -262,26 +264,34 @@ what such a place is a part of. `storage.rs` has the rule:
 | `let r = &S { x: 1 }.x;`, `let r = &*&5;` | `let r = &*first(&mut [1, 2, 3]);` |
 | `let r = if c { &1 } else { &2 };`, `let r = { f(); &3 };` | `let r = loop { break &4; };` |
 
-Its local begins before the variable and outside the branch that gives it its value.
+Its local begins before the variable and outside the branch that gives it its value. [borrow.md](borrow.md#which-values-a-let-keeps) has
+the rule in full, which borrow checking follows with code of its own.
 
-**What is refused.** `Lowered` holds MIR or why there is none (`Refused`). A definition with an error has none; nor has one
-that uses something with an error, such as a struct that contains itself: type checking gives no body for it. A type may be 256
-deep, counting the arrays, references and structs in it (`uses.rs`): as deep as the parser lets a written type nest, so that a
-later stage may recurse over one. Until borrow checking does, lowering also refuses three things that no right MIR says:
+**What has no MIR.** `Lowered` holds MIR or why there is none (`Refused`):
 
-- to read a variable that may have no value;
-- to write behind a `&`;
-- to keep a reference where it may outlive what it refers to: in a variable whose block goes on longer, or as the value of a
-  block, a loop or the function. That looks at where things are written and not at when they run, so it also
-  refuses `{ let b = 2; r = &b; print_i64(*r); }`, which borrow checking accepts if `r` isn't used after. It goes away once
-  only bodies that borrow checking accepts are lowered.
+- `NoBody`: type checking or borrow checking found an error, or type checking found one in something that this uses, such as a struct
+  that contains itself. Only a function that `borrow_check` doesn't call `broken` is lowered, so lowering looks for no error of
+  its own. A reference may still be kept for longer than what it refers to: `{ let b = 2; r = &b; }` is right if `r` isn't used after.
+- `TooDeep`, `TooDeepHere`: a type may be 256 deep, counting the arrays, references and structs in it (`uses.rs`): as deep as the
+  parser lets a written type nest, so that a later stage may recurse over one.
+- `TooLarge`: many thousand locals are live under as many regions, more than the validator can keep track of. Only a debug
+  build of the compiler says so, for only that one checks what it builds; a release build compiles the function. It is a limit, and
+  no error in the program.
+- `Mistake`: a variable is read that may have no value, or something behind a `&` is written to, and borrow checking let it through. That is
+  a mistake in the compiler, to be shown as `R0901`, never as the user's. Debug builds and tests stop there.
 
 **Depth.** Lowering recurses as deep as expressions nest, which the parser limits. Chains of operators, of `else if`
 and of `.x` and `[i]` can be longer and are loops.
 
 **Tests.** `src/lower/eval.rs` walks the typed body with values that are trees and never end. Generated functions print,
-return and stop in the interpreter as they do there, at the same node; so do programs in which any operand may write to
-what another reads, or keep a reference to it. The interpreter stops at a use of storage that has ended.
+return and stop in the interpreter as they do there, at the same node:
+
+- programs of numbers, structs and arrays;
+- programs full of references and moves, written at random: those that borrow checking accepts, all of them. The interpreter
+  stops at a use of storage that has ended, and the validator at one of what was moved, so this checks borrow checking and lowering against
+  each other;
+- programs in which any operand may write to what another reads. Borrow checking refuses nearly all, for they change what is
+  still borrowed. What they do is defined all the same, so the test lowers them without asking.
 
 ### What a back end should know
 
@@ -292,11 +302,6 @@ what another reads, or keep a reference to it. The interpreter stops at a use of
 - An `if` with an empty region, and one on a constant, happen. Nothing is folded.
 - `||` is `not` and `if`: worth looking one operation ahead, as for a comparison.
 - Regions nest as deep as an `else if` chain is long, 100,000 in a test, so don't recurse over them.
-
-### What borrow checking needs
-
-It can walk the finished MIR as the validator does. A reference in a value lives until its use, one in a local until
-`dead`. The validator already refuses what is read after it was moved.
 
 ## Not yet
 

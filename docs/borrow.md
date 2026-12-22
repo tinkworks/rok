@@ -256,12 +256,12 @@ What a Rust programmer will notice:
 **On the typed body, not on the MIR.** Both would do. The typed body was chosen because:
 
 - the validator refuses MIR that reads what may hold nothing, so a function with that error could not be lowered to
-  be checked; as it is, lowering gets only functions that are right;
+  be checked; as it is, lowering gets only functions that are right ([mir.md](mir.md));
 - the MIR has no `mut`, no code that nothing reaches and no difference between a `&mut` that is lent and one that is
   copied, all of which an error is about;
 - every expression has the node that an error points at, and the order of evaluation is said by the typed body too.
 
-What this costs is a second reader of the order of evaluation, which has to agree with lowering's.
+What this costs is a second reader of the order of evaluation, which has to agree with lowering's: the tests below compare them.
 
 **One walk in the order the function runs.** The state says of each variable whether it may lack a value, and of each
 reference what it may refer to, which variables it was surely made from, and whether something since made it
@@ -283,9 +283,13 @@ scope, so a function with thousands of them is quadratic.
 
 `src/borrow/machine.rs` runs typed bodies and watches every access, as Miri does for Rust. For each number in memory it keeps who
 may use it (Stacked Borrows), and it stops at a use of what has ended, was moved or was never given. It runs the typed
-body, since nothing lowers one to MIR yet, and shares no code with the checker. The numbers of bits, bounds
-and overflow don't matter to it. Once lowering exists, the same programs should run in the MIR's interpreter too, which
-would also catch a lowering that disagrees about order.
+body and shares no code with the checker. The numbers of bits, bounds and overflow don't matter to it.
+
+The same programs, with a function that starts them, also go through lowering and the MIR's interpreter, which stops at a use of storage
+that has ended, and must do what a walk over their text does (`what_borrow_checking_accepts_runs_as_written` in `src/lower/tests.rs`). So
+a rule that the checker and lowering read differently shows. Of 1,000,000 programs
+(`cargo test --release --lib lower -- --ignored --nocapture`, 2026-12-22) 210,791 were accepted whole, 30,499 of them with moves. All
+1,686,328 runs returned, with the same output both ways.
 
 `src/borrow/written.rs` writes random programs full of references. `cargo test --release --lib borrow -- --ignored
 --nocapture`, 2026-12-22, 1,000,000 programs, each function run 40 times with other inputs:

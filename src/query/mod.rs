@@ -465,6 +465,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { b + 1 }"), (1, 0, 3), "`g` alone");
         assert_eq!(ran("struct S { x: i64 }\n\n// a comment\nfn g(b: i64) -> i64 { b+1 }"), (0, 0, 3));
         assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { true }"), (1, 0, 2), "`f` calls it, and that is not wrong");
+        assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { b = 1; b }"), (1, 1, 2), "borrow checking refuses it, too");
         assert_eq!(ran("struct S { x: i64, y: bool }\nfn g(b: i64) -> i64 { b + 1 }"), (2, 0, 3), "`f`, whose `S` is larger, and `g`");
     }
 

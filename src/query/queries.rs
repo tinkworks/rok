@@ -329,13 +329,15 @@ impl Query for TypeCheck {
 /// The definition and the others, as borrow checking may read them.
 struct Borrows<'c, 'db>(&'c mut Cx<'db>, DefId);
 
+impl<'db> borrow::Structs<'db> for Borrows<'_, 'db> {
+    fn signature(&mut self, def: DefId) -> Result<&'db Sig, Cycle> {
+        self.0.get::<Signature>(def)
+    }
+}
+
 impl<'db> borrow::Env<'db> for Borrows<'_, 'db> {
     fn name(&self, def: DefId) -> &'db str {
         self.0.def_name(def)
-    }
-
-    fn signature(&mut self, def: DefId) -> Result<&'db Sig, Cycle> {
-        self.0.get::<Signature>(def)
     }
 
     fn ast(&mut self) -> Result<Option<Ast<'db>>, Cycle> {

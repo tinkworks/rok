@@ -12,7 +12,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod written;
+pub(crate) mod written;
 
 use std::cell::Cell as Shared;
 use std::collections::HashMap;
@@ -22,20 +22,23 @@ use crate::check::{Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, L
 use crate::query::{Cycle, DefId};
 use state::{Cell, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Way, either};
 
-/// What the check may ask of the definitions: their signatures, never their bodies.
-pub(crate) trait Env<'a> {
+/// What decides whether a value is copied, for the check and for lowering.
+pub(crate) trait Structs<'a> {
     fn signature(&mut self, def: DefId) -> Result<&'a Sig, Cycle>;
-
-    /// The definition's name.
-    fn name(&self, def: DefId) -> &'a str;
-
-    /// The function's own tree, read only to word an error.
-    fn ast(&mut self) -> Result<Option<Ast<'a>>, Cycle>;
 
     /// Whether a struct's values are moved whatever its fields are. None is yet: `Box` and `Vec` will be.
     fn owns(&self, _: DefId) -> bool {
         false
     }
+}
+
+/// What the check may ask of the definitions: their signatures, never their bodies.
+pub(crate) trait Env<'a>: Structs<'a> {
+    /// The definition's name.
+    fn name(&self, def: DefId) -> &'a str;
+
+    /// The function's own tree, read only to word an error.
+    fn ast(&mut self) -> Result<Option<Ast<'a>>, Cycle>;
 }
 
 /// The most bytes that a struct or an array may take and still be copied by itself.
@@ -56,12 +59,12 @@ pub(crate) enum Moves {
 
 /// Whether using a value of this type leaves it where it was: the one place that decides it (docs/borrow.md,
 /// rule 2).
-pub(crate) fn copied<'a>(types: &Types, ty: Ty, env: &mut impl Env<'a>) -> Result<bool, Cycle> {
+pub(crate) fn copied<'a>(types: &Types, ty: Ty, env: &mut impl Structs<'a>) -> Result<bool, Cycle> {
     Ok(moves(types, ty, env)?.is_none())
 }
 
 /// Why a value of this type is moved; `None` if it is copied.
-pub(crate) fn moves<'a>(types: &Types, ty: Ty, env: &mut impl Env<'a>) -> Result<Option<Moves>, Cycle> {
+pub(crate) fn moves<'a>(types: &Types, ty: Ty, env: &mut impl Structs<'a>) -> Result<Option<Moves>, Cycle> {
     fn inside(types: &Types, mut ty: Ty) -> Option<DefId> {
         loop {
             match types.kind(ty) {
@@ -876,7 +879,9 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             let Some(ExprKind::Binary { op, right, .. }) = self.room.spine.pop().map(|b| self.kind(b)) else { break };
             if matches!(op, BinOp::And | BinOp::Or) {
                 let (mark, scope, was) = (self.room.state.mark(), self.room.scope.len(), self.room.state.reachable);
+                let temps = self.room.temps.len();
                 self.eval(right, to);
+                self.end_statement(temps, right);
                 let way = self.changes(mark, scope, to);
                 self.undo(mark, was);
                 if was {

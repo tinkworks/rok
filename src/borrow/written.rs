@@ -3,7 +3,7 @@
 use crate::testgen::Rng;
 
 /// What every program has. A `Big` takes 72 bytes, so it is moved.
-pub(super) const COMMON: &str = "\
+pub(crate) const COMMON: &str = "\
 struct P { a: i64, b: i64, c: [i64; 2] }
 struct Big { h: i64, rest: [i64; 8] }
 struct Both { o: Big, n: i64 }
@@ -19,6 +19,22 @@ fn whole(p: &mut P) -> &mut P { p }
 fn eat(o: Big) -> i64 { o.h }
 fn look(o: &Big) -> i64 { o.h }
 fn big(h: i64) -> Big { Big { h: h, rest: [0; 8] } }
+";
+
+/// A function to run after [`written`]'s, for what can't be given a reference from outside.
+pub(crate) const START: &str = "\
+fn show(p: &P, x: i64) { print_i64(p.a); print_i64(p.b); print_i64(p.c[0]); print_i64(p.c[1]); print_i64(x); }
+fn start(c0: bool, c1: bool, c2: bool, n: i64) -> i64 {
+    let p = P { a: n, b: 1, c: [2, n] };
+    let mut q = P { a: 1, b: n, c: [0, 3] };
+    let mut r = n;
+    let s = 2;
+    print_i64(*g(c0, c1, c2, n, p, &mut q, &mut r, &s));
+    show(&q, r);
+    f(c2, c0, c1, n, p, &mut q, &mut r, &s);
+    show(&q, r);
+    r
+}
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,7 +338,7 @@ impl Gen<'_> {
 }
 
 /// `COMMON`, a function `g` that returns a `&mut i64` or a `&i64`, and `f`, which may use it. Each with its own statements.
-pub(super) fn written(seed: u64) -> String {
+pub(crate) fn written(seed: u64) -> String {
     let mut rng = Rng(seed);
     let mut text = COMMON.to_string();
     let narrow = rng.chance(50);

@@ -3,7 +3,7 @@
 //! ever ends, so storage that ends too early is a difference.
 
 use crate::check::{BinOp, Body, Builtin, Expr, ExprId, ExprKind, List, Sig, SigKind, Ty, TypeKind, Types, UnOp};
-use crate::mir::Why;
+use crate::mir::{Code, Why};
 use crate::query::{DefId, View};
 use crate::syntax::NodeId;
 
@@ -48,6 +48,8 @@ type Do<T> = Result<T, Way>;
 
 pub(super) struct Eval<'v> {
     view: View<'v>,
+    /// Which functions have MIR.
+    code: &'v dyn Code,
     cells: Vec<V>,
     pub(super) output: String,
     fuel: u32,
@@ -104,8 +106,8 @@ fn operate(op: BinOp, ty: Ty, a: u64, by: Ty, b: u64) -> Result<u64, Why> {
 }
 
 impl<'v> Eval<'v> {
-    pub(super) fn new(view: View<'v>) -> Self {
-        Eval { view, cells: Vec::new(), output: String::new(), fuel: 5_000, depth: 0 }
+    pub(super) fn new(view: View<'v>, code: &'v dyn Code) -> Self {
+        Eval { view, code, cells: Vec::new(), output: String::new(), fuel: 5_000, depth: 0 }
     }
 
     /// Runs a function.
@@ -123,7 +125,7 @@ impl<'v> Eval<'v> {
     }
 
     fn call(&mut self, def: DefId, args: Vec<V>) -> Do<V> {
-        if self.view.mir(def).unwrap().body().is_none() {
+        if self.code.body(def).is_none() {
             return end(End::NoBody(def));
         }
         if self.depth == 60 {
