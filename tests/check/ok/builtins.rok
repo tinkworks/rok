@@ -1,0 +1,25 @@
+fn fill(xs: &mut [bool], n: u64) {
+    let mut i = 0;
+    while u64(i) < n {
+        xs[i] = i % 2 == 0;
+        i += 1;
+    }
+}
+
+struct Cell {
+    n: u64,
+}
+
+fn main() {
+    let hello = "Hello,\n\"world\"!";
+    print(hello);
+    print(if true { "é" } else { "" });
+    let xs = alloc_array(4);
+    xs[1] = -2;
+    print_i64(xs[0] + alloc_array(4)[0]);
+    let flags: &mut [bool] = alloc_array(8);
+    fill(flags, 8);
+    fill(alloc_array(3i64), 3);
+    let cells: &[Cell] = alloc_array(2u64);
+    print_i64(i64(cells[0].n) + i64(3u64) + i64(4));
+}
