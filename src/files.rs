@@ -13,7 +13,8 @@ const LEFTOVER: Duration = Duration::from_hours(1);
 /// the directory it is in.
 ///
 /// The text goes to a new file beside it, renamed over it, so a write that fails leaves the file as it
-/// was. A read-only file is an error, and so is one that holds neither `read` nor `text`: with `text`,
+/// was. It isn't flushed to the disk first, which would take 30 times as long (docs/fmt.md), so if the machine itself
+/// stops within seconds, the file may be damaged. A read-only file is an error, and so is one that holds neither `read` nor `text`: with `text`,
 /// another run was first, and there is nothing left to do.
 pub fn replace(path: &Path, read: &str, text: &str) -> io::Result<PathBuf> {
     let path = fs::canonicalize(path)?;
@@ -78,7 +79,7 @@ fn write_and_rename(
         return Ok(false);
     }
     if now != read.as_bytes() {
-        return Err(io::Error::other("the file changed while it was being formatted: left as it is now"));
+        return Err(io::Error::other("the file changed after it was read: left as it is now"));
     }
     fs::rename(temporary, path).map(|()| true)
 }
