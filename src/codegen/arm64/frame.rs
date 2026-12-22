@@ -19,11 +19,16 @@ const UNROLLED: u32 = 3;
 /// A frame this large is an error. No thread's stack holds one.
 pub(super) const LARGEST: u32 = 1 << 30;
 
-/// A place in the frame, reserved until it is released.
+/// A place in the frame, reserved until it is released. It belongs to the function it was taken in, and no
+/// other function's `release` in the same assembler takes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Slot {
     offset: u32,
     size: u32,
+    /// The function's number in its assembler, from 1 on, so a `Slot::default()` is none's.
+    function: u32,
+    /// How many slots the function took before this one.
+    id: u32,
 }
 
 impl Slot {
@@ -45,12 +50,30 @@ pub(super) struct Slots {
     /// The end of the highest slot so far.
     end: u32,
     free: Vec<Slot>,
+    /// The number of the function being written: each `clear` starts another.
+    function: u32,
+    /// How many slots it took, and a bit for each of them that says it is released.
+    taken: u32,
+    released: Vec<u64>,
 }
 
 impl Slots {
     pub(super) fn clear(&mut self) {
         self.end = 0;
         self.free.clear();
+        self.function = self.function.wrapping_add(1).max(1);
+        self.taken = 0;
+        self.released.clear();
+    }
+
+    /// A slot of this function with a number of its own, so a release of an earlier one is seen.
+    fn number(&mut self, offset: u32, size: u32) -> Option<Slot> {
+        let id = self.taken;
+        self.taken = id.checked_add(1)?;
+        if id.is_multiple_of(64) {
+            self.released.push(0);
+        }
+        Some(Slot { offset, size, function: self.function, id })
     }
 
     /// Room at the bottom, before any slot. `None` if there is a slot already.
@@ -69,18 +92,25 @@ impl Slots {
             return None;
         }
         if let Some(i) = self.free.iter().rposition(|s| s.size == size && s.offset.is_multiple_of(align)) {
-            return Some(self.free.swap_remove(i));
+            let again = self.free.swap_remove(i);
+            return self.number(again.offset, again.size);
         }
         let offset = self.end.checked_next_multiple_of(align)?;
         self.end = offset.checked_add(size).filter(|end| *end <= LARGEST)?;
-        Some(Slot { offset, size })
+        self.number(offset, size)
     }
 
-    /// `None` if it is released already.
+    /// `None` if it is released already, or isn't this function's: another's could overlap one that is live here.
     pub(super) fn release(&mut self, slot: Slot) -> Option<()> {
-        if self.free.contains(&slot) {
+        if slot.function != self.function || slot.id >= self.taken {
             return None;
         }
+        let word = self.released.get_mut(slot.id as usize / 64)?;
+        let bit = 1 << (slot.id % 64);
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
         if self.free.len() < FREE {
             self.free.push(slot);
         }
@@ -231,6 +261,28 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_slot_of_this_function_that_is_live_can_be_released() {
+        let mut slots = Slots::default();
+        slots.clear();
+        let earlier = slots.take(8, 8).unwrap();
+        slots.clear();
+        let all: Vec<Slot> = (0..FREE + 2).map(|_| slots.take(8, 8).unwrap()).collect();
+        // Another function's slot has an offset that this one uses.
+        assert!(all.iter().any(|s| s.offset == earlier.offset));
+        assert_eq!((slots.release(earlier), slots.release(Slot::default())), (None, None));
+        for s in &all {
+            assert_eq!(slots.release(*s), Some(()));
+        }
+        // The last two weren't remembered, as the list was full, and are still released.
+        for s in &all {
+            assert_eq!(slots.release(*s), None);
+        }
+        // One given again is a slot of its own: the old one stays released.
+        let again = slots.take(8, 8).unwrap();
+        assert_eq!((slots.release(all[FREE - 1]), slots.release(again), slots.release(again)), (None, Some(()), None));
+    }
 
     #[test]
     fn every_frame_has_a_prologue_that_fits_and_an_odd_page_size_has_none() {

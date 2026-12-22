@@ -204,7 +204,7 @@ it parses.
 
 ## What formatting keeps
 
-Tested in `src/fmt.rs` (`props`) over the generated programs of `src/testgen.rs`, with short names, with
+Tested in `src/fmt/props.rs` over the generated programs of `src/testgen.rs`, with short names, with
 names long enough to break lines and comments of every kind, and damaged, and over lists of 1 to 300
 elements: short ones, tables with comments and long numbers, and arguments with labels (`ROK_FMT_CASES=200000 cargo test --release --lib fmt` for a long run):
 

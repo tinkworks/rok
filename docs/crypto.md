@@ -3,7 +3,10 @@
 Which proven code exists for the algorithms TLS 1.3 needs, and how rok could use it without losing the proof (#61). A study: no code, no
 test vectors and no dependency come with it. Everything was read on 2026-12-22, at the commit or version named; the tags, such as [N2], are
 in [inspiration.md](inspiration.md). What a project says of itself is marked as its claim. Licenses are our reading of the license files,
-and not legal advice. Choices marked *ours* are proposals; the owner decides the ones in the last section.
+and not legal advice. Choices marked *ours* are proposals.
+
+**The owner decided, 2026-12-22: rok's first versions have no encryption.** rok is to become good and stable first; encryption comes to the standard library later. The rest of
+this page is kept for then, and its recommendations are not a plan. [What was decided](#the-owners-choices) stands before the choices.
 
 ## The answer
 
@@ -292,7 +295,7 @@ A test that finds no vector file fails; it doesn't pass with nothing checked (AG
 
 ## Recommendation and order
 
-*Ours.* Each step is small and useful by itself. Steps 1 and 2 can start at once.
+*Ours*, from before the owner's decision, and on hold with it: no step starts now, and steps 1 and 2 would commit what isn't to be committed. Each step is small and useful by itself.
 
 | | What | Needs from rok that doesn't exist yet |
 |---|---|---|
@@ -308,7 +311,14 @@ A test that finds no vector file fails; it doesn't pass with nothing checked (AG
 
 ## The owner's choices
 
-None is settled here. Changing a rule of inspiration.md is always the owner's choice.
+**Decided, 2026-12-22,** after this study:
+
+- **No encryption, TLS or HTTPS in rok's first versions.**
+- **Later rok gets its own implementation,** and local experiments swap it with s2n-bignum's proven code, to check rok's.
+- **Those experiments aren't committed.** The rules "ideas, not code" and "no binaries" stand.
+- **Neither Wycheproof's files nor a crate for comparison,** `ring` or `libcrux-*`, comes into the repository.
+
+What follows are the choices as they were put. Choice 5, on RSA, is open until encryption is built.
 
 1. **Proven code that isn't ours.**
    - (a) Keep "ideas, not code". Only rok's own code goes in, and nothing in a program is proven.
