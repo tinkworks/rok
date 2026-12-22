@@ -13,6 +13,7 @@ mod help;
 mod input;
 pub mod json;
 mod launch;
+mod lsp;
 mod mcp;
 pub mod output;
 mod process;
@@ -43,6 +44,7 @@ static COMMANDS: &[&Command] = &[
     &fix::COMMAND,
     &fmt::COMMAND,
     &explain::COMMAND,
+    &lsp::COMMAND,
     &mcp::COMMAND,
     &help::COMMAND,
     &version::COMMAND,

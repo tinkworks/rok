@@ -2,7 +2,7 @@
 
 use super::End;
 use super::buffer::Change;
-use super::features::{FEATURES, Failure};
+use super::features::{Client, FEATURES, Failure};
 use super::position::Encoding;
 use super::wire::{self, Cancel, Message};
 use super::workspace::Workspace;
@@ -26,8 +26,6 @@ struct Running {
     workspace: Workspace,
     /// The client registers watchers when asked.
     can_watch: bool,
-    /// The client wants the version of the document that diagnostics are about.
-    versions: bool,
 }
 
 const SYNC_INCREMENTAL: usize = 2;
@@ -40,18 +38,17 @@ impl Server {
 
     /// Whether [`Server::work`] has something to do.
     pub(super) fn is_busy(&self) -> bool {
-        matches!(&self.state, State::Running(r) if r.workspace.has_news() || r.workspace.is_loading())
+        matches!(&self.state, State::Running(r) if r.workspace.is_busy())
     }
 
-    /// Tells the client what changed, then reads one more folder of the workspace.
-    pub(super) fn work(&mut self) {
-        let State::Running(running) = &mut self.state else { return };
-        if running.workspace.has_news() {
-            self.out.extend(running.workspace.news(running.versions));
+    /// Does the next piece of what there is to do. A check goes on for as long as `go_on` says so; false if it was stopped.
+    pub(super) fn work(&mut self, go_on: &(dyn Fn() -> bool + Sync)) -> bool {
+        let State::Running(running) = &mut self.state else { return true };
+        let (done, log) = running.workspace.work(go_on, &mut self.out);
+        for line in log {
+            self.log(&line);
         }
-        for failed in running.workspace.search_one() {
-            self.log(&failed);
-        }
+        done
     }
 
     pub(super) fn handle(&mut self, message: Message) -> Option<End> {
@@ -86,6 +83,18 @@ impl Server {
     #[cfg(test)]
     pub(super) fn text(&self, uri: &str) -> Option<&str> {
         if let State::Running(running) = &self.state { running.workspace.text(uri) } else { None }
+    }
+
+    #[cfg(test)]
+    pub(super) fn spare_rows(&mut self, spare: usize) {
+        let State::Running(running) = &mut self.state else { return };
+        running.workspace.spare_rows = spare;
+    }
+
+    /// Of the largest database.
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> usize {
+        if let State::Running(running) = &self.state { running.workspace.rows() } else { 0 }
     }
 
     fn request(&mut self, method: &str, params: &Json, cancel: &Cancel) -> Result<Json, Failure> {
@@ -147,7 +156,14 @@ impl Running {
         if folders.is_empty() {
             folders.extend(params.get("rootUri").and_then(Json::as_str));
         }
-        let mut workspace = Workspace::new(encoding);
+        let yes = |names| capability(names) == Some(&Json::Bool(true));
+        let client = Client {
+            versions: yes(&["textDocument", "publishDiagnostics", "versionSupport"]),
+            related: yes(&["textDocument", "publishDiagnostics", "relatedInformation"]),
+            actions: capability(&["textDocument", "codeAction", "codeActionLiteralSupport"]).is_some_and(|c| *c != Json::Null),
+            versioned_edits: yes(&["workspace", "workspaceEdit", "documentChanges"]),
+        };
+        let mut workspace = Workspace::new(encoding, client);
         workspace.set_folders(&folders, &[]);
 
         let sync = Json::object([("openClose", true.into()), ("change", SYNC_INCREMENTAL.into())]);
@@ -157,14 +173,9 @@ impl Running {
             ("textDocumentSync", sync),
             ("workspace", Json::object([("workspaceFolders", folders)])),
         ];
-        capabilities.extend(FEATURES.iter().map(|f| (f.capability, (f.options)())));
+        capabilities.extend(FEATURES.iter().filter_map(|f| Some((f.capability, (f.options)(client)?))));
         let info = Json::object([("name", "rok"), ("version", env!("CARGO_PKG_VERSION"))].map(|(k, v)| (k, v.into())));
-        let yes = |names| capability(names) == Some(&Json::Bool(true));
-        let running = Running {
-            workspace,
-            can_watch: yes(&["workspace", "didChangeWatchedFiles", "dynamicRegistration"]),
-            versions: yes(&["textDocument", "publishDiagnostics", "versionSupport"]),
-        };
+        let running = Running { workspace, can_watch: yes(&["workspace", "didChangeWatchedFiles", "dynamicRegistration"]) };
         (running, Json::object([("capabilities", Json::object(capabilities)), ("serverInfo", info)]))
     }
 

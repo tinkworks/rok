@@ -404,24 +404,39 @@ fn nonsense_never_panics_and_is_never_let_through() {
 /// says why.
 #[test]
 fn expressions_put_together_blindly_are_right_or_reported() {
-    let mut whole = 0;
-    for seed in 0..40_000 {
-        let text = mixed(seed);
-        let mut db = db(&[&text]);
-        let view = db.sync();
-        let found = errors(view);
-        for def in defs(view) {
-            let checked = view.type_check(def).unwrap();
-            assert_eq!(view.def_syntax(def).unwrap().0.as_ref().unwrap().tree.diagnostics().len(), 0, "{text}");
-            assert_eq!(checked.broken, found.iter().any(|e| e.0 == def), "seed {seed}: {found:?} in {text}");
-            if view.def_key(def).name == "f"
-                && let Some(body) = checked.body()
-            {
-                verify(view, body);
-                whole += 1;
+    // One compiler for a quarter of them, in which only `f` is new each time: what is around it is the same, and is checked once.
+    let quarter = |first: u64| {
+        let mut db = db(&["", ""]);
+        let (mut whole, mut wrong) = (0, 0);
+        for seed in (first..40_000).step_by(4) {
+            let text = mixed(seed);
+            let (around, f) = text.split_at(text.find("fn f(").unwrap());
+            db.set_source("m0.rok", around.to_string()).unwrap();
+            db.set_source("m1.rok", f.to_string()).unwrap();
+            let view = db.sync();
+            let found = errors(view);
+            wrong += usize::from(!found.is_empty());
+            for def in defs(view) {
+                let checked = view.type_check(def).unwrap();
+                assert_eq!(view.def_syntax(def).unwrap().0.as_ref().unwrap().tree.diagnostics().len(), 0, "{text}");
+                assert_eq!(checked.broken, found.iter().any(|e| e.0 == def), "seed {seed}: {found:?} in {text}");
+                if view.def_key(def).name == "f"
+                    && let Some(body) = checked.body()
+                {
+                    verify(view, body);
+                    whole += 1;
+                }
             }
         }
-    }
+        let ran = db.stats().get(QueryKind::TypeCheck).executed;
+        assert!(ran <= 10_002, "{ran} definitions were checked");
+        (whole, wrong)
+    };
+    let (whole, wrong) = std::thread::scope(|scope| {
+        let all = [0, 1, 2, 3].map(|first| scope.spawn(move || quarter(first)));
+        all.map(|t| t.join().unwrap()).into_iter().fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1))
+    });
+    assert_eq!(whole + wrong, 40_000);
     assert!(whole > 1500, "{whole} right");
 }
 

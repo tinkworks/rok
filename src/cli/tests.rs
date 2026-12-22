@@ -36,7 +36,7 @@ fn the_command_line_and_the_tools_have_the_same_commands_and_arguments() {
     let clap = clap();
     let mut commands: Vec<&clap::Command> = clap.get_subcommands().collect();
     let servers: Vec<_> = commands.extract_if(.., |c| matches!(find(c.get_name()).unwrap().run, Run::Server(_))).collect();
-    assert_eq!(servers.iter().map(|c| c.get_name()).collect::<Vec<_>>(), ["mcp"], "a server is no tool: add one here knowingly");
+    assert_eq!(servers.iter().map(|c| c.get_name()).collect::<Vec<_>>(), ["lsp", "mcp"], "a server is no tool: add one here knowingly");
     let listed: Vec<_> = tools.iter().map(|tool| tool.get("name").unwrap().as_str().unwrap()).collect();
     assert_eq!(listed, commands.iter().map(|c| c.get_name()).collect::<Vec<_>>());
     for (tool, command) in tools.iter().zip(commands) {

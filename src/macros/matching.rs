@@ -162,6 +162,8 @@ pub(super) fn describe(kind: Kind) -> &'static str {
         Kind::ParamList => "parameters",
         Kind::Param => "a parameter",
         Kind::RetType => "a return type",
+        Kind::Requires => "a `requires` clause",
+        Kind::Ensures => "an `ensures` clause",
         Kind::Struct => "a struct",
         Kind::FieldList => "fields",
         Kind::FieldDef => "a field",

@@ -62,7 +62,7 @@ phase, and gives indices and results that don't depend on which thread came firs
 - **What goes away.** When a definition or file is gone, the next sync drops its text and its memos. A query
   without a memo counts as changed, so whatever read it runs again. Its row (its name and empty memos)
   stays for as long as the `Db` does, one for each name ever seen; a long-lived process that wants that
-  back starts a new `Db`, with the store below to fill it. The rows of names stay too: one for each name ever
+  back starts a new `Db`, as the language server does ([lsp.md](lsp.md#memory)). The rows of names stay too: one for each name ever
   defined or looked for, so also for each that someone was in the middle of typing.
 
 ## Queries
