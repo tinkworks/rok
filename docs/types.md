@@ -121,8 +121,8 @@ Each rule below is marked:
     255 stops the program, *settled 2026-12-21*. *That it is
     the program's number was settled 2026-12-21; the rest is a refusal.*
 
-A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may
-get another meaning.
+A function that can throw will say `throws` in its signature and be called with `?` (*settled 2026-12-22*, [cases.md](cases.md)): neither
+may get another meaning.
 
 **Not checked here, but by the borrow checker ([borrow.md](borrow.md)):** assigning to a variable that isn't `mut` or
 borrowing it as `&mut`, using what was moved, reading a `let x: i64;` before it has a value, and returning a
