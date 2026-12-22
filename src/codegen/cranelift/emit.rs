@@ -8,7 +8,7 @@
 //! After a jump or a return, what follows until its region ends is never reached. It goes to a block that nothing
 //! jumps to, and Cranelift leaves it out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
@@ -21,7 +21,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 
 use super::shape::{self, Abi, Shape};
 use super::{Error, external};
-use crate::artifact::{Artifacts, Origin, SymbolId};
+use crate::artifact::{ArtifactId, Artifacts, Origin, SymbolId};
 use crate::check::{Ty, TypeKind};
 use crate::codegen::arm64::runtime::Rt;
 use crate::codegen::quick::Symbols;
@@ -146,6 +146,9 @@ pub(super) struct Emit<'e, 'f, 's> {
     node: u32,
     /// Where the definition's name is, for the messages of failed checks.
     name: Option<GlobalValue>,
+    /// The constants it refers to, in the order it first does, and as a set.
+    constants: Vec<ArtifactId>,
+    known: HashSet<ArtifactId>,
     pub(super) error: Option<Error>,
 }
 
@@ -161,7 +164,7 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
         layouts: &'e Layouts,
         own: SymbolId,
         names: &'e mut Vec<SymbolId>,
-    ) -> Result<(), Error>
+    ) -> Result<Vec<ArtifactId>, Error>
     where
         's: 'e,
     {
@@ -191,6 +194,8 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
             fails: HashMap::new(),
             node: 0,
             name: None,
+            constants: Vec::new(),
+            known: HashSet::new(),
             error: None,
         };
         e.enter();
@@ -206,7 +211,7 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
         e.b.ins().trap(TrapCode::unwrap_user(1));
         e.b.seal_all_blocks();
         e.b.finalize(isa.frontend_config());
-        Ok(())
+        Ok(e.constants)
     }
 
     pub(super) fn fail(&mut self, e: Error) {
@@ -377,7 +382,10 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
                 let Some(text) = text else { return self.missing() };
                 let len = self.b.ins().iconst(I64, i64::try_from(text.len()).unwrap_or(0));
                 let at = match self.store.constant(&text, 1) {
-                    Ok((symbol, _)) => self.address_of(symbol),
+                    Ok((symbol, id)) => {
+                        self.refers_to(id);
+                        self.address_of(symbol)
+                    }
                     Err(e) => {
                         self.fail(e.into());
                         self.b.ins().iconst(I64, 0)
@@ -389,6 +397,12 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
                 self.fail(Error::Unsupported("a constant of this type"));
                 Words::One(self.b.ins().iconst(I64, 0))
             }
+        }
+    }
+
+    fn refers_to(&mut self, constant: ArtifactId) {
+        if self.known.insert(constant) {
+            self.constants.push(constant);
         }
     }
 
@@ -691,7 +705,8 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
             let mut bytes = u32::try_from(text.len()).unwrap_or(0).to_le_bytes().to_vec();
             bytes.extend_from_slice(&text);
             match self.store.constant(&bytes, 4) {
-                Ok((symbol, _)) => {
+                Ok((symbol, id)) => {
+                    self.refers_to(id);
                     let name = self.name_of(symbol);
                     let gv =
                         self.b.func.create_global_value(GlobalValueData::Symbol { name, offset: 0.into(), colocated: true, tls: false });

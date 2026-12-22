@@ -342,7 +342,7 @@ Metal's 8 by 8 matrices would be a type for groups, and rok's own `multiply` the
 
 | | What | Where | After |
 |---|---|---|---|
-| 1 | `kernel fn`: parsed, formatted, rules 2 to 6; called on the CPU | `src/syntax/`, `src/fmt.rs`, `src/check/signature.rs`, `code.rs` | `f32` in types and MIR (#40) |
+| 1 | `kernel fn`: parsed, formatted, rules 2 to 6; called on the CPU | `src/syntax/`, `src/fmt/`, `src/check/signature.rs`, `code.rs` | `f32` in types and MIR (#40) |
 | 2 | `kernel_check`, rule 7 | `src/check/kernel.rs`, `src/query/` | 1 |
 | 3 | From MIR to Metal's text, without checks; stored texts, and `saxpy` run on a Mac by a small program outside the crate | `src/codegen/metal/`, `src/artifact.rs` | 1 |
 | 4 | Checks: notes, both builds, `bounds` as the nearest | `src/codegen/metal/check.rs` | 3 |

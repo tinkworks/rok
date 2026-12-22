@@ -242,7 +242,7 @@ Once SIMD and the GPU layer work, machine learning comes before games and render
 Not decided yet: how a guest is sampled without signals on Linux and Android, and the shape of the mobile
 packages.
 
-### Built in: tasks, networking, encryption and logging
+### Built in: tasks, networking, logging, and later encryption
 
 The owner, 2026-12-21:
 
@@ -251,7 +251,12 @@ The owner, 2026-12-21:
 
 > Also need built in logging that can leverage rust and swift concepts to do best possible redacting
 
-They ship with rok's standard library, and a program that doesn't use them doesn't contain them. The owner chose
+And on 2026-12-22:
+
+> Initial versions of rok probably shouldn't have any crypto and just focus on making rok good and stable, then
+> eventually adding crypto to stdlib
+
+They ship with rok's standard library, encryption later than the rest, and a program that doesn't use them doesn't contain them. The owner chose
 the main line of each goal. These details are proposals and may change: kqueue, io_uring and IOCP; the 100,000
 idle connections, a test size nobody has measured yet; s2n-bignum beside fiat-crypto; crash reports following the
 logging rules; and testing `secret` code for timing on the machine code.
@@ -269,11 +274,12 @@ logging rules; and testing `secret` code for timing on the machine code.
     MiB with ordinary ones, and 163 MiB in tokio (**measured** on an M3 Max, #133). So a task gets a small stack where
     its size is proved, and a larger one elsewhere: packed small stacks have no guard page, so only a proved size may
     use one; rok can say which tasks need a large one, and why.
-16. **Encryption from proven algorithms, and TLS in rok.** The core arithmetic uses algorithms from projects with
-    machine-checked proofs, such as fiat-crypto and s2n-bignum [N1, N2]; we don't invent any. Their proofs cover
+16. **Later: encryption from proven algorithms, and TLS in rok.** The first versions have no encryption, no TLS and so
+    no HTTPS (**owner**, above). When it comes, rok gets its own implementation, compared with proven code in local
+    experiments that swap one for the other ([crypto.md](crypto.md)); that code isn't committed here. The core
+    arithmetic uses algorithms from projects with machine-checked proofs, such as fiat-crypto and s2n-bignum [N1, N2]; we don't invent any. Their proofs cover
     their own code: fiat-crypto's generated arithmetic, and s2n-bignum's machine code. They don't cover code we
-    write from the same algorithms. How proven code itself could be used, for example a rok back end for
-    fiat-crypto, is not decided, because [inspiration.md](inspiration.md) allows no line-by-line translation. So
+    write from the same algorithms, and [inspiration.md](inspiration.md)'s rules, ideas and not code, and no binaries, stand. So
     published test vectors, differential tests and an outside security review come before anyone relies on it. TLS
     follows rustls's design [N3]: no input or output of its own, and safe defaults only.
 17. **A `secret` type.** Code on secrets may not branch on them, index by them or use an instruction whose time
@@ -389,7 +395,7 @@ later without breaking code. The subset under First milestone says what is built
 - **Overflow stops the program in dev builds and wraps in release builds,** as in Rust. `rok test` and the compiler's
   interpreter always check. The owner first chose a stop in every build, and changed it on seeing the cost: on an M3
   Max, summing 4,096 `i64`s in Rust took 1,098 ns with a check on each step and 264 ns without
-  ([bench](../bench/README.md#what-the-rules-cost)). `+%` wraps in both.
+  ([bench](../bench/README.md#what-the-rules-cost)). `+%`, `-%` and `*%` wrap in both.
 - **On the CPU, what has no answer stops in every build:** dividing by zero, the smallest `i64` divided by -1, an
   index out of bounds, and a conversion that doesn't fit. A shift by the type's width or more stops in dev builds. In
   a GPU kernel only an index is checked in a release build; a dev build checks the rest too, and the debugger can step
@@ -425,6 +431,12 @@ later without breaking code. The subset under First milestone says what is built
   only reads them.
 - **`xs.swap(i, j)` trades two elements,** and a second function lends two at once and stops the program if they are
   the same.
+- **A library's type can take an `f"…"`** (#31): `db.query(f"select name from users where id = {id}")` gets the fixed
+  parts and the values apart, because `query` asks for the library's type. While compiling, the library may check the
+  fixed text, prepare a result and generate code, and reads only files that the program names. SQL and HTML are for
+  libraries, not for the standard library ([text-libraries.md](text-libraries.md)).
+- **A constant has a name and a type, and any function on its right** that prints nothing and touches nothing outside:
+  `const TABLE: [u64; 256] = checksums();` ([comptime.md](comptime.md)).
 - **Values go into text with `f"Hello, {name}"`.** In a plain string, braces are plain characters. Formatting is
   ordinary functions: `{price.fixed(2)}`. One character is `'a'`.
 
@@ -654,7 +666,7 @@ The owner, 2026-12-21:
   merging and pausing.
 - **Plugins and compile-time functions run in a MIR interpreter** inside the compiler, as described under
   Compiling (#16, #31).
-- **Lightweight tasks, proven encryption, a `secret` type and logging that hides by default,** the main lines of
+- **Lightweight tasks, proven encryption (not in the first versions), a `secret` type and logging that hides by default,** the main lines of
   goals 15 to 18. The task design is final only once a benchmark against tokio confirms its speed and memory.
 - **The 2 ms parse goal of #3 is to be met on several cores,** by parsing parts of a program in parallel. It can hold
   only when other cores are free, so the benchmark reports one core and several, and names the count: it is met from 3

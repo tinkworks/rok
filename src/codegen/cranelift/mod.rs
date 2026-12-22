@@ -4,13 +4,17 @@
 //! - `shape` is how values are kept and how functions call each other;
 //! - `emit` walks the body once, forward, and flattens its regions into Cranelift's blocks;
 //! - `place` turns places into addresses, and moves what is no value;
-//! - `number` is arithmetic, conversions and the checks that stop the program.
+//! - `number` is arithmetic, conversions and the checks that stop the program;
+//! - `runtime` is the functions the compiler adds to a program;
+//! - `program` makes a whole program's executable, on several threads.
 //!
 //! What is made depends on the body, the names of the function and of what it calls, and the target.
 
 mod emit;
 mod number;
 mod place;
+mod program;
+mod runtime;
 mod shape;
 #[cfg(test)]
 mod tests;
@@ -30,20 +34,14 @@ use super::quick::Symbols;
 use crate::artifact::{Artifact, ArtifactError, ArtifactId, ArtifactKind, Artifacts, Prologue, Reloc, RelocKind, SourceMark, SymbolId};
 use crate::mir::{Body, Layouts};
 use crate::query::DefId;
-use crate::target::{Arch, Environment, Features, ObjectFormat, Os, Target, Version};
+use crate::target::{Arch, Os};
 
-/// x86-64 Linux, which `target.rs` has no constant for yet. The processor's baseline is Cranelift's: SSE2 and nothing
-/// that came later. Which features a release build may assume is the owner's choice (docs/cranelift.md).
-pub const X86_64_LINUX: Target = Target {
-    arch: Arch::X86_64,
-    os: Os::Linux,
-    environment: Environment::Device,
-    min_os: Version { major: 0, minor: 0, patch: 0 },
-    sdk: Version { major: 0, minor: 0, patch: 0 },
-    page_size: 0x1000,
-    format: ObjectFormat::Elf,
-    features: Features::BASELINE,
-};
+/// x86-64 Linux, which `target.rs` has no constant for yet: the ELF writer's. The processor's baseline is Cranelift's:
+/// SSE2 and nothing that came later. Which features a release build may assume is the owner's choice (docs/cranelift.md).
+pub use crate::link::elf::X86_64_LINUX;
+
+pub use program::{Failed, Parts, executable};
+pub use runtime::{RUN, SYSCALL};
 
 /// Why a function has no code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,23 +77,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A place in a function that refers to data by its distance: on x86-64, a 32-bit field that is the symbol's address
-/// plus `addend`, minus the field's own. `Artifact` has no relocation of this kind yet (docs/cranelift.md), so it is
-/// given beside the artifact. Strings and the names in the messages of failed checks are reached this way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DataRef {
-    /// From the function's first byte.
-    pub offset: u32,
-    pub target: SymbolId,
-    pub addend: i32,
-}
-
 /// What `Cranelift::function` made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {
     pub id: ArtifactId,
-    /// What the artifact can't hold yet.
-    pub data: Vec<DataRef>,
+    /// The constants it refers to, in the order it first does: link them after it, so that their order depends only
+    /// on the functions' (`link::elf::link` keeps the first of equal constants).
+    pub constants: Vec<ArtifactId>,
 }
 
 /// The back end for one store of artifacts. Each thread has its own. Its buffers grow to the largest function and stay.
@@ -156,7 +144,15 @@ impl Cranelift {
             UserFuncName::user(0, def.0),
             cranelift_codegen::ir::Signature::new(self.isa.default_call_conv()),
         );
-        emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)?;
+        let constants =
+            emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)?;
+        let id = self.finish(store, own, &names)?;
+        Ok(Made { id, constants })
+    }
+
+    /// Compiles the function in `self.ctx`, whose external names are `names`' symbols by index, and adds it to the store
+    /// as the code of `own`.
+    fn finish(&mut self, store: &mut Artifacts, own: SymbolId, names: &[SymbolId]) -> Result<ArtifactId, Error> {
         self.ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| match e.inner {
             // Without inlining, what exceeds a limit of Cranelift's is the frame: its slots, spills, or the arguments
             // and results passed on the stack.
@@ -167,10 +163,7 @@ impl Cranelift {
         let bytes = code.code_buffer();
         let len = u32::try_from(bytes.len()).map_err(|_| ArtifactError::TooLarge)?;
 
-        let (mut relocs, mut data) = (Vec::new(), Vec::new());
-        for r in code.buffer.relocs() {
-            reloc(r, func, &names, &mut relocs, &mut data)?;
-        }
+        let relocs = code.buffer.relocs().iter().map(|r| reloc(r, func, names)).collect::<Result<Vec<_>, _>>()?;
         let mut marks: Vec<SourceMark> = Vec::new();
         for m in code.buffer.get_srclocs_sorted() {
             let loc = if m.loc.is_rel() { m.loc.as_rel().expand(func.params.base_srcloc()) } else { m.loc.as_abs() };
@@ -195,12 +188,12 @@ impl Cranelift {
             frame_size,
             calls_indirectly: false,
         })?;
-        Ok(Made { id, data })
+        Ok(id)
     }
 }
 
-/// A relocation of Cranelift's as the artifact's, or beside it.
-fn reloc(r: &MachReloc, func: &Function, names: &[SymbolId], relocs: &mut Vec<Reloc>, data: &mut Vec<DataRef>) -> Result<(), Error> {
+/// A relocation of Cranelift's as the artifact's.
+fn reloc(r: &MachReloc, func: &Function, names: &[SymbolId]) -> Result<Reloc, Error> {
     let RelocTarget::ExternalName(ExternalName::User(name)) = &r.target else {
         return Err(Error::Unsupported("a relocation to something that has no symbol"));
     };
@@ -209,16 +202,14 @@ fn reloc(r: &MachReloc, func: &Function, names: &[SymbolId], relocs: &mut Vec<Re
     let target = *names.get(index).ok_or(Error::Unsupported("a relocation to an unknown name"))?;
     match (r.kind, r.addend) {
         // The field of a `call`, which counts from its own end: the artifact's `Call`, with nothing added.
-        (Kind::X86CallPCRel4 | Kind::X86CallPLTRel4, -4) => {
-            relocs.push(Reloc { offset: r.offset, kind: RelocKind::Call, target, addend: 0 });
-        }
+        (Kind::X86CallPCRel4 | Kind::X86CallPLTRel4, -4) => Ok(Reloc { offset: r.offset, kind: RelocKind::Call, target, addend: 0 }),
+        // `[rip + disp32]`: both are ELF's `R_X86_64_PC32`.
         (Kind::X86PCRel4, addend) => {
             let addend = i32::try_from(addend).map_err(|_| Error::Unsupported("an addend this large"))?;
-            data.push(DataRef { offset: r.offset, target, addend });
+            Ok(Reloc { offset: r.offset, kind: RelocKind::PcRel32, target, addend })
         }
-        _ => return Err(Error::Unsupported("a relocation of this kind")),
+        _ => Err(Error::Unsupported("a relocation of this kind")),
     }
-    Ok(())
 }
 
 /// The prologue and the frame's size, from what the unwinder is told: `push rbp` and `mov rbp, rsp` give the record,

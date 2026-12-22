@@ -36,7 +36,7 @@ fn tmp() -> PathBuf {
     within.parent().and_then(|profile| profile.parent()).unwrap().join("tmp")
 }
 
-/// Each function of a program, compiled into one store, and what the artifact couldn't hold.
+/// Each function of a program, compiled into one store.
 fn compiled(text: &str) -> (Artifacts, Vec<(String, Made)>) {
     let p = parse(text).unwrap();
     let mut store = Artifacts::new(X86_64_LINUX);
@@ -70,20 +70,23 @@ fn main() {
 ";
 
 #[test]
-fn calls_are_relocations_by_symbol_and_data_is_given_beside_the_artifact() {
+fn calls_and_data_are_relocations_by_symbol() {
     let (store, made) = compiled(HELLO_FIB);
     let [(_, fib), (_, main)] = &made[..] else { panic!("{made:?}") };
     let (fib_code, main_code) = (store.get(fib.id).unwrap(), store.get(main.id).unwrap());
     let names = |a: &crate::artifact::Artifact<'_>| a.calls().map(|s| store.name(s).to_string()).collect::<Vec<_>>();
     assert_eq!(names(&fib_code), ["fib", "fib"]);
-    assert!(fib_code.calls_itself() && fib.data.is_empty());
+    assert!(fib_code.calls_itself() && fib.constants.is_empty());
+    assert!(fib_code.relocs.iter().all(|r| r.kind == RelocKind::Call && r.addend == 0));
     assert_eq!(names(&main_code), ["rok.rt.print", "fib", "rok.rt.print_i64"]);
-    assert!(main_code.relocs.iter().all(|r| r.kind == RelocKind::Call && r.addend == 0));
-    // The string, by its distance: what `Artifact` has no relocation for yet.
-    let [DataRef { offset, target, addend: -4 }] = main.data[..] else { panic!("{:?}", main.data) };
-    assert!(offset < u32::try_from(main_code.bytes.len()).unwrap());
+    // The string, by its distance from the field, which ends `lea`: `[rip + disp32]`.
+    let data: Vec<_> = main_code.relocs.iter().filter(|r| r.kind != RelocKind::Call).collect();
+    let [&Reloc { offset, kind: RelocKind::PcRel32, target, addend: -4 }] = data[..] else { panic!("{data:?}") };
+    let lea = &main_code.bytes[offset as usize - 2..offset as usize];
+    assert!(lea[0] == 0x8d && lea[1] & 0xc7 == 0x05, "lea r, [rip + disp32]: {:x?}", main_code.bytes);
     let text = store.iter().find(|a| a.symbol == target).unwrap();
     assert_eq!((text.kind, text.bytes), (ArtifactKind::ReadOnlyData, &b"Hello"[..]));
+    assert_eq!(main.constants.iter().map(|&id| store.get(id).unwrap().symbol).collect::<Vec<_>>(), [target]);
 
     // `push rbp; mov rbp, rsp` first: the record is the return address and the caller's rbp.
     for a in [fib_code, main_code] {
@@ -106,8 +109,10 @@ fn a_failed_check_names_the_definition_and_calls_the_runtime() {
     let calls: Vec<_> = main.calls().map(|s| store.name(s)).collect();
     assert!(calls.contains(&"rok.rt.panic.divide"), "{calls:?}");
     // Its name, as `quick` writes it: the length in four bytes, then the text.
-    let names: Vec<_> = made[0].1.data.iter().map(|d| store.iter().find(|a| a.symbol == d.target).unwrap().bytes).collect();
+    let data = main.relocs.iter().filter(|r| r.kind == RelocKind::PcRel32);
+    let names: Vec<_> = data.map(|r| store.iter().find(|a| a.symbol == r.target).unwrap().bytes).collect();
     assert!(names.contains(&&b"\x04\0\0\0main"[..]), "{names:?}");
+    assert_eq!(made[0].1.constants.len(), 1);
 }
 
 #[test]

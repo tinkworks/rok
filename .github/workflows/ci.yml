@@ -97,8 +97,9 @@ jobs:
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
-      # An emulator runs the arm64 Linux programs of tests/elf.rs. A pull request goes without if ci-verdict.toml says that it
-      # can't change an ELF program; without an answer, on main and in a dispatch it is installed.
+      # An emulator runs the arm64 Linux programs of tests/elf.rs, and strace changes what a release build's writes give in
+      # tests/cranelift.rs. A pull request goes without if ci-verdict.toml says that it can't change an ELF program; without
+      # an answer, on main and in a dispatch they are installed.
       - continue-on-error: true
         uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
       # ci-verdict writes the output itself, and only once it has an answer.
@@ -119,8 +120,8 @@ jobs:
             within 120 "$@"
           }
           twice update -qq
-          twice install -y -qq --no-install-recommends --download-only qemu-user
-          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          twice install -y -qq --no-install-recommends --download-only qemu-user strace
+          sudo apt-get install -y -qq --no-install-recommends qemu-user strace
       # Lean, for the tests of `rok verify`'s export (docs/verify.md), if the change needs them: the paths are in
       # ci-verdict.toml. Not in `target`, which main saves. ROK_LEAN_RUNS makes a missing Lean an error there, not a skip.
       # A run that someone started always has it, unless its commit is older than the script.
@@ -136,7 +137,8 @@ jobs:
           echo "bin=$bin" >>"$GITHUB_OUTPUT"
         env:
           PINNED_DIR: ${{ runner.temp }}/tools
-      # A filter that matches no test fails the run.
+      # A filter that matches no test fails the run. ROK_ELF_RUNS makes a missing emulator an error in tests/elf.rs, and a
+      # missing strace one in tests/cranelift.rs, not a skip.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}

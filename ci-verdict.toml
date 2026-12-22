@@ -35,10 +35,14 @@ paths = [
     "build.rs",
     "rust-toolchain.toml",
     "src/artifact.rs",
+    "src/codegen/arm64/runtime.rs",
+    "src/codegen/cranelift/**",
     "src/lib.rs",
     "src/link/**",
     "src/query/hash.rs",
     "src/target.rs",
+    "tests/cranelift.rs",
+    "tests/cranelift/**",
     "tests/elf.rs",
 ]
 
