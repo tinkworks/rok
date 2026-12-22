@@ -188,6 +188,33 @@ is parsing the one file and finding its items, about 7 ms; a program of several 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
 thread by −0.4% to +1.3% against timing none, within the noise.
 
+## Monitoring
+
+`monitor.rs` measures what monitoring costs (#15, [../docs/monitor.md](../docs/monitor.md)): a cold check of the same
+100k-line program on one thread, with nothing on, nothing again, one query run in 64 timed, the build's record as
+well, and all of it with the live view. A round has all five, in an order in which each comes as often after every
+other. It prints, for each, the median of the differences to "nothing" in the same round, and a 95% interval by rank.
+
+2026-12-21, 23:54 to 23:58 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 9 to 14 (other
+builds were running), rustc 1.100.1, `cargo bench --bench monitor`, three runs of 600 rounds. "Nothing" took 22.0 to 23.0 ms:
+
+| On | Median difference | 95% intervals, all three runs |
+|---|---|---|
+| Nothing again: what the machine can show | −0.05% to +0.11% | −0.30% to +0.31% |
+| One run in 64 timed | −0.01% to +0.24% | −0.22% to +0.49% |
+| And the record | +0.16% to +0.22% | −0.04% to +0.44% |
+| And the live view | +0.04% to +0.34% (9 to 74 µs) | −0.19% to +0.54% |
+
+**So it costs under 1%.** Single rounds differ far more: the middle half of the differences lies between −0.4
+and +0.5 ms. For a program of one function (2,000 rounds) all of it adds 8.8 to 9.6 µs, nearly all for
+starting the thread: about 0.1% of the 8 ms goal for `fib`. An earlier version, which always waited for that
+thread to end, cost 1.1% to 1.3% in runs that took "nothing" and "all" in turn, and 22 to 43 µs for one
+function, 193 µs at a load near 30.
+
+A check this short publishes nothing. Making the file, publishing once and removing it takes 90 to 95 µs,
+publishing 40 counters 2.7 to 2.8 µs, both on the live view's own thread, and listing one process 24 to 25 µs
+(medians). What a build long enough to publish loses to that thread was not measured.
+
 ## Link
 
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
