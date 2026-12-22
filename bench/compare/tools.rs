@@ -4,8 +4,23 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::compare::process::answer;
-use crate::compare::{Gap, Language, Tool};
+use crate::compare::process::{answer, output};
+use crate::compare::{Gap, Language, Tool, linker};
+
+/// What both compilers do first, in every command.
+const CHECKS: &str = "reads and parses the program, and checks its names, types and borrows";
+
+/// How rustc links here, from the command it would start (`--print link-args`), for hello world.
+fn linker_of(sysroot: &str) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("compare-link-{}", std::process::id()));
+    let src = dir.join("hello.rs");
+    let printed = fs::create_dir_all(&dir).and_then(|()| fs::write(&src, include_str!("programs/hello.rs"))).ok().and_then(|()| {
+        let [src, out] = [&src, &dir.join("hello")].map(|p| p.display().to_string());
+        output(&[&format!("{sysroot}/bin/rustc"), &src, "-o", &out, "--print", "link-args"])
+    });
+    let _ = fs::remove_dir_all(&dir);
+    printed.map_or_else(|| "a linker that `rustc --print link-args` didn't name".to_owned(), |args| linker(&args))
+}
 
 /// Every compiler, in the order of the tables, with the rok at `rok_path` if there is one.
 pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
@@ -14,7 +29,8 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
     let version = answer(&[&format!("{sysroot}/bin/rustc"), "--version"]).ok_or("no rustc")?;
     let host = answer(&["rustc", "--print", "host-tuple"]).ok_or("no rustc")?;
     let target = format!("lib/rustlib/{host}");
-    let rustc = |name: &str, flags: &[&str], incremental, missing| {
+    let links = format!("links it with the standard library through {}", linker_of(&sysroot));
+    let rustc = |name: &str, flags: &[&str], incremental, missing, does: String| {
         let base = ["<sysroot>/bin/rustc", "{src}", "-o", "{out}"];
         Tool {
             name: format!("rustc {name}"),
@@ -23,6 +39,8 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
             compile: base.iter().chain(flags).map(|&a| a.to_owned()).collect(),
             env: vec![],
             incremental,
+            checks_only: false,
+            does: format!("{CHECKS}, then {does}"),
             missing,
             hidden: vec![("<sysroot>", sysroot.clone())],
         }
@@ -34,18 +52,37 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
     // rustup's component `rustc-codegen-cranelift`, which exists for nightly toolchains only.
     let no_cranelift = no_lld.clone().or((!has(&format!("{target}/codegen-backends"))).then_some(Gap::NotInstalled));
 
+    let llvm = |level: &str| format!("generates code with LLVM at `opt-level={level}`, in parallel units, and {links}");
+    let lld_links = "links it with the standard library through `cc`, which starts rustc's own LLD";
     let mut tools = vec![
-        rustc("-O0", &["-Copt-level=0"], false, None),
-        rustc("-O3", &["-Copt-level=3"], false, None),
-        rustc("-O0 incremental, LLD", &[&["-Copt-level=0"], &lld[..]].concat(), true, no_lld),
-        rustc("-O0 incremental, LLD, Cranelift", &[&["-Zcodegen-backend=cranelift"], &lld[..]].concat(), true, no_cranelift),
+        Tool {
+            checks_only: true,
+            does: format!("{CHECKS}, and writes the crate's metadata, as `cargo check` does: no code and no link"),
+            ..rustc("check", &["--emit=metadata", "-Cincremental={cache}"], true, None, String::new())
+        },
+        rustc("-O0", &["-Copt-level=0"], false, None, llvm("0")),
+        rustc("-O3", &["-Copt-level=3"], false, None, llvm("3")),
+        rustc(
+            "-O0 incremental, LLD",
+            &[&["-Copt-level=0"], &lld[..]].concat(),
+            true,
+            no_lld,
+            format!("generates code with LLVM at `opt-level=0`, keeps what it can reuse, and {lld_links}"),
+        ),
+        rustc(
+            "-O0 incremental, LLD, Cranelift",
+            &[&["-Zcodegen-backend=cranelift"], &lld[..]].concat(),
+            true,
+            no_cranelift,
+            format!("generates code with Cranelift, keeps what it can reuse, and {lld_links}"),
+        ),
     ];
     tools.extend(rok(rok_path)?);
     Ok(tools)
 }
 
 /// rok, from `path` or as cargo built it. Where `rok build` works, a program it can't compile is a failure and not a gap.
-fn rok(path: Option<&Path>) -> Result<[Tool; 2], String> {
+fn rok(path: Option<&Path>) -> Result<[Tool; 3], String> {
     let rok = path.map_or_else(|| env!("CARGO_BIN_EXE_rok").to_owned(), |p| p.display().to_string());
     let mut version = answer(&[&rok, "--version"]).ok_or_else(|| format!("{rok} is no rok"))?;
     if path.is_some() {
@@ -54,7 +91,7 @@ fn rok(path: Option<&Path>) -> Result<[Tool; 2], String> {
     let no_back_end = (!builds(&rok)?).then_some(Gap::NotYet("no back end for this system"));
     let release = answer(&[&rok, "help", "build"]).is_some_and(|help| help.split_whitespace().any(|word| word == "--release"));
     let no_release = no_back_end.clone().or((!release).then_some(Gap::NotYet("no release build")));
-    let tool = |name: &str, options: &[&str], missing| Tool {
+    let tool = |name: &str, options: &[&str], missing, does: &str| Tool {
         name: name.to_owned(),
         version: version.clone(),
         language: Language::Rok,
@@ -63,10 +100,23 @@ fn rok(path: Option<&Path>) -> Result<[Tool; 2], String> {
         env: vec![("ROK_CACHE", "{cache}")],
         // Without a cache an edit costs a whole build, and that is what its user waits for.
         incremental: true,
+        checks_only: false,
+        does: format!("{CHECKS}, then {does}"),
         missing,
         hidden: vec![("<rok>", rok.clone())],
     };
-    Ok([tool("rok", &[], no_back_end), tool("rok release", &["--release"], no_release)])
+    let links = "and links it by itself in the same process, with its own few runtime functions: no system linker and no standard library";
+    let check = Tool {
+        compile: ["<rok>", "check", "{src}"].map(str::to_owned).to_vec(),
+        checks_only: true,
+        does: format!("{CHECKS}: no code and no link"),
+        ..tool("rok check", &[], None, "")
+    };
+    Ok([
+        check,
+        tool("rok", &[], no_back_end, &format!("generates code with its `quick` back end {links}")),
+        tool("rok release", &["--release"], no_release, &format!("generates optimized code {links}")),
+    ])
 }
 
 /// Whether `rok build` can make programs here at all. If not, it says so with a status of its own (docs/cli.md).

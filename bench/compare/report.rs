@@ -34,7 +34,7 @@ impl Metric {
     /// Its heading, its name in the files, and its unit there.
     fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Compile => ("Cold compile to a runnable file", "compile", "ms"),
+            Self::Compile => ("Cold compile to a runnable file, or a cold check for the checkers", "compile", "ms"),
             Self::Warm => ("The same command again, nothing changed", "warm", "ms"),
             Self::Edit => ("Compile after editing one function's body", "edit", "ms"),
             Self::EditToOutput => ("The same, and the new program's first run to its end", "edit to output", "ms"),
@@ -98,8 +98,15 @@ fn cell(row: &Row) -> String {
     };
     let low = samples.iter().copied().fold(f64::INFINITY, f64::min);
     let high = samples.iter().copied().fold(0.0, f64::max);
-    let range = if samples.len() > 1 { format!(" ({} to {})", short(low / scale), short(high / scale)) } else { String::new() };
-    format!("{} {unit}{range}", short(middle / scale))
+    let range = if samples.len() > 1 {
+        let spread = if middle > 0.0 { format!(", {:.0}%", (high - low) / middle * 100.0) } else { String::new() };
+        format!(" ({} to {}{spread})", short(low / scale), short(high / scale))
+    } else {
+        String::new()
+    };
+    // The first run is shown when it lies outside the others.
+    let first = row.first.filter(|&f| f < low || f > high).map_or_else(String::new, |f| format!("; first {}", short(f / scale)));
+    format!("{} {unit}{range}{first}", short(middle / scale))
 }
 
 /// One table for each metric: programs down, tools across.
@@ -107,12 +114,13 @@ pub(crate) fn markdown(context: &Context, tools: &[Tool], rows: &[Row]) -> Strin
     let Context { machine, date, commit, warmups, runs, .. } = context;
     let mut out = format!(
         "{date}, {} ({} cores, {} GiB), {}, 1-minute load {}, commit {commit}. The median of {runs} runs after {warmups} \
-         to warm up, and in brackets the fastest and slowest. Every run's output was compared. A compiler could use {}; \
-         of the environment it saw {}.\n\n",
+         to warm up, and in brackets the fastest, the slowest and the range between them as a share of the median. \
+         \"First\" is the first run of all, the first to warm up, where it lies outside that range. Every run's output was \
+         compared. A compiler could use {}; of the environment it saw {}.\n\n",
         machine.cpu,
         machine.cpus,
         machine.memory_gib,
-        machine.system,
+        machine.describe(),
         context.load_text(),
         context.allowance(),
         ENVIRONMENT.join(", "),
@@ -121,7 +129,7 @@ pub(crate) fn markdown(context: &Context, tools: &[Tool], rows: &[Row]) -> Strin
         writeln!(out, "{warning}\n").expect("a String");
     }
     for tool in tools {
-        writeln!(out, "- {}: `{}`, {}", tool.name, tool.shown(), tool.version).expect("a String");
+        writeln!(out, "- {}: `{}`, {}. It {}.", tool.name, tool.shown(), tool.version, tool.does).expect("a String");
     }
     for metric in Metric::ALL {
         let of: Vec<&Row> = rows.iter().filter(|r| r.metric == metric).collect();
@@ -166,9 +174,10 @@ fn metric_name(tools: &[Tool], row: &Row) -> String {
 pub(crate) fn samples_json(context: &Context, tools: &[Tool], rows: &[Row]) -> String {
     let Context { machine, date, commit, warmups, runs, load } = context;
     let load = load.map_or_else(|| "null".to_owned(), |(low, high)| format!("[{low}, {high}]"));
-    let tools_json = tools
-        .iter()
-        .map(|t| format!("    {{ \"name\": {}, \"version\": {}, \"command\": {} }}", quote(&t.name), quote(&t.version), quote(&t.shown())));
+    let tools_json = tools.iter().map(|t| {
+        let [name, version, command, does] = [&t.name, &t.version, &t.shown(), &t.does].map(|text| quote(text));
+        format!("    {{ \"name\": {name}, \"version\": {version}, \"command\": {command}, \"does\": {does} }}")
+    });
     let rows_json = rows.iter().map(|row| {
         let unit = row.metric.names().2;
         let result = match &row.samples {
@@ -179,15 +188,19 @@ pub(crate) fn samples_json(context: &Context, tools: &[Tool], rows: &[Row]) -> S
             }
             Err(why) => format!("\"missing\": {}", quote(&gap(why))),
         };
-        format!("    {{ \"name\": {}, \"unit\": \"{unit}\", {result} }}", metric_name(tools, row))
+        let first = row.first.map_or_else(String::new, |f| format!(", \"first\": {f:.4}"));
+        format!("    {{ \"name\": {}, \"unit\": \"{unit}\", {result}{first} }}", metric_name(tools, row))
     });
     format!(
-        "{{\n  \"date\": {},\n  \"commit\": {},\n  \"machine\": {},\n  \"system\": {},\n  \"load\": {load},\n  \"compiler\": {{ \"cpus\": {}, \"jobserver\": null, \"environment\": [{}] }},\n  \"warmups\": {warmups},\n  \
+        "{{\n  \"date\": {},\n  \"commit\": {},\n  \"machine\": {},\n  \"system\": {},\n  \"kernel\": {},\n  \"virtual_machine\": {},\n  \"file_system\": {},\n  \"load\": {load},\n  \"compiler\": {{ \"cpus\": {}, \"jobserver\": null, \"environment\": [{}] }},\n  \"warmups\": {warmups},\n  \
          \"runs\": {runs},\n  \"tools\": [\n{}\n  ],\n  \"metrics\": [\n{}\n  ]\n}}\n",
         quote(date),
         quote(commit),
         machine_json(machine, None),
         quote(&machine.system),
+        quote(&machine.kernel),
+        machine.virtual_machine.map_or_else(|| "null".to_owned(), |v| v.to_string()),
+        quote(&machine.file_system),
         machine.cpus,
         ENVIRONMENT.iter().map(|name| quote(name)).collect::<Vec<_>>().join(", "),
         tools_json.collect::<Vec<_>>().join(",\n"),

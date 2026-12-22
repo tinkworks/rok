@@ -24,6 +24,7 @@ struct Options {
     limit: u32,
     rok: Option<PathBuf>,
     out: PathBuf,
+    sources: Option<PathBuf>,
 }
 
 impl Options {
@@ -35,7 +36,7 @@ impl Options {
             .about("Times rok against rustc on the same programs, and compares what they print")
             .arg(option("program", "", "Only the programs whose name contains this").hide_default_value(true))
             .arg(option("tool", "", "Only the compilers whose name contains this").hide_default_value(true))
-            .arg(option("runs", "9", "Runs that count").value_parser(value_parser!(u16).range(1..)))
+            .arg(option("runs", "10", "Runs that count").value_parser(value_parser!(u16).range(1..)))
             .arg(option("warmups", "3", "Runs before them that don't").value_parser(value_parser!(u16)))
             .arg(option("limit", "300", "Seconds after which one command counts as hung").value_parser(value_parser!(u32)))
             .arg(
@@ -49,6 +50,13 @@ impl Options {
                 option("out", concat!(env!("CARGO_TARGET_TMPDIR"), "/compare"), "The folder for results.md, samples.json and report.json")
                     .value_parser(value_parser!(PathBuf)),
             )
+            .arg(
+                Arg::new("sources")
+                    .long("sources")
+                    .value_name("DIR")
+                    .value_parser(value_parser!(PathBuf))
+                    .help("Only write the programs to this folder, in both languages and with their output, to time them by hand"),
+            )
             // Cargo passes this to every benchmark.
             .arg(Arg::new("bench").long("bench").action(ArgAction::SetTrue).hide(true))
             .get_matches();
@@ -60,6 +68,7 @@ impl Options {
             limit: get(&matches, "limit"),
             rok: matches.get_one("rok").cloned(),
             out: get(&matches, "out"),
+            sources: matches.get_one("sources").cloned(),
         }
     }
 }
@@ -83,6 +92,16 @@ fn main() -> ExitCode {
 fn compare(options: &Options) -> Result<bool, String> {
     let mut programs = programs::all();
     programs.retain(|p| p.name.contains(&options.program));
+    if let Some(dir) = &options.sources {
+        if programs.is_empty() {
+            return Err("no program has that name".to_owned());
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for path in programs::write(&programs, dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            println!("{}", path.display());
+        }
+        return Ok(true);
+    }
     let mut tools = tools::all(options.rok.as_deref())?;
     tools.retain(|t| t.name.contains(&options.tool));
     if programs.is_empty() || tools.is_empty() {
@@ -91,7 +110,7 @@ fn compare(options: &Options) -> Result<bool, String> {
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("compare-{}", std::process::id()));
     let limit = Duration::from_secs(options.limit.into());
     let plan = Plan { warmups: options.warmups.into(), runs: options.runs.into(), limit, work };
-    let machine = Machine::read()?;
+    let machine = Machine::read(Path::new(env!("CARGO_TARGET_TMPDIR")))?;
     let date = answer(&["date", "-u", "+%Y-%m-%d %H:%M UTC"]).ok_or("no date")?;
 
     let mut loads = Vec::new();
