@@ -12,6 +12,7 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 | `rok fix [--check] [--diff] [--all-errors] <PATHS>...` | Fixes errors in place, where there is only one way to ([below](#fixing-errors)) | `file_count`, `changed`, `fixable`, `fixes`, `diff` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
 | `rok explain [<CODE>]` | Explains an error code, with a wrong example and the right one, or lists the codes | `errors` |
+| `rok lsp` | Serves an editor as a language server ([lsp.md](lsp.md)) | |
 | `rok mcp [--root <PATH>]` | Serves the other commands to an agent | |
 | `rok help [<NAME>]` | What the commands do and take | `commands` |
 | `rok version` | The version | `version` |
@@ -187,6 +188,9 @@ all, but always the first of each file, so that every file with errors is named.
 text a last line does. `--all-errors` reports every one that is kept: of the syntax errors in a file, rok keeps the first 10,000,
 and as many about comments, and only counts the rest. `omitted` and the last line then say how many more there are.
 
+The first 20 unknown names of a file get a "did you mean", wherever each is used: finding one takes a look at every name of the
+program. (*Ours.*)
+
 A file that isn't UTF-8 has one error, `R0001`, at the first bytes that are no character, and exit code 4 like any other file
 that can't be read.
 
@@ -228,7 +232,7 @@ handshake of 2025-11-25.
 3. Add a case for each of its exit codes to `the_json_output_of_every_command_fits_its_schema` in `tests/cli.rs`. The
    test fails if a command has no case at all; it can't tell that a code is missing.
 
-A command that speaks a protocol of its own, as `rok lsp` will, is a `Run::Server`: it has no `--json` and is no
+A command that speaks a protocol of its own, as `rok lsp` does, is a `Run::Server`: it has no `--json` and is no
 tool, and a test names each.
 
 ## Why clap stays, and serde doesn't come

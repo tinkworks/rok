@@ -25,6 +25,7 @@ pub(super) struct Feature {
 }
 
 /// What the client said it can do.
+#[expect(clippy::struct_excessive_bools, reason = "each is a capability of the protocol, and any may be there without the others")]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Client {
     /// Takes the version of the document that diagnostics are about.

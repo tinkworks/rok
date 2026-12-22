@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::End;
 use super::inbox::{Inbox, Incoming};
@@ -37,8 +38,18 @@ impl Client {
     }
 
     fn new(encoding: Encoding) -> Client {
+        Client::with(encoding, &initialize(encoding))
+    }
+
+    /// One that shows places that explain, and takes quick fixes.
+    fn able(encoding: Encoding) -> Client {
+        let can = r#""relatedInformation":true},"codeAction":{"codeActionLiteralSupport":{}},"x":{"#;
+        Client::with(encoding, &initialize(encoding).replace(r#""versionSupport":true"#, &format!(r#""versionSupport":true,{can}"#)))
+    }
+
+    fn with(encoding: Encoding, params: &str) -> Client {
         let mut client = Client::silent();
-        let result = client.ask("initialize", &initialize(encoding)).unwrap();
+        let result = client.ask("initialize", params).unwrap();
         assert_eq!(result.get("capabilities").unwrap().get("positionEncoding"), Some(&encoding.name().into()));
         client.tell("initialized", "{}");
         client
@@ -109,9 +120,29 @@ impl Client {
 
     fn settle(&mut self) {
         while self.server.is_busy() {
-            self.server.work();
+            assert!(self.server.work(&|| true));
             assert_eq!(self.receive(), []);
         }
+    }
+
+    /// Does one piece of work, in which a check may look at `count` definitions. Whether it wasn't stopped.
+    fn work_for(&mut self, count: usize) -> bool {
+        let left = AtomicUsize::new(count);
+        let done = self.server.work(&|| left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok());
+        assert_eq!(self.receive(), []);
+        done
+    }
+
+    /// The quick fixes between two places, given what the client was told.
+    fn actions(&mut self, uri: &str, range: &str) -> Json {
+        let told = self.diagnostics.get(uri).map_or(Json::Array(Vec::new()), |d| d.1.clone());
+        let params = format!(r#"{{"textDocument":{{"uri":"{uri}"}},"range":{range},"context":{{"diagnostics":{told}}}}}"#);
+        self.ask("textDocument/codeAction", &params).unwrap()
+    }
+
+    /// Every diagnostic there is now, without waiting for more.
+    fn told_so_far(&self) -> String {
+        self.diagnostics.values().map(|d| d.1.to_string()).collect()
     }
 
     fn told(&mut self, uri: &str) -> String {
@@ -220,13 +251,20 @@ fn a_byte_order_mark_that_the_client_sends_is_counted_as_its_text_has_it() {
 
 #[test]
 fn errors_past_the_limit_are_counted() {
-    let mut c = Client::new(Encoding::Utf8);
-    c.open(URI, &"\nfn f() { é }".repeat(MAX_DIAGNOSTICS + 7));
-    c.settle();
-    let told = c.diagnostics[URI].1.as_array().unwrap();
-    let last = told.last().unwrap();
-    assert_eq!((told.len(), last.get("code")), (MAX_DIAGNOSTICS + 1, None));
-    assert_eq!(last.get("message").unwrap().as_str(), Some("7 more not shown: rok keeps only the first 10000 syntax errors of a file"));
+    // One syntax error each, more than the tree keeps; and one of a name.
+    for wrong in ["é", "x;"] {
+        let mut text = String::new();
+        for i in 0..MAX_DIAGNOSTICS + 7 {
+            text.push_str(&format!("fn f{i}() {{ {wrong} }}\n"));
+        }
+        let mut c = Client::new(Encoding::Utf8);
+        c.open(URI, &text);
+        c.settle();
+        let told = c.diagnostics[URI].1.as_array().unwrap();
+        let last = told.last().unwrap();
+        assert_eq!((told.len(), last.get("code")), (1001, None));
+        assert_eq!(last.get("message").unwrap().as_str(), Some("9007 more not shown"));
+    }
 }
 
 #[test]
@@ -263,7 +301,7 @@ fn edits_that_come_together_are_checked_once() {
     c.open(URI, "\n");
     c.settle();
     c.published = 0;
-    let typed = "fn f() { 1 }";
+    let typed = "fn f() {   }";
     let edits: Vec<String> = typed
         .char_indices()
         .map(|(i, ch)| {
@@ -368,7 +406,10 @@ fn model_after_random_edits_the_server_is_as_one_that_starts_fresh() {
             let changes: Vec<String> = (0..=rng.below(3)).map(|_| held.random_change(&mut rng)).collect();
             client.change(URI, version, &changes);
             if rng.chance(30) {
-                // More edits before anything is checked.
+                // More edits before anything is checked, or all of it.
+                if rng.chance(50) {
+                    client.work_for(rng.below(4));
+                }
                 continue;
             }
             let mut fresh = Client::new(encoding);
@@ -392,6 +433,7 @@ fn model_after_random_edits_the_server_is_as_one_that_starts_fresh() {
             // Not through an answer, which would hide a difference both servers make.
             assert_eq!(client.server.text(URI), Some(held.text.as_str()), "seed {seed}");
         }
+        client.log.retain(|line| !line.contains("isn't built yet"));
         assert_eq!(client.log, Vec::<String>::new());
     }
     assert!(formatted > 50 && wrong > 1000, "{formatted} {wrong}");
@@ -407,6 +449,7 @@ fn random_messages_never_panic() {
         "textDocument/didChange",
         "textDocument/didClose",
         "textDocument/formatting",
+        "textDocument/codeAction",
         "workspace/didChangeWatchedFiles",
         "workspace/didChangeWorkspaceFolders",
         "$/cancelRequest",
@@ -421,8 +464,186 @@ fn random_messages_never_panic() {
             let id = if rng.chance(50) { r#""id":1,"# } else { "" };
             let method = rng.pick(METHODS);
             c.server.handle(wire::parse(format!(r#"{{"jsonrpc":"2.0",{id}"method":"{method}","params":{params}}}"#).as_bytes()));
-            c.server.work();
+            c.server.work(&|| true);
             c.server.out.clear();
         }
     }
+}
+
+/// A program with an error of each kind that is told in its own way: a place that explains, a name that is close, a fix.
+const WRONG: &str = "fn g(x: u64) {}\nfn f() {\n    let count = 0;\n    g(count);\n    cuont;\n}\n";
+
+#[test]
+fn all_that_check_says_is_told_with_what_explains_it() {
+    let error = |range: String, message: &str, code: &str, more: &str| {
+        format!(r#"{{"range":{range},"severity":1,"source":"rok","message":{},"code":"{code}"{more}}}"#, Json::from(message))
+    };
+    let mut c = Client::able(Encoding::Utf16);
+    c.open(URI, &format!("{WRONG}fn g() {{}}\n"));
+    let told = c.told(URI);
+    let first = format!(
+        r#","relatedInformation":[{{"location":{{"uri":"{URI}","range":{}}},"message":"the first is here"}}]"#,
+        range((0, 3), (0, 4))
+    );
+    assert!(told.contains(&error(range((6, 3), (6, 4)), "a function named `g` is defined already", "R0103", &first)), "{told}");
+    assert!(told.contains(&error(range((4, 4), (4, 9)), "unknown name `cuont`: did you mean `count`?", "R0101", "")), "{told}");
+    // A client that can't show such places has them in the message.
+    let mut c = Client::new(Encoding::Utf16);
+    c.open(URI, &format!("{WRONG}fn g() {{}}\n"));
+    let told = c.told(URI);
+    let message = "a function named `g` is defined already\nuntitled.rok:1: note: the first is here";
+    assert!(told.contains(&error(range((6, 3), (6, 4)), message, "R0103", "")), "{told}");
+}
+
+#[test]
+fn what_is_not_built_leaves_only_the_syntax_and_the_log_says_so_once() {
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, "fn f() { x; }\nenum E { A }\n");
+    let told = c.told(URI);
+    assert!(told.contains("R0060") && !told.contains("R0101"), "{told}");
+    c.change(URI, 2, &[change((0, 0), (0, 0), " ")]);
+    c.settle();
+    assert_eq!(c.log, ["a file of its own: names and types were not checked: a part of the program isn't built yet"]);
+    c.change(URI, 3, &[change((1, 0), (2, 0), "")]);
+    assert!(c.told(URI).contains("R0101"));
+}
+
+#[test]
+fn a_quick_fix_is_preferred_only_if_rok_fix_makes_it() {
+    // The text, where the cursor is, and each fix there: its title, whether it is preferred, and what it gives.
+    type Case<'a> = (&'a str, (usize, usize), &'a [(&'a str, bool, &'a str)]);
+    let cases: &[Case<'_>] = &[
+        (
+            "fn g(_: u64) {}\nfn f() { let a = 0; g(a); }\n",
+            (1, 23),
+            &[("write `0u64`", true, "fn g(_: u64) {}\nfn f() { let a = 0u64; g(a); }\n")],
+        ),
+        // It may have been meant to go below zero.
+        (
+            "fn g(_: u64) {}\nfn f() { let mut a = 0; g(a); a -= 1; }\n",
+            (1, 27),
+            &[("write `0u64`", false, "fn g(_: u64) {}\nfn f() { let mut a = 0u64; g(a); a -= 1; }\n")],
+        ),
+        // The lines go with what was on them, as `rok fix` does it.
+        ("fn f() {\n    let a = 1;\n    print_i64(2);\n}\n", (1, 8), &[("remove `a`", true, "fn f() {\n    print_i64(2);\n}\n")]),
+        ("fn f(n: i64) {}\n", (0, 6), &[("name it `_n`", false, "fn f(_n: i64) {}\n")]),
+        ("fn f() {\n    let a = /* why */ 1;\n}\n", (1, 8), &[("remove `a`", false, "fn f() {\n}\n")]),
+        // Of a file with a syntax error `rok fix` changes nothing.
+        ("fn f() {\n    let a = 1;\n}\nfn g( {}\n", (1, 8), &[("remove `a`", false, "fn f() {\n}\nfn g( {}\n")]),
+        ("fn f() {\n    let a = 1;\n}\n", (0, 0), &[]),
+        // Not every name is known.
+        ("fn f() {\n    let a = 1;\n}\nenum E { A }\n", (1, 8), &[]),
+    ];
+    for &(text, at, expected) in cases {
+        for checked in [true, false] {
+            let mut c = Client::able(Encoding::Utf16);
+            c.open(URI, text);
+            if checked {
+                c.settle();
+            }
+            let told = c.told_so_far();
+            let actions = c.actions(URI, &range(at, at));
+            let actions = actions.as_array().unwrap();
+            assert_eq!(actions.len(), expected.len(), "{text}");
+            for (action, &(title, preferred, fixed)) in actions.iter().zip(expected) {
+                assert_eq!(action.get("title").unwrap().as_str(), Some(title));
+                assert_eq!(action.get("kind").unwrap().as_str(), Some("quickfix"));
+                assert_eq!(action.get("isPreferred").is_some(), preferred && checked, "{text}");
+                // It goes with the diagnostic the client has.
+                let of = action.get("diagnostics").map(|d| d.as_array().unwrap()[0].clone());
+                assert!(of.is_some() == checked && of.iter().all(|d| told.contains(&d.to_string())), "{action}");
+                let mut held = Held { encoding: Encoding::Utf16, text: text.into() };
+                held.edit(action.get("edit").unwrap().get("changes").unwrap().get(URI).unwrap());
+                assert_eq!(held.text, fixed);
+            }
+            // It only looked: nothing changed, and nothing is told again.
+            c.settle();
+            c.published = 0;
+            assert_eq!(c.server.text(URI), Some(text));
+            c.actions(URI, &range(at, at));
+            c.settle();
+            assert_eq!(c.published, 0);
+        }
+    }
+    // Only what the client asks for and takes.
+    let mut c = Client::able(Encoding::Utf8);
+    c.open(URI, cases[0].0);
+    c.settle();
+    let ask = |only: &str| {
+        let place = range((1, 23), (1, 23));
+        format!(r#"{{"textDocument":{{"uri":"{URI}"}},"range":{place},"context":{{"diagnostics":[],"only":{only}}}}}"#)
+    };
+    for (only, count) in [(r#"["quickfix"]"#, 1), (r#"[""]"#, 1), (r#"["refactor","source"]"#, 0), ("[]", 0)] {
+        assert_eq!(c.ask("textDocument/codeAction", &ask(only)).unwrap().as_array().unwrap().len(), count, "{only}");
+    }
+    assert_eq!(c.ask("textDocument/codeAction", &format!(r#"{{"textDocument":{{"uri":"{URI}"}}}}"#)), Err("-32602".into()));
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, cases[0].0);
+    assert_eq!(c.ask("textDocument/codeAction", &ask("null")).unwrap().to_string(), "[]");
+}
+
+/// An edit that comes while a program is checked: nothing is told of the text before it, and a request is answered.
+#[test]
+fn a_stopped_check_says_nothing_and_goes_on_later() {
+    let text = (0..50).map(|i| format!("fn f{i}() {{ x{i}; }}\n")).collect::<Vec<_>>().concat();
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, &text);
+    assert!(!c.work_for(3), "it had 50 to look at");
+    assert_eq!((c.published, c.server.is_busy()), (0, true));
+    assert_eq!(c.format(URI).unwrap().as_array().map(<[Json]>::is_empty), Some(false));
+    assert!(!c.work_for(3));
+    c.change(URI, 2, &[change((0, 0), (49, 0), "")]);
+    assert!(c.work_for(100));
+    let (version, told) = &c.diagnostics[URI];
+    assert_eq!((version.as_deref(), told.as_array().unwrap().len(), c.published), (Some("2"), 1, 1));
+}
+
+/// The name that an unknown one is close to is looked for again once names have changed.
+#[test]
+fn a_close_name_is_one_there_is_now() {
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, "fn count() {}\nfn f() { cuont(); }\n");
+    assert!(c.told(URI).contains("`cuont`: did you mean `count`?"));
+    c.change(URI, 2, &[change((0, 3), (0, 8), "total")]);
+    assert!(c.told(URI).contains("unknown function `cuont`\""), "{}", c.told(URI));
+}
+
+/// Each takes a look at every name there is, so only the first ones get it, but those wherever they are used.
+#[test]
+fn twenty_unknown_names_of_a_file_get_a_hint() {
+    let calls = |i| (10..35).map(|n| format!("fn user{i}_{n}() {{ cuont_{n}(); }}\n")).collect::<Vec<_>>().concat();
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, &format!("{}{}{}", (10..35).map(|n| format!("fn count_{n}() {{}}\n")).collect::<Vec<_>>().concat(), calls(1), calls(2)));
+    let told = c.told(URI);
+    assert_eq!((told.matches("unknown function").count(), told.matches("did you mean").count()), (50, 40));
+    assert!(told.contains("`cuont_29`: did you mean `count_29`?") && !told.contains("did you mean `count_30`?"), "{told}");
+}
+
+/// Names that were typed and are gone: the database starts anew before it holds many more than the program has.
+#[test]
+fn memory_does_not_grow_with_every_name_ever_typed() {
+    let mut c = Client::new(Encoding::Utf8);
+    c.server.spare_rows(20);
+    c.open(URI, "fn f() { g(); }\n");
+    c.settle();
+    let mut most = 0;
+    for i in 0..500 {
+        c.change(URI, i + 2, &[format!(r#"{{"text":"fn f{i}() {{ g{i}(); }}\\n"}}"#)]);
+        most = most.max(c.server.rows());
+        assert!(c.told(URI).contains(&format!("unknown function `g{i}`")), "{}", c.told(URI));
+    }
+    assert!(most < 60, "{most} rows");
+    // The new one is checked at once, so that the next edit doesn't wait for all of it.
+    let (mut version, mut renewed) = (502, false);
+    while !renewed {
+        c.change(URI, version, &[format!(r#"{{"text":"fn f{version}() {{}}\\n"}}"#)]);
+        while c.server.is_busy() && !renewed {
+            let before = c.server.rows();
+            assert!(c.server.work(&|| true));
+            assert_eq!(c.receive(), []);
+            renewed = c.server.rows() < before;
+        }
+        version += 1;
+    }
+    assert!(c.server.is_busy());
 }

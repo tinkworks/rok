@@ -65,10 +65,9 @@ fn action(document: &Document<'_>, words: &Words, made: &[Fix], told: &[Json], p
     if !own.is_empty() {
         fields.push(("diagnostics", Json::Array(own)));
     }
-    let first = fix.edits.first()?.span;
     let same = |m: &Fix| {
-        let around = |e: &crate::fixes::Edit| e.span.start <= first.start && first.end <= e.span.end;
-        m.code == words.code && m.message == fix.message && m.edits.first().is_some_and(around)
+        let edits = m.edits.iter().map(|e| (e.span, e.replacement.as_str()));
+        m.code == words.code && m.message == fix.message && edits.eq(fix.edits.iter().map(|e| (e.span, e.message.as_str())))
     };
     if words.safe && made.iter().any(same) {
         fields.push(("isPreferred", true.into()));

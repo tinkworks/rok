@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::buffer::{Buffer, Change};
@@ -45,7 +46,7 @@ struct Program {
     /// Files whose diagnostics may be others than the client was told. The last one that was looked at.
     queue: VecDeque<String>,
     last: String,
-    /// Why only the syntax is checked, as the client's log was told.
+    /// Why only the syntax was checked, if that is so. The client's log is told when it begins.
     partly: Option<&'static str>,
     /// How many rows the database had once all was checked in it for the first time.
     rows: Option<usize>,
@@ -120,7 +121,7 @@ pub(super) struct Workspace {
 const MOST: usize = 1000;
 
 /// How many files are looked at before messages are again.
-const AT_ONCE: usize = 32;
+const AT_ONCE: usize = 8;
 
 /// The protocol's severity of an error. The compiler has no warnings yet.
 const ERROR: usize = 1;
@@ -149,7 +150,7 @@ struct Places<'a> {
     found: HashMap<FileId, Locator<'a>>,
 }
 
-impl<'a> Places<'a> {
+impl Places<'_> {
     fn range(&mut self, file: FileId, span: Span) -> Json {
         let places = self.found.entry(file).or_insert_with(|| {
             let text = self.view.parse_file(file).map_or("", |p| &*p.text);
@@ -224,6 +225,10 @@ fn belongs(folder: &Path, name: &str) -> bool {
     visible
 }
 
+fn is_gone<T>(read: &io::Result<T>) -> bool {
+    read.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 fn is_rok(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "rok")
 }
@@ -237,7 +242,8 @@ impl Program {
         let path = folder.join(&name);
         self.unreadable.remove(&name);
         let is_there = belongs(folder, &name) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-        let read = is_there.then(|| fs::read(&path));
+        // One that goes away between the two is gone, as the client will say.
+        let read = is_there.then(|| fs::read(&path)).filter(|r| !is_gone(r));
         let problem = match read.map(|r| r.map(syntax::decode)) {
             Some(Ok(Ok(text))) => self.db.set_source(&name, without_mark(text)).err().map(|e| Unreadable::new(&e)),
             Some(Ok(Err(e))) => Some(Unreadable::not_utf8(e)),
@@ -265,6 +271,7 @@ impl Program {
         let mut failed = Vec::new();
         let mut entries = match fs::read_dir(dir) {
             Ok(entries) => entries.filter_map(|e| e.map_err(|e| failed.push(format!("{}: {e}", dir.display()))).ok()).collect(),
+            Err(_) if !dir.exists() => return failed,
             Err(e) => {
                 self.unlisted = true;
                 return vec![format!("{}: {e}", dir.display())];
@@ -320,27 +327,25 @@ impl Program {
         (self.db, self.rows, self.changed) = (db, None, true);
     }
 
-    /// Finds everything that is wrong, as `rok check` does. `None` if it was stopped, else whether the client's log should
-    /// say why only the syntax was checked.
-    fn check(&mut self, go_on: &(dyn Fn() -> bool + Sync)) -> Option<Option<&'static str>> {
+    /// Finds everything that is wrong, as `rok check` does. False if it was stopped.
+    fn check(&mut self, go_on: &(dyn Fn() -> bool + Sync)) -> bool {
         let (is_whole, is_loading) = (self.is_whole(), !self.unsearched.is_empty());
         let view = self.db.sync();
         let whole = is_whole && view.files().iter().all(|&f| view.parse_file(f).is_some_and(|p| p.tree.is_some()));
-        self.faults = faults_while(view, whole, go_on)?;
+        let Some(faults) = faults_while(view, whole, go_on) else { return false };
+        self.faults = faults;
         self.near = Near::default();
         self.changed = false;
-        let partly = match (whole, built(view)) {
+        self.partly = match (whole, built(view)) {
             (false, _) if is_loading => None,
             (false, _) => Some("not every file of the program can be read"),
             (true, false) => Some("a part of the program isn't built yet"),
             (true, true) => None,
         };
-        if whole && partly.is_none() && self.rows.is_none() {
+        if whole && self.partly.is_none() && self.rows.is_none() {
             self.rows = Some(self.db.rows());
         }
-        let is_new = partly != self.partly;
-        self.partly = partly;
-        Some(partly.filter(|_| is_new))
+        true
     }
 }
 
@@ -403,6 +408,11 @@ impl Workspace {
     #[cfg(test)]
     pub(super) fn text(&self, uri: &str) -> Option<&str> {
         self.documents.get(uri).map(|open| open.buffer.text.as_str())
+    }
+
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> usize {
+        self.programs.values().map(|p| p.db.rows()).max().unwrap_or(0)
     }
 
     pub(super) fn is_open(&self, uri: &str) -> bool {
@@ -519,7 +529,11 @@ impl Workspace {
     fn check(&mut self, home: &Home, go_on: &(dyn Fn() -> bool + Sync), out: &mut Vec<Json>) -> (bool, Vec<String>) {
         self.update(home);
         let Some(program) = self.programs.get_mut(home) else { return (true, Vec::new()) };
-        let Some(partly) = program.check(go_on) else { return (false, Vec::new()) };
+        let before = program.partly;
+        if !program.check(go_on) {
+            return (false, Vec::new());
+        }
+        let partly = program.partly.filter(|_| program.partly != before);
         let (mut first, mut open) = (VecDeque::new(), Vec::new());
         for (name, uri) in &program.open {
             if self.documents.get(uri).is_some_and(|o| o.untold) { first.push_back(name.clone()) } else { open.push(name.clone()) }

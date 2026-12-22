@@ -70,9 +70,36 @@ pub(crate) struct Words {
     pub(crate) safe: bool,
 }
 
-/// The names that unknown ones are close to, once looked for: each takes a search of all names. Right for one [`View`].
+/// How many unknown names of a file get a "did you mean": each is compared with every name there is.
+const HINTS: usize = 20;
+
+/// The names that unknown ones are close to, once looked for. Right for one [`View`], and for a file's faults in their order.
 #[derive(Default)]
-pub(crate) struct Near(HashMap<(Namespace, Box<str>, Option<Box<str>>), Option<String>>);
+pub(crate) struct Near {
+    found: HashMap<UnknownName, Option<String>>,
+    /// The file that was asked about last, and those of its names that get one.
+    file: Option<FileId>,
+    hinted: HashSet<UnknownName>,
+}
+
+impl Near {
+    fn of(&mut self, view: View<'_>, file: FileId, u: &Unknown) -> Option<String> {
+        if self.file.replace(file) != Some(file) {
+            self.hinted.clear();
+        }
+        let name = (u.ns, u.name.clone(), u.near.clone());
+        if !self.hinted.contains(&name) {
+            if self.hinted.len() == HINTS {
+                return None;
+            }
+            self.hinted.insert(name.clone());
+        }
+        self.found.entry(name).or_insert_with(|| view.near(u)).clone()
+    }
+}
+
+/// The name, and the closest variable.
+type UnknownName = (Namespace, Box<str>, Option<Box<str>>);
 
 impl Fault {
     pub(crate) fn words(&self, view: View<'_>, near: &mut Near) -> Words {
@@ -92,8 +119,7 @@ impl Fault {
             What::Borrowed(def, nth) => (def, view.borrow_check(def), nth),
         };
         let Some(d) = checked.ok().and_then(|c| c.diagnostics.get(nth)) else { return mistake() };
-        let known = |u: &Unknown| near.0.entry((u.ns, u.name.clone(), u.near.clone())).or_insert_with(|| view.near(u)).clone();
-        let Some(Shown { code, main, related, fix }) = view.show_with(def, d, known) else { return mistake() };
+        let Some(Shown { code, main, related, fix }) = view.show_with(def, d, |u| near.of(view, self.file, u)) else { return mistake() };
         Words { code: Some(code.as_str()), main, related, fix, safe: is_safe(d) }
     }
 }
@@ -382,13 +408,21 @@ pub(crate) fn fixable_at(view: View<'_>, file: FileId, at: Span) -> Vec<Words> {
     found.retain(|f| f.span.start <= at.end && f.span.end >= at.start);
     found.sort_by_key(|f| f.span.start);
     let mut near = Near::default();
-    found.iter().map(|f| f.words(view, &mut near)).filter(|w| w.fix.is_some()).collect()
+    let mut words: Vec<Words> = found.iter().map(|f| f.words(view, &mut near)).filter(|w| w.fix.is_some()).collect();
+    // As `rok fix` makes them.
+    for edit in words.iter_mut().filter_map(|w| w.fix.as_mut()).flat_map(|f| &mut f.edits) {
+        edit.span = whole_lines(text(view, edit.file), edit);
+    }
+    words
 }
 
 /// The fixes that `rok fix` would make in a file of a whole program. The database has the texts it had.
 pub(crate) fn made_by_fix(db: &mut Db, file: FileId) -> Vec<fixes::Fix> {
     let view = db.sync();
-    if has_syntax_errors(view, file) || !built(view) || view.files().iter().any(|&f| tree(view, f).is_none()) || defined_twice(view).is_some()
+    if has_syntax_errors(view, file)
+        || !built(view)
+        || view.files().iter().any(|&f| tree(view, f).is_none())
+        || defined_twice(view).is_some()
     {
         return Vec::new();
     }

@@ -186,6 +186,17 @@ fn a_stop(xs: &[i64], i: i64) {
 //      ^^^^^^^ R0223 `seconds` is never used: remove it, or name it `_seconds` if that is meant
 }
 
+// A shift by all of the bits stops, and one by all but one doesn't.
+fn a_shift(n: i64) {
+    let a = n << 64;
+//      ^ R0223 `a` is never used: remove it, or name it `_a` if that is meant
+//      + _
+//          ------- this can stop the program: keep it with `let _ = …`, or remove it
+    let b = n << 63;
+//  ++++++++++++++++
+//      ^ R0223 `b` is never used: remove it, or name it `_b` if that is meant
+}
+
 fn shared(n: i64) {
     let both = n + 1;
 //      ---- `both` is used only by variables that are unused: it is unused without them

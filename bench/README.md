@@ -434,26 +434,31 @@ Without borrow checking:
 
 ## Language server
 
-`lsp.rs` times the language server (#27, [../docs/lsp.md](../docs/lsp.md)) on the same 100k-line program, as a client
-sees it over pipes: from before it writes `didChange` until it has read the diagnostics for that version. An edit puts
-one character into `f5000`'s body or takes it out, 500 of each kind after 10 to warm up. The diagnostics are syntax
-errors, all there are until types exist (#5).
+`lsp.rs` times the language server (#27, [../docs/lsp.md](../docs/lsp.md)), as a client sees it over pipes: from before it
+writes `didChange` until it has read the diagnostics that the edit leads to, those of names, types and borrows included. The
+program is the same 100k-line one, as one file, unless the table says otherwise. An edit puts something into `f5000`'s body or
+takes it out, 500 of each kind after 10 to warm up.
 
-2026-12-22, 00:53 to 00:55 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.3 to 6.4 (other builds
+2026-12-22, 16:15 to 16:22 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 15.4 to 20.5 (other builds
 running), rustc 1.100.1, `cargo bench --bench lsp` (the release profile), three runs:
 
 | | Min | Median | 99% |
 |---|---|---|---|
-| Edit to diagnostics: a digit | 4.56 to 4.59 ms | 5.13 to 5.23 ms | 5.62 to 5.85 ms |
-| Edit to diagnostics: a `{`, which breaks the syntax | 4.55 to 4.58 ms | 5.10 to 5.17 ms | 5.60 to 5.90 ms |
-| Format the file: 36,845 edits, read and parsed by the client | 57 to 60 ms | 60 to 61 ms | 65 to 67 ms |
+| Edit to diagnostics: a digit | 3.5 to 3.8 ms | 3.9 to 5.3 ms | 4.9 to 7.8 ms |
+| Edit to diagnostics: a `{`, which breaks the syntax | 2.8 to 3.0 ms | 4.3 to 4.7 ms | 6.1 to 7.7 ms |
+| Edit to diagnostics: a name that nobody defines | 2.8 to 2.9 ms | 4.3 to 4.6 ms | 6.7 to 10.1 ms |
+| The program in 486 files: a renamed function, to the error in its caller's file | 1.7 to 1.9 ms | 2.4 to 3.0 ms | 3.8 to 7.2 ms |
+| Another parameter type for a function that 10,000 call | 4.7 to 5.9 ms | 6.0 to 11.5 ms | 13.7 to 28.7 ms |
+| Another name for it | 5.4 to 6.6 ms | 10.8 to 12.1 ms | 16.3 to 22.2 ms |
+| A digit, beside 1,000 unknown names, each close to many of 20,000 | 8.0 to 8.6 ms | 8.7 to 9.4 ms | 12.7 to 24.3 ms |
+| Format the file: 36,845 edits, read and parsed by the client | 56 to 59 ms | 58 to 70 ms | 67 to 97 ms |
 
-**The 50 ms goal is met** for syntax errors. Most of an edit is parsing the file on one thread ([Query](#query)).
-Opening the program takes 14 to 15 ms, once a run.
+**The 50 ms goal is met** for every edit here, with all of `rok check`'s errors. Opening the program, its first check
+included, takes 31 to 32 ms, once a run.
 
-Memory of the whole process, the client and its copy of the text included, as `ps` reports it: 45 MiB with the
-program open, 62 MiB after 1,000 edits, 137 to 139 MiB after formatting it 50 times, and 162 to 166 MiB after giving
-a function 10,000 names in turn, which the query core remembers.
+Memory of the whole process, the client and its copy of the text included, as `ps` reports it: 120 to 123 MiB with the
+program open, 121 to 124 MiB after 1,500 edits, 208 to 217 MiB after formatting it 50 times, 223 to 232 MiB after giving a
+function 10,000 names in turn, and 233 to 245 MiB after 30,000.
 
 ## Monitoring
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
 
 use rok::cli::json::{Json, parse};
@@ -46,7 +46,7 @@ impl Client {
             &format!(
                 r#"{{"workspaceFolders":[{}],"capabilities":{{"general":{{"positionEncodings":{encodings}}},
                 "workspace":{{"didChangeWatchedFiles":{{"dynamicRegistration":true}}}},
-                "textDocument":{{"publishDiagnostics":{{"versionSupport":true}}}}}}}}"#,
+                "textDocument":{{"publishDiagnostics":{{"versionSupport":true,"relatedInformation":true}}}}}}}}"#,
                 folders.join(",")
             ),
         );
@@ -104,9 +104,10 @@ impl Client {
     }
 
     /// Waits until the server has nothing left to say, in a workspace of fewer than 20 folders. It tells what
-    /// changed, and reads one folder, each time it has handled what had come. So one round for each is enough.
+    /// changed, reads one folder or checks all, each time it has handled what had come. A check stops when the next request
+    /// comes, but each time later, so a few rounds more are enough.
     fn settle(&mut self) {
-        for _ in 0..22 {
+        for _ in 0..50 {
             self.ask("rok/none", "{}");
         }
     }
@@ -155,6 +156,7 @@ const WRONG: &[&str] = &[
     "fn f() {\n\t\"😀\" e\u{301} + \u{202E};\n}\n",
     "/* a 👩‍🚀 */ fn f() { g(1, }\n/* open",
     "x\n\n\n😀😀 }\nfn",
+    "fn f() -> u64 {\r\n    let é😀 = 1; let n = 1;\r\n    g(n)\r\n}\r\nfn g(n: &u64) { /* 😀 */ n += 1; }\r\nfn g() {}\r\n",
     "fn f() {\n    print(\"abc);\n    let y = 1 2 3 4;\n}\nstruct { }\nfn g() -> { }\n",
 ];
 
@@ -177,43 +179,63 @@ fn compilers(text: &str, at: &Json, utf8: bool, mark: usize) -> String {
     format!(r#"{{"offset":{},"line":{},"column":{}}}"#, mark + before + bytes, n("line") + 1, chars + 1)
 }
 
-/// The syntax errors that `rok check` finds in a file, each as its code, place and message. The server doesn't show
-/// what else `rok check` finds yet.
-fn checked(path: &Path) -> Vec<[String; 4]> {
+/// An error as both say it: its code, where it starts and ends, its message, and the same of the places that explain it.
+type Said = Vec<[String; 5]>;
+
+/// What `rok check` finds in a file or a folder, by file.
+fn checked(path: &Path) -> BTreeMap<PathBuf, Said> {
     let out = Command::new(env!("CARGO_BIN_EXE_rok")).args(["check", "--json", "--all-errors"]).arg(path).output().unwrap();
     let answer = parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
     assert_eq!(answer.get("omitted").unwrap().to_string(), "0");
-    let mut found = Vec::new();
+    let mut found: BTreeMap<PathBuf, Said> = BTreeMap::new();
+    let text = |json: &Json, field: &str| json.get(field).and_then(Json::as_str).unwrap_or_default().to_string();
+    let place = |d: &Json| {
+        let place = d.get("place").unwrap();
+        (PathBuf::from(text(place, "path")), ["start", "end"].map(|end| place.get(end).unwrap().to_string()))
+    };
     for d in answer.get("diagnostics").unwrap().as_array().unwrap() {
-        let code = d.get("code").and_then(Json::as_str).unwrap_or_default();
-        if code >= "R0100" {
-            continue;
-        }
-        // The server has no way to show these yet: a syntax error that gets one needs it.
-        assert_eq!((d.get("fix"), d.get("related").unwrap().to_string().as_str()), (None, "[]"));
-        let place = |end: &str| d.get("place").unwrap().get(end).unwrap().to_string();
-        found.push([code.into(), place("start"), place("end"), d.get("message").unwrap().as_str().unwrap().into()]);
+        let (file, [start, end]) = place(d);
+        let related = d.get("related").unwrap().as_array().unwrap().iter().map(|r| {
+            let (file, [start, end]) = place(r);
+            format!("{} {start} {end} {}\n", file.display(), text(r, "message"))
+        });
+        found.entry(file).or_default().push([text(d, "code"), start, end, text(d, "message"), related.collect()]);
     }
     found
 }
 
-/// The same of what the server told. `text` is as the client has it.
-fn told(client: &Client, path: &Path, text: &str, utf8: bool, mark: usize) -> Vec<[String; 4]> {
-    let told = parse(&client.diagnostics[&uri(path)].1).unwrap();
-    let error = |d: &Json| {
-        let place = |end: &str| compilers(text, d.get("range").unwrap().get(end).unwrap(), utf8, mark);
-        let said = |field: &str| d.get(field).unwrap().as_str().unwrap().to_string();
-        [said("code"), place("start"), place("end"), said("message")]
+/// The same of what the server told. `text` is a file's as the client has it, and `mark` the bytes of its byte-order mark on disk.
+fn told(client: &Client, text: &dyn Fn(&Path) -> String, utf8: bool, mark: usize) -> BTreeMap<PathBuf, Said> {
+    let path = |uri: &str| PathBuf::from(uri.strip_prefix("file://").unwrap().replace("%C3%A9", "é"));
+    let place = |uri: &str, range: &Json| {
+        let path = path(uri);
+        let ends = ["start", "end"].map(|end| compilers(&text(&path), range.get(end).unwrap(), utf8, mark));
+        (path, ends)
     };
-    told.as_array().unwrap().iter().map(error).collect()
+    let mut found = BTreeMap::new();
+    for (uri, diagnostics) in client.wrong() {
+        let diagnostics = parse(&diagnostics).unwrap();
+        let error = |d: &Json| {
+            let said = |json: &Json, field: &str| json.get(field).unwrap().as_str().unwrap().to_string();
+            let (_, [start, end]) = place(&uri, d.get("range").unwrap());
+            let related = d.get("relatedInformation").and_then(Json::as_array).unwrap_or_default().iter().map(|r| {
+                let location = r.get("location").unwrap();
+                let (file, [start, end]) = place(&said(location, "uri"), location.get("range").unwrap());
+                format!("{} {start} {end} {}\n", file.display(), said(r, "message"))
+            });
+            [said(d, "code"), start, end, said(d, "message"), related.collect()]
+        };
+        found.insert(path(&uri), diagnostics.as_array().unwrap().iter().map(error).collect());
+    }
+    found
 }
 
 #[test]
 fn diagnostics_are_the_compilers_byte_for_byte() {
-    let dir = dir("lsp-same", &[]);
     for (i, text) in WRONG.iter().enumerate() {
         for mark in ["", "\u{FEFF}"] {
-            let path = dir.join(format!("{i}.rok"));
+            let dir = dir(&format!("lsp-same-{i}"), &[]);
+            let path = dir.join("a.rok");
             fs::write(&path, format!("{mark}{text}")).unwrap();
             let expected = checked(&path);
             assert!(!expected.is_empty(), "{text}");
@@ -225,7 +247,7 @@ fn diagnostics_are_the_compilers_byte_for_byte() {
                         client.open(&uri(&path), text);
                     }
                     client.settle();
-                    assert_eq!(told(&client, &path, text, utf8, mark.len()), expected, "{text}");
+                    assert_eq!(told(&client, &|_| (*text).into(), utf8, mark.len()), expected, "{text}");
                     assert_eq!(client.leave().unwrap(), End::Gone);
                 }
             }
@@ -243,7 +265,8 @@ fn a_file_that_is_not_utf_8_has_its_error_where_the_compiler_says() {
         for utf8 in [true, false] {
             let mut client = Client::new(&[&dir], utf8);
             client.settle();
-            let told = told(&client, &path, before, utf8, mark.len());
+            let told = &told(&client, &|_| before.into(), utf8, mark.len())[&path];
+            let expected = &expected[&path];
             assert_eq!((told.len(), expected.len()), (1, 1));
             // All but the end: what is there is no character, so the server's range is empty.
             for part in [0, 1, 3] {
@@ -285,10 +308,10 @@ fn files_that_are_not_open_are_those_on_disk() {
     assert!(c.wrong().contains_key(&at("a.rok")));
 
     // Changed, deleted, made, and some that are none of the workspace's.
-    fs::write(d.join("a.rok"), good).unwrap();
+    fs::write(d.join("a.rok"), b"fn a() {}\n").unwrap();
     fs::remove_file(d.join("sub/deep/b.rok")).unwrap();
-    fs::write(d.join("latin.rok"), good).unwrap();
-    write(&d.join("new/e.rok"), bad);
+    fs::write(d.join("latin.rok"), b"fn latin() {}\n").unwrap();
+    write(&d.join("new/e.rok"), b"fn e( {\n");
     for name in ["a.rok", "sub/deep/b.rok", "latin.rok", "new/e.rok", ".hidden/c.rok", "d.txt", "link.rok"] {
         c.tell("workspace/didChangeWatchedFiles", &changed(name));
     }
@@ -323,7 +346,8 @@ fn files_that_are_not_open_are_those_on_disk() {
     c.tell("workspace/didChangeWorkspaceFolders", &folder("added"));
     c.settle();
     assert_eq!(c.wrong().into_keys().collect::<Vec<_>>(), [at("new/e.rok")]);
-    assert_eq!(c.log, Vec::<String>::new());
+    // For as long as one wasn't UTF-8.
+    assert_eq!((c.log.len(), c.log[0].contains("not every file of the program can be read")), (1, true), "{:?}", c.log);
     assert_eq!(c.leave().unwrap(), End::Gone);
 }
 
@@ -421,6 +445,185 @@ fn model_a_workspace_is_as_a_server_that_starts_fresh_sees_it() {
         assert_eq!(client.leave().unwrap(), End::Gone);
         assert_eq!(fresh.leave().unwrap(), End::Gone);
     }
+}
+
+/// Functions and structs with every kind of error that has a test, and some with none.
+fn items() -> Vec<String> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/check/err");
+    let mut files: Vec<PathBuf> = fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    let mut items = vec!["fn main() {}\n".to_string()];
+    for file in files {
+        for line in fs::read_to_string(file).unwrap().split_inclusive('\n') {
+            if line.starts_with("fn ") || line.starts_with("struct ") {
+                items.push(String::new());
+            }
+            if !line.starts_with("//") {
+                items.last_mut().unwrap().push_str(line);
+            }
+        }
+    }
+    items
+}
+
+/// The goal of #27: whatever was opened, edited, closed, written and deleted, the editor shows what `rok check` says of the same
+/// texts on disk, in every file.
+#[test]
+fn model_the_editor_shows_what_check_says() {
+    const NAMES: &[&str] = &["a.rok", "b.rok", "sub/a.rok", "sub/é.rok"];
+    let items = items();
+    let (mut errors, mut elsewhere, mut codes) = (0, 0, std::collections::BTreeSet::new());
+    for seed in 0..std::env::var("ROK_LSP_CASES").map_or(30, |n| n.parse().unwrap()) {
+        let mut rng = Rng(seed);
+        let d = dir(&format!("lsp-check-{seed}"), &[]);
+        // What the server should see, as files.
+        let same = dir(&format!("lsp-check-{seed}-same"), &[]);
+        // Of few items, so that the files use and define the same names.
+        let few: Vec<&String> = (0..12).map(|_| &items[rng.below(items.len())]).collect();
+        let utf8 = seed % 2 == 0;
+        let mut client = Client::new(&[&d], utf8);
+        let mut open: BTreeMap<&str, String> = BTreeMap::new();
+        for step in 0..40 {
+            let name = NAMES[rng.below(NAMES.len())];
+            let at = uri(&d.join(name)).replace('é', "%C3%A9");
+            let mut text: String = (0..rng.below(5)).map(|_| few[rng.below(few.len())].as_str()).collect();
+            if rng.below(6) == 0 {
+                // One item is broken, or a part of it gone.
+                let cut = text.floor_char_boundary(rng.below(text.len() + 1));
+                text.insert_str(cut, ["{", "}", "😀", "\r\n", "/*", "let x = 1;", "é"][rng.below(7)]);
+            }
+            if rng.below(40) == 0 {
+                text.push_str("enum E { A }\n");
+            }
+            match (rng.below(6), open.contains_key(name)) {
+                (0..=2, true) => {
+                    client.tell(
+                        "textDocument/didChange",
+                        &format!(
+                            r#"{{"textDocument":{{"uri":"{at}","version":{step}}},"contentChanges":[{{"text":{}}}]}}"#,
+                            Json::from(text.as_str())
+                        ),
+                    );
+                    open.insert(name, text);
+                }
+                (0 | 1, false) => {
+                    client.open(&at, &text);
+                    open.insert(name, text);
+                }
+                (3, true) => {
+                    client.tell("textDocument/didClose", &format!(r#"{{"textDocument":{{"uri":"{at}"}}}}"#));
+                    open.remove(name);
+                }
+                (which, _) => {
+                    if which == 4 {
+                        let _ = fs::remove_file(d.join(name));
+                    } else {
+                        write(&d.join(name), text.as_bytes());
+                    }
+                    client.tell("workspace/didChangeWatchedFiles", &format!(r#"{{"changes":[{{"uri":"{at}","type":2}}]}}"#));
+                }
+            }
+            if rng.below(4) != 0 && step != 39 {
+                continue;
+            }
+            client.settle();
+            let _ = fs::remove_dir_all(&same);
+            fs::create_dir_all(&same).unwrap();
+            let mut texts = BTreeMap::new();
+            for name in NAMES {
+                if let Some(text) = open.get(name).cloned().or_else(|| fs::read_to_string(d.join(name)).ok()) {
+                    write(&same.join(name), text.as_bytes());
+                    texts.insert(d.join(name), text);
+                }
+            }
+            if texts.is_empty() {
+                assert_eq!(client.wrong(), BTreeMap::new());
+                continue;
+            }
+            let here = |path: &Path| d.join(path.strip_prefix(&same).unwrap());
+            let (from, to) = (format!("{}/", same.display()), format!("{}/", d.display()));
+            let expected: BTreeMap<PathBuf, Said> = checked(&same)
+                .into_iter()
+                .map(|(path, said)| (here(&path), said.into_iter().map(|s| s.map(|part| part.replace(&from, &to))).collect()))
+                .collect();
+            assert_eq!(told(&client, &|path| texts[path].clone(), utf8, 0), expected, "seed {seed}, step {step}");
+            for (path, said) in &expected {
+                errors += said.len();
+                codes.extend(said.iter().map(|s| s[0].clone()));
+                elsewhere += usize::from(!open.keys().any(|name| d.join(name) == *path));
+            }
+        }
+        client.log.retain(|line| !line.contains("isn't built yet"));
+        assert_eq!(client.log, Vec::<String>::new());
+        assert_eq!(client.leave().unwrap(), End::Gone);
+        let _ = fs::remove_dir_all(&same);
+    }
+    println!("{errors} errors, {elsewhere} files with some that aren't open, {} codes", codes.len());
+    assert!(errors > 1000 && elsewhere > 100 && codes.len() > 25, "{errors}, {elsewhere}, {codes:?}");
+}
+
+/// What one file defines, another uses.
+#[test]
+fn an_edit_ends_and_causes_errors_in_other_files() {
+    let d = dir("lsp-others", &[("a.rok", b"fn f() -> i64 { 1 }\n"), ("b.rok", b"fn g() -> i64 { f() }\n"), ("c.rok", b"fn h() { x }\n")]);
+    let [a, b, c] = ["a.rok", "b.rok", "c.rok"].map(|name| uri(&d.join(name)));
+    let mut client = Client::new(&[&d], true);
+    client.open(&a, "fn f() -> i64 { 1 }\n");
+    client.settle();
+    assert_eq!(client.wrong().into_keys().collect::<Vec<_>>(), [c.as_str()], "none for `main`: this is a library");
+    let change = |client: &mut Client, text: &str| {
+        client.diagnostics.clear();
+        client.tell(
+            "textDocument/didChange",
+            &format!(r#"{{"textDocument":{{"uri":"{a}","version":2}},"contentChanges":[{{"text":"{text}"}}]}}"#),
+        );
+        client.settle();
+    };
+    change(&mut client, "fn f() -> u64 { 1 }");
+    assert_eq!(client.diagnostics.keys().collect::<Vec<_>>(), [&a, &b], "nothing about a file that has the same errors");
+    assert!(client.wrong()[&b].contains("R0201"));
+    change(&mut client, "");
+    assert!(client.wrong()[&b].contains("R0101"));
+    change(&mut client, "fn f() -> i64 { 2 }");
+    assert_eq!(client.diagnostics[&b].1, "[]");
+
+    // Without all files, a name that seems to be missing may not be.
+    fs::write(d.join("z.rok"), b"\xE9").unwrap();
+    client.tell("workspace/didChangeWatchedFiles", &format!(r#"{{"changes":[{{"uri":"{}","type":1}}]}}"#, uri(&d.join("z.rok"))));
+    change(&mut client, "");
+    assert_eq!(client.wrong().into_keys().collect::<Vec<_>>(), [uri(&d.join("z.rok"))]);
+    assert_eq!(client.log.len(), 1);
+    assert!(client.log[0].contains("names and types were not checked: not every file of the program can be read"));
+    assert_eq!(client.leave().unwrap(), End::Gone);
+}
+
+/// The command, as an editor starts it.
+#[test]
+fn rok_lsp_is_the_server() {
+    let serve = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rok"))
+            .arg("lsp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let start = frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
+    let shutdown = frame(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#);
+    let exit = frame(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+    let (code, out, err) = serve(&["--stdio"], &format!("{start}{shutdown}{exit}"));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(out.starts_with("Content-Length: ") && out.contains(r#""serverInfo":{"name":"rok""#), "{out}");
+    assert_eq!(serve(&[], &format!("{start}{exit}")).0, Some(1));
+    assert_eq!(serve(&[], &start).0, Some(0));
+    let (code, _, err) = serve(&[], "GET / HTTP/1.1\r\n\r\n");
+    assert_eq!(code, Some(4));
+    assert!(err.starts_with("rok lsp: "), "{err}");
 }
 
 #[test]

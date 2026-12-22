@@ -85,6 +85,18 @@ impl Server {
         if let State::Running(running) = &self.state { running.workspace.text(uri) } else { None }
     }
 
+    #[cfg(test)]
+    pub(super) fn spare_rows(&mut self, spare: usize) {
+        let State::Running(running) = &mut self.state else { return };
+        running.workspace.spare_rows = spare;
+    }
+
+    /// Of the largest database.
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> usize {
+        if let State::Running(running) = &self.state { running.workspace.rows() } else { 0 }
+    }
+
     fn request(&mut self, method: &str, params: &Json, cancel: &Cancel) -> Result<Json, Failure> {
         if cancel.cancelled() {
             return Err(Failure::cancelled());

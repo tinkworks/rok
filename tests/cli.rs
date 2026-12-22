@@ -460,6 +460,10 @@ fn g() -> i64 { let mut n = 0; n += 1; 1 }
             assert_eq!(stderr.matches(": error").count(), 3, "{stderr}");
             assert_eq!(rok(&["fix", file.to_str().unwrap()]).1, "", "a second run has nothing to do");
         }
+        // What stands on the line before it keeps its line.
+        let d = dir("fix-unused-same-line", &[("a.rok", "fn f(n: i64) {\n    print_i64(n); let a = 1;\n    print_i64(n);\n}\n")]);
+        assert_eq!(rok(&["fix", d.to_str().unwrap()]).0, Some(0));
+        assert_eq!(read(&d.join("a.rok")), "fn f(n: i64) {\n    print_i64(n); \n    print_i64(n);\n}\n");
         // One error goes, and two that it hid come.
         let d = dir("fix-unused-two", &[("a.rok", "fn f(n: i64, m: i64) {\n    let a = n | m;\n}\n")]);
         let (code, _, stderr) = rok(&["fix", d.to_str().unwrap()]);
@@ -839,6 +843,16 @@ mod table {
             assert_eq!(stderr.lines().last(), Some(last.as_str()));
             assert!(!rok(&[command, "--all-errors", folder]).2.contains("not shown"));
         }
+    }
+
+    /// Each file has its own twenty.
+    #[test]
+    fn twenty_unknown_names_of_each_file_get_a_hint() {
+        let bad = |file: &str| (10..35).map(|n| format!("fn {file}_{n}() {{ count{file}_{n}(); }}\n")).collect::<Vec<_>>().concat();
+        let known = (10..35).map(|n| format!("fn count_{n}() {{}}\n")).collect::<Vec<_>>().concat();
+        let d = dir("table-hints", &[("a.rok", &bad("a")), ("b.rok", &bad("b")), ("known.rok", &known)]);
+        let stderr = rok(&["check", d.to_str().unwrap()]).2;
+        assert_eq!((stderr.matches("unknown function").count(), stderr.matches("did you mean").count()), (50, 40), "{stderr}");
     }
 
     /// Past 10,000 in a file they are only counted, and every command that reads it says how many.
