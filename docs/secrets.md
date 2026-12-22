@@ -35,7 +35,7 @@ There are three kinds of value, and only one of them needs a mark that the compi
 2. **A struct or a case holds a secret by having a field that is one.** The other fields are ordinary, so `s.user` above can be compared and
    logged. A `Vec<secret u8>` is an ordinary list of secret bytes, with a public length. `(secret u64)?` is allowed: whether it is there is public.
 3. *Refusal:* `secret` before a struct, an enum, a `T?`, a reference, a float or a text. A secret case or a secret address couldn't be used without
-   a branch or a load that shows it. Floats take longer for some values. A password is a `Vec<secret u8>`.
+   a branch or a load that shows it. Floats take longer for some values. A password is a `Vec<secret u8>`; two of them compare with `==`, and only their lengths show.
 4. **An ordinary value is taken where a secret is wanted** (*ours*), since nothing is lost: `let mut all: secret u64 = 0;`. So is a `&[u8]` as a
    `&secret [u8]`, but never a `&mut`: through it secrets would be written into ordinary memory. The other way round is an error (`R0701`).
 5. **A key isn't written in the program** (*owner:* not in a literal, nor in a compile-time function). The compiler can't know which number is a
@@ -51,7 +51,7 @@ There are three kinds of value, and only one of them needs a mark that the compi
    |---|---|
    | `+%` `-%` `*%`, `&` `\|` `^` `!` | `+` `-` `*`: they stop on overflow in a dev build, which is a branch → `+%` |
    | `<<` `>>` and rotating by an ordinary count | by a secret count (*refusal*) |
-   | `==` `!=` `<` and the rest; whole arrays with `==`; each gives a `secret bool` | `&&` `\|\|` → `&` `\|` on `bool`s |
+   | `==` `!=` `<` and the rest; whole arrays, slices and lists with `==`; each gives a `secret bool` | `&&` `\|\|` → `&` `\|` on `bool`s |
    | `choose(c, a, b)`: both are worked out, and `c` picks one | `if` `while` `when`, `else` on it, `assert!`, `requires` → `choose` |
    | widening; `u32.wrap(x)`, `u8.clamp(x)` | `/` `%`; `u32(x)`, which may stop |
    | `table.look_up(i)`: reads every element | `table[i]`, a length, a size to allocate → `look_up` |
@@ -74,8 +74,8 @@ There are three kinds of value, and only one of them needs a mark that the compi
 
 ### Copies, and what stays behind
 
-12. **A single secret number is copied like any other. An array or a struct that holds a secret is moved,** also below 64 bytes, or copied on purpose
-    with `.copy()` (*owner* for structs, *ours* for arrays: as with types that have a drop, something is done when it ends).
+12. **A single secret number is copied like any other. An array, a struct or an enum that holds a secret is moved,** also below 64 bytes, or copied on purpose
+    with `.copy()` (*owner* for structs, *ours* for the rest: as with types that have a drop, something is done when it ends). `(secret u64)?` is as a number.
 13. **What held a secret is overwritten when it ends:**
 
     | Where | Who, and when |
@@ -181,7 +181,8 @@ the arguments (2026-12-22, 03:58 to 04:12 UTC). The ChaCha20 result agreed with 
 4. **A `secret` in a log line doesn't compile** (*owner*; `R0707`), nor inside `public(…)` or `coded(…)`, nor a struct that holds one. Nor may it be in any other
    `f"…"`, or in `print`, since it has no `Show`. A struct with a `Show` of its own is an ordinary value there: that can't show the secret either.
 5. **`{coded(user.email)}` shows `<hidden 5f0c91d2e8a4>`:** the same for equal values during one run, so two lines can be matched (*ours*; the owner
-   chose `<hidden>` for what isn't marked). It is SipHash-2-4 of the text it would have been, with a key drawn at random when the program first needs it, never written anywhere. 48 bits are shown: among a
+   chose `<hidden>` for what isn't marked). It is SipHash-2-4 of the text it would have been, with a key drawn at random when the program first needs it, never written anywhere. **Under `rok
+   test` the key is fixed,** as a `Map`'s secret is, so that a test's log is the same on every run (capabilities.md, #113). 48 bits are shown: among a
    million different values, two share a code about once in 560 runs. **It says that two values are equal,** so `coded(user.is_admin)` tells much: for a `bool` it is an error.
 6. **A line that is off does nothing, and can't be noticed** (*ours*). So what is in its braces may only be worked out and looked at: a call there needs an empty `needs`, no `throws` and no
    `&mut` (`R0709`), which its signature says. Whatever would stop the program stops it only if the line is on.
