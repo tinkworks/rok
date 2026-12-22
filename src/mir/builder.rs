@@ -6,8 +6,8 @@
 //! lowers a body needn't know what is reached, but may ask ([`Builder::reachable`]) to save the work.
 
 use super::{
-    ArgsId, BinOp, Body, Builtin, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, List, Local, LocalId, Op, Operand, Overflow,
-    Place, PlaceId, Step, Struct, Use, index, is_value,
+    ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, List, Local, LocalId, Op, Operand,
+    Overflow, Place, PlaceId, Step, Struct, Use, index, is_value,
 };
 use crate::check::{ScalarKind, Ty, TypeData, TypeKind, Types};
 use crate::query::DefId;
@@ -21,9 +21,9 @@ pub trait Defs {
     fn part(&self, def: DefId, i: usize) -> Option<Ty>;
     /// What a function returns.
     fn ret(&self, def: DefId) -> Ty;
-    /// How many ways a function has to leave but returning.
-    fn exits(&self, _def: DefId) -> u32 {
-        0
+    /// What a function's exit carries, [`Ty::UNIT`] for nothing; `None` after the last. The first is `i` 0.
+    fn exit(&self, _def: DefId, _i: usize) -> Option<Ty> {
+        None
     }
 }
 
@@ -129,7 +129,7 @@ impl Builder {
                 tys: Vec::new(),
                 params: 0,
                 ret: Ty::UNIT,
-                exits: 0,
+                exits: List::default(),
                 locals: Vec::new(),
                 insts: Vec::new(),
                 places: Vec::new(),
@@ -168,18 +168,56 @@ impl Builder {
         if !self.reachable {
             return Ty::ERROR;
         }
+        if let Some(def) = self.missing(from, ty) {
+            self.add_struct(def, defs);
+        }
+        self.import(from, ty)
+    }
+
+    /// The struct that a type is or is made of, if the table doesn't have it.
+    fn missing(&self, from: &Types, mut ty: Ty) -> Option<DefId> {
+        loop {
+            match from.kind(ty) {
+                TypeKind::Array { elem: of, .. } | TypeKind::Slice { elem: of } | TypeKind::Ref { to: of, .. } => ty = of,
+                TypeKind::Struct(def) => return (!self.body.structs.iter().any(|s| s.of.def == def)).then_some(def),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Adds a struct, after those it holds. Not by recursion: structs may be in each other as deep as a program is long.
+    /// The type checker refuses one that holds itself.
+    fn add_struct(&mut self, def: DefId, defs: &dyn Defs) {
+        // Each with how many of its fields are done, and where their types begin in `self.tys`.
+        let mut open = vec![(def, 0, self.tys.len())];
+        while let Some((def, done, first)) = open.last_mut() {
+            let field = defs.types(*def).zip(defs.part(*def, *done));
+            if let Some((from, ty)) = field {
+                if let Some(inner) = self.missing(from, ty) {
+                    open.push((inner, 0, self.tys.len()));
+                } else {
+                    let ty = self.import(from, ty);
+                    self.tys.push(ty);
+                    *done += 1;
+                }
+            } else {
+                let fields = self.list(*first);
+                self.body.structs.push(Struct { of: (*def).into(), fields });
+                open.pop();
+            }
+        }
+    }
+
+    /// This table's type for one of another's whose struct is in the table. Types nest no deeper than the parser allows.
+    fn import(&mut self, from: &Types, ty: Ty) -> Ty {
+        if ty.made_index().is_none() {
+            return ty;
+        }
         let TypeData { kind, marks } = from.get(ty);
         let kind = match kind {
-            TypeKind::Array { elem, len } => TypeKind::Array { elem: self.ty(from, elem, defs), len },
-            TypeKind::Slice { elem } => TypeKind::Slice { elem: self.ty(from, elem, defs) },
-            TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.ty(from, to, defs) },
-            TypeKind::Struct(def) => {
-                if !self.body.structs.iter().any(|s| s.def == def) {
-                    let fields = self.parts(def, defs);
-                    self.body.structs.push(Struct { def, fields });
-                }
-                kind
-            }
+            TypeKind::Array { elem, len } => TypeKind::Array { elem: self.import(from, elem), len },
+            TypeKind::Slice { elem } => TypeKind::Slice { elem: self.import(from, elem) },
+            TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.import(from, to) },
             kind => kind,
         };
         self.body.types.add(TypeData { kind, marks })
@@ -206,15 +244,22 @@ impl Builder {
         ty.unwrap_or(Ty::ERROR)
     }
 
-    /// The types of a definition's parameters or fields, in a list.
-    fn parts(&mut self, def: DefId, defs: &dyn Defs) -> List {
+    /// The types of a definition that `part` gives, up to the first `None`, in a list.
+    fn parts(&mut self, def: DefId, defs: &dyn Defs, part: impl Fn(usize) -> Option<Ty>) -> List {
         let first = self.tys.len();
         if let Some(from) = defs.types(def) {
-            for i in 0.. {
-                let Some(ty) = defs.part(def, i) else { break };
+            for ty in (0..).map_while(part) {
                 let ty = self.ty(from, ty, defs);
                 self.tys.push(ty);
             }
+        }
+        self.list(first)
+    }
+
+    /// The types from `first` on in `self.tys`, as a list of the body.
+    fn list(&mut self, first: usize) -> List {
+        if first == self.tys.len() {
+            return List::default();
         }
         let start = index(self.body.tys.len());
         self.body.tys.extend(self.tys.drain(first..));
@@ -237,9 +282,11 @@ impl Builder {
         self.body.ret = ty;
     }
 
-    /// How many ways it has to leave but returning.
-    pub fn exits(&mut self, exits: u32) {
-        self.body.exits = exits;
+    /// What each way it has to leave but returning carries, [`Ty::UNIT`] for nothing. Asked for once.
+    pub fn exits(&mut self, exits: &[Ty]) {
+        let first = self.tys.len();
+        self.tys.extend(exits);
+        self.body.exits = self.list(first);
     }
 
     /// The body, whose end returns if the function returns nothing. The builder is empty again.
@@ -269,7 +316,7 @@ impl Builder {
         b.structs.clear();
         b.callees.clear();
         b.tys.clear();
-        (b.params, b.ret, b.exits) = (0, Ty::UNIT, 0);
+        (b.params, b.ret, b.exits) = (0, Ty::UNIT, List::default());
         b.locals.clear();
         b.insts.clear();
         b.places.clear();
@@ -289,10 +336,16 @@ impl Builder {
         if !self.reachable {
             return LocalId(NOWHERE);
         }
+        let id = self.begin(ty);
+        self.push(Op::Live(id));
+        id
+    }
+
+    /// A new local, which the next operation begins.
+    fn begin(&mut self, ty: Ty) -> LocalId {
         let id = LocalId(index(self.body.locals.len()));
         self.body.locals.push(Local { ty, node: self.node, addressed: false, crosses_call: false });
         self.live.push((id, self.calls));
-        self.push(Op::Live(id));
         id
     }
 
@@ -485,12 +538,14 @@ impl Builder {
     }
 
     fn callee(&mut self, def: DefId, defs: &dyn Defs) -> CalleeId {
-        if let Some(i) = self.body.callees.iter().position(|c| c.def == def) {
+        let of = Called::Fn(def.into());
+        if let Some(i) = self.body.callees.iter().position(|c| c.of == of) {
             return CalleeId(index(i));
         }
-        let params = self.parts(def, defs);
+        let params = self.parts(def, defs, |i| defs.part(def, i));
         let ret = defs.types(def).map_or(Ty::ERROR, |from| self.ty(from, defs.ret(def), defs));
-        self.body.callees.push(Callee { def, params, ret, exits: defs.exits(def) });
+        let exits = self.parts(def, defs, |i| defs.exit(def, i));
+        self.body.callees.push(Callee { of, params, ret, exits });
         CalleeId(index(self.body.callees.len() - 1))
     }
 
@@ -536,14 +591,19 @@ impl Builder {
     }
 
     /// What runs if the call just made leaves by this exit. It leaves the region itself, and there is one for
-    /// each exit of the callee, in order.
-    pub fn begin_on_exit(&mut self, exit: u32) {
-        if self.reachable {
-            let opener = self.push(Op::OnExit { exit, end: LATER });
-            self.open(Kind::OnExit, opener);
-        } else {
+    /// each exit of the callee, in order. `carries` is the exit's type; if that isn't [`Ty::UNIT`], a new local of
+    /// the region holds the value. It ends when the region is left.
+    pub fn begin_on_exit(&mut self, exit: u16, carries: Ty) -> Option<LocalId> {
+        let carries = Some(carries).filter(|&ty| ty != Ty::UNIT);
+        if !self.reachable {
             self.skipped += 1;
+            return carries.map(|_| LocalId(NOWHERE));
         }
+        let live = self.live.len();
+        let to = carries.map(|ty| self.begin(ty));
+        let opener = self.push(Op::OnExit { exit, end: LATER, to });
+        self.regions.push(Region { kind: Kind::OnExit, opener, live });
+        to
     }
 
     /// Ends the innermost region.
@@ -610,9 +670,12 @@ impl Builder {
         }
     }
 
-    /// Leaves the call by one of its exits.
-    pub fn exit(&mut self, exit: u32) {
-        self.jump(Op::Exit { exit });
+    /// Leaves the call by one of its exits, with the value that it carries, if it has a type.
+    pub fn exit(&mut self, exit: u16, value: Option<Arg>) {
+        if self.reachable {
+            let value = value.map(|v| self.operand(v));
+            self.jump(Op::Exit { exit, value });
+        }
     }
 
     fn jump(&mut self, op: Op) {

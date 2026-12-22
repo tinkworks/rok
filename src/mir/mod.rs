@@ -327,10 +327,12 @@ pub enum Op {
     Loop {
         end: InstId,
     },
-    /// Opens the region that runs if the call before it leaves by this exit. Its end is never reached.
+    /// Opens the region that runs if the call before it leaves by this exit. Its end is never reached. Where the
+    /// exit carries a value, `to` begins here, as by [`Op::Live`], and holds it.
     OnExit {
-        exit: u32,
+        exit: u16,
         end: InstId,
+        to: Option<LocalId>,
     },
     /// Closes the region opened at `of`. In a loop, goes back to its start.
     End {
@@ -349,9 +351,10 @@ pub enum Op {
         value: Option<Operand>,
     },
     /// Leaves the call by another way than returning: a closure's `break`, or its `return` from the function
-    /// around it. What it carries, it has written through a reference.
+    /// around it, or a failure. `value` is what the exit carries, if it has a type.
     Exit {
-        exit: u32,
+        exit: u16,
+        value: Option<Operand>,
     },
 
     /// Leaves the loop if not `cond`, and goes on if so. The one jump that doesn't end its region.
@@ -404,10 +407,31 @@ pub struct Const {
     pub bits: u64,
 }
 
+/// A definition as it is used: with the types it is given. Nothing gives it any yet, and [`validate`] refuses
+/// them, but the bytes have them already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Instance {
+    pub def: DefId,
+    /// In [`Body::tys`].
+    pub args: List,
+}
+
+impl From<DefId> for Instance {
+    fn from(def: DefId) -> Instance {
+        Instance { def, args: List::default() }
+    }
+}
+
+/// What a call calls. A function that is only known when the program runs will be another case here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Called {
+    Fn(Instance),
+}
+
 /// A struct that is used: what its layout is made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Struct {
-    pub def: DefId,
+    pub of: Instance,
     /// In [`Body::tys`].
     pub fields: List,
 }
@@ -415,15 +439,23 @@ pub struct Struct {
 /// A function that is called, as its users see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Callee {
-    pub def: DefId,
+    pub of: Called,
     /// In [`Body::tys`].
     pub params: List,
     pub ret: Ty,
-    /// How many ways it has to leave but returning, numbered from 1.
-    pub exits: u32,
+    /// In [`Body::tys`]: what each way to leave but returning carries, [`Ty::UNIT`] for nothing. Exit 1 is the first.
+    pub exits: List,
 }
 
-/// A part of one of the arrays.
+impl Callee {
+    /// The definition that is called; `None` once it may be known only when the program runs.
+    pub fn def(&self) -> Option<DefId> {
+        let Called::Fn(of) = self.of;
+        Some(of.def)
+    }
+}
+
+/// A part of one of the arrays. An empty one starts at 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct List {
     pub start: u32,
@@ -446,7 +478,8 @@ pub struct Body {
     /// How many of the locals are parameters.
     pub params: u32,
     pub ret: Ty,
-    pub exits: u32,
+    /// As [`Callee::exits`].
+    pub exits: List,
     pub locals: Vec<Local>,
     pub insts: Vec<Inst>,
     pub places: Vec<Place>,
@@ -530,18 +563,29 @@ impl Body {
         part(&self.tys, list.start, list.len as usize)
     }
 
-    /// The types of a struct's fields.
-    pub fn fields(&self, def: DefId) -> Option<&[Ty]> {
-        self.ty_list(self.structs.iter().find(|s| s.def == def)?.fields)
+    /// The struct that a type is. Ask by type and not by definition: two instances of one have two entries.
+    pub fn struct_of(&self, ty: Ty) -> Option<&Struct> {
+        let TypeKind::Struct(def) = self.types.kind(ty) else { return None };
+        self.structs.iter().find(|s| s.of.def == def)
     }
 
-    /// Where one step from a place leads.
-    fn step(&self, from: PlaceInfo, step: Step) -> Option<PlaceInfo> {
+    /// The types of a struct's fields.
+    pub fn fields(&self, ty: Ty) -> Option<&[Ty]> {
+        self.ty_list(self.struct_of(ty)?.fields)
+    }
+
+    /// What an exit carries, [`Ty::UNIT`] for nothing; `None` if there is no such exit.
+    pub fn exit_ty(&self, exits: List, exit: u16) -> Option<Ty> {
+        self.ty_list(exits)?.get(usize::from(exit).checked_sub(1)?).copied()
+    }
+
+    /// Where one step from a place leads. `fields` gives a struct's.
+    fn step<'b>(&'b self, from: PlaceInfo, step: Step, fields: impl Fn(Ty) -> Option<&'b [Ty]>) -> Option<PlaceInfo> {
         match (step, self.types.kind(from.ty)) {
             (Step::Deref, TypeKind::Ref { space, mutable, to }) => {
                 Some(PlaceInfo { ty: to, space, mutable: mutable && from.mutable, indirect: true })
             }
-            (Step::Field(i), TypeKind::Struct(def)) => Some(PlaceInfo { ty: *self.fields(def)?.get(i as usize)?, ..from }),
+            (Step::Field(i), TypeKind::Struct(_)) => Some(PlaceInfo { ty: *fields(from.ty)?.get(i as usize)?, ..from }),
             (Step::Index(_), TypeKind::Array { elem, .. } | TypeKind::Slice { elem }) => Some(PlaceInfo { ty: elem, ..from }),
             _ => None,
         }
@@ -549,8 +593,13 @@ impl Body {
 
     pub fn place(&self, id: PlaceId) -> Option<PlaceInfo> {
         let place = *self.places.get(id.index())?;
-        let start = PlaceInfo { ty: self.local_ty(place.local)?, space: Space::Host, mutable: true, indirect: false };
-        self.steps(place)?.iter().try_fold(start, |at, &s| self.step(at, s))
+        let start = self.start(place.local)?;
+        self.steps(place)?.iter().try_fold(start, |at, &s| self.step(at, s, |ty| self.fields(ty)))
+    }
+
+    /// A local as a place.
+    fn start(&self, local: LocalId) -> Option<PlaceInfo> {
+        Some(PlaceInfo { ty: self.local_ty(local)?, space: Space::Host, mutable: true, indirect: false })
     }
 
     /// The bytes it takes, on the heap and off it.

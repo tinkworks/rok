@@ -157,6 +157,7 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
                 Op::If { other, end, .. } => put(Op::If { cond: bad, other, end }),
                 Op::BreakUnless { of, .. } => put(Op::BreakUnless { cond: bad, of }),
                 Op::Return { .. } => put(Op::Return { value: Some(bad) }),
+                Op::Exit { exit, .. } => put(Op::Exit { exit, value: Some(bad) }),
                 _ => {}
             }
         }
@@ -185,7 +186,7 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
                     }
                 }
                 Op::Loop { end } if to != end => put(Op::Loop { end: to }),
-                Op::OnExit { exit, end } if to != end => put(Op::OnExit { exit, end: to }),
+                Op::OnExit { exit, end, to: l } if to != end => put(Op::OnExit { exit, end: to, to: l }),
                 Op::Else { of } if to != of => put(Op::Else { of: to }),
                 Op::End { of } if to != of => put(Op::End { of: to }),
                 Op::Break { of } if !matches!(b.op(to), Some(Op::Loop { .. })) && to != of => put(Op::Break { of: to }),
@@ -233,10 +234,13 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
                 put(Op::Call { callee, args });
                 put(Op::CallInto { callee, args: ArgsId(nowhere), to });
             }
-            Op::OnExit { exit, end } => put(Op::OnExit { exit: exit + 1, end }),
-            Op::Exit { .. } => {
-                put(Op::Exit { exit: 0 });
-                put(Op::Exit { exit: b.exits + 1 });
+            Op::OnExit { exit, end, to } => {
+                put(Op::OnExit { exit: exit + 1, end, to });
+                put(Op::OnExit { exit, end, to: to.map_or(Some(LocalId(0)), |_| None) });
+            }
+            Op::Exit { value, .. } => {
+                put(Op::Exit { exit: 0, value });
+                put(Op::Exit { exit: u16::try_from(b.exits.len).unwrap() + 1, value });
             }
             // Where a region ends, something would have to be between.
             Op::Break { .. } | Op::Continue { .. } | Op::Return { .. } => put(Op::Else { of: id }),
@@ -279,11 +283,12 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
         }
     }
     for i in 0..b.callees.len() {
-        add(&mut all, b, &(i, "exits more"), |b| b.callees[i].exits += 1);
+        add(&mut all, b, &(i, "exits more"), |b| b.callees[i].exits.len += 1);
         add(&mut all, b, &(i, "params more"), |b| b.callees[i].params.len += 1);
     }
     for i in 0..b.structs.len() {
-        add(&mut all, b, &(i, "another struct"), |b| b.structs[i].def = DefId(nowhere));
+        add(&mut all, b, &(i, "another struct"), |b| b.structs[i].of.def = DefId(nowhere));
+        add(&mut all, b, &(i, "a struct given types"), |b| b.structs[i].of.args.start = 1);
         add(&mut all, b, &(i, "fields more"), |b| b.structs[i].fields.len += 1);
     }
     add(&mut all, b, &"no operations", |b| b.insts.clear());

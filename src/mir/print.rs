@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use super::{ArgsId, Body, Callee, Inst, InstId, Op, Operand, PlaceId, Step, Use};
+use super::{ArgsId, Body, Called, Callee, Inst, InstId, Instance, List, Op, Operand, PlaceId, Step, Use};
 use crate::check::{ScalarKind, Ty, TypeKind, Types};
 use crate::query::DefId;
 use crate::syntax::NodeId;
@@ -19,13 +19,14 @@ pub fn print(bodies: &[(DefId, &Body)], name: &dyn Fn(DefId) -> String) -> Strin
     }
     for &(_, body) in bodies {
         for s in &body.structs {
-            items.entry(s.def).or_insert_with(|| {
+            items.entry(s.of.def).or_insert_with(|| {
                 let fields = list(body, body.ty_list(s.fields).unwrap_or_default(), name);
-                format!("struct {} {{{fields}}}\n", name(s.def))
+                format!("struct {} {{{fields}}}\n", instance(body, s.of, name))
             });
         }
         for c in &body.callees {
-            items.entry(c.def).or_insert_with(|| declaration(body, c, name));
+            let Called::Fn(of) = c.of;
+            items.entry(of.def).or_insert_with(|| declaration(body, c, name));
         }
     }
     items.into_values().collect::<Vec<_>>().join("\n")
@@ -38,16 +39,31 @@ fn list(body: &Body, tys: &[Ty], name: &dyn Fn(DefId) -> String) -> String {
 /// A function that is only called.
 fn declaration(body: &Body, c: &Callee, name: &dyn Fn(DefId) -> String) -> String {
     let params = list(body, body.ty_list(c.params).unwrap_or_default(), name);
-    format!("fn {}({params}){};\n", name(c.def), result(body, c.ret, c.exits, name))
+    format!("fn {}({params}){};\n", called(body, c, name), result(body, c.ret, c.exits, name))
 }
 
-fn result(body: &Body, ret: Ty, exits: u32, name: &dyn Fn(DefId) -> String) -> String {
+fn called(body: &Body, c: &Callee, name: &dyn Fn(DefId) -> String) -> String {
+    let Called::Fn(of) = c.of;
+    instance(body, of, name)
+}
+
+/// A definition as it is used. `parse` reads no arguments yet.
+fn instance(body: &Body, of: Instance, name: &dyn Fn(DefId) -> String) -> String {
+    let args = body.ty_list(of.args).unwrap_or_default();
+    if args.is_empty() { name(of.def) } else { format!("{}<{}>", name(of.def), list(body, args, name)) }
+}
+
+fn result(body: &Body, ret: Ty, exits: List, name: &dyn Fn(DefId) -> String) -> String {
     let mut out = String::new();
     if ret != Ty::UNIT {
         out = format!(" -> {}", type_name(body, ret, name));
     }
-    if exits > 0 {
-        out.push_str(&format!(" exits {exits}"));
+    let exits = body.ty_list(exits).unwrap_or_default();
+    if exits.iter().any(|&t| t != Ty::UNIT) {
+        let carried = |&t: &Ty| if t == Ty::UNIT { "_".into() } else { type_name(body, t, name) };
+        out.push_str(&format!(" exits ({})", exits.iter().map(carried).collect::<Vec<_>>().join(", ")));
+    } else if !exits.is_empty() {
+        out.push_str(&format!(" exits {}", exits.len()));
     }
     out
 }
@@ -170,7 +186,7 @@ impl Printer<'_> {
 
     fn call(&self, callee: super::CalleeId, args: ArgsId) -> String {
         let Some(c) = self.body.callees.get(callee.index()) else { return "?".into() };
-        format!("call {}({})", (self.name)(c.def), self.args(args, c.params.len as usize))
+        format!("call {}({})", called(self.body, c, self.name), self.args(args, c.params.len as usize))
     }
 
     fn inst(&mut self, id: InstId, Inst { op, node: from }: Inst) {
@@ -195,7 +211,7 @@ impl Printer<'_> {
             Op::Copy { to, from } => format!("{} = copy {}", self.place(to), self.place(from)),
             Op::Make { to, parts } => {
                 let len = match self.body.local_ty(to).map(|t| self.body.types.kind(t)) {
-                    Some(TypeKind::Struct(def)) => self.body.fields(def).map_or(0, <[Ty]>::len),
+                    Some(TypeKind::Struct(_)) => self.body.local_ty(to).and_then(|t| self.body.fields(t)).map_or(0, <[Ty]>::len),
                     Some(TypeKind::Array { len, .. }) => usize::try_from(len).unwrap_or(0),
                     _ => 0,
                 };
@@ -227,14 +243,18 @@ impl Printer<'_> {
             Op::If { cond, .. } => format!("if {} {{", o(cond)),
             Op::Else { .. } => "} else {".into(),
             Op::Loop { .. } => format!("loop {} {{", self.label(id)),
-            Op::OnExit { exit, .. } => format!("on_exit {exit} {{"),
+            Op::OnExit { exit, to: None, .. } => format!("on_exit {exit} {{"),
+            Op::OnExit { exit, to: Some(l), .. } => {
+                format!("on_exit {exit}, _{}: {} {{", l.0, self.body.local_ty(l).map_or("?".into(), |t| self.ty(t)))
+            }
             Op::End { .. } => "}".into(),
             Op::Break { of } => format!("break {}", self.label(of)),
             Op::Continue { of } => format!("continue {}", self.label(of)),
             Op::BreakUnless { cond, of } => format!("break {} unless {}", self.label(of), o(cond)),
             Op::Return { value: Some(v) } => format!("return {}", o(v)),
             Op::Return { value: None } => "return".into(),
-            Op::Exit { exit } => format!("exit {exit}"),
+            Op::Exit { exit, value: Some(v) } => format!("exit {exit}, {}", o(v)),
+            Op::Exit { exit, value: None } => format!("exit {exit}"),
         };
         if self.body.value_ty(id).is_some() { format!("%{} = {text}", self.values[id.index()]) } else { text }
     }
