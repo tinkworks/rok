@@ -1,8 +1,8 @@
 # rok: macros
 
 Goal 14 of [design.md](design.md): hygienic pattern macros that match and produce typed syntax trees, pure, cached,
-formatted, and shown by `rok expand` (#30). This page is the design of the form the owner chose on 2026-12-21, what
-is still open in it, and the engine that exists.
+formatted, and shown by `rok expand` (#30). This page has the form the owner chose on 2026-12-21 beside the two others,
+what is still open, and the engine that exists.
 
 What exists is the engine, `src/macros/`: it matches, expands, keeps names apart and says where everything came
 from. The language has no macros yet: no grammar, no `rok expand`, no query. Only the tests and a benchmark use it.
@@ -20,23 +20,56 @@ macro assert(cond: expr) -> stmts {
 assert!(total == 10);
 ```
 
-**Why this one.** A reader sees at the call that it is a macro and at the signature what goes in and comes out, as
-goal 13 asks of every signature. The parser finds calls without knowing any macro, and expanding one needs no
-interpreter. The two others were a function from syntax to syntax that takes its argument apart with `when`, whose
-signature says nothing, and plain compile-time functions called without a mark. Both run code to expand (#16, #31).
+The owner chose this form: typed parts, and a call with `!`. What follows from here on is a proposal, unless it says
+decided.
 
-- **Kinds of pieces:** `expr`, `type`, `name`, `stmt` and `item`.
-- **What it makes:** `expr` goes wherever a call can be, `stmts` in place of a statement that is only the call, and
-  `items` between items.
+### The two others
 
-The rest of the notation is **open**. This is the proposal, with a derive and a builder; `impl` and traits aren't in
-rok yet:
+The same macro as **a function from syntax to syntax**, which takes its argument apart with rok's `when`, and as **an
+ordinary compile-time function** that is given syntax:
 
 ```text
-macro Eq(struct $T { $($field: $F),* }) -> items {
-    impl Eq for $T {
-        fn eq(a: &$T, b: &$T) -> bool {
-            $( if a.$field != b.$field { return false; } )*
+macro assert(call: syntax) -> syntax {
+    when call {
+        `($cond: expr)` -> `if !$cond { stop(); }`
+        `($cond: expr, $code: expr)` -> `if !$cond { exit($code); }`
+    }
+}
+
+const fn assert(cond: Expr) -> Stmts {
+    quote { if !cond { stop(); } }
+}
+```
+
+| | Typed parts (chosen) | A function with `when` | A compile-time function |
+|---|---|---|---|
+| The signature says what goes in and comes out, as goal 13 asks | yes | no: `syntax -> syntax` | yes |
+| New notation | `macro`, `$x`, `$( … )*` | `macro`, `$x`, quotes. `when` and `->` are rok's | `quote`. No `$`: whether `cond` is a piece depends on the signature |
+| Several forms of one macro | several signatures of a name (open) | the cases of one `when`: the shortest of the three | several functions of a name, which rok doesn't have |
+| Code between the call and the result | not in it: a compile-time function, called from the template (#31) | anywhere in the body | anywhere in the body |
+| Waits for the interpreter (#16) | no, but a macro that calls such a function does | yes | yes |
+| A reader sees at the call that it is a macro | yes, by the `!` | yes, with the same `!` | no: it looks like any function |
+| In the engine | patterns, templates, hygiene, places | those, and quotes as values of running code | hygiene and places; no patterns |
+
+The two others are strongest where a macro computes, such as a table from a list, and they make one feature of macros
+and compile-time functions. The chosen form is strongest where a macro is only a shape, which can work before there
+is an interpreter. The engine can fill in a pattern and a template, and that is what the chosen form needs; for the
+others it would be one part of several.
+
+### Its parts
+
+- **Kinds of pieces:** `expr` (decided), and `type`, `name`, `stmt` and `item`.
+- **What it makes:** `stmts` (decided), in place of a statement that is only the call; `expr`, wherever a call can be;
+  and `items`, between items.
+
+The rest of the notation is **open**. This is the proposal, with a derive and a builder. `Check` stands for any trait;
+`==` and printing need no derive, since structs have them by themselves ([design.md](design.md)):
+
+```text
+macro Check(struct $T { $($field: $F),* }) -> items {
+    impl Check for $T {
+        fn check(&self) -> bool {
+            $( if !self.$field.check() { return false; } )*
             true
         }
     }
@@ -46,7 +79,7 @@ macro build(T: name, { $($field:name = $value:expr;)* }) -> expr {
     $T { $($field: $value),* }
 }
 
-#[derive(Eq)]
+#[derive(Check)]
 struct Point { x: i64, y: i64 }
 
 let p = build!(Point, { x = 1; y = 2; });
@@ -58,8 +91,9 @@ let p = build!(Point, { x = 1; y = 2; });
 - **`#[derive(…)]`,** or another way to give an item to a macro.
 - **Several forms of one macro,** such as an `assert` with a message: several macros of the same name, tried in order.
 
-The engine has what all of these need: pieces with kinds, lists in lists, and several rules for a name. Code that runs
-inside a macro is not in it, and comes with compile-time functions (#31).
+The engine has what all of these need: pieces with kinds, lists in lists, and several rules for a name. `impl` and
+`self` aren't in rok yet. Code that runs inside a macro is not in the engine, and comes with compile-time functions
+(#31).
 
 ## What others get wrong
 
@@ -68,7 +102,7 @@ inside a macro is not in it, and comes with compile-time functions (#31).
 | Rust `macro_rules!` [M1] | A call's content is loose tokens, which needn't be Rust: an editor can't format it, and guesses at completion inside it. An expression passed on to a second macro is opaque there: `$l:expr` no longer matches `3`. (`ident`, `lifetime` and `tt` still match.) Only locals and labels are hygienic; a function is looked up at the call. A macro defines any name, so name resolution has to expand first, to a fixed point. | Tokens are parsed again in each expansion. Parsing without lookahead makes tricks such as eating one token per recursion common, which are quadratic. Procedural macros are programs built first and run again on every build [R4]. |
 | Swift [M2, M3] | The best of the four: arguments are type checked before expansion, and an attached macro declares the names it makes. But it may declare `arbitrary`, and then lookup in that scope has to expand it. Names made by a macro aren't hygienic: `makeUniqueName` has to be called by hand. | A macro is a separate program linked to the parser library, swift-syntax, which each project had to build first. In 2023 a user reported 20 s more for a debug build and over 4 minutes for a release build (**claim**, [M4]). Since Swift 6.2 its package manager can use a prebuilt one, which removes that step [M7]. The macro itself is still built and run as a program. |
 | Racket `syntax-parse` [M5] | The best errors: syntax classes name what was expected, and the error of the rule that got furthest is shown. But any macro can change what the rest of a module means, so nothing is known without running them all. | Expansion is running arbitrary code, module by module, and a new language is a feature. |
-| Zig `comptime` [M6] | No macros, so nothing to expand, but also nothing to show: what a type made by `comptime` holds is known only by evaluating it. Code is analyzed only once something analyzed refers to it, so errors in the rest stay unseen. | The evaluator runs in semantic analysis, and a loop is stopped by a quota of 1,000 backwards branches that code raises for itself. |
+| Zig `comptime` [M6] | No macros, so nothing to expand, but also nothing to show: what a type made by `comptime` holds is known only by evaluating it. A container level variable is analyzed only once something uses it, so an error in one that nothing uses stays unseen. | The evaluator runs in semantic analysis, and a loop is stopped by a quota of 1,000 backwards branches that code raises for itself. |
 
 What rok takes: from Swift, names known from outside; from Racket, kinds for holes, and the furthest error; from
 Zig, compile-time functions for what isn't a pattern. What it leaves out: tokens, and separate programs.
@@ -85,8 +119,9 @@ doesn't have 2 yet: there, a call looks like a function's.
 the macros' signatures, and no body has to be expanded to resolve a name in another definition.
 
 - *In a body.* A call in a function is expanded by a query of that function, between parsing it and resolving it. It
-  can't change what any other definition sees. `signature` never reads it, so an edit in a macro's template runs again
-  only the bodies that call it.
+  can't change what any other definition sees: a parameter keeps its name (below), and the engine refuses a call
+  outside a function's body, such as in the length of an array in a signature or a struct, or in a contract. So
+  `signature` needs no expansion, and an edit in a macro's template runs again only the bodies that call it.
 - *Between items.* A derive makes items. The query core makes keys only in a sync ([query.md](query.md)), so these are
   a phase: parse, find the calls between items, match them, add rows for the names, go on. Because a name comes from the
   call, matching the pattern is enough to know it, and the new item's body is expanded only if something asks. The
@@ -138,12 +173,13 @@ names mean what they mean where the macro is written.**
   at the template's `log` that asks to rename the parameter. Any other variable gets a new name instead. Once a
   path can name something outside, the expansion can use that and the error can go.
 - Field names, and names of types and items, aren't local variables and have no hygiene.
-- **Names in `f"{x}"`** are inside a string's token. The lexer still refuses such strings. When they come, those names
-  have to be tokens of their own, or hygiene and pieces don't reach them.
+- **Names in `f"{x}"`** are to be variables and pieces like any other. For that each value has to be ordinary tokens and
+  nodes, with places of their own, and the text around it tokens of a kind that isn't `Str`. The lexer doesn't have such
+  strings yet (#103).
 
 **`break`, `continue` and `return`, open:** a template's `return` leaves the caller's function, which an assert or `?`
 wants. A `break` or `continue` that a call and a template would share is an error in the engine: a caller's in a loop the
-template wrote, or a template's in the caller's loop. Rust lets it leave the template's loop, and
+template wrote, or a template's in the caller's loop. Rust lets the caller's leave the template's loop, and
 `repeat!(3, { if done { break; } })` may be what people want. It can be allowed later, not taken back.
 
 ## The engine
@@ -167,19 +203,24 @@ Expanded                                a text, its Tree, the errors, and where 
   the tree isn't the one that was built, that is an error, never a wrong program.
 - **Names that clash get new ones** in the text, `tmp_1`, so that the rest of the compiler, a debugger and a reader of
   `rok expand` need no marks. A name without a clash stays. The program's own variable is renamed only when a template
-  uses its name for a function, and a parameter never.
+  uses its name for something outside, such as a function, and a parameter never.
 - **Every token and node knows where it was written:** the program or a template, the span there, and the calls on
   the way. Parentheses that were added have the place of what is in them. After `rok fmt` too: the nodes keep their ids,
   and a comma it adds has the place of the token before. The debugger needs exactly this map, once
   MIR refers to nodes.
 - **Limits.** 128 expansions that templates wrote, one from another. For all the calls of one definition together,
-  1,048,576 tokens, those that were replaced again counted too, and 16,777,216 bytes of text. The numbers are proposals.
+  1,048,576 tokens and 16,777,216 bytes of text. Every expansion counts, also one that is then expanded again, and what
+  is outside the calls doesn't. The numbers are proposals.
+- **Time** grows with what the expansions write. A call is expanded where it stands, so what is around it is gone
+  through once, however many expansions follow in it. A piece in ten calls, one inside the other, is written ten times,
+  because each macro may look into its argument. Measured in
+  [bench](../bench/README.md): 0.15 to 0.22 µs for each token that comes out, for 82 thousand tokens and for 4.9 million.
 - **A call that fails stays in the tree** and the others are expanded, so an editor still sees the rest. Past a limit,
   the calls after it in that definition stay too, under the one error. Where the result has no right text, such as a
   function hidden by a parameter, the whole definition isn't expanded.
-- **A statement stays one.** An `if` that ends the block it is given in is a statement to a `stmt` piece, and gets a `;`
-  where it would become the value of the block it is put in.
-- **Comments** in a call aren't in what it expands to.
+- **A statement stays one.** An `if` with an `else` that ends the block it is given in is a statement to a `stmt` piece.
+  Where it would become the value of the block it is put in, it gets a `;`. So do a block and a `loop`.
+- **Comments** aren't in the text the engine makes, those outside the calls neither.
 
 ## Caching
 
@@ -192,15 +233,15 @@ what is around the call, and are done after.
 
 | For each call | Time |
 |---|---|
-| Match it and fill in the template, no cache | 1.0 µs |
+| Match it and fill in the template, no cache | 1.1 µs |
 | Take it from the cache | 0.8 µs |
-| The same, not in the cache yet: look, expand and keep | 1.5 µs |
-| All of the expansion, with names, parentheses, text and tree, no cache | 2.9 µs |
-| The same, every call from the cache | 2.8 µs |
+| The same, not in the cache yet: look, expand and keep | 1.7 to 1.8 µs |
+| All of the expansion, with names, parentheses, text and tree, no cache | 3.2 to 3.3 µs |
+| The same, every call from the cache | 2.8 to 3.0 µs |
 
-Matching is about as cheap as hashing the call to look it up, and the first build pays half as much again. What
+Hashing the call to look it up takes most of what matching it does, and the first build pays half as much again. What
 pays is the level above: expansion as a **query of the definition**, keyed like `def_parse`. A function that didn't
-change then costs nothing, instead of 2.8 µs a call. All 10,000 calls again, from nothing, are 29 ms.
+change then costs nothing, instead of 2.8 to 3.0 µs a call. All 10,000 calls again, from nothing, are 32 to 33 ms.
 
 **Proposed, and open:** pattern macros are cached by definition only, and the cache by call is used where a template runs
 code in the interpreter (#31), which costs more than a hash. "An unchanged call is never expanded again" then holds
@@ -212,10 +253,10 @@ an argument that can be left out.
 `src/macros/tests.rs` has one test for each behavior, and `src/macros/tests/props.rs` random ones from fixed seeds:
 
 - any expression in any hole of any template, called anywhere, gives the tree that putting trees into trees gives, and
-  formats, with the same nodes at the same places;
+  formats, with the same nodes at the same places, or is refused if it is outside a body;
 - `id(e)` in place of any expressions, inside each other too, gives the program back token for token: no parentheses
   too many and no new name;
-- a key that differs for each part of a call, and limits with their exact message on both sides;
+- a key that differs for each part of a call; 128 expansions deep and not 129; and each limit with its own message;
 - programs and macros over three names, compared with the same ones in which every name was first renamed by who wrote
   it, so that none can clash: every name has to mean the same variable or the same thing outside;
 - matching against a slow matcher that tries every length of every repetition;

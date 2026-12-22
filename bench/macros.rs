@@ -80,7 +80,42 @@ fn program() -> String {
     out
 }
 
+/// Calls inside calls, each of which doubles what is in it: 14 deep, one call becomes 16,384 of `g`. So the result is
+/// far larger than the source, and the time has to follow the result. `per` calls go into a function: with 10, it
+/// goes over its limit and the rest of its calls stay.
+fn doubling() {
+    let hole = Hole { name: "e", kind: HoleKind::Expr };
+    let rule = RuleText { holes: &[hole], pattern: "twice(e)", template: "g(e, e)" };
+    let mut all = Macros::default();
+    all.add(Macro::new("twice", Makes::Expr, &[rule]).expect("the macro is right")).expect("the name is new");
+    let call = format!("{}0{};", "twice(".repeat(14), ")".repeat(14));
+    println!("`twice(e)` => `g(e, e)`, 14 deep, on 0:");
+    for (functions, per) in [(1, 1), (10, 1), (60, 1), (1, 10), (1, 60)] {
+        let text = format!("fn f() {{ {} }}\n", call.repeat(per)).repeat(functions);
+        let tree = parse(&text).expect("parse");
+        let (mut tokens, mut errors) = (0, 0);
+        let mut samples: Vec<Duration> = (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                (tokens, errors) = tree.items().iter().fold((0, 0), |(tokens, errors), &item| {
+                    let e = all.expand(&tree, &text, &[item], None).expect("expands").expect("has calls");
+                    (tokens + e.tree.tokens().len(), errors + e.errors.len())
+                });
+                t.elapsed()
+            })
+            .collect();
+        samples.sort();
+        let each = samples[2].as_nanos() / tokens as u128;
+        println!(
+            "{functions:>3} functions of {per:>2}: {:>5} bytes in, {tokens:>7} tokens out, {errors} errors, median {:>9.2?}, {each} ns a token",
+            text.len(),
+            samples[2]
+        );
+    }
+}
+
 fn main() {
+    doubling();
     let all = macros();
     let text = program();
     let tree = parse(&text).expect("parse");

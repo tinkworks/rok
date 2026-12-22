@@ -2,7 +2,7 @@
 //! element, so there is one way to fit and nothing is tried twice.
 
 use super::define::{HoleKind, Rule, Side};
-use super::flat::{Elem, Syntax, is_block_like, is_expr, is_item, is_stmt, is_type};
+use super::flat::{Elem, Syntax, has_text, is_block_like, is_expr, is_item, is_stmt, is_type};
 use crate::syntax::Kind;
 
 /// What a call has in a rule's holes.
@@ -118,8 +118,7 @@ impl<'a, 't, F: Fn(u32) -> &'t str> Matcher<'a, F> {
                     }
                 } else {
                     let token = self.pattern.syntax.token(p);
-                    let has_text = matches!(kind, Kind::Ident | Kind::Int | Kind::Float | Kind::Str);
-                    if token.kind == kind && (!has_text || self.pattern.slice(token.origin.span) == (self.text)(c)) {
+                    if token.kind == kind && (!has_text(kind) || self.pattern.slice(token.origin.span) == (self.text)(c)) {
                         return Ok(());
                     }
                 }

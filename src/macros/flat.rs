@@ -53,6 +53,11 @@ pub(super) fn index(i: usize) -> u32 {
     u32::try_from(i).unwrap_or(u32::MAX)
 }
 
+/// A token whose text isn't known from its kind. A kind of literal that is new is one too.
+pub(super) fn has_text(kind: Kind) -> bool {
+    (Kind::Ident..Kind::BreakKw).contains(&kind)
+}
+
 /// The lists whose elements are separated by commas.
 pub(super) fn has_commas(kind: Kind) -> bool {
     matches!(kind, Kind::ParamList | Kind::FieldList | Kind::ArgList | Kind::ArrayExpr | Kind::StructExpr)
@@ -169,36 +174,13 @@ impl Syntax {
             tokens: Vec::with_capacity(self.tokens.len().saturating_add(added(|s| s.tokens.len()))),
             nodes: Vec::with_capacity(self.nodes.len().saturating_add(added(|s| s.nodes.len()))),
         };
-        // After part `i`: what was at token `old.0` and node `old.1` is at `new`.
-        let mut moves: Vec<(u32, u32, u32, u32)> = vec![(0, 0, 0, 0)];
-        let (mut token, mut node) = (0, 0);
-        let copy = |out: &mut Syntax, moves: &[(u32, u32, u32, u32)], nodes: std::ops::Range<u32>| {
-            let Some(&(old_token, old_node, new_token, new_node)) = moves.last() else { return };
-            for n in &self.nodes[nodes.start as usize..nodes.end as usize] {
-                // A node that begins before the last part begins where an earlier part left it.
-                let at = if n.first >= old_node {
-                    (old_token, old_node, new_token, new_node)
-                } else {
-                    moves[moves.partition_point(|m| m.1 <= n.first).saturating_sub(1)]
-                };
-                out.nodes.push(Node {
-                    start: at.2.saturating_add(n.start.saturating_sub(at.0)),
-                    end: new_token.saturating_add(n.end.saturating_sub(old_token)),
-                    first: at.3.saturating_add(n.first.saturating_sub(at.1)),
-                    ..*n
-                });
-            }
-        };
+        let mut splice = Splice::new(&out);
         for (at, part) in parts {
-            let n = *self.node(*at);
-            copy(&mut out, &moves, node..n.first);
-            out.tokens.extend_from_slice(&self.tokens[token as usize..n.start as usize]);
+            splice.up_to(self, *at, &mut out);
             out.append(part);
-            (token, node) = (n.end, at.saturating_add(1));
-            moves.push((token, node, index(out.tokens.len()), index(out.nodes.len())));
+            splice.past(self, *at, &out);
         }
-        copy(&mut out, &moves, node..index(self.nodes.len()));
-        out.tokens.extend_from_slice(&self.tokens[token as usize..]);
+        splice.rest(self, &mut out);
         out
     }
 
@@ -211,5 +193,51 @@ impl Syntax {
             first: n.first.saturating_add(node),
             ..*n
         }));
+    }
+}
+
+/// A copy of some syntax to the end of another, with nodes left out for others to be put there.
+pub(super) struct Splice {
+    /// At the start and after each node left out: what was at token `.0` and node `.1` is at `.2` and `.3`.
+    moves: Vec<(u32, u32, u32, u32)>,
+    /// The first token and node that aren't copied yet.
+    token: u32,
+    node: u32,
+}
+
+impl Splice {
+    pub(super) fn new(out: &Syntax) -> Splice {
+        Splice { moves: vec![(0, 0, index(out.tokens.len()), index(out.nodes.len()))], token: 0, node: 0 }
+    }
+
+    /// Copies what is before the node `at`. What goes in its place is then to be added to `out`.
+    pub(super) fn up_to(&mut self, from: &Syntax, at: u32, out: &mut Syntax) {
+        let n = *from.node(at);
+        self.copy(from, n.start as usize, n.first as usize, out);
+    }
+
+    /// Goes on after the node `at`: what goes in its place is now the end of `out`.
+    pub(super) fn past(&mut self, from: &Syntax, at: u32, out: &Syntax) {
+        (self.token, self.node) = (from.node(at).end, at.saturating_add(1));
+        self.moves.push((self.token, self.node, index(out.tokens.len()), index(out.nodes.len())));
+    }
+
+    pub(super) fn rest(mut self, from: &Syntax, out: &mut Syntax) {
+        self.copy(from, from.tokens.len(), from.nodes.len(), out);
+    }
+
+    fn copy(&mut self, from: &Syntax, token: usize, node: usize, out: &mut Syntax) {
+        out.tokens.extend_from_slice(&from.tokens[self.token as usize..token]);
+        let Some(&last) = self.moves.last() else { return };
+        for n in &from.nodes[self.node as usize..node] {
+            // A node that begins before the last one left out begins where an earlier move put it.
+            let at = if n.first >= last.1 { last } else { self.moves[self.moves.partition_point(|m| m.1 <= n.first).saturating_sub(1)] };
+            out.nodes.push(Node {
+                start: at.2.saturating_add(n.start.saturating_sub(at.0)),
+                end: last.2.saturating_add(n.end.saturating_sub(last.0)),
+                first: at.3.saturating_add(n.first.saturating_sub(at.1)),
+                ..*n
+            });
+        }
     }
 }

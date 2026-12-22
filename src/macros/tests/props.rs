@@ -89,6 +89,13 @@ fn replace(t: &Tree, text: &str, parts: &[(NodeId, String)]) -> String {
     out + &text[at..]
 }
 
+/// Whether a node is in a function's body, where calls of macros are allowed.
+fn in_body(t: &Tree, n: NodeId) -> bool {
+    let (from, to) = t.token_range(n);
+    let bodies = t.items().into_iter().filter(|&i| t.kind(i) == Kind::Fn).filter_map(|i| t.children_rev(i).next());
+    bodies.map(|b| t.token_range(b)).any(|(start, end)| start <= from && to <= end)
+}
+
 /// Up to `max` nodes of `t` under `top` that are expressions, in order and none inside another.
 fn choose(rng: &mut Rng, t: &Tree, top: NodeId, max: usize) -> Vec<NodeId> {
     let (from, to) = t.token_range(top);
@@ -151,13 +158,17 @@ fn prefixed(t: &Tree, text: &str) -> String {
 #[test]
 fn an_expansion_is_the_tree_that_substitution_gives() {
     let mut rng = Rng(30);
-    let (mut done, mut tight) = (0, 0);
+    let (mut done, mut tight, mut outside) = (0, 0, 0);
     for _ in 0..6000 {
         let (mut template_text, mut template_tree, top) = expression(&mut rng);
         if rng.chance(70) {
             // Names of its own, which nothing in the program hides.
-            template_text = prefixed(&template_tree, &template_text);
-            template_tree = tree(&template_text);
+            let named = prefixed(&template_tree, &template_text);
+            let t = parse(&named).unwrap();
+            // Not if one of the names was a word of the language in its place.
+            if t.diagnostics().is_empty() && t.len() == template_tree.len() {
+                (template_text, template_tree) = (named, t);
+            }
         }
         let holes_at = choose(&mut rng, &template_tree, top, HOLES.len());
         let used: Vec<Hole> = HOLES[..holes_at.len()].iter().map(|h| hole(h, HoleKind::Expr)).collect();
@@ -175,7 +186,13 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
         let mut all = Macros::default();
         all.add(m).unwrap();
 
-        let (text, t, at) = expression(&mut rng);
+        // Mostly in a function's body, where it is allowed.
+        let (text, t, at) = loop {
+            let (text, t, at) = expression(&mut rng);
+            if in_body(&t, at) || rng.chance(20) {
+                break (text, t, at);
+            }
+        };
         let given: Vec<String> = args.iter().map(|(text, t, n)| format!("{}\n", slice(t, text, *n))).collect();
         let call = format!("m({})", given.join(", "));
         let called = replace(&t, &text, &[(at, call)]);
@@ -195,6 +212,12 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
             Err(e) if e.message.contains("can't leave each other's loops") || e.message.contains("hides it") => continue,
             Err(e) => panic!("{e}\n{called}\n{template}"),
         };
+        if !in_body(&t, at) {
+            let [error] = &e.errors[..] else { panic!("{:?}\n{called}", e.errors) };
+            assert!(error.message.starts_with("`m` can't be called here"), "{error}");
+            outside += 1;
+            continue;
+        }
         assert_eq!(e.errors, []);
 
         let mut expected = String::new();
@@ -227,7 +250,10 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
         assert_eq!(nodes(&pretty.tree).map(|n| pretty.node_place(n)).collect::<Vec<_>>(), places);
         done += 1;
     }
-    assert!(done > 3000 && tight > 200, "{done} expansions, {tight} that needed parentheses");
+    assert!(
+        done > 3000 && tight > 200 && outside > 100,
+        "{done} expansions, {tight} that needed parentheses, {outside} calls outside a body"
+    );
 }
 
 /// Shows the first difference, not all of both.
@@ -297,7 +323,7 @@ fn an_identity_changes_nothing() {
             // The program's root holds every expression. `id` alone is what is called.
             let parts: Vec<(NodeId, String)> = choose(&mut rng, &t, t.root(), 8)
                 .into_iter()
-                .filter(|&n| slice(&t, &text, n) != "id")
+                .filter(|&n| slice(&t, &text, n) != "id" && in_body(&t, n))
                 .map(|n| (n, format!("id({}\n)", slice(&t, &text, n))))
                 .collect();
             let new = replace(&t, &text, &parts);
@@ -740,7 +766,7 @@ fn matching_agrees_with_trying_everything() {
 fn damaged_programs_never_panic() {
     let mut all = Macros::default();
     let holes = [hole("hole_0", HoleKind::Expr)];
-    for name in ["a", "foo", "x"] {
+    for name in ["a", "foo", "letter", "n_1", "x"] {
         let rule = RuleText { holes: &holes, pattern: &format!("{name}(hole_0)"), template: "[b(hole_0), a(1)]" };
         all.add(Macro::new(name, Makes::Expr, &[rule]).unwrap()).unwrap();
     }

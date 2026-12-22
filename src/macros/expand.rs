@@ -7,14 +7,14 @@ use std::sync::Arc;
 use super::build::{Recipe, build};
 use super::define::{Macro, Makes, callee};
 use super::finish::{Expanded, finish};
-use super::flat::{Mark, Origin, Syntax, Token, index};
+use super::flat::{Mark, Origin, Splice, Syntax, Token, has_text, index};
 use super::matching::{Bound, Matcher, Miss, describe, expected};
 use crate::syntax::{Kind, NodeId, Span, Tree};
 
 /// How many expansions deep a call may be that a template wrote.
 pub const MAX_DEPTH: u32 = 128;
 
-/// How many tokens expanding all the calls of one definition may write, those replaced again later included. With
+/// How many tokens the calls of one definition may expand to, those of calls that are then expanded too included. With
 /// `MAX_BYTES` it bounds the time, the memory and the size of the result.
 pub const MAX_WORK: usize = 1 << 20;
 
@@ -156,7 +156,7 @@ impl Macros {
         let origin = syntax.node(root).origin;
         match self.by_name.get(name) {
             Some(&called) if self.list[called as usize].makes == Makes::Items => {
-                let out = run.whole(&syntax, Call { node: root, replaces: root, called })?;
+                let out = run.whole(&syntax, Call { node: root, replaces: root, called, outside: false })?;
                 finish(&run, &out, Vec::new())
             }
             Some(_) => Err(run.error(origin, format!("`{name}` doesn't make items"))),
@@ -183,6 +183,17 @@ pub(super) struct Call {
     /// The node that what it makes goes in place of: the call, or the statement that is only the call.
     replaces: u32,
     called: u32,
+    /// It is in an item, but not in a function's body.
+    outside: bool,
+}
+
+/// What a call became, while the calls in it are expanded.
+struct Open {
+    syntax: Syntax,
+    splice: Splice,
+    calls: std::vec::IntoIter<Call>,
+    /// What the call that is being expanded goes in place of.
+    current: Option<u32>,
 }
 
 pub(super) struct Run<'a> {
@@ -265,6 +276,10 @@ impl<'a> Run<'a> {
     /// The outermost calls of macros, in order.
     fn calls(&self, s: &Syntax) -> Vec<Call> {
         let mut found = Vec::new();
+        // The nodes of the bodies of the items, if these are items. A piece of a body has no `File`.
+        let items = s.nodes.last().filter(|n| n.kind == Kind::File).map(|_| s.children_rev(s.root()));
+        let mut bodies =
+            items.map(|items| items.filter_map(|item| s.children_rev(item).next()).filter(|&b| s.node(b).kind == Kind::Block).peekable());
         let mut end = s.nodes.len();
         while let Some(i) = end.checked_sub(1) {
             let node = index(i);
@@ -278,7 +293,11 @@ impl<'a> Run<'a> {
             let called = call.and_then(|c| self.called(s, c).map(|m| (c, m)));
             match called {
                 Some((call, called)) if call == node || self.macros.list[called as usize].makes == Makes::Stmts => {
-                    found.push(Call { node: call, replaces: node, called });
+                    let outside = bodies.as_mut().is_some_and(|bodies| {
+                        while bodies.next_if(|&body| s.node(body).first > node).is_some() {}
+                        bodies.peek().is_none_or(|&body| body < node)
+                    });
+                    found.push(Call { node: call, replaces: node, called, outside });
                     end = n.first as usize;
                 }
                 _ => end = i,
@@ -293,21 +312,34 @@ impl<'a> Run<'a> {
         self.macros.by_name.get(self.text(s.token(name))).copied()
     }
 
-    /// What a call of the program becomes in the end.
+    /// What a call of the program becomes in the end. A call that a template or a piece has in it is expanded where
+    /// it stands in the result, so what is around it isn't copied or read again.
     fn whole(&mut self, s: &Syntax, call: Call) -> Result<Syntax, Error> {
-        let mut out = self.once(s, call)?;
+        let mut out = Syntax::default();
+        // What was made and is partly written: from each, the calls in it that are left.
+        let mut open: Vec<Open> = Vec::new();
+        let mut made = self.once(s, call)?;
         loop {
-            let calls = self.calls(&out);
-            if calls.is_empty() {
-                return Ok(out);
+            let calls = self.calls(&made).into_iter();
+            if open.is_empty() && calls.len() == 0 {
+                return Ok(made);
             }
-            let first = out.node(calls[0].node).origin;
-            let mut parts = Vec::with_capacity(calls.len());
-            for call in calls {
-                parts.push((call.replaces, self.once(&out, call)?));
+            open.push(Open { splice: Splice::new(&out), syntax: made, calls, current: None });
+            loop {
+                let Some(top) = open.last_mut() else { return Ok(out) };
+                if let Some(done) = top.current.take() {
+                    top.splice.past(&top.syntax, done, &out);
+                }
+                if let Some(call) = top.calls.next() {
+                    top.splice.up_to(&top.syntax, call.replaces, &mut out);
+                    top.current = Some(call.replaces);
+                    made = self.once(&top.syntax, call)?;
+                    break;
+                }
+                if let Some(top) = open.pop() {
+                    top.splice.rest(&top.syntax, &mut out);
+                }
             }
-            out = out.splice(&parts);
-            self.spend(out.tokens.len(), 0, first)?;
         }
     }
 
@@ -338,6 +370,13 @@ impl<'a> Run<'a> {
         }
         if called.makes == Makes::Stmts && call.node == call.replaces {
             return Err(self.error(at, format!("`{}` makes statements, so its call has to be a statement, with a `;`", called.name)));
+        }
+        if call.outside {
+            let why = format!(
+                "`{}` can't be called here: what is outside a function's body has to be readable without expanding it",
+                called.name
+            );
+            return Err(self.error(at, why));
         }
         let depth = self.sites.get(node.origin.mark).map_or(0, |s| s.depth).saturating_add(1);
         if depth > MAX_DEPTH {
@@ -423,7 +462,7 @@ impl<'a> Run<'a> {
         bytes.extend_from_slice(&n.end.saturating_sub(n.start).to_le_bytes());
         for t in &s.tokens[n.start as usize..n.end as usize] {
             bytes.push(t.kind as u8);
-            if matches!(t.kind, Kind::Ident | Kind::Int | Kind::Float | Kind::Str) {
+            if has_text(t.kind) {
                 let text = self.text(t);
                 bytes.extend_from_slice(&index(text.len()).to_le_bytes());
                 bytes.extend_from_slice(text.as_bytes());

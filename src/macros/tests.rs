@@ -243,7 +243,7 @@ fn parentheses_go_in_only_where_the_tree_needs_them() {
     let m = macros(vec![
         one("double", Makes::Expr, &[expr("e")], "double(e)", "e * 2"),
         one("call", Makes::Expr, &[expr("e")], "call(e)", "e(1)"),
-        one("when", Makes::Expr, &[expr("c"), expr("v")], "when(c, v)", "if c { v } else { 0 }"),
+        one("pick", Makes::Expr, &[expr("c"), expr("v")], "pick(c, v)", "if c { v } else { 0 }"),
         one("sum", Makes::Expr, &[expr("a"), expr("b")], "sum(a, b)", "a + b"),
         one("id", Makes::Expr, &[expr("e")], "id(e)", "e"),
     ]);
@@ -263,7 +263,7 @@ fn parentheses_go_in_only_where_the_tree_needs_them() {
         ("x = id(a = b) == c;", "x = (a = b) == c;"),
         ("while id(P { a: 1 }) == b { }", "while (P { a: 1 }) == b {}"),
         ("while f(id(P { a: 1 })) { }", "while f(P { a: 1 }) {}"),
-        ("while when(P { a: 1 }, 2) { }", "while if (P { a: 1 }) { 2 } else { 0 } {}"),
+        ("while pick(P { a: 1 }, 2) { }", "while if (P { a: 1 }) { 2 } else { 0 } {}"),
     ] {
         let text = shown(&m, &format!("fn f() {{ {call} }}"));
         let line: Vec<&str> = text.lines().map(str::trim).collect();
@@ -320,7 +320,7 @@ fn an_endless_macro_is_an_error() {
         one("grow", Makes::Expr, &[expr("e")], "grow(e)", "f(grow(e), grow(e))"),
     ]);
     let deep = |name: &str| format!("`{name}` still expands to more calls after 128 expansions");
-    for (call, message) in [("again(0)", deep("again")), ("ping()", deep("ping")), ("grow(0)", too_big(MAX_WORK, "tokens"))] {
+    for (call, message) in [("again(0)", deep("again")), ("ping()", deep("ping")), ("grow(0)", deep("grow"))] {
         let e = expand(&m, &format!("fn f() {{ {call}; }}"));
         assert_eq!(e.errors.len(), 1);
         let error = &e.errors[0];
@@ -376,6 +376,56 @@ fn the_limit_counts_bytes_too() {
     let e = expand(&twice_macro(), &format!("fn f() {{ {} }}", twice(14, &format!("\"{}\"", "x".repeat(16_000)))));
     assert_eq!(e.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>(), [too_big(MAX_BYTES, "bytes")]);
     assert!(e.text.len() < 20_000);
+}
+
+/// What is around a call isn't gone through again for each expansion in it. If it were, this would be 128 times
+/// 80,000 tokens, over the limit.
+#[test]
+fn a_chain_of_calls_does_not_pay_for_what_is_around_it() {
+    let names: Vec<String> = (0..=127).map(|i| format!("m{i}")).collect();
+    let mut all: Vec<Macro> =
+        names.windows(2).map(|w| one(&w[0], Makes::Expr, &[], &format!("{}()", w[0]), &format!("{}()", w[1]))).collect();
+    all.push(one("list", Makes::Expr, &[expr("e")], "list(/*each*/ e)", "[/*each*/ e, m0()]"));
+    let text = format!("fn f() {{ let x = list({}); }}", "a, ".repeat(40_000));
+    let e = expand(&macros(all), &text);
+    assert_eq!(e.errors, []);
+    assert!(e.text.contains(", a , m127 ( ) ]"));
+}
+
+/// A call in a call in a call, side by side too: each is put where it was, and a name in a piece stays the program's.
+#[test]
+fn calls_in_calls_go_where_they_were() {
+    let m = macros(vec![
+        one("two", Makes::Expr, &[expr("a"), expr("b")], "two(a, b)", "[id(b), a, id(id(a))]"),
+        one("id", Makes::Expr, &[expr("a")], "id(a)", "a"),
+        one("skip", Makes::Stmts, &[], "skip()", ""),
+        one("both", Makes::Stmts, &[expr("a")], "both(a)", "skip(); g(id(a)); skip(); g(two(a, 0));"),
+    ]);
+    let flat = |text: &str| shown(&m, text).split_whitespace().collect::<String>();
+    assert_eq!(flat("fn f() { x = two(id(1), two(2, 3)) + id(4); }"), "fnf(){x=[[3,2,2],1,1]+4;}");
+    assert_eq!(flat("fn f() { skip(); a; both(id(5)); skip(); b; }"), "fnf(){a;g(5);g([0,5,5]);b;}");
+}
+
+/// Other definitions read a signature and a struct, and must not have to expand anything for it.
+#[test]
+fn a_call_outside_a_body_is_refused() {
+    let m = macros(vec![
+        one("id", Makes::Expr, &[expr("e")], "id(e)", "e"),
+        one("make", Makes::Items, &[hole("n", HoleKind::Name)], "fn n() {}", "fn n(a: [i64; id(3)]) { id(4); }"),
+    ]);
+    let why = "`id` can't be called here: what is outside a function's body has to be readable without expanding it";
+    for (text, left) in [
+        ("fn f(a: [i64; id(3)]) { id(4); }", "fn f(a: [i64; id(3)]) {\n    4;\n}\n"),
+        ("fn f() -> [i64; id(3)] { let a: [i64; id(5)] = g(); a }", "let a: [i64; 5] = g();"),
+        ("struct S { a: [i64; id(3)] }", "a: [i64; id(3)]"),
+        ("fn g() { id(1); } struct S { a: [i64; id(3)] } fn h() { id(2); }", "fn h() {\n    2;\n}"),
+    ] {
+        assert_eq!(error(&m, text), (why.to_string(), "id"), "{text}");
+        let result = expand(&m, text).formatted().unwrap().text;
+        assert!(result.contains(left) && result.contains("id(3)"), "{result}");
+    }
+    let text = "fn f() {}";
+    assert_eq!(m.expand_items("make", &tree(text), text, &tree(text).items(), None).unwrap_err().message, why);
 }
 
 /// Every use of a name is another expansion's. A list of them, searched for each, took a minute here.
@@ -504,7 +554,9 @@ fn a_faulty_macro_is_refused_where_it_is_wrong() {
     assert_eq!(expr(&["e", "e"], "m(e)", "1"), "two holes are named `e` @ ");
     assert_eq!(expr(&["e"], "m(e, e)", "1"), "`e` is twice in the pattern @ e");
     assert_eq!(expr(&["e"], "k(e)", "1"), "the pattern has to be a call, `m(…)` @ k(e)");
-    assert_eq!(expr(&["e"], "m(e", "1"), "expected `,` @ ");
+    // The parser's own message.
+    let missing = parse("fn f() { let x = m(e\n; }").unwrap().diagnostics()[0].message;
+    assert_eq!(expr(&["e"], "m(e", "1"), format!("{missing} @ "));
     assert_eq!(expr(&["e"], "m(e)", "e e"), "expected `;` @ e");
     assert_eq!(expr(&["e"], "m(e)", "1; let y = 2"), "expected one expression @ 1; let y = 2");
     assert_eq!(expr(&["e"], "m(e)", "x.e"), "`e` is an expression, which can't stand here @ e");
