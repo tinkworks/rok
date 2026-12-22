@@ -204,12 +204,13 @@ fn cc(args: &[&Path], out: &Path, compile_only: bool) {
     assert!(status.success(), "cc failed for {}", out.display());
 }
 
-/// The runtime, compiled once.
+/// The runtime, compiled once in each process. nextest runs each test in a process of its own, several at once, so the
+/// files are named by the process: one test never reads another's half written.
 fn runtime() -> &'static Path {
     static MADE: OnceLock<PathBuf> = OnceLock::new();
     MADE.get_or_init(|| {
-        let dir = folder();
-        let (c, o) = (dir.join("runtime.c"), dir.join("runtime.o"));
+        let (dir, id) = (folder(), std::process::id());
+        let (c, o) = (dir.join(format!("runtime-{id}.c")), dir.join(format!("runtime-{id}.o")));
         fs::write(&c, RUNTIME).unwrap();
         cc(&[&c], &o, true);
         o
