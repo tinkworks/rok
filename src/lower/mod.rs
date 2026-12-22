@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod eval;
 #[cfg(test)]
-mod fixes;
+pub(crate) mod fixes;
 mod function;
 mod scan;
 mod storage;

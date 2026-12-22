@@ -224,7 +224,14 @@ fn a_mistake_is_one_error_at_its_place() {
         ("name = \"_\"", &[("R1104", "_")], None),
         ("name = \"fn\"", &[("R1104", "fn")], None),
         ("name = \"std\"", &[("R1104", "std")], None),
-        ("name = \"my-tool\"", &[("R1104", "my-tool")], Some("name = \"my_tool\"")),
+        ("name = \"-my-tool\"", &[("R1104", "-my-tool")], Some("name = \"my-tool\"")),
+        ("name = \"my-tool-\"", &[("R1104", "my-tool-")], Some("name = \"my-tool\"")),
+        ("name = \"my--tool\"", &[("R1104", "my--tool")], Some("name = \"my-tool\"")),
+        ("name = \"-\"", &[("R1104", "-")], None),
+        ("name = \"2-a\"", &[("R1104", "2-a")], None),
+        ("name = \"a-é\"", &[("R1104", "a-é")], None),
+        ("name = \"a.b-c\"", &[("R1104", "a.b-c")], None),
+        ("name = my-tool", &[("R1104", "my-tool")], Some("name = \"my-tool\"")),
         ("name = \"é\"", &[("R1104", "é")], None),
         ("name = \"a \"", &[("R1104", "a ")], None),
         (&long, &[("R1104", &long[8..109])], None),
@@ -242,6 +249,11 @@ fn a_mistake_is_one_error_at_its_place() {
         ("optimize = [\"net.\"]", &[("R1104", "net.")], None),
         ("optimize = [\"bin\", \"std.text\"]", &[("R1104", "bin"), ("R1104", "std.text")], None),
         ("name = \"a\"\nnative = [\"b\", \"a\"]", &[("R1104", "a")], None),
+        ("name = \"my-a\"\nnative = [\"my_a\"]", &[("R1104", "my_a")], None),
+        ("native = [\"my-json\", \"json\", \"my_json\"]", &[("R1103", "my_json")], None),
+        ("native = [\"my_json\", \"my-json\"]", &[("R1103", "my-json")], None),
+        ("native = [\"-json\"]", &[("R1104", "-json")], Some("native = [\"json\"]")),
+        ("optimize = [\"my-tool\"]", &[("R1104", "my-tool")], None),
     ];
     for (text, want, fix) in cases {
         let (_, problems) = read(text);
@@ -275,6 +287,8 @@ fn random_toml(rng: &mut Rng) -> String {
         " = ",
         "=",
         "\"notes\"",
+        "\"my-tool\"",
+        "\"my_tool\"",
         "\"0.1.0\"",
         "\"net.codec\"",
         "[",
@@ -369,6 +383,19 @@ fn the_example_in_the_design() {
         all,
         ["src/main.rok", "src/text.rok", "src/net/http/get.rok", "src/net/http/parse.rok", "src/bin/import.rok", "src/bin/my-tool.rok"]
     );
+}
+
+/// Its program, which is a file, has the `-`; a `use` can't.
+#[test]
+fn a_name_with_a_dash() {
+    let fake = Fake::new("rok.toml  name = \"my-tool\"\nsrc/main.rok\nsrc/my_tool/a.rok\nsrc/bin/my_tool.rok");
+    let (project, files) = (fake.open(), fake.files());
+    assert_eq!((project.name(), word("my-tool-2").as_str()), (Some("my-tool"), "my_tool_2"));
+    assert_eq!((project.problems.len(), files.problems.len()), (0, 0));
+    // Two files, on every disk.
+    assert_eq!(programs(&files), [("my-tool", "src/main.rok"), ("my_tool", "src/bin/my_tool.rok")]);
+    let fake = Fake::new("rok.toml  name = \"my-tool\"\nsrc/main.rok\nsrc/bin/My-Tool.rok\nsrc/my-tool/a.rok");
+    assert_eq!(found(&fake.files().problems), ["R1108 src/bin/My-Tool.rok", "R1106 src/my-tool"]);
 }
 
 /// Each project's files and its problems.

@@ -60,7 +60,7 @@ impl Gen {
         }
         self.room -= 1;
         let d = depth - 1;
-        match self.rng.below(16) {
+        match self.rng.below(17) {
             0 | 1 => self.fill(d, "(I + I)"),
             2 => self.fill(d, "(I * 2 - I)"),
             3 => self.fill(d, "(I / I)"),
@@ -78,6 +78,18 @@ impl Gen {
                 self.loops = loops;
                 // A `break` in there has no value: it isn't that loop's.
                 text.replace("break; ", "break 0; ")
+            }
+            // What may stop it, now and then.
+            13 => {
+                let text = self.rng.pick(&[
+                    "[I, 2][I]",
+                    "(I << I)",
+                    "(-I)",
+                    "(I * 4611686018427387904)",
+                    "(7 / 2 + [1, 2][1])",
+                    "alloc_array(I).len()",
+                ]);
+                self.fill(d, text)
             }
             _ => self.valued("({ ", d, "", " })"),
         }
@@ -177,6 +189,8 @@ impl Gen {
         let body: String = (0..=self.rng.below(3)).map(|_| self.statement(depth)).collect();
         self.vars.truncate(vars);
         self.loops = loops;
+        // These are its own, and not a `loop`'s around it, whose have a value.
+        let body = body.replace("break; ", "break ; ");
         format!("let mut {name} = 0; while {name} < 3 {{ {name} += 1; {body}print_i64({name}); }} ")
     }
 }
