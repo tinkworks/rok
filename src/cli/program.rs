@@ -532,6 +532,24 @@ pub enum NoProgram {
     Broken(String),
 }
 
+/// The functions, sorted by their keys. Most names differ in their first 16 bytes, and comparing those as one number is quicker
+/// than comparing keys (bench/README.md).
+fn in_key_order(view: View<'_>) -> Vec<DefId> {
+    let start = |def| {
+        let name = view.def_key(def).name.as_bytes();
+        let mut start = [0; 16];
+        let len = name.len().min(16);
+        start[..len].copy_from_slice(&name[..len]);
+        u128::from_be_bytes(start)
+    };
+    let mut all: Vec<(u128, DefId)> = functions(view).map(|def| (start(def), def)).collect();
+    all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| view.def_key(a.1).cmp(&view.def_key(b.1))));
+    let all: Vec<DefId> = all.into_iter().map(|(_, def)| def).collect();
+    // The names decide only as long as all functions have the same folder.
+    debug_assert!(all.is_sorted_by_key(|&def| view.def_key(def)));
+    all
+}
+
 /// Makes the executable of a program that has no [`faults`], for [`CODE_TARGET`]. `name` goes into its signature. The same
 /// definitions make the same bytes, whichever files they are in and in whatever order.
 pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
@@ -541,9 +559,7 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     let (mut objects, mut faults) = (Vec::new(), Vec::new());
     // By key, which doesn't say where a definition is. So the constants, which come with the functions that use them, have one
     // order too.
-    let mut in_order: Vec<DefId> = functions(view).collect();
-    in_order.sort_unstable_by_key(|&def| view.def_key(def));
-    for def in in_order {
+    for def in in_key_order(view) {
         match view.codegen(def).map(|made| &made.0) {
             Ok(Ok(object)) => objects.push(object),
             Ok(Err(NoCode::BackEnd(e))) => faults.extend(said(at_name(view, def), e.to_string())),
@@ -661,6 +677,28 @@ mod tests {
         assert_eq!(program.view().files().len(), all.len());
         assert_eq!(functions(program.view()).count(), all.len());
         assert_eq!(name(Path::new("./src//a.rok")), "src/a.rok");
+    }
+
+    #[test]
+    fn functions_are_in_the_order_of_their_keys() {
+        // The same first 16 bytes and more, less than 16, and one name that starts another.
+        let long = "name_of_16_bytes";
+        let ends = ["", "e", "es", "e_b", "e_a", "E", "z", "0"];
+        let mut names: Vec<String> = ends.iter().map(|end| format!("{long}{end}")).collect();
+        names.extend((1..16).map(|len| long[..len].to_string()));
+        names.extend(["b", "B", "_", "name_of_16_bytez", "name_of_15_byte_s"].map(String::from));
+        let mut program = Program::new();
+        for (i, chunk) in names.chunks(3).enumerate() {
+            let text = chunk.iter().fold(String::new(), |text, name| text + "fn " + name + "() {}\n");
+            program.add(Path::new(&format!("{}.rok", 9 - i % 10)), text);
+        }
+        let view = program.view();
+        let order: Vec<&str> = in_key_order(view).into_iter().map(|def| view.def_key(def).name).collect();
+        let mut by_key: Vec<DefId> = functions(view).collect();
+        by_key.sort_by_key(|&def| view.def_key(def));
+        assert_eq!(order, by_key.iter().map(|&def| view.def_key(def).name).collect::<Vec<_>>());
+        names.sort();
+        assert_eq!(order, names);
     }
 
     #[cfg(unix)]

@@ -326,10 +326,14 @@ impl Disk {
             Ok(_) => Err(io::Error::other("not a file")),
             // A link to nothing isn't a file that was removed.
             // A file that another run just saved isn't one either.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !is_link(path) => Ok(None),
             Err(e) => Err(e),
         }
     }
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
 }
 
 impl Files for Disk {
@@ -338,7 +342,11 @@ impl Files for Disk {
     }
 
     fn names(&self, dir: &Path) -> io::Result<Vec<OsString>> {
-        fs::read_dir(dir)?.map(|file| Ok(file?.file_name())).collect()
+        match fs::read_dir(dir) {
+            // A link to nothing, as when a disk isn't there, isn't a project without saved failures.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && is_link(dir) => Err(io::Error::other("a link to nothing")),
+            files => files?.map(|file| Ok(file?.file_name())).collect(),
+        }
     }
 
     fn read(&self, path: &Path) -> io::Result<Option<String>> {
@@ -417,11 +425,12 @@ fn is_hash(text: &str) -> bool {
     text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The start of a file name as [`save`] gives it, and `None` for any other.
+/// The start of a file name as [`save`] gives it, and `None` for any other, such as one with a start that isn't cut though it
+/// is too long, as rok once gave it.
 fn stem_of(name: &str) -> Option<&str> {
     let (stem, hash) = name.strip_suffix(".txt")?.rsplit_once('.')?;
     let plain = stem.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'=' | b'.'));
-    (is_hash(hash) && plain && !stem.is_empty()).then_some(stem)
+    (is_hash(hash) && plain && !stem.is_empty() && stem.len() <= LONGEST_STEM).then_some(stem)
 }
 
 fn is_temporary(name: &str) -> bool {

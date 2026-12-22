@@ -106,17 +106,21 @@ jobs:
       - id: plan
         if: github.event_name == 'pull_request'
         run: ci-verdict plan --base HEAD^1 --check elf || echo "::warning::could not tell what changed, so the emulator is installed"
-      # A server that doesn't answer in time gets a second try. The download is apart, so that no installation is cut short.
+      # apt leaves a server that sends nothing for 10 s and asks again. What still takes over 45 s gets a second try
+      # with 120 s, since a slow server is no fault of the change. The download is apart, so that no installation is cut short.
       - if: steps.plan.outputs.elf != 'false'
-        timeout-minutes: 4
+        timeout-minutes: 6
         run: |
-          twice() {
-            sudo timeout --kill-after=5 45 "$@" && return
-            echo "::warning::$1 $2 failed or took over 45 s, so it runs again"
-            sudo timeout --kill-after=5 45 "$@"
+          within() {
+            sudo timeout --kill-after=5 "$1" apt-get -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=3 "${@:2}"
           }
-          twice apt-get update -qq
-          twice apt-get install -y -qq --no-install-recommends --download-only qemu-user strace
+          twice() {
+            within 45 "$@" && return
+            echo "::warning::apt-get $1 failed or took over 45 s, so it runs again"
+            within 120 "$@"
+          }
+          twice update -qq
+          twice install -y -qq --no-install-recommends --download-only qemu-user strace
           sudo apt-get install -y -qq --no-install-recommends qemu-user strace
       # Lean, for the tests of `rok verify`'s export (docs/verify.md), if the change needs them: the paths are in
       # ci-verdict.toml. Not in `target`, which main saves. ROK_LEAN_RUNS makes a missing Lean an error there, not a skip.
@@ -176,7 +180,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
-      - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+      # Without it, needs-check.sh answers that `macos` is needed.
+      - continue-on-error: true
+        uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
       - id: plan
         run: scripts/needs-check.sh macos
         env:
@@ -247,7 +253,7 @@ jobs:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/actionlint.tar.gz" \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
