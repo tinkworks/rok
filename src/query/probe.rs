@@ -32,9 +32,9 @@ impl Value for NameList {
     }
 }
 
-pub(super) struct Names;
+pub(super) struct FileNames;
 
-impl Query for Names {
+impl Query for FileNames {
     type Key = FileId;
     const KIND: QueryKind = QueryKind::Names;
 
@@ -70,7 +70,7 @@ impl Query for Uses {
             // The first file that defines it, so that adding a file can hide a definition in another.
             let mut found = None;
             for &file in cx.files() {
-                let names = cx.get::<Names>(file)?;
+                let names = cx.get::<FileNames>(file)?;
                 found = names.0.iter().find(|n| *n.0 == *word).map(|n| n.1);
                 if found.is_some() {
                     break;
