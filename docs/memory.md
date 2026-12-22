@@ -1,21 +1,21 @@
 # rok: memory and text
 
 A design, nothing of it built: values that own memory and when they are dropped, `Box`, `Vec`, `Map` and the allocator under them (#111), and `String`, slices
-of text and `f"…"` (#112). Each rule is the **owner's**, **ours** (the owner can change it), **open** (a question at the end; the text follows our
-recommendation) or a **refusal** (an error now that can be allowed later without breaking a program). Generics, `Show`, `Copy` and `Seq` are those of the
+of text and `f"…"` (#112). Each rule is the **owner's**, **ours** (the owner can change it) or a
+**refusal** (an error now that can be allowed later without breaking a program). Generics, `Show`, `Copy` and `Seq` are those of the
 generics design (#109).
 
 ```rok
 fn count_words(text: &str) -> Map<String, i64> {
     let mut counts: Map<String, i64> = Map.new();
-    text.split_spaces().each(|word| *counts.at_or(word, 0) += 1);
+    for word in text.split_spaces() { *counts.at_or(word, 0) += 1; }
     counts                                      // moved out: nothing is copied or dropped
 }
 
 fn main() {
     let text = "one two one";
     let counts = count_words(text);
-    counts.each(|word, n| print(f"{word}: {n}"));       // one: 2, then two: 1, on every run
+    counts.each(|word, n| print(f"{word}: {n}"));       // one: 2 and two: 1, in no fixed order
 }                                               // `counts` is dropped here, with the words in it
 ```
 
@@ -25,8 +25,8 @@ fn main() {
 |---|---|
 | When is a value dropped? | At a point the compiler knows, always. No hidden flags are kept while the program runs |
 | Which allocator? | One of our own: pages for each size and thread. 1.4 to 2.4 times as fast as macOS's in our programs |
-| Which map? | One that keeps the order entries were added in, with a fast keyed hash and a guard against attacks |
-| What is text? | UTF-8, always. Positions are bytes, and a cut inside a character stops the program |
+| Which map? | hashbrown's design, without a fixed order, with a fast keyed hash and a guard against attacks |
+| What is text? | UTF-8, always. Lengths and positions are bytes, and a cut inside a character stops the program |
 | What does `f"…"` cost? | One allocation for a new text, none when it goes into another text or is printed |
 
 ## When a value is dropped
@@ -38,7 +38,7 @@ as an open file. To drop a value is to free what it owns.
    (*ours, as in Rust*).
 2. **A moved value isn't dropped.** `let b = a;`, `f(a)`, `return a` and `Card { owner: a }` hand it on, and the new owner drops it. A parameter taken by value
    belongs to the function that was called.
-3. **If only one way gives a value away, the other ways drop it where they meet** (*open 1*):
+3. **If only one way gives a value away, the other ways drop it where they meet** (*ours*):
 
    ```rok
    let names = load();
@@ -58,7 +58,7 @@ as an open file. To drop a value is to free what it owns.
    of its own. For those there are `items.remove(i)`, `items.swap(i, j)` and `replace(&mut place, new)`, which gives the old value.
 8. **A program that stops drops nothing.** The system takes the memory. What has to reach a disk must be written before; files have no hidden buffer for that
    reason (#113). A cancelled task doesn't stop: it leaves by ordinary returns and drops as usual.
-9. **Only the library can say what else a drop does** (*refusal*): close a file, leave a lock, count down an `Rc`. It can't fail, wait or need a capability.
+9. **Only the library can say what else a drop does** (*refusal*): close a file, leave a lock, count down an `Rc`. It can't throw, wait or need a capability.
    `file.close()?` is for who wants to know whether it worked.
 10. **A deep structure is dropped with little stack** (*ours*). A list of a million boxes overflows the stack in Rust, because each drop calls the next. Where a
     type contains itself, rok's drop puts the inner boxes on a list of work instead. So a task that drops a tree still has a stack of known size (#57). In which
@@ -103,7 +103,7 @@ many ways out, `quick` can share their tails.
 | `Box<T>` | 1 | an address, never 0, so `Box<T>?` is one word too (#104) |
 | `Vec<T>` | 3 | address, never 0 even when empty, length, room |
 | `String` | 3 | as a `Vec<u8>`. Room 0 with a length: the bytes are the program's own and are never written or freed |
-| `Map<K, V>` | 8 | a list of entries, the table that finds them, and which hash it uses |
+| `Map<K, V>` | 4 | the table's address, its size, how many entries, and room left. A secret of its own, if it has one, lies with the table |
 | `&str`, `&[T]` | 2 | address and length; borrowed |
 
 - None allocates while empty. All four are moved, never copied by themselves (*owner's*). `x.copy()` copies everything in them, if what they hold can be copied.
@@ -127,69 +127,62 @@ shrinks by itself: `shrink()` does that, and `Vec.with_room(n)` starts large. Wh
 moving it is safe.
 
 **Out of memory** (*ours*). The program stops with `out of memory: 1073741824 bytes at node 57 of load`, in every build. Writing that allocates nothing. A size
-too large for 64 bits is the same stop. For sizes that a stranger chooses, `items.reserve(n)?` fails with `MemoryError.Full` instead. Linux usually promises
+too large for 64 bits is the same stop. For sizes that a stranger chooses, `items.reserve(n)?` throws `MemoryError.Full` instead. Linux usually promises
 more memory than it has and ends the program later, without a message; no language can change that from inside. (Not in this design: `Rc`, `Arc` and a sorted
 map.)
 
 ## The map
 
-**Entries come out in the order they went in** (*open 2*). A new value for a known key keeps its place; one that was removed and added again goes to the end.
-Python and Kotlin's `mutableMapOf` do this. Rust's differs on every run, and [Go's](https://go.dev/blog/maps) may differ on every loop. For rok it means that
-the same input gives the same output, which its cache, its tests and its compile-time functions need, and it leaves the hash free to differ on every run.
+**A map has no fixed order** (*owner's, 2026-12-22*), as in Rust: what is printed or written from one should be sorted first. The rest is *ours*:
 
-**Layout** (*ours, can change*). Entries lie side by side in a list. Beside it, a table in groups of eight: a byte for each place with 7 bits of the hash,
-looked at eight at a time, and the entry's number in four bytes. It is full at 7 of 8. Each entry's hash is kept in four bytes, so growing asks for no key
-again. `remove` leaves a hole, and the holes go when the table is next made. A map holds at most 2^32 entries.
+- **The hash's secret is drawn once, when the program starts,** and not for each map. So in one run a map that nobody changes gives the same order each time,
+  and so do two maps that were made by the same steps. The next run gives another.
+- **In compile-time functions, compiler plugins and `rok test` the secret is fixed,** so what they give is the same every time, and can be kept in the cache.
+- **Going through one map while filling another** meets the keys in the order of their hashes, which can crowd the new table. So the bits that choose a
+  place depend on the table's size too. A test fills maps this way.
+- **A map that keeps the order in which entries were added** comes later, as a type of its own.
+
+**Layout** (*ours, can change*). hashbrown's idea, the table inside Rust's `HashMap`: the entries lie in the table itself. Beside them is a byte for each place
+with 7 bits of the hash, looked at eight at a time. It is full at 7 of 8.
 
 **Hash** (*ours, can change*). One wide multiplication for each 16 bytes, folded, with two secret numbers that a program draws when it starts. foldhash works
 like this and says honestly that it is only "minimally DoS-resistant" ([foldhash](https://github.com/orlp/foldhash)): someone who learns the secret can make
 keys that collide. So:
 
-- **The guard.** If a new key has to look at more than 64 groups, that map takes a new secret and SipHash-1-3, the hash Rust uses, and builds its table again.
-  34 groups was the longest search in 40 full tables of a million places, so honest keys don't meet it. The order of entries doesn't change, so nobody can tell
-  but by the time.
-- A compile-time function has a fixed secret, so that the same input takes the same steps.
+- **The guard.** If a new key has to look at more than 64 groups, that map changes to SipHash-1-3, the hash Rust uses, with a secret of its own made from the
+  program's, and builds its table again. 34 groups was the longest search in 40 full tables of a million places, so honest keys don't meet it.
 
-Time for one entry in ns, with names of 2 to 22 bytes as keys and a number as the value. "Fast" is the hash above:
+Measured before the owner's answer, to compare Rust's map with one that keeps the order. ns for one entry, with names of 2 to 22 bytes as keys and a number as
+the value. "Fast" is the hash above, and **"Rust's, fast" is the mark for rok's map**:
 
 | Map | Keys | Insert | Find | Miss | Remove, insert | Visit | Bytes |
 |---|---|---|---|---|---|---|---|
 | Rust's, SipHash | 10,000 names | 81.4 | 23.4 | 16.7 | 37.2 | 1.40 | 54 |
 | Rust's, fast | | 47.2 | 11.6 | 4.7 | 28.2 | 1.44 | 54 |
-| **in order, fast, guarded** | | 45.5 | 17.3 | 9.4 | 28.3 | 0.39 | 67 |
+| in order, fast, guarded | | 45.5 | 17.3 | 9.4 | 28.3 | 0.39 | 67 |
 | Rust's, SipHash | 1,000,000 names | 133.9 | 139.6 | 61.6 | 69.4 | 2.31 | 69 |
 | Rust's, fast | | 84.8 | 71.3 | 21.8 | 54.9 | 2.27 | 69 |
-| **in order, fast, guarded** | | 61.9 | 122.1 | 32.6 | 39.8 | 0.46 | 48 |
+| in order, fast, guarded | | 61.9 | 122.1 | 32.6 | 39.8 | 0.46 | 48 |
 
-- **Order costs time in searches:** 1.3 to 2.4 times that of Rust's table with the same hash, since an entry is one step further away. Inserting takes about as
-  long, and visiting a large map 4 to 5 times as fast. Against Rust's default, SipHash, all of it is faster. It takes a quarter to a half more memory at 10,000
-  entries, less at a million.
-- **The guard costs next to nothing.** 20,000 numbers made to collide, by someone who knows the secret, take 48 ms to insert without it and 0.4 ms with it.
-- Tried and dropped: one table of 8-byte places with half the hash in each. It found a number among a million in 20 ns instead of 32, but a miss took 24 instead
-  of 10, removing cost up to three times as much, and maps of 100 entries were 1.6 times as large.
+- **Keeping the order costs time in searches:** 1.3 to 2.4 times that of Rust's table with the same hash, since an entry is one step further away. Inserting takes
+  about as long, and visiting a large map a quarter to a fifth of the time. The type that keeps it will be a list of entries and a table of their numbers.
+- **The guard costs next to nothing.** 20,000 numbers made to collide, by someone who knows the secret, took 48 ms to insert without it and 0.4 ms with it, in
+  the map that keeps the order. It works on the bytes beside the places, which both have.
 
-**Keys** need `Key`, which builds on `Equal` and feeds the value to the hash. Until a struct can ask for one (macros, #30), its `impl` is written by hand.
+**Keys** need `Key`, which builds on `Equal` and feeds the value to the hash. A struct or an enum has it by itself if every part has it (*owner's;* #109).
 Floats have none, since NaN isn't equal to itself. A `Map<String, V>` is asked with a `&str`: `Key` has one associated type, what a key is looked up by.
 `map.at_or(key, 0)` gives a `&mut V` and adds a copy of the key if it is missing, so counting is one search. `counts.each(|word, n| …)` is a method of `Map`
 itself; `entries()` starts a chain, of a small view with `key` and `value`. A `Set<K>` is the same without values.
 
 ### The way to hashbrown's speed
 
-The owner, 2026-12-22: "Eventually we need to make hashbrown into a rok stdlib or a library". hashbrown is the table inside Rust's `HashMap`, so the rows
-"Rust's, fast" are hashbrown with our hash, and they are the mark to reach. `HashMap`'s time divided by our map's, so above 1 ours is faster:
+The owner, 2026-12-22: "Eventually we need to make hashbrown into a rok stdlib or a library".
 
-| Entries | Insert | Find | Miss | Remove, insert | Visit |
-|---|---|---|---|---|---|
-| 100 numbers; names | 0.8; 0.9 | 0.7; 0.8 | 0.9; 0.6 | 0.6; 0.9 | 2.0; 1.4 |
-| 10,000 numbers; names | 1.0; 1.0 | 0.5; 0.7 | 0.7; 0.5 | 1.0; 1.0 | 5.1; 3.7 |
-| 1,000,000 numbers; names | 0.9; 1.4 | 0.4; 0.6 | 0.5; 0.7 | 0.7; 1.4 | 7.9; 4.9 |
-
-1. **`Table<T>`, written in rok,** in the library's trusted module: hashbrown's idea, with the values in the table itself and no order. We write it from the
-   published design and don't translate its code ([inspiration.md](inspiration.md)). It is public, for whoever needs the fastest search and no order.
-2. **`Map` is a list of entries and a `Table` of their numbers,** so all work on the table's speed is in one place. The step from the table to the entry is the
-   price of order.
-3. **The marks,** on the workloads above, a rok release build against Rust's `-O3` with the same hash: `Table` within 10% of hashbrown on every operation, then
-   no slower. `Map` within the ratios above at first. Looking at a group with SIMD (#44) is the step after.
+1. **`Table<T>`, written in rok,** in the library's trusted module. We write it from the published design and don't translate its code
+   ([inspiration.md](inspiration.md)). It is public, for whoever brings a hash of their own.
+2. **`Map` is a `Table` of its entries,** and `Set` one of keys, so all work on speed is in one place.
+3. **The marks,** on the workloads above and with 100 entries, a rok release build against Rust's `-O3` with the same hash: within 10% of hashbrown on every
+   operation, then no slower. Looking at a group with SIMD (#44) is the step after.
 
 ## The allocator
 
@@ -243,7 +236,7 @@ them out. The last makes and drops binary trees.
 1. **`String` owns text and `&str` borrows it,** as in Rust. Both are always UTF-8 (*#112*). `&String` is accepted as `&str`. `str` has no size, so it is always
    behind a reference, like a slice.
 2. **A text in the source is a `&str`,** and lasts as long as the program. So a function without parameters may return one, which rule 8 of borrow.md has to
-   allow. **Where a `String` is needed it becomes one by itself, without allocating** (*open 3*): it points at the program's own bytes until it is changed.
+   allow. **Where a `String` is needed it becomes one by itself, without allocating** (*owner's*): it points at the program's own bytes until it is changed.
 
    ```rok
    struct User { name: String }
@@ -252,41 +245,42 @@ them out. The last makes and drops binary trees.
    ```
 
    A `&str` that isn't written there needs `text.copy()`, which allocates.
-3. **There is no plain length** (*open 4*). `text.len()` is an error that names the three answers:
+3. **`text.len()` counts bytes** (*owner's*), as in Rust and Go. The other two have names of their own (*names ours*):
 
    | You want | Write | For `"né👩‍🚀"` | Costs |
    |---|---|---|---|
-   | bytes, to store or send | `text.bytes().len()` | 14 | nothing |
+   | bytes, to store or send | `text.len()` | 14 | nothing |
    | characters, as Unicode counts | `text.chars().count()` | 5 | reads all of it |
    | what a person sees as one | `text.letters().count()` | 3 | reads all of it, by Unicode's tables |
 
-   `text.is_empty()` needs no such choice. `bytes()` is a `&[u8]`, so it has everything a slice has. `chars()` and `letters()` give one after another. Only a
+   `bytes()` is a `&[u8]`, so it has everything a slice has. `chars()` and `letters()` give one after another. Only a
    program that uses `letters()` contains its tables, and a newer Unicode may count differently.
 4. **A position is a number of bytes, an `i64`.** `find` gives one. `text[a..b]` is the piece between two, for the cost of a comparison at each end: 1.2 ns,
-   against 0.5 for a slice of bytes. **It stops the program if a position is inside a character** (*open 5*), as one past the end does. `text[i]` alone is an
+   against 0.5 for a slice of bytes. **It stops the program if a position is inside a character** (*owner's*), as one past the end does; `text.get(a..b)` gives `none` for both. `text[i]` alone is an
    error that suggests `bytes()[i]`.
 5. **To cut without positions:** `first_chars(n)` and `first_letters(n)` give at most so many, never half of one. `cut(":")` gives what is before and after the
    first `:`, or `none`; `strip_start("v")`, `strip_end("\n")` and `trim()` take pieces off the ends.
 6. **One character is a `char`,** written `'a'`, in four bytes. Where a `u8` is needed `'a'` is one, as `1` is whatever integer is needed. So `bytes[i] == ':'`
-   works; `'é'` there is an error. (*Ours.*)
+   works; `'é'` there is an error. (*The form is the owner's.*)
 7. **Equal means the same bytes.** `é` can be written as one character or two, and those differ. `<` goes by bytes, which is the order of the characters'
    numbers, not a dictionary's. `lower()` and `upper()` follow Unicode, and `lower_ascii()` changes only A to Z.
-8. **Bytes become text only through a check:** `String.from_utf8(bytes)?` fails with `TextError.NotText(position)`; `String.lossy(&bytes)` puts `�` for what is
+8. **Bytes become text only through a check:** `String.from_utf8(bytes)?` throws `TextError.NotText(position: …)`; `String.lossy(&bytes)` puts `�` for what is
    wrong. The check took 19 ns a KiB for ASCII and 600 ns for a mix of Polish and Japanese. A path is text, and #113 says what happens to a name that isn't
    UTF-8.
 
 **What tools need** (*names ours*): `split(",")`, `lines()` and `split_spaces()` give one piece after another; `find`, `find_last`, `contains`, `starts_with`,
-`replace_all`, `repeat`; `names.join(", ")`; `i64.parse(text)?`, which fails with `NumberError` and takes neither spaces nor `_`. Pieces are borrowed. A list of
+`replace_all`, `repeat`; `names.join(", ")`; `parse<i64>(text)?`, which throws `NumberError` and takes neither spaces nor `_`. Pieces are borrowed. A list of
 them would be a list of views, which borrow.md refuses for now, so there is one view for the common case, the line and where each field ends: `let row =
-line.fields(",");`, then `i64.parse(row[2])?`.
+line.fields(",");`, then `parse<i64>(row[2])?`.
 
 ### Values in text
 
 1. **`f"Hello, {name}"`** (*owner's*). In the braces stands any expression, texts included: `f"{names.join(", ")}"`. `{{` and `}}` are braces (*ours*). It ends
    on its line, like every text. The braces hold no comment.
-2. **What can stand there** has the trait `Show`, `trait Show { fn show(&self, out: &mut String); }`. Numbers, `bool`, `char` and texts have it. It writes at
+2. **What can stand there** has the trait `Show`, `trait Show { fn show(&self, out: &mut String); }`. Numbers, `bool`, `char` and texts have it, and a struct or an enum
+   by itself if every part has it (*owner's;* #109 has the rule and what it looks like). It writes at
    the end of `out` and gives nothing back, so nothing is made only to be copied.
-3. **How a number looks is a function, not a code** (*open 6*): `f"{price.fixed(2)}"`, `f"{name.pad_right(20)}|{n.hex()}"`. These give small views that have
+3. **How a number looks is a function, not a code** (*owner's*): `f"{price.fixed(2)}"`, `f"{name.pad_right(20)}|{n.hex()}"`. These give small views that have
    `Show`, so they allocate nothing. A `:` after the expression is reserved.
 4. **Where a `String` is needed,** one is made: room for the fixed text, 20 bytes for each integer and the length of each text, so usually one allocation.
    **Where a `&str` is needed,** as in `Fs.read_text(f"{folder}/a.txt")`, a `String` is made and lent until the statement ends. **Where a function takes
@@ -296,7 +290,7 @@ line.fields(",");`, then `i64.parse(row[2])?`.
    what `g` prints comes first. `show` can't fail. The values are lent until the call returns, so `out.push(f"{out}")` is `R0306`.
 6. **`print` needs a text to write into:** each thread keeps one, empties it into the output with one write, and uses it again. A `debug` inside a `show`, which
    may find it in use, makes one of its own.
-7. **Private and `secret`:** a text made with a private value is private, through the marks every type has. A `secret` in `f"…"` is an error (#60, #65).
+7. **A `secret` in `f"…"` is an error,** and so is a struct that holds one, unless it has a `Show` of its own. What a log line hides is up to logging (#60, #65).
 
 | `f"Hello, {name}: {id} is {age} years old"`, ns | As a new text | At the end of another |
 |---|---|---|
@@ -310,7 +304,7 @@ line.fields(",");`, then `i64.parse(row[2])?`.
 
 - **Syntax.** `f"` starts pieces: `f"Hello, {`, `}: {`, `}"`, with ordinary tokens between them. The lexer keeps a stack of open braces, at most 256 deep, only
   inside such a text. An unfinished one ends at the line's end, so a file can still be split at lines. New nodes: `Interpolated`, `Char`, and the range `a..b`,
-  in brackets, or in parentheses as the start of a chain: `(0..n).each(|i| …)`. `for` and `in` are reserved (question 7). `f` and `'` have meant an error so
+  in brackets, or in parentheses as the start of a chain, or in a `for` (#109). `f` and `'` have meant an error so
   far, so no program changes.
 - **Types.** `Box`, `Vec`, `Map`, `String`, `str` and `char` are names the library defines; the checker knows `str`, `char` and that a literal fits a `String`.
 - **Signatures.** Whether a struct owns, and whether it has a drop of its own, follow from its fields and are in its signature's hash. An edit in the body of
@@ -334,14 +328,14 @@ Small pull requests. Those in one row can be done side by side.
 |---|---|---|---|
 | 1a | `drop`, moves out of fields and the rule at `dead`, in MIR: validator, text, interpreter | `src/mir/{mod,validate,interp,print,parse}.rs` | |
 | 1b | `Raw<T>`, `alloc`, `grow`, `free` in MIR and interpreter; `quick` calls the runtime, which calls `malloc` | `src/mir/heap.rs`, new; `src/codegen/{quick,arm64/runtime.rs}` | |
-| 1c | Lexer and parser: `f"…"`, `'a'`, `a..b`; `rok fmt` | `src/syntax`, `src/fmt.rs`, `docs/syntax.md` | question 6 |
-| 2 | `owns` in signatures; the borrow checker's list of drops; early ends | `src/check/{signature,structs}.rs`, `src/borrow` | question 1 |
+| 1c | Lexer and parser: `f"…"`, `'a'`, `a..b`; `rok fmt` | `src/syntax`, `src/fmt.rs`, `docs/syntax.md` | |
+| 2 | `owns` in signatures; the borrow checker's list of drops; early ends | `src/check/{signature,structs}.rs`, `src/borrow` | borrow checking (#123) |
 | 3 | Lowering writes drops: scopes, exits, temporaries, assignments. With `Box` alone, by a built-in | `src/lower/drops.rs`, new | 1a, 1b, 2 |
-| 4a | `&str` and `char` as types; `bytes()`, `find`, cutting, comparing | `src/check/types.rs`, the library | 1c, questions 4, 5 |
+| 4a | `&str` and `char` as types; `bytes()`, `find`, cutting, comparing | `src/check/types.rs`, the library | 1c |
 | 4b | `drop_of`, and drops of deep structures by a list of work | `src/query/drops.rs`, new | 3 |
 | 5a | `Vec`, and lending it as a slice | the library, `src/check/checker.rs` | 4b, generics (#109) |
-| 5b | `String`, literals that become one, `String.from_utf8` | the library, `src/check/literal.rs` | 4a, 5a, question 3 |
-| 6a | `Table<T>`, against hashbrown; then `Map` and `Set`, with the hash and the guard | the library | 5a, traits, question 2 |
+| 5b | `String`, literals that become one, `String.from_utf8` | the library, `src/check/literal.rs` | 4a, 5a |
+| 6a | `Table<T>`, against hashbrown; then `Map` and `Set`, with the hash and the guard | the library | 5a, traits |
 | 6b | `Show`, `f"…"` | `src/check/text.rs`, `src/lower/text.rs`, new; the library | 5b, traits |
 | 7 | `split`, `lines`, `fields`, `join`, `parse`, `letters` | the library | 5b, closures (#110), views (#120) |
 | 8 | Our allocator, in place of `malloc` | the runtime's `unsafe` module | 5a; optimized by #115 |
@@ -366,35 +360,7 @@ threads, with `cd spike/memory && cargo run --release`. That is a workspace of i
 its tests check that no two blocks overlap. Memory is the process's physical footprint, so it runs on macOS only. Not measured: more than 2 threads, Linux, days
 of running, and rok code, of which there is none yet.
 
-## Questions for the owner
+## What the owner decided on 2026-12-22
 
-1. **`if archive { store(log); } else { print("kept"); } work();` gives `log` away in one branch only. When does the other branch drop it?**
-   - (a) **At the end of that branch, before `work()`. Recommended:** what happens is visible in the code, and costs nothing. If `log` is an open file, it
-     closes earlier than a Rust programmer expects.
-   - (b) At the end of the function, as in Rust: the program keeps a hidden yes-or-no for each such value, and checks it at the end.
-   - (c) An error: write `drop(log)` in the other branch. Nothing is hidden, but it is a line to write every time.
-2. **In which order does a map give its entries?** Programs come to rely on whatever it is.
-   - (a) **The order they were added. Recommended;** as in Python. The same on every run. Finding one entry takes 1.3 to 2.4 times as long as in (b), and going
-     through a large map about a quarter.
-   - (b) None promised, and different on every run, as in Rust: faster to search, but output changes from run to run unless you sort.
-   - (c) Sorted by key: always tidy, but searching a large map is slower (not measured), and keys need an order.
-3. **`User { name: "Ann" }`, where `name` is a `String`: may one write just that?**
-   - (a) **Yes. Recommended:** the text in the program is used as it is, so nothing is copied until it changes.
-   - (b) No: `"Ann".copy()`, as Rust's `"Ann".to_string()`. Every new text shows, but almost every struct with a text in it needs one.
-4. **What is `text.len()`?** `"né👩‍🚀"` has 14 bytes, 5 characters and 3 signs that a person sees.
-   - (a) **An error that shows the three ways to ask. Recommended:** no one gets the wrong number by accident. It could become (b) later without breaking a
-     program.
-   - (b) Bytes, as in Rust and Go: short and fast, and wrong for "at most 20 characters".
-   - (c) What a person sees, as in Swift: what beginners expect, but it reads the whole text each time.
-5. **`text[0..10]` cuts through the middle of an `é`. What happens?**
-   - (a) **The program stops and says where, as for a position past the end. Recommended;** as in Rust. `first_chars(10)` never does that.
-   - (b) The cut moves to the start of the character: never stops, but two pieces may no longer add up, and nobody notices.
-   - (c) Every cut gives a value that may be missing: safest, and every cut needs an `else`.
-6. **How does one say "two decimals" in a text?**
-   - (a) **`f"{price.fixed(2)}"`. Recommended:** ordinary functions, which the editor can list and you can write yourself. (b) can still be added.
-   - (b) `f"{price:.2}"`, as in Rust and Python: short and widely known, but a second little language to learn.
-7. **Is there a `for` loop?** You chose `each` as the normal way through a list. Rust programmers, and language models, write `for` without thinking.
-   - (a) **No. Recommended:** one way to write it, `users.each(|user| { … })`, and `(0..10).each(|i| { … })` to count. `break`, `continue`, `return` and `?`
-     work in both. `for` is a reserved word whose error shows the `each` to write, so (b) can still be added. What it can't do is give away a variable from
-     outside, as a closure can't.
-   - (b) Yes, `for user in users { … }`, as a second way to write the same `each`: familiar, but every list can then be gone through in two ways.
+Nothing is open. A map has no fixed order, and `text.len()` counts bytes: both against our recommendation. A literal becomes a `String` without a copy, a cut inside
+a character stops the program, `'a'` and `{price.fixed(2)}` are right, and there is a `for`. That the other branch drops at its end (rule 3) is ours.
