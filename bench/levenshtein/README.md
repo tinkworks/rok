@@ -59,7 +59,7 @@ Issue #77 quotes a chart of this benchmark whose post doesn't show the method. W
 | **Only random strings,** which share little, so a branch on "equal" is easy to predict | Half of the pairs are edited copies |
 | **One length:** a win on 8 letters says nothing about 4,000 | Two sets, never added together |
 | **Allocation in the timed function:** it measures `malloc` | Buffers are made once |
-| **Unchecked against checked arithmetic** | Rust is timed with overflow checks too, as rok always has them |
+| **Unchecked against checked arithmetic** | Rust is timed with overflow checks too, as rok has them in dev builds |
 | **An answer nobody checks** | One checksum for all languages, and `check` |
 
 ## Measured
@@ -104,7 +104,7 @@ program changed in one place, same machine and method, 23:42 to 23:43 UTC, load 
 
 (The last two rows' checked times are from 23:36 to 23:39 UTC, load 7 to 10.)
 
-For rok, whose bounds and overflow are always checked:
+For rok, whose bounds are always checked, and overflow in dev builds. Compare a release build with unchecked Rust:
 
 1. **Compare rok with "Rust, checked".** Its price here is 0 to 23% if the compiler proves the bounds, and 1.6 to 2 times if
    it doesn't. Proving `j < len` in such a loop also proves that `j + 1` can't overflow.
@@ -127,16 +127,16 @@ What they had to work around, or assume:
 |---|---|
 | Adding with wrap-around (`+%` is the design's example, and doesn't parse yet) | `add_wrapping`, six operations instead of one: replace it before timing `myers.rok` |
 | Part of a slice (`text[a..b]`) | The whole text, with a start and a length: more parameters, and bounds that are harder to prove |
-| Keeping or swapping `&mut` in variables (second-class borrows) | The two rows take turns as arguments of `next_row`. Rust's version needs a named lifetime for its swap |
+| Keeping or swapping `&mut` in variables (not in milestone 1) | The two rows take turns as arguments of `next_row`. Rust's version needs a named lifetime for its swap |
 | Program arguments | Constants in `main`; `long` is an edit of one line |
 | Constants (`const`) | Numbers written where they are used |
-| Struct fields that hold a slice (second-class borrows) | Up to eight parameters |
+| Struct fields that hold a slice (not in milestone 1) | Up to eight parameters |
 | `min` and a number from a `bool` | A function, and `if` |
 | `for`, and a loop over a slice | `while`: every index is checked unless the compiler proves its range |
 | Byte literals (`b'a'`) | `97` |
 
 **Assumed, not decided:** `alloc_array` gives zeros and takes its element type from the `let`; `.len()` and indexes are `i64`; `<<`
-drops the bits it shifts out, though overflow stops the program elsewhere (Myers' algorithm needs that); the number of bits to
+drops the bits it shifts out, though overflow stops a dev build elsewhere (Myers' algorithm needs that); the number of bits to
 shift by may be an `i64` when the value is a `u64`; a `u8` becomes an `i64` by itself in `let byte: i64 = text[k];`.
 
 ## Reproduce
