@@ -24,6 +24,8 @@ Each rule below is marked:
 
 - **Owner:** `+%` wraps in every build. Which other operators have such a form is **open**; recommended: `+%`, `-%`,
   `*%`, and no more until a program needs one.
+- **In a GPU kernel's release build nothing in this table stops,** and a failed conversion doesn't either: that they
+  aren't checked is the **owner's**, and [gpu.md](gpu.md) has the numbers that come out. This document is about the CPU.
 - **Ours: `<<` drops the bits that it shifts out,** without a stop, as in Rust: a shift moves bits.
 - **Ours: the low bits of a wide shift's count.** Release builds don't check, so the count is masked: that is what
   arm64 and x86 do for 32 and 64 bits, and it is never undefined. For `i8` and `i16` it costs an instruction.
@@ -84,6 +86,9 @@ What follows from it:
   it is for a negative `dot` that rounds to zero in `f16` or `bf16`. As
   `x + 0.0` is `x` for all other numbers, no zero's sign on the way can matter, so a back end may start from either
   zero and skip the running sums that a short list never fills.
+- **The last step for the small types:** a processor that can't add in `f16` or `bf16` may instead replace the bits
+  `0x8000` by 0 after rounding. That is a few instructions more for each call than adding 0.0 in `f32` before
+  rounding, and none for each element.
 - **NaN:** if an element or a product is one, or if both infinities meet, the answer is NaN; which one is not
   specified. A running sum can also overflow to infinity where the exact total would fit, and two of them with opposite
   signs then give NaN. A strict loop has the first problem too.
@@ -99,20 +104,20 @@ Nanoseconds for a million `f32` and for a million `f64` in memory, on one core:
 
 | | `f32` sum | `f32` dot | `f64` sum | `f64` dot |
 |---|---|---|---|---|
-| Strict loop | 745,511 | 1,017,188 | 737,104 | 1,118,729 |
-| W = 8 | 73,865 | 109,010 | 86,917 | 152,719 |
-| W = 16 | 44,438 | 77,177 | **79,281** | **152,594** |
-| W = 32 | **42,052** | **77,167** | 81,073 | 145,823 |
-| W = 64 | 42,573 | 98,885 | 87,781 | 198,740 |
+| Strict loop | 729,042 | 1,010,552 | 756,896 | 1,094,292 |
+| W = 8 | 74,313 | 108,083 | 93,656 | 152,292 |
+| W = 16 | 43,323 | 75,261 | **83,396** | **150,344** |
+| W = 32 | **41,490** | **73,521** | 83,552 | 146,573 |
+| W = 64 | 40,094 | 75,906 | 88,604 | 162,594 |
 
-- For 10,000 elements, which fit in the cache, the chosen W takes 254 ns against the loop's 7,412 (`f32` sum) and 1,352
-  against 10,721 (`f64` dot). For three elements, 4.8 ns against 2.7 (`f32` sum).
-- Blocks of 1024, 2048 and 4096 are within 7% of each other for the chosen W. 2048 `f64`s are 16 KiB, so a block of each
-  side of a `dot` fits in the first cache.
-- With W = 32, `f32`'s `dot` took 77,167 ns fused and 97,094 with a product rounded by itself, so fusing costs nothing
+- For 10,000 elements, which fit in the cache, the chosen W takes 270 ns against the loop's 7,393 (`f32` sum) and 1,328
+  against 10,878 (`f64` dot). For three elements, 8.3 ns against 2.7 (`f32` sum).
+- Blocks of 1024, 2048 and 4096 are within 10% of each other for the chosen W. 2048 `f64`s are 16 KiB, so a block of
+  each side of a `dot` fits in the first cache.
+- With W = 32, `f32`'s `dot` took 73,521 ns fused and 73,146 with a product rounded by itself, so fusing costs nothing
   here.
-- Measured on an Apple M3 Max on 2026-12-22, 02:39 UTC, 1-minute load 9, with a Rust program that isn't in the
-  repository: plain loops over arrays of W, `rustc -O` for arm64, the best of 9 runs. **x86_64 hasn't been measured.**
+- Measured on an Apple M3 Max on 2026-12-22, 10:51 UTC, 1-minute load 12.6 (other builds running), rustc 1.100.1, with
+  `cargo bench --bench sums`: plain loops over arrays of W, the best of 9 runs. **x86_64 hasn't been measured.**
   AVX2 has room for more running sums than these four vectors, so measure there before the first release fixes W.
 
 **Why `f32` for the two small types.** In `bf16` a running sum of ones stops at 256, where 256 + 1 rounds back to 256.

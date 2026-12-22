@@ -726,6 +726,16 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 `rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
 case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).
 
+## Sums
+
+`sums.rs` times `sum` and `dot` in the fixed groups of [docs/numbers.md](../docs/numbers.md) for several group and block sizes,
+against a loop in strict order, and first checks that the chosen sizes give the bits of `src/num/reduce.rs`. The numbers, and
+what was chosen from them, are in that document. On `x86_64`, where it hasn't been run, set `RUSTFLAGS="-C target-cpu=x86-64-v3"`:
+
+```bash
+cargo bench --bench sums
+```
+
 ## Memory and text
 
 `memory/map.rs` times, in Rust, a map that keeps the order of its entries beside `HashMap`, each with SipHash and with a fast keyed
