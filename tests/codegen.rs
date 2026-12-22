@@ -765,7 +765,7 @@ fn printing_goes_on_after_a_part_and_stops_the_program_when_it_fails() {
         // An error, and a write of nothing, which would go on for ever.
         for then in [-1, 0] {
             for works in [0, 1, 2, 5] {
-                let ended = run(Writes { most: 3, works, then });
+                let ended = run(Writes { most: 3, works, then, errors: None });
                 assert_eq!(ended.how, How::Exit(WRITE_FAILED.into()));
                 assert_eq!(ended.errors, b"error: the program's output can't be written\n");
                 assert_eq!(ended.output, expected.output[..ended.output.len()]);

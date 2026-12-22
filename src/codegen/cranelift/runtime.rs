@@ -125,6 +125,8 @@ impl Cranelift {
                 Rt::WriteFailed => self.made(store, symbol, used, &[], 0, |m, _| m.write_failed()),
                 Rt::WriteI64 => self.made(store, symbol, used, &[I64, I64, I64], 1, |m, a| m.write_i64(a)),
                 Rt::Write => self.made(store, symbol, used, &[I64, I64, I64], 1, |m, a| m.write_all(a)),
+                // Not reached: emit.rs refuses the function that calls it.
+                Rt::Debug => Err(Error::Debug),
                 Rt::Start => continue,
             }?;
             ids.extend(made);

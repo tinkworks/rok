@@ -624,6 +624,10 @@ impl<'t> Parser<'t> {
                 let of = self.arg(b, names)?;
                 b.print_i64(of);
             }
+            Token::Word("debug") => {
+                let of = self.arg(b, names)?;
+                b.debug(of);
+            }
             Token::Word("discard") => {
                 let of = self.arg(b, names)?;
                 b.discard(of);

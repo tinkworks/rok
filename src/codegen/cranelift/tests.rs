@@ -203,6 +203,25 @@ fn first(text: &str) -> Result<Vec<u8>, Error> {
     Ok(store.get(made.id).unwrap().bytes.to_vec())
 }
 
+#[test]
+fn a_release_build_refuses_debug() {
+    let made = first("fn main() {\n  debug 1i64\n  return\n}\n");
+    assert_eq!(made, Err(Error::Debug));
+    assert!(made.unwrap_err().to_string().contains("`debug`"));
+}
+
+#[test]
+fn a_refused_function_leaves_nothing_to_the_next() {
+    let refused = parse("fn main() {\n  debug 1i64\n  return\n}\n").unwrap();
+    let fine = parse("fn main() {\n  return\n}\n").unwrap();
+    let mut store = Artifacts::new(X86_64_LINUX);
+    let mut back = Cranelift::new(&store).unwrap();
+    for (p, ok) in [(&refused, false), (&fine, true), (&refused, false), (&refused, false), (&fine, true)] {
+        let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
+        assert_eq!(back.function(&mut store, symbols, p.bodies[0].0, &p.bodies[0].1).is_ok(), ok);
+    }
+}
+
 /// `main` with a local of `ty`, filled with `value`.
 fn with_local(ty: &str, value: &str) -> String {
     format!("fn main() {{\n  live _0: {ty}\n  _0 = fill {value}\n  return\n}}\n")

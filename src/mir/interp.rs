@@ -110,12 +110,36 @@ pub struct Run {
     /// The bytes of what it carried, if it left by an exit.
     pub carried: Vec<u8>,
     pub output: Vec<u8>,
+    /// What `debug` showed, which is no part of the output.
+    pub debugged: Debugged,
     pub steps: u64,
     /// If it stopped itself or was stopped, the calls that it was in the middle of, the first first. Of more than
     /// [`MAX_CALLS`], only the first and the last ones.
     pub calls: Vec<CallSite>,
     /// How many calls are left out in the middle of those.
     pub calls_left_out: u64,
+}
+
+/// What each `debug` showed, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Debugged {
+    text: Vec<u8>,
+    /// Where each is, and where its text ends.
+    places: Vec<(DefId, NodeId, usize)>,
+}
+
+impl Debugged {
+    /// The lines that a compiled program writes to its error output for them. `name` is a definition's symbol.
+    pub fn lines<N: std::fmt::Display>(&self, name: impl Fn(DefId) -> N) -> Vec<u8> {
+        let (mut out, mut start) = (Vec::new(), 0);
+        for &(def, node, end) in &self.places {
+            out.extend_from_slice(format!("debug at node {} of {}: ", node.0, name(def)).as_bytes());
+            out.extend_from_slice(self.text.get(start..end).unwrap_or_default());
+            out.push(b'\n');
+            start = end;
+        }
+        out
+    }
 }
 
 /// A call that hasn't returned: a node of a definition.
@@ -162,7 +186,7 @@ pub fn run_within(code: &dyn Code, target: &Target, limits: Limits, depth: u64, 
             })
         }
     };
-    Run { result, carried, output: it.output, steps: limits.steps - it.steps, calls, calls_left_out }
+    Run { result, carried, output: it.output, debugged: it.debugged, steps: limits.steps - it.steps, calls, calls_left_out }
 }
 
 /// More than each entry of a body's tables takes in [`Loaded`].
@@ -262,6 +286,7 @@ struct Interp<'c> {
     /// The most frames there may be.
     depth: u64,
     output: Vec<u8>,
+    debugged: Debugged,
     result: Vec<u8>,
 }
 
@@ -280,6 +305,7 @@ impl<'c> Interp<'c> {
             steps: limits.steps,
             depth: u64::MAX,
             output: Vec::new(),
+            debugged: Debugged::default(),
             result: Vec::new(),
         }
     }
@@ -617,7 +643,7 @@ impl<'c> Interp<'c> {
             }
             Op::Discard { .. } => return Ok(next),
             Op::Call { callee, args } | Op::CallInto { callee, args, .. } => return self.call(c, f, pc, callee, args),
-            Op::CallBuiltin { which, ty, args } => match self.builtin(c, f, which, ty, args)? {
+            Op::CallBuiltin { which, ty, args } => match self.builtin(c, f, inst.node, which, ty, args)? {
                 Some(v) => v,
                 None => return Ok(next),
             },
@@ -769,7 +795,7 @@ impl<'c> Interp<'c> {
         }
     }
 
-    fn builtin(&mut self, c: &Loaded<'_>, f: Frame, which: Builtin, ty: Ty, args: ArgsId) -> Do<Option<Val>> {
+    fn builtin(&mut self, c: &Loaded<'_>, f: Frame, node: NodeId, which: Builtin, ty: Ty, args: ArgsId) -> Do<Option<Val>> {
         let arg = *c.body.args(args, which.arity()).and_then(|a| a.first()).ok_or(INVALID)?;
         let v = self.val(c, f, arg)?;
         let (low, high) = words(v.bits);
@@ -787,6 +813,28 @@ impl<'c> Interp<'c> {
                 let text = format!("{}\n", low.cast_signed());
                 self.memory.reserve(&mut self.output, text.len())?;
                 self.output.extend_from_slice(text.as_bytes());
+                Ok(None)
+            }
+            Builtin::Debug => {
+                let ty = c.body.operand_ty(arg).ok_or(INVALID)?;
+                if ty == Ty::STR {
+                    self.work(high)?;
+                    let text = &mut self.debugged.text;
+                    self.memory.reserve(text, usize::try_from(high).map_err(|_| Halt::Memory)?)?;
+                    text.extend_from_slice(self.memory.bytes(Addr { buf: v.buf.ok_or(INVALID)?, at: low }, high)?);
+                } else {
+                    let shown = match ty {
+                        Ty::I64 => low.cast_signed().to_string(),
+                        Ty::BOOL => (low != 0).to_string(),
+                        _ => low.to_string(),
+                    };
+                    let text = &mut self.debugged.text;
+                    self.memory.reserve(text, shown.len())?;
+                    text.extend_from_slice(shown.as_bytes());
+                }
+                let end = self.debugged.text.len();
+                self.memory.reserve(&mut self.debugged.places, 1)?;
+                self.debugged.places.push((c.def, node, end));
                 Ok(None)
             }
             Builtin::AllocArray => {
@@ -1030,7 +1078,13 @@ mod tests {
         let p: Program = parse(text).unwrap();
         let mut it = Interp::new(&p, &Target::AARCH64_MACOS, limits);
         let end = it.start(p.def("main").unwrap(), &[]).and_then(|()| it.run());
-        let held = of(&it.frames) + of(&it.vals) + of(&it.slots) + of(&it.output) + it.memory.held();
+        let held = of(&it.frames)
+            + of(&it.vals)
+            + of(&it.slots)
+            + of(&it.output)
+            + of(&it.debugged.text)
+            + of(&it.debugged.places)
+            + it.memory.held();
         (end, held)
     }
 
@@ -1056,6 +1110,8 @@ mod tests {
             (main(deep), true),
             (main(&turns(5000, "print \"0123456789012345678901234567890123456789\"")), true),
             (main(&turns(1_000_000, "print \"0123456789012345678901234567890123456789\"")), false),
+            (main(&turns(5000, "debug \"0123456789012345678901234567890123456789\"")), true),
+            (main(&turns(1_000_000, "debug true")), false),
         ];
         for (text, returns) in programs {
             let (end, held) = held(&text, limits);

@@ -607,7 +607,14 @@ impl Gen {
                     }
                     self.put("; ");
                 }
-                let text = self.rng.pick(&["print(\"é\\n\"); ", "print(\"\"); ", "print_i64(1); "]);
+                let text = self.rng.pick(&[
+                    "print(\"é\\n\"); ",
+                    "print(\"\"); ",
+                    "print_i64(1); ",
+                    "debug(1); ",
+                    "debug(7u64 > 2); ",
+                    "debug(\"é\"); ",
+                ]);
                 self.put(text);
             }
         }
@@ -739,6 +746,7 @@ const FORMS: &[&str] = &[
     "*alloc_array(@)",
     "i64(@)",
     "print_i64(@)",
+    "debug(@)",
     "print(\"\")",
     "@.len()",
     "@.copy()",

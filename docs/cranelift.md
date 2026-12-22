@@ -121,6 +121,9 @@ test checks with 1, 2, 3, 8 and 64. `rok build --release` gives the functions in
 so moving a definition to another file changes no byte, and starts a thread for each 64 functions, at most 8 and at
 most as many as there are processors.
 
+`rok.rt.debug` is never called: a function with a `debug` is refused (`Error::Debug`), since no release build may have one
+([capabilities.md](capabilities.md), rule 7).
+
 ## The artifact
 
 `Cranelift::function` pushes the same `Artifact` as `quick`: the code, its relocations by symbol, the source map by

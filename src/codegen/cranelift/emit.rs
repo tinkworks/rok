@@ -654,6 +654,7 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
                 let v = self.widen(v, from);
                 self.runtime(Rt::PrintI64, &[v], 0);
             }
+            Builtin::Debug => self.fail(Error::Debug),
             Builtin::AllocArray => {
                 let w = self.alloc_array(arg, ty);
                 self.give(id, w);

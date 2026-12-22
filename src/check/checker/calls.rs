@@ -1,7 +1,7 @@
 //! Calls of functions and built-ins by name, and their arguments.
 
 use super::report::Why;
-use super::{CALLEE, Checker, NOTHING};
+use super::{CALLEE, Checker, NOTHING, quiet};
 use crate::check::Env;
 use crate::check::body::{Builtin, Expr, ExprId, ExprKind, List, Lossy};
 use crate::check::code::{Code, Diagnostic, Place};
@@ -104,8 +104,34 @@ impl<'a, E: Env<'a>> Checker<'_, 'a, E> {
                 let to = self.table.intern(TypeKind::Slice { elem: ALLOC });
                 self.table.intern(TypeKind::Ref { space: Space::Host, mutable: true, to })
             }
+            Builtin::Debug => {
+                if one {
+                    self.debugged(arg(self));
+                }
+                Ty::UNIT
+            }
             Builtin::ToI64 | Builtin::ToU64 | Builtin::Len | Builtin::Copy => unreachable!("not called by its name alone"),
         }
+    }
+
+    /// What `debug(…)` shows: any value one day, and so far what fits in a register, or a string.
+    fn debugged(&mut self, e: ExprId) {
+        if !self.sized(e) {
+            return;
+        }
+        let ty = self.default(e);
+        let shows = |ty| [Ty::I64, Ty::U64, Ty::BOOL, Ty::STR].contains(&ty);
+        if quiet(ty) || shows(ty) {
+            return;
+        }
+        let hint = match self.table.kind(ty) {
+            TypeKind::Ref { to, .. } if shows(to) => ": put `*` before it to read the value",
+            TypeKind::Struct(_) => ": show its fields, each with a `debug` of its own",
+            TypeKind::Ref { .. } | TypeKind::Array { .. } => ": show a part of it",
+            _ => "",
+        };
+        let message = format!("`debug` can show an integer, a `bool` or a string so far, found {}{hint}", self.describe(ty));
+        self.report(Diagnostic::new(Code::Mismatch, Place::whole(self.expr(self.tail(e)).node), message));
     }
 
     /// What `i64(…)` or `u64(…)` converts to `to`. A literal is of that type at once, so one that doesn't fit is

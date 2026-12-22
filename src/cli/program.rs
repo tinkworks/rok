@@ -235,6 +235,16 @@ impl Program {
         true
     }
 
+    /// Where a node of the tree of a function is, by its symbol: `path:line:column`. For the lines that `debug` writes.
+    pub(super) fn places(&mut self) -> impl Fn(&str, u32) -> Option<String> + Sync {
+        let (view, paths) = (self.db.sync(), &self.paths);
+        move |symbol, node| {
+            let def = functions(view).find(|&d| symbol_name(view.def_key(d).name) == symbol)?;
+            let (file, span) = view.node_span(def, NodeId(node))?;
+            Some(Sources { view, paths, left: None, open: HashMap::new() }.of(file).place(span).to_string())
+        }
+    }
+
     /// Makes the executable. `name` goes into its signature.
     pub(super) fn link(&mut self, name: &str, context: &mut Context) -> Result<Image, Exit> {
         let view = self.db.sync();
@@ -661,6 +671,15 @@ impl<'a> Stop<'a> {
         let (why, node) = rest.rsplit_once(" at node ")?;
         Some(Stop { why, node: node.parse().ok()?, symbol })
     }
+}
+
+/// How a line starts that `debug` writes: `debug at node NODE of SYMBOL: `, and then the value.
+pub(super) const DEBUG: &str = "debug at node ";
+
+/// The symbol and the node that such a start names.
+pub(super) fn debugged(start: &[u8]) -> Option<(&str, u32)> {
+    let (node, symbol) = std::str::from_utf8(start).ok()?.strip_prefix(DEBUG)?.strip_suffix(": ")?.split_once(" of ")?;
+    Some((symbol, node.parse().ok()?))
 }
 
 #[cfg(test)]

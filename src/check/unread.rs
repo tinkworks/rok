@@ -283,7 +283,7 @@ impl<'a> Unread<'_, 'a> {
             | ExprKind::Return(_)
             | ExprKind::Break(_)
             | ExprKind::Continue => true,
-            ExprKind::CallBuiltin { which, .. } => matches!(which, Builtin::Print | Builtin::PrintI64),
+            ExprKind::CallBuiltin { which, .. } => matches!(which, Builtin::Print | Builtin::PrintI64 | Builtin::Debug),
             _ => false,
         };
         let inside = || (from..i).rev().map(ExprId::new);

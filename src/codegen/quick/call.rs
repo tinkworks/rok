@@ -7,8 +7,8 @@ use super::{Emit, Error, Shape};
 use crate::check::{Ty, TypeKind};
 use crate::codegen::arm64::asm::{Int, Operand as By, Slot, Trap};
 use crate::codegen::arm64::encode::{Cond, Load, Store, W64, mov};
-use crate::codegen::arm64::reg::{Reg, SP, X0, X1, X17};
-use crate::codegen::arm64::runtime::Rt;
+use crate::codegen::arm64::reg::{Reg, SP, X0, X1, X2, X3, X4, X17};
+use crate::codegen::arm64::runtime::{Rt, Shown};
 use crate::mir::{ArgsId, Builtin, CalleeId, InstId, List, Local, LocalId, Op, Operand, Use};
 
 /// An argument on its way.
@@ -348,6 +348,26 @@ impl Emit<'_, '_> {
             Builtin::PrintI64 => {
                 self.put_in(X0, v.first);
                 self.a.call_runtime(Rt::PrintI64);
+            }
+            Builtin::Debug => {
+                let kind = match self.ty_of(arg) {
+                    Ty::I64 => Shown::Signed,
+                    Ty::BOOL => Shown::Bool,
+                    Ty::STR => Shown::Text,
+                    _ => Shown::Unsigned,
+                };
+                match v.second {
+                    Some(_) => self.put_both((X0, X1), v),
+                    None => self.put_in(X0, v.first),
+                }
+                self.a.constant(X2, kind as u64);
+                self.a.constant(X3, self.body.insts.get(id.index()).map_or(0, |i| i.node.0.into()));
+                let name = self.store.name(self.own);
+                let mut bytes = u32::try_from(name.len()).unwrap_or(0).to_le_bytes().to_vec();
+                bytes.extend_from_slice(name.as_bytes());
+                let name = self.a.data(&bytes);
+                self.a.address_of(X4, name);
+                self.a.call_runtime(Rt::Debug);
             }
             Builtin::AllocArray => {
                 let mut size = 0;
