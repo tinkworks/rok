@@ -15,6 +15,9 @@ use super::process::BASE;
 use crate::emulator;
 use crate::program::{MAIN, PANIC, Program, Rng, Step, function_name};
 
+/// The panic function, by the name the debugger knows the runtime's by.
+pub(crate) const FAIL: &str = "rok.rt.panic";
+
 /// One function: its code, and its text.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Function {
@@ -27,7 +30,13 @@ pub(crate) struct Function {
     pub(crate) prologue: (u32, u32, u16),
     pub(crate) epilogues: Vec<(u32, u32)>,
     pub(crate) frame: u32,
+    /// The instruction that failed checks of several places share, which is of no line.
+    shared: Option<u32>,
     pub(crate) text: String,
+    /// A patch put it elsewhere than where it was linked.
+    pub(crate) moved: bool,
+    /// It has no source, whatever its text.
+    pub(crate) hidden: bool,
     /// `None` for one without source, such as the runtime's.
     pub(crate) file: Option<usize>,
     /// Where its text starts in the file.
@@ -89,9 +98,34 @@ impl Function {
         self.code.extend(after);
     }
 
+    /// Another call on the same line, of what the last one gave.
+    pub(crate) fn call_on(&mut self, to: &str) {
+        self.call(BL, RelocKind::Call, to);
+    }
+
     fn call(&mut self, word: u32, kind: RelocKind, to: &str) {
         self.relocs.push((self.offset(), kind, to.to_string(), Rok));
         self.code.push(word);
+    }
+
+    /// `if n == 0 { return v; }`
+    pub(crate) fn return_early(&mut self) {
+        self.line_of("    if n == 0 { return v; }", &[0xb500_00d4, X0_FROM_X19]); // cbnz x20, .+24
+        self.ret();
+    }
+
+    /// A line that fails if `n` is 0. Give what this gives to `failures` at the end.
+    pub(crate) fn check(&mut self, text: &str) -> (usize, (u32, String, u32)) {
+        self.line_of(text, &[0]);
+        (self.code.len() - 1, self.marks.last().unwrap().clone())
+    }
+
+    /// `return g(v);`
+    pub(crate) fn end_with(&mut self, g: &str) {
+        self.line_of("    return g(v);", &[X0_FROM_X19]);
+        self.epilogue();
+        self.call(0x1400_0000, RelocKind::Call, g);
+        self.epilogues.last_mut().unwrap().1 = self.offset();
     }
 
     /// Restores x29 and x30, then the rest, with x21 and x22 beside what `tests/program` saves.
@@ -123,6 +157,9 @@ impl Function {
         if rng.below(2) == 0 {
             f.code.push(0xd100_43ff); // sub sp, sp, #16
             (f.prologue.1, f.frame) = (20, 64);
+        }
+        if rng.below(5) == 0 {
+            f.inlined(rng, before);
         }
         f.line("    let mut v = x; let n = x & 3;");
         f.code.extend([X19_FROM_X0, 0x9240_0414]);
@@ -220,15 +257,9 @@ impl Function {
                     f.code.extend([movz(9, 1), 0x8b09_0273]);
                 }
                 8 | 9 => {
-                    // Two instructions of another function's text.
-                    let g = &before[rng.below(before.len())];
-                    let from = g.marks[rng.below(g.marks.len())].clone();
                     f.line("    v = inlined(v);");
                     f.code.push(0xd503_201f);
-                    if from.1 == g.name {
-                        f.marks.push((f.offset(), from.1, from.2));
-                        f.code.extend([movz(9, 3), 0x8b09_0273]);
-                    }
+                    f.inlined(rng, before);
                 }
                 _ => {
                     f.line("    v *= 3;");
@@ -237,25 +268,46 @@ impl Function {
             }
         }
         if rng.below(4) == 0 {
-            f.line("    return g(v);");
-            f.code.push(X0_FROM_X19);
-            f.epilogue();
-            let g = before[rng.below(before.len())].name.clone();
-            f.call(0x1400_0000, RelocKind::Call, &g);
-            f.epilogues.last_mut().unwrap().1 = f.offset();
+            f.end_with(&before[rng.below(before.len())].name);
         } else {
             f.line("    v");
             f.code.push(X0_FROM_X19);
             f.line("}");
             f.ret();
         }
-        // After the last return: the call is the last instruction, so it returns to the next function's address.
-        for (test, (_, of, source)) in panics {
-            f.code[test] = 0xb400_0014 | (u32_of(f.code.len() - test) << 5); // cbz x20
-            f.marks.push((f.offset(), of, source));
-            f.call(BL, RelocKind::Call, PANIC);
-        }
+        f.failures(&panics);
         f
+    }
+
+    /// Two instructions of another function's text.
+    fn inlined(&mut self, rng: &mut Rng, before: &[Function]) {
+        let g = &before[rng.below(before.len())];
+        let from = g.marks[rng.below(g.marks.len())].clone();
+        if from.1 == g.name {
+            self.marks.push((self.offset(), from.1, from.2));
+            self.code.extend([movz(9, 3), 0xd503_201f]);
+        }
+    }
+
+    /// Where failed checks go, after the last return: each is an instruction and its mark. As the back end does it, all
+    /// share the first one's call, which then is of no place. It may be the last instruction, so that it returns to
+    /// the next function's address.
+    pub(crate) fn failures(&mut self, checks: &[(usize, (u32, String, u32))]) {
+        for (i, (test, (_, of, source))) in checks.iter().enumerate() {
+            self.code[*test] = 0xb400_0014 | (u32_of(self.code.len() - test) << 5); // cbz x20
+            self.marks.push((self.offset(), of.clone(), *source));
+            self.code.push(movz(1, *source));
+            if i > 0 {
+                let back = u32_of(self.code.len()) - self.shared.unwrap() / 4;
+                self.code.push(0x1800_0000 - back); // b
+                continue;
+            }
+            if checks.len() > 1 {
+                self.shared = Some(self.offset());
+                self.marks.push((self.offset(), self.name.clone(), 0));
+            }
+            self.call(BL, RelocKind::Call, FAIL);
+        }
     }
 
     /// Back to `top` until x21 is 0.
@@ -285,7 +337,8 @@ impl Function {
     fn with(mut self, store: &Artifacts, a: &Artifact<'_>) -> Self {
         self.code = a.bytes.as_chunks().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         let origin = |s| if store.name(s).starts_with('_') { Origin::System } else { Rok };
-        self.relocs = a.relocs.iter().map(|r| (r.offset, r.kind, store.name(r.target).to_string(), origin(r.target))).collect();
+        let name = |s| if store.name(s) == PANIC { FAIL } else { store.name(s) };
+        self.relocs = a.relocs.iter().map(|r| (r.offset, r.kind, name(r.target).to_string(), origin(r.target))).collect();
         let p = a.prologue.unwrap();
         self.prologue = (p.frame_at, p.end, p.saved);
         self.epilogues = a.epilogues.iter().map(|e| (e.start, e.end)).collect();
@@ -361,7 +414,7 @@ impl Linked {
         let moved: Vec<bool> = functions.iter().map(|_| rng.below(5) == 0).collect();
         let mut files: Vec<File> = ["/w/one.rok", "/w/two.rok"].map(|path| File { path: path.into(), text: "// é\n\n".into() }).to_vec();
         for f in &mut functions {
-            if f.name == PANIC || f.name != MAIN && rng.below(6) == 0 {
+            if f.name == FAIL || f.name != MAIN && rng.below(6) == 0 {
                 continue;
             }
             let file = rng.below(2);
@@ -380,7 +433,7 @@ impl Linked {
         main.marks = [(0, 0), (16, 16), (24, 37), (68, 63)].map(|(code, source)| (code, MAIN.to_string(), source)).to_vec();
         let main = main.with(all, &of(MAIN));
         // A panic as the runtime's: `brk #1`.
-        let mut panic = Function { name: PANIC.to_string(), ..Function::default() }.with(all, &of(PANIC));
+        let mut panic = Function { name: FAIL.to_string(), ..Function::default() }.with(all, &of(PANIC));
         panic.code.truncate(3);
         panic.code.push(0xd420_0020);
         panic.relocs.clear();
@@ -396,12 +449,23 @@ impl Linked {
         functions.extend(Self::start(&all));
         change(&mut functions);
         let mut file = File { path: "/w/one.rok".into(), text: String::new() };
-        for f in functions.iter_mut().filter(|f| f.name != PANIC) {
+        for f in functions.iter_mut().filter(|f| f.name != FAIL && !f.hidden) {
             (f.file, f.start) = (Some(0), u32_of(file.text.len()));
             file.text.push_str(&f.text);
         }
-        let moved = vec![false; functions.len()];
+        let moved: Vec<bool> = functions.iter().map(|f| f.moved).collect();
         Self::link(functions, vec![file], &moved, p)
+    }
+
+    /// The same with other functions.
+    pub(crate) fn changed(&self, change: impl FnOnce(&mut Vec<Function>)) -> Self {
+        let program = Program { functions: vec![Vec::new(); 2], data: Vec::new(), message: "héllo\n".into() };
+        Self::plain(&program, |functions| {
+            for f in functions.iter_mut().filter(|f| f.name != MAIN && f.name != FAIL) {
+                *f = Function { file: None, ..self.named(&f.name).clone() };
+            }
+            change(functions);
+        })
     }
 
     pub(crate) fn link(mut functions: Vec<Function>, files: Vec<File>, moved: &[bool], p: &Program) -> Self {
@@ -447,7 +511,9 @@ impl Linked {
         });
         let places: HashMap<&str, u64> = self.functions.iter().map(|f| (f.name.as_str(), f.at)).collect();
         let place = |name: &str| places.get(name).copied();
-        Map::new(self.stores.clone(), &self.ids, self.files.clone(), definitions, place).unwrap()
+        Map::new(self.stores.clone(), &self.ids, self.files.clone(), definitions, place)
+            .unwrap()
+            .with_starts(|text| (0..=u32_of(text.len())).collect())
     }
 
     pub(crate) fn named(&self, name: &str) -> &Function {
@@ -467,6 +533,11 @@ impl Linked {
         let f = self.named(of);
         let text = &self.files[f.file?].text[..(f.start + source) as usize];
         Some((f.file?, u32_of(text.matches('\n').count() + 1)))
+    }
+
+    /// The same, for a step or a breakpoint: `None` for what is of no line.
+    pub(crate) fn stops(&self, i: usize, offset: u32) -> Option<At> {
+        self.line(i, offset).filter(|_| self.functions[i].shared != Some(offset))
     }
 
     /// Where a breakpoint on a line has to stop, and which line that is, by looking at every instruction.
@@ -489,7 +560,7 @@ impl Linked {
                     }
                     continue;
                 }
-                let at = self.line(i, offset).unwrap();
+                let Some(at) = self.stops(i, offset) else { continue };
                 if at.1 >= line && !given.contains(&at) {
                     given.push(at);
                     found.push((at, f.at + u64::from(offset.max(f.body()))));

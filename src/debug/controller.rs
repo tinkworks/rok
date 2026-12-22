@@ -82,20 +82,28 @@ pub struct Stack {
 /// What to do at a temporary breakpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Then {
-    /// The step is done.
+    /// The step is done, once there is a line to show.
     Done,
     /// The instruction here goes to an address that only a register holds: run it and look.
     Follow,
     /// Look for the ways out of the line again, from here.
     Again,
+    /// The step's activation is over: it has returned to a caller without source, or is about to become another function
+    /// by a tail call. The breakpoints in it would count for a later activation in the same place, so they go, and the
+    /// step is done in the nearest caller with source.
+    Left,
 }
 
 /// A breakpoint of a step. It counts only in the activation it was meant for, which its frame pointer tells: other
-/// activations and threads that get here run on. That takes no memory read.
+/// activations and threads that get here run on. That takes no memory read. Two activations can have one frame pointer, but
+/// not at once: `Then::Left` ends the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Temporary {
     at: u64,
     frame_pointer: u64,
+    /// For the start of a function that the line calls: where that call returns to. Another function that the line calls
+    /// may go to the same one by a tail call, in the same place of the stack. This takes one read.
+    back: Option<u64>,
     then: Then,
 }
 
@@ -134,6 +142,10 @@ pub struct Controller<P> {
     planted: HashMap<u64, u32>,
     temporary: Vec<Temporary>,
     step: Option<Step>,
+    /// The thread the last action was for.
+    acting: Option<ThreadId>,
+    /// The threads that haven't run since the user was shown where they stand, so a breakpoint there is no news.
+    shown: Vec<ThreadId>,
     /// Something that happened before `wait` was called.
     ready: Option<Event>,
 }
@@ -157,6 +169,8 @@ impl<P: Process> Controller<P> {
             planted: HashMap::new(),
             temporary: Vec::new(),
             step: None,
+            acting: None,
+            shown: Vec::new(),
             ready: None,
         }
     }
@@ -177,15 +191,39 @@ impl<P: Process> Controller<P> {
         self.process.pauser()
     }
 
-    /// Lets go of the process, which runs on without breakpoints.
+    /// Lets go of the process, which runs on without breakpoints. If one can't be taken out, the process is kept, since it
+    /// would end there. Another call tries again.
     pub fn detach(&mut self) -> Result<(), ProcessError> {
-        self.finish()?;
+        self.step = None;
+        self.temporary.clear();
         self.breakpoints.clear();
         self.by_file.clear();
-        for (at, _) in std::mem::take(&mut self.planted) {
-            self.process.clear_breakpoint(at)?;
+        let mut done = Ok(());
+        let planted: Vec<u64> = self.planted.keys().copied().collect();
+        for at in planted {
+            match self.process.clear_breakpoint(at) {
+                Ok(()) => drop(self.planted.remove(&at)),
+                Err(e) => done = done.and(Err(e)),
+            }
         }
+        done?;
         self.process.detach()
+    }
+
+    /// Stops the process, whatever it was running for. False if it has ended.
+    pub fn halt(&mut self) -> Result<bool, ProcessError> {
+        self.process.pauser().pause();
+        let there = !matches!(self.process.wait()?, Stop::Exited(_));
+        if !there {
+            self.ended();
+        }
+        Ok(there)
+    }
+
+    /// There is nothing left to take breakpoints out of.
+    fn ended(&mut self) {
+        self.temporary.clear();
+        self.planted.clear();
     }
 
     pub fn kill(&mut self) -> Result<(), ProcessError> {
@@ -207,15 +245,18 @@ impl<P: Process> Controller<P> {
                 self.planted.insert(at, count.saturating_sub(1));
                 Ok(())
             }
+            // If this fails, `planted` still has it: the program runs on when it gets there, and `detach` tries again.
             Some(_) => {
+                self.process.clear_breakpoint(at)?;
                 self.planted.remove(&at);
-                self.process.clear_breakpoint(at)
+                Ok(())
             }
             None => Ok(()),
         }
     }
 
-    /// Replaces a file's breakpoints by one at each of `lines`, and says where they are, in the same order.
+    /// Replaces a file's breakpoints by one at each of `lines`, and says where they are, in the same order. An error
+    /// leaves them as they were.
     pub fn set_breakpoints(&mut self, file: usize, lines: &[u32]) -> Result<Vec<Resolved>, ProcessError> {
         let mut new = Vec::new();
         let mut resolved = Vec::new();
@@ -228,30 +269,48 @@ impl<P: Process> Controller<P> {
             new.push((id, addresses.iter().map(|at| at.wrapping_add(self.slide)).collect::<Vec<u64>>()));
         }
         // The new ones first, so that one that stays isn't taken out and put back.
-        for (id, addresses) in &new {
-            for at in addresses {
-                self.plant(*at)?;
-                self.breakpoints.entry(*at).or_default().push(*id);
+        let mut set = Vec::new();
+        for (id, at) in new.iter().flat_map(|(id, all)| all.iter().map(|at| (*id, *at))) {
+            if let Err(e) = self.plant(at) {
+                self.forget(set);
+                return Err(e);
             }
+            self.breakpoints.entry(at).or_default().push(id);
+            set.push((id, at));
         }
-        for (id, addresses) in self.by_file.insert(file, new).unwrap_or_default() {
-            for at in addresses {
-                if let Some(ids) = self.breakpoints.get_mut(&at) {
-                    ids.retain(|other| *other != id);
-                    if ids.is_empty() {
-                        self.breakpoints.remove(&at);
-                    }
-                }
-                self.unplant(at)?;
-            }
-        }
+        let old = self.by_file.insert(file, new).unwrap_or_default();
+        self.forget(old.into_iter().flat_map(|(id, all)| all.into_iter().map(move |at| (id, at))));
         Ok(resolved)
+    }
+
+    /// Takes out breakpoints of the user's. One that the process won't take out is no longer the user's all the same, and
+    /// the program runs on when it gets there.
+    fn forget(&mut self, all: impl IntoIterator<Item = (BreakpointId, u64)>) {
+        for (id, at) in all {
+            if let Some(ids) = self.breakpoints.get_mut(&at) {
+                ids.retain(|other| *other != id);
+                if ids.is_empty() {
+                    self.breakpoints.remove(&at);
+                }
+            }
+            let _ = self.unplant(at);
+        }
     }
 
     /// Lets the program run until `action` is done or something else stops it, which `wait` then tells.
     pub fn start(&mut self, thread: ThreadId, action: Action) -> Result<(), ProcessError> {
+        let started = self.begin(thread, action);
+        if started.is_err() {
+            // Nothing runs, so nothing may be left of it.
+            let _ = self.finish();
+        }
+        started
+    }
+
+    fn begin(&mut self, thread: ThreadId, action: Action) -> Result<(), ProcessError> {
         self.finish()?;
         self.ready = None;
+        self.acting = Some(thread);
         if action != Action::Continue {
             let registers = self.process.registers(thread)?;
             let position = self.position(&registers)?;
@@ -261,7 +320,20 @@ impl<P: Process> Controller<P> {
                 return Ok(());
             }
         }
-        self.process.run(Some(thread))
+        self.resume(Some(thread))
+    }
+
+    /// Lets every thread run: past a breakpoint those that the user was shown there, and `also`.
+    fn resume(&mut self, also: Option<ThreadId>) -> Result<(), ProcessError> {
+        let mut pass = std::mem::take(&mut self.shown);
+        pass.extend(also.filter(|t| !pass.contains(t)));
+        self.process.run(&pass)
+    }
+
+    fn show(&mut self, thread: ThreadId) {
+        if !self.shown.contains(&thread) {
+            self.shown.push(thread);
+        }
     }
 
     /// Starts a step to another line. True if it is done already, or something else has happened.
@@ -275,7 +347,7 @@ impl<P: Process> Controller<P> {
             }
             if let Some(own) = at.own {
                 let body_at = f.body_at();
-                self.temporary(body_at, own, Then::Done)?;
+                self.temporary(body_at, own, None, Then::Done)?;
                 return Ok(false);
             }
             if self.one(thread)? {
@@ -284,13 +356,13 @@ impl<P: Process> Controller<P> {
             registers = self.process.registers(thread)?;
             at = self.position(&registers)?;
             if at.code == Some((index, body)) {
-                self.ready = Some(Event::Stopped(thread, Reason::Step));
-                return Ok(true);
+                return self.arrive(thread, &registers);
             }
         }
         let here = at.code.and_then(|(index, offset)| Some((self.program.function(index)?, offset)));
-        match here.filter(|(f, _)| self.program.has_source(f)).map(|(f, offset)| self.program.line(&f, offset)) {
-            Some(line) => {
+        let line = here.map(|(f, offset)| (self.program.has_source(&f), self.program.line(&f, offset)));
+        match line.filter(|(source, line)| *source || line.is_some()) {
+            Some((_, line)) => {
                 self.step = Some(Step { thread, into, line });
                 return self.plan_line(&at, &registers);
             }
@@ -303,6 +375,7 @@ impl<P: Process> Controller<P> {
     /// Runs one instruction. True if that ended in something that `ready` now holds: a breakpoint on the next
     /// instruction counts as reached.
     fn one(&mut self, thread: ThreadId) -> Result<bool, ProcessError> {
+        self.shown.retain(|t| *t != thread);
         self.process.step(thread)?;
         let event = match self.process.wait()? {
             Stop::Stepped(t) if t == thread => {
@@ -326,21 +399,47 @@ impl<P: Process> Controller<P> {
         let mut found = Vec::new();
         let mut returns = false;
         if let Some(f) = self.program.function(index) {
-            let line = Lines { program: &self.program, f: &f, step: &step, start };
+            let line = Lines { program: &self.program, f: &f, step: &step, start, slide: self.slide };
             returns = line.exits(position, &mut found);
         }
-        // The thread goes past the breakpoint it stands at, so an instruction to follow can't wait for one.
+        // The thread goes past the breakpoint it stands at, so what is to be done at this instruction can't wait for one.
         let here = registers.pc.wrapping_sub(self.slide);
-        if found.iter().any(|t| t.then == Then::Follow && t.at == here) {
-            return self.follow(step.thread, registers);
+        match found.iter().find(|t| t.at == here).map(|t| t.then) {
+            Some(Then::Follow) => return self.follow(step.thread, registers),
+            Some(Then::Left) => return self.leave(position, registers),
+            _ => {}
         }
         for t in found {
-            self.temporary(t.at, t.frame_pointer, t.then)?;
+            self.temporary(t.at, t.frame_pointer, t.back, t.then)?;
         }
         if returns {
-            self.plan_return(position, registers)?;
+            let then = if self.has_source_at(position.back) { Then::Done } else { Then::Left };
+            if position.back != 0 {
+                self.temporary(position.back.wrapping_sub(self.slide), position.caller, None, then)?;
+            }
         }
         Ok(false)
+    }
+
+    /// The step's activation is over. False: the step isn't, until the nearest caller with source goes on.
+    fn leave(&mut self, position: &Position, registers: &Registers) -> Result<bool, ProcessError> {
+        self.finish()?;
+        self.plan_return(position, registers)?;
+        Ok(false)
+    }
+
+    /// The thread is where the step may end. It does if there is a line to show, which `ready` then says, with true. If
+    /// not, inlined code without source is here, and the step goes on to the first line after it.
+    fn arrive(&mut self, thread: ThreadId, registers: &Registers) -> Result<bool, ProcessError> {
+        let here = self.program.find(registers.pc.wrapping_sub(self.slide));
+        if here.is_none_or(|(f, offset)| self.program.line(&f, offset).is_some()) {
+            self.ready = Some(Event::Stopped(thread, Reason::Step));
+            return Ok(true);
+        }
+        self.finish()?;
+        self.step = Some(Step { thread, into: false, line: None });
+        let position = self.position(registers)?;
+        self.plan_line(&position, registers)
     }
 
     /// Plants a breakpoint where the nearest caller with source goes on. Without one, the program just runs.
@@ -363,7 +462,7 @@ impl<P: Process> Controller<P> {
         if to.0 == 0 {
             return Ok(());
         }
-        self.temporary(to.0.wrapping_sub(self.slide), to.1, Then::Done)
+        self.temporary(to.0.wrapping_sub(self.slide), to.1, None, Then::Done)
     }
 
     /// Whether the call that returns to `back` is in a function with source.
@@ -373,8 +472,8 @@ impl<P: Process> Controller<P> {
     }
 
     /// `at` is before the slide.
-    fn temporary(&mut self, at: u64, frame_pointer: u64, then: Then) -> Result<(), ProcessError> {
-        let new = Temporary { at: at.wrapping_add(self.slide), frame_pointer, then };
+    fn temporary(&mut self, at: u64, frame_pointer: u64, back: Option<u64>, then: Then) -> Result<(), ProcessError> {
+        let new = Temporary { at: at.wrapping_add(self.slide), frame_pointer, back, then };
         if !self.temporary.contains(&new) {
             self.plant(new.at)?;
             self.temporary.push(new);
@@ -385,25 +484,28 @@ impl<P: Process> Controller<P> {
     /// Ends the step, if there is one.
     fn finish(&mut self) -> Result<(), ProcessError> {
         self.step = None;
+        let mut done = Ok(());
         while let Some(t) = self.temporary.pop() {
-            self.unplant(t.at)?;
+            done = done.and(self.unplant(t.at));
         }
-        Ok(())
+        done
     }
 
     /// Goes on after `Event::Paused`, as if nothing had happened.
     pub fn go_on(&mut self) -> Result<(), ProcessError> {
-        self.process.run(None)
+        self.resume(None)
     }
 
-    /// Gives up the action after `Event::Paused`: the program stays stopped here. Gives the thread to show.
+    /// Gives up the action after `Event::Paused`: the program stays stopped here. Gives the thread to show: the one the
+    /// action was for, if it is still there.
     pub fn stay(&mut self) -> Result<Option<ThreadId>, ProcessError> {
-        let stepping = self.step.map(|s| s.thread);
         self.finish()?;
-        Ok(match stepping {
-            Some(thread) => Some(thread),
-            None => self.process.threads()?.first().copied(),
-        })
+        let all = self.process.threads()?;
+        let thread = self.acting.filter(|t| all.contains(t)).or(all.first().copied());
+        if let Some(thread) = thread {
+            self.show(thread);
+        }
+        Ok(thread)
     }
 
     /// Blocks until the program stops for a reason of the user's, or ends.
@@ -423,10 +525,10 @@ impl<P: Process> Controller<P> {
                     Stop::Exited(exit) => Event::Exited(exit),
                 },
             };
-            if matches!(event, Event::Exited(_)) {
-                // There is nothing left to take breakpoints out of.
-                self.temporary.clear();
-                self.planted.clear();
+            match event {
+                Event::Exited(_) => self.ended(),
+                Event::Stopped(thread, _) => self.show(thread),
+                Event::Paused => {}
             }
             self.finish()?;
             return Ok(event);
@@ -440,27 +542,29 @@ impl<P: Process> Controller<P> {
             return Ok(Some(Event::Stopped(thread, Reason::Breakpoint(ids.clone()))));
         }
         let mine = |t: &&Temporary| (t.at, t.frame_pointer) == (registers.pc, registers.frame_pointer());
-        let hit = self.temporary.iter().find(mine).copied().filter(|_| self.step.is_none_or(|s| s.thread == thread));
-        match hit.map(|t| t.then) {
-            None => {
-                self.process.run(Some(thread))?;
-                return Ok(None);
-            }
-            Some(Then::Done) => return Ok(Some(Event::Stopped(thread, Reason::Step))),
-            Some(Then::Follow) => {
-                if self.follow(thread, &registers)? {
-                    return Ok(None);
-                }
-            }
+        // Threads have stacks of their own, so another thread's frame pointer never fits.
+        let mut hits: Vec<Temporary> = self.temporary.iter().filter(mine).copied().collect();
+        if hits.iter().any(|t| t.back.is_some()) {
+            let (_, back) = self.record(registers.frame_pointer())?;
+            hits.retain(|t| t.back.is_none_or(|b| b == back));
+        }
+        let over = match hits.first().map(|t| t.then) {
+            None => false,
+            Some(Then::Done) => self.arrive(thread, &registers)?,
+            Some(Then::Follow) => self.follow(thread, &registers)?,
             Some(Then::Again) => {
                 self.unplant_all()?;
                 let position = self.position(&registers)?;
-                if self.look_again(thread, &position, &registers)? {
-                    return Ok(None);
-                }
+                self.look_again(thread, &position, &registers)?
             }
+            Some(Then::Left) => {
+                let position = self.position(&registers)?;
+                self.leave(&position, &registers)?
+            }
+        };
+        if !over {
+            self.resume(Some(thread))?;
         }
-        self.process.run(Some(thread))?;
         Ok(None)
     }
 
@@ -493,15 +597,11 @@ impl<P: Process> Controller<P> {
         }
         let mut registers = self.process.registers(thread)?;
         // A function that a patch moved has only a branch to it at its address.
-        if self.program.find(registers.pc.wrapping_sub(self.slide)).is_none() {
-            let mut word = [0; 4];
-            self.process.read(Space::Host, registers.pc, &mut word)?;
-            if matches!(flow(u32::from_le_bytes(word)), Flow::Jump(_)) {
-                if self.one(thread)? {
-                    return Ok(true);
-                }
-                registers = self.process.registers(thread)?;
+        if self.program.find(registers.pc.wrapping_sub(self.slide)).is_none() && self.is_moved(registers.pc)? {
+            if self.one(thread)? {
+                return Ok(true);
             }
+            registers = self.process.registers(thread)?;
         }
         let position = self.position(&registers)?;
         // A jump table. At offset 0 it would be a tail call to itself.
@@ -512,8 +612,10 @@ impl<P: Process> Controller<P> {
         let entered = entered.filter(|f| self.program.has_source(f)).map(|f| f.body_at());
         match entered.filter(|_| self.step.is_some_and(|s| s.into)) {
             // Its frame record will be right below the stack pointer it starts with.
-            Some(body) => self.temporary(body, registers.sp.wrapping_sub(16), Then::Done)?,
-            None if calls => self.temporary(before.pc.wrapping_add(4).wrapping_sub(self.slide), before.frame_pointer(), Then::Again)?,
+            Some(body) => self.temporary(body, registers.sp.wrapping_sub(16), None, Then::Done)?,
+            None if calls => {
+                self.temporary(before.pc.wrapping_add(4).wrapping_sub(self.slide), before.frame_pointer(), None, Then::Again)?;
+            }
             None => self.plan_return(&from, before)?,
         }
         Ok(false)
@@ -528,6 +630,13 @@ impl<P: Process> Controller<P> {
         Ok((u64::try_from(low).unwrap_or(0), strip(u64::try_from(high).unwrap_or(0))))
     }
 
+    /// Whether a function was at `pc` before a patch moved it: only a branch to it is there now.
+    fn is_moved(&mut self, pc: u64) -> Result<bool, ProcessError> {
+        let mut word = [0; 4];
+        self.process.read(Space::Host, pc, &mut word)?;
+        Ok(matches!(flow(u32::from_le_bytes(word)), Flow::Jump(_)))
+    }
+
     fn position(&mut self, registers: &Registers) -> Result<Position, ProcessError> {
         let found = self.program.find(registers.pc.wrapping_sub(self.slide));
         let code = found.map(|(f, offset)| (f.index, offset));
@@ -540,9 +649,10 @@ impl<P: Process> Controller<P> {
         let record = self.record(now);
         if framed.is_none() {
             // Code we know nothing of. If x30 leads back to one of our functions, it has a frame only if its record
-            // holds the same address: two calls at one place can't be both of this code and of ours.
+            // holds the same address: one call can't be both of this code and of ours. The branch at a moved function's old
+            // address can, when that function called itself, and has no frame either.
             let ours = link.wrapping_sub(self.slide).checked_sub(4).is_some_and(|at| self.program.find(at).is_some());
-            if ours && record.as_ref().map(|(_, back)| *back) != Ok(link) {
+            if ours && (record.as_ref().map(|(_, back)| *back) != Ok(link) || self.is_moved(registers.pc)?) {
                 return Ok(without);
             }
         }
@@ -589,6 +699,7 @@ struct Lines<'a> {
     f: &'a Function<'a>,
     step: &'a Step,
     start: u32,
+    slide: u64,
 }
 
 impl Lines<'_> {
@@ -598,8 +709,8 @@ impl Lines<'_> {
         let mut seen = vec![false; f.code.bytes.len().div_ceil(4)];
         let mut todo = vec![self.start];
         let mut returns = false;
-        let mut add = |at: u64, frame_pointer: Option<u64>, then| {
-            found.extend(frame_pointer.map(|frame_pointer| Temporary { at, frame_pointer, then }));
+        let mut add = |at: u64, frame_pointer: Option<u64>, back, then| {
+            found.extend(frame_pointer.map(|frame_pointer| Temporary { at, frame_pointer, back, then }));
         };
         while let Some(mut offset) = todo.pop() {
             let (mut line, mut end) = self.program.stretch(f, offset);
@@ -612,7 +723,7 @@ impl Lines<'_> {
                 let Some(seen) = seen.get_mut(offset as usize / 4).filter(|seen| !**seen) else { break };
                 *seen = true;
                 if line.is_some() && line != self.step.line {
-                    add(here, owner, Then::Done);
+                    add(here, owner, None, Then::Done);
                     break;
                 }
                 let Some(word) = f.word(offset) else { break };
@@ -635,21 +746,25 @@ impl Lines<'_> {
                     // A tail call: the callee's frame goes where this one was.
                     Flow::Jump(_) => {
                         match callee.zip(position.own) {
-                            Some((g, own)) => add(g.body_at(), Some(own), Then::Done),
-                            None if self.step.into => add(here, owner, Then::Follow),
-                            None => returns = true,
+                            Some((g, own)) => add(g.body_at(), Some(own), Some(position.back), Then::Done),
+                            None => add(here, owner, None, if self.step.into { Then::Follow } else { Then::Left }),
                         }
                         break;
                     }
                     // The callee's frame record goes right below this frame.
                     Flow::Call => {
                         if let Some(g) = callee {
-                            add(g.body_at(), position.own.map(|own| own.wrapping_sub(f.code.frame_size.into())), Then::Done);
+                            let below = position.own.map(|own| own.wrapping_sub(f.code.frame_size.into()));
+                            let back = f.at.wrapping_add(next.into()).wrapping_add(self.slide);
+                            add(g.body_at(), below, Some(back), Then::Done);
+                        }
+                        if f.never_returns(offset) {
+                            break;
                         }
                     }
                     Flow::CallRegister if !self.step.into => {}
                     Flow::CallRegister | Flow::JumpRegister => {
-                        add(here, owner, Then::Follow);
+                        add(here, owner, None, Then::Follow);
                         break;
                     }
                     Flow::Return => {

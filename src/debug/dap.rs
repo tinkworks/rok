@@ -17,8 +17,9 @@ use crate::cli::json::{Json, parse};
 /// The longest message taken. An editor's are a few kilobytes.
 const LONGEST: usize = 1 << 20;
 
-/// The longest line of a message's header.
+/// The longest line of a message's header, and the most lines.
 const HEADER: u64 = 1 << 10;
+const HEADERS: usize = 32;
 
 /// The frames one `stackTrace` gives when it doesn't say how many. A client asks for more as it needs them.
 const FRAMES: usize = 1000;
@@ -131,7 +132,8 @@ type Message = Result<Json, ServeError>;
 /// Reads one message. `None` at the end of the input. The inner error is a message that is whole but isn't JSON.
 fn read(input: &mut impl BufRead) -> Result<Option<Result<Json, String>>, ServeError> {
     let mut length = None;
-    loop {
+    let mut ended = false;
+    for _ in 0..HEADERS {
         let mut line = Vec::new();
         input.by_ref().take(HEADER).read_until(b'\n', &mut line).map_err(ServeError::Io)?;
         if line.is_empty() && length.is_none() {
@@ -139,6 +141,7 @@ fn read(input: &mut impl BufRead) -> Result<Option<Result<Json, String>>, ServeE
         }
         let Some(line) = line.strip_suffix(b"\r\n") else { return Err(ServeError::Framing("a header line is cut off")) };
         if line.is_empty() {
+            ended = true;
             break;
         }
         let line = std::str::from_utf8(line).map_err(|_| ServeError::Framing("a header isn't text"))?;
@@ -147,6 +150,9 @@ fn read(input: &mut impl BufRead) -> Result<Option<Result<Json, String>>, ServeE
             let n = value.trim().parse::<usize>().ok().filter(|n| *n <= LONGEST);
             length = Some(n.ok_or(ServeError::Framing("its length is no number, or over 1 MiB"))?);
         }
+    }
+    if !ended {
+        return Err(ServeError::Framing("its header has too many lines"));
     }
     let mut body = vec![0; length.ok_or(ServeError::Framing("it doesn't give its length"))?];
     input.read_exact(&mut body).map_err(ServeError::Io)?;
@@ -170,7 +176,7 @@ impl Shared {
     }
 }
 
-/// Reads messages until the client disconnects.
+/// Reads messages until the input ends, or nobody wants them any more.
 fn read_all(mut input: impl BufRead, to: Sender<Message>, client: &Client, shared: &Shared) {
     loop {
         let message = match read(&mut input) {
@@ -184,7 +190,7 @@ fn read_all(mut input: impl BufRead, to: Sender<Message>, client: &Client, share
             Ok(None) => Err(ServeError::Closed),
             Err(e) => Err(e),
         };
-        let last = message.as_ref().map_or(true, |m| m.get("command").and_then(Json::as_str) == Some("disconnect"));
+        let last = message.is_err();
         if to.send(message).is_err() {
             return;
         }
@@ -213,8 +219,7 @@ pub fn run<C: Connect>(
     let mut server = Server { client, connect, shared, messages, waiting: VecDeque::new(), session: None, lines_from: 1, columns_from: 1 };
     let done = server.serve();
     if let Some(mut session) = server.session.take() {
-        // The client is gone: there is nobody left to tell if this fails.
-        let _ = session.end(session.launched);
+        session.give_up();
     }
     done
 }
@@ -244,12 +249,30 @@ struct Session<P> {
 }
 
 impl<P: Process> Session<P> {
+    /// Ends the program or lets it go. After an error it is still there, stopped or, if that is what failed, running.
     fn end(&mut self, kill: bool) -> Result<(), ProcessError> {
-        if self.state == State::Ended {
-            return Ok(());
+        if self.state == State::Running {
+            self.state = if self.controller.halt()? { State::Held } else { State::Ended };
         }
-        self.state = State::Ended;
-        if kill { self.controller.kill() } else { self.controller.detach() }
+        if self.state != State::Ended {
+            if kill {
+                self.controller.kill()?;
+            } else {
+                self.controller.detach()?;
+            }
+            self.state = State::Ended;
+        }
+        Ok(())
+    }
+
+    /// Ends the session with nobody left to answer: what fails is tried once more, and then without the breakpoints.
+    fn give_up(&mut self) {
+        if self.end(self.launched).or_else(|_| self.end(self.launched)).is_err() {
+            let process = self.controller.process();
+            // Nothing else is left to do about it.
+            let _ = if self.launched { process.kill() } else { process.detach() };
+            self.state = State::Ended;
+        }
     }
 
     fn number(&mut self, thread: ThreadId) -> usize {
@@ -285,9 +308,14 @@ struct Server<'a, C: Connect> {
 
 type Body = Vec<(&'static str, Json)>;
 
+/// A field that may be left out. `null` is as good as nothing.
+fn given<'j>(object: &'j Json, name: &str) -> Option<&'j Json> {
+    object.get(name).filter(|value| **value != Json::Null)
+}
+
 /// A field that may be left out, but not be something else than a number from 0 on.
 fn integer(object: &Json, name: &str) -> Result<Option<usize>, String> {
-    match object.get(name) {
+    match given(object, name) {
         None => Ok(None),
         Some(Json::Number(n)) => n.parse().map(Some).map_err(|_| format!("`{name}` is {n}, not a number from 0 on")),
         Some(_) => Err(format!("`{name}` isn't a number")),
@@ -295,7 +323,7 @@ fn integer(object: &Json, name: &str) -> Result<Option<usize>, String> {
 }
 
 fn flag(object: &Json, name: &str) -> Result<Option<bool>, String> {
-    match object.get(name) {
+    match given(object, name) {
         None => Ok(None),
         Some(Json::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(format!("`{name}` isn't true or false")),
@@ -303,7 +331,7 @@ fn flag(object: &Json, name: &str) -> Result<Option<bool>, String> {
 }
 
 fn text<'j>(object: &'j Json, name: &str) -> Result<Option<&'j str>, String> {
-    match object.get(name) {
+    match given(object, name) {
         None => Ok(None),
         Some(Json::String(s)) => Ok(Some(s)),
         Some(_) => Err(format!("`{name}` isn't text")),
@@ -311,7 +339,7 @@ fn text<'j>(object: &'j Json, name: &str) -> Result<Option<&'j str>, String> {
 }
 
 fn list<'j>(object: &'j Json, name: &str) -> Result<&'j [Json], String> {
-    match object.get(name) {
+    match given(object, name) {
         None => Ok(&[]),
         Some(Json::Array(items)) => Ok(items),
         Some(_) => Err(format!("`{name}` isn't a list")),
@@ -372,11 +400,14 @@ impl<C: Connect> Server<'_, C> {
                 session.state = State::Ended;
                 self.shared.running.store(false, Ordering::SeqCst);
                 let code = match exit {
-                    Exit::Code(code) => code,
+                    Exit::Code(code) => Some(code),
                     // As a shell shows it.
-                    Exit::Signal(signal) => signal.saturating_add(128),
+                    Exit::Signal(signal) => Some(signal.saturating_add(128)),
+                    Exit::Unknown => None,
                 };
-                self.client.event("exited", vec![("exitCode", Json::Number(code.to_string()))])?;
+                if let Some(code) = code {
+                    self.client.event("exited", vec![("exitCode", Json::Number(code.to_string()))])?;
+                }
                 self.client.event("terminated", vec![])
             }
             Err(e) => self.lost(&e),
@@ -397,8 +428,7 @@ impl<C: Connect> Server<'_, C> {
     fn lost(&mut self, why: &ProcessError) -> io::Result<()> {
         self.shared.running.store(false, Ordering::SeqCst);
         if let Some(session) = &mut self.session {
-            // Whether this works or not, the session is over, and why is told below.
-            let _ = session.end(session.launched);
+            session.give_up();
         }
         self.client.output("important", &format!("rok lost the program: {why}\n"))?;
         self.client.event("terminated", vec![])
@@ -412,7 +442,7 @@ impl<C: Connect> Server<'_, C> {
             return Ok(false);
         };
         let none = Json::Object(Vec::new());
-        let answer = self.request(command, message.get("arguments").unwrap_or(&none));
+        let answer = self.request(command, given(message, "arguments").unwrap_or(&none));
         let good = answer.is_ok();
         let head = [("request_seq", Json::from(seq)), ("command", command.into()), ("success", good.into())];
         let rest = match answer {
@@ -599,11 +629,11 @@ impl<C: Connect> Server<'_, C> {
 
     fn set_breakpoints(&mut self, arguments: &Json) -> Result<Body, String> {
         let session = self.session.as_mut().ok_or("there is no program")?;
-        let source = arguments.get("source").ok_or("`source` is missing")?;
+        let source = given(arguments, "source").ok_or("`source` is missing")?;
         let path = text(source, "path")?.ok_or("the source has no `path`")?;
         let mut lines = Vec::new();
         for one in list(arguments, "breakpoints")? {
-            if ["condition", "hitCondition", "logMessage"].iter().any(|name| one.get(name).is_some()) {
+            if ["condition", "hitCondition", "logMessage"].iter().any(|name| given(one, name).is_some()) {
                 return Err("rok's breakpoints can't have conditions or messages yet".into());
             }
             let line = integer(one, "line")?.ok_or("a breakpoint has no `line`")?;

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, PipeReader, PipeWriter, Read as _, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -14,10 +16,20 @@ mod program;
 use debugger::process::{FIRST, Fake};
 use debugger::reference::{Found, Reference, Shown};
 use debugger::schema::Schema;
-use debugger::source::{Function, Linked};
+use debugger::source::{FAIL, Function, Linked};
 use program::{Program, Rng, function_name};
+use rok::artifact::{ArtifactId, Artifacts, Origin};
 use rok::cli::json::{self, Json};
-use rok::debug::{Action, Connect, Controller, Event, Exit, Launch, Output, Process as _, Reason, ServeError, Started, run};
+use rok::codegen::arm64::runtime;
+use rok::codegen::quick::Quick;
+use rok::debug::{
+    Action, Connect, Controller, Definition, Event, Exit, File, Launch, Output, Process as _, Program as Map, Reason, ServeError, Started,
+    ThreadId, run,
+};
+use rok::link::{Image, Options};
+use rok::mir::Code as _;
+use rok::query::{Db, DefId};
+use rok::target::Target;
 
 const SLIDE: u64 = 0x2_c000;
 
@@ -27,7 +39,7 @@ fn length(linked: &Linked) -> Option<(Exit, u64)> {
     r.start(Action::Continue);
     loop {
         match r.finish(Some(20_000)) {
-            Found::Exited(exit) => return Some((exit, r.fake.executed)),
+            Found::Exited(exit) => return Some((exit, r.fake.executed(0))),
             Found::Limit => return None,
             _ => {}
         }
@@ -73,7 +85,7 @@ fn shown(c: &mut Controller<Fake>, linked: &Linked, expected: &[Shown]) -> Vec<S
 }
 
 /// Random breakpoints on random lines, checked against every instruction's line.
-fn set_breakpoints(rng: &mut Rng, linked: &Linked, c: &mut Controller<Fake>, r: &mut Reference<'_>, all: &mut BTreeMap<usize, Vec<u64>>) {
+fn set_breakpoints(rng: &mut Rng, linked: &Linked, c: &mut Controller<Fake>, r: &mut [Reference<'_>], all: &mut BTreeMap<usize, Vec<u64>>) {
     let file = rng.below(2);
     let count = u32::try_from(linked.files[file].text.matches('\n').count()).unwrap() + 3;
     let lines: Vec<u32> = (0..rng.below(7)).map(|_| u32::try_from(rng.below(count as usize)).unwrap()).collect();
@@ -86,7 +98,9 @@ fn set_breakpoints(rng: &mut Rng, linked: &Linked, c: &mut Controller<Fake>, r: 
         addresses.extend(expected.into_iter().flat_map(|(_, all)| all));
     }
     all.insert(file, addresses);
-    r.breakpoints = all.values().flatten().copied().collect();
+    for r in r {
+        r.breakpoints = all.values().flatten().copied().collect();
+    }
 }
 
 fn found(event: &Event) -> Found {
@@ -100,11 +114,37 @@ fn found(event: &Event) -> Found {
     }
 }
 
+/// How many seeds the model tests take. `ROK_DEBUG_SEEDS=200 cargo t --test debug model` looks further.
+fn seeds() -> u64 {
+    std::env::var("ROK_DEBUG_SEEDS").map_or(4, |n| n.parse().unwrap())
+}
+
 #[test]
 fn model_every_action_stops_where_a_plain_single_step_run_says() {
-    let mut rng = Rng(14);
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for _ in 0..1000 {
+    let mut seen = BTreeMap::new();
+    let seeds: Vec<u64> = (1..=seeds()).collect();
+    let found = std::thread::scope(|s| {
+        let each = |seeds: Vec<u64>| s.spawn(move || seeds.into_iter().map(stops_as_the_reference_says).collect::<Vec<_>>());
+        let threads: Vec<_> = (0..4).map(|i| each(seeds.iter().copied().skip(i).step_by(4).collect())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+    });
+    for (name, n) in found.into_iter().flatten() {
+        *seen.entry(name).or_insert(0) += n;
+    }
+    println!("{seen:?}");
+    for action in ["Over", "In", "Out", "Continue"] {
+        for end in ["Breakpoint", "Trap", "Exited", "Limit", "Step"] {
+            let name = format!("{action} {end}");
+            assert!(name == "Continue Step" || seen.get(&name).is_some_and(|n| *n > 0), "{name}: {seen:?}");
+        }
+    }
+}
+
+/// Counts how each action ended.
+fn stops_as_the_reference_says(seed: u64) -> BTreeMap<String, usize> {
+    let mut rng = Rng(seed);
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..250 {
         let (linked, _, length) = random(&mut rng);
         let slide = if rng.below(2) == 0 { 0 } else { SLIDE };
         let mut c = Controller::new(Fake::new(&linked.image, slide, 1, |_| {}), linked.map());
@@ -113,7 +153,7 @@ fn model_every_action_stops_where_a_plain_single_step_run_says() {
         let breaks = rng.below(3) > 0;
         'run: for _ in 0..60 {
             if breaks && rng.below(6) == 0 {
-                set_breakpoints(&mut rng, &linked, &mut c, &mut r, &mut breakpoints);
+                set_breakpoints(&mut rng, &linked, &mut c, std::slice::from_mut(&mut r), &mut breakpoints);
             }
             let action = match rng.below(12) {
                 0 => Action::Continue,
@@ -124,23 +164,23 @@ fn model_every_action_stops_where_a_plain_single_step_run_says() {
             let pauses = rng.below(3) == 0;
             if pauses {
                 let after = if rng.below(2) == 0 { rng.below(20) } else { rng.below(usize::try_from(length).unwrap()) };
-                c.process().pause_at = Some(r.fake.executed + after as u64);
+                c.process().pause_at = Some(r.fake.executed(0) + after as u64);
             }
             c.start(FIRST, action).unwrap();
             r.start(action);
             loop {
                 let event = c.wait().unwrap();
-                let limit = (event == Event::Paused).then_some(c.process().executed);
+                let limit = (event == Event::Paused).then_some(c.process().executed(0));
                 let expected = r.finish(limit);
-                assert_eq!(found(&event), expected, "{action:?}");
-                *seen.entry(format!("{action:?} {expected:?}").split('(').next().unwrap().to_string()).or_default() += 1;
+                assert_eq!(found(&event), expected, "{action:?} with seed {seed}");
+                *ends.entry(format!("{action:?} {expected:?}").split('(').next().unwrap().to_string()).or_default() += 1;
                 match event {
                     Event::Exited(_) => break 'run,
                     // A message came, and the program goes on.
                     Event::Paused if rng.below(2) == 0 => {
                         assert_eq!(c.process().registers(FIRST).unwrap(), r.fake.registers(FIRST).unwrap());
                         if breaks {
-                            set_breakpoints(&mut rng, &linked, &mut c, &mut r, &mut breakpoints);
+                            set_breakpoints(&mut rng, &linked, &mut c, std::slice::from_mut(&mut r), &mut breakpoints);
                         }
                         c.go_on().unwrap();
                     }
@@ -164,42 +204,82 @@ fn model_every_action_stops_where_a_plain_single_step_run_says() {
             assert_eq!(c.process().planted(), set.len(), "a step leaves nothing behind");
         }
     }
-    println!("{seen:?}");
-    for action in ["Over", "In", "Out", "Continue"] {
-        for end in ["Breakpoint", "Trap", "Exited", "Limit", "Step"] {
-            let name = format!("{action} {end}");
-            assert!(name == "Continue Step" || seen.get(&name).is_some_and(|n| *n > 0), "{name}: {seen:?}");
-        }
-    }
+    ends
 }
 
-/// Every thread runs the same code, so all of them get to a step's breakpoints. Only one is stepped.
+/// Every thread runs the same code, so all of them get to a step's breakpoints, and to the user's. Any may be stepped. Each has
+/// a reference of its own, which goes as far as the thread went and must find no stop on the way that nobody told of.
 #[test]
-fn model_other_threads_do_not_end_a_step() {
-    let mut rng = Rng(15);
-    let mut steps = 0;
-    for _ in 0..200 {
-        let (linked, exit, _) = random(&mut rng);
-        // A panic of another thread's would end the program.
-        if exit == Exit::Signal(5) {
-            continue;
-        }
-        let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 3, |_| {}), linked.map());
-        let mut r = Reference::new(&linked, SLIDE);
+fn model_threads_stop_each_for_itself() {
+    let (mut steps, mut others) = (0, 0);
+    for seed in 1..=seeds() {
+        let mut rng = Rng(seed);
         for _ in 0..60 {
-            let action = if rng.below(30) == 0 { Action::Out } else { [Action::Over, Action::In][rng.below(2)] };
-            c.start(FIRST, action).unwrap();
-            r.start(action);
-            let event = c.wait().unwrap();
-            assert_eq!(found(&event), r.finish(None));
-            if let Event::Exited(_) = event {
-                break;
+            let (linked, exit, _) = random(&mut rng);
+            // A panic would end all of them.
+            if exit != Exit::Signal(5) {
+                let (stepped, other) = threads_stop(&mut rng, &linked);
+                steps += stepped;
+                others += other;
             }
-            assert_eq!(c.process().registers(FIRST).unwrap().pc, r.pc());
-            steps += 1;
         }
     }
-    assert!(steps > 500, "{steps}");
+    assert!(steps > 500 && others > 100, "{steps} steps, {others} ended by another thread");
+}
+
+fn threads_stop(rng: &mut Rng, linked: &Linked) -> (usize, usize) {
+    let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 3, |_| {}), linked.map());
+    let mut refs: Vec<Reference<'_>> = (0..3).map(|_| Reference::new(linked, SLIDE)).collect();
+    for r in &mut refs {
+        r.start(Action::Continue);
+    }
+    let mut breakpoints = BTreeMap::new();
+    let breaks = rng.below(2) == 0;
+    let (mut steps, mut others) = (0, 0);
+    let mut shown: Option<usize> = None;
+    for _ in 0..60 {
+        if breaks && rng.below(6) == 0 {
+            set_breakpoints(rng, linked, &mut c, &mut refs, &mut breakpoints);
+        }
+        let there = c.threads().unwrap();
+        let acting = there[rng.below(there.len())];
+        let index = |t: ThreadId| usize::try_from(t.0 - FIRST.0).unwrap();
+        let action = match rng.below(30) {
+            0 => Action::Out,
+            1 => Action::Continue,
+            2..=15 => Action::Over,
+            _ => Action::In,
+        };
+        if let Some(t) = shown {
+            refs[t].start(Action::Continue);
+        }
+        refs[index(acting)].start(action);
+        c.start(acting, action).unwrap();
+        let (stopped, reason) = match c.wait().unwrap() {
+            Event::Stopped(t, reason) => (index(t), reason),
+            event => {
+                assert_eq!(found(&event), refs[0].finish(None));
+                break;
+            }
+        };
+        assert_eq!(refs[stopped].finish(None), found(&Event::Stopped(acting, reason)), "{action:?} of {acting:?}, {stopped} stopped");
+        for (t, r) in refs.iter_mut().enumerate() {
+            let executed = c.process().executed(t);
+            if t == stopped {
+                assert_eq!(r.fake.executed(0), executed);
+            } else {
+                assert_eq!(r.finish(Some(executed)), Found::Limit, "thread {t} went past a stop");
+                r.forget();
+            }
+            if let Ok(now) = c.process().registers(ThreadId(FIRST.0 + t as u64)) {
+                assert_eq!((now.pc, &now.x[19..29]), (r.pc(), &r.fake.registers(FIRST).unwrap().x[19..29]));
+            }
+        }
+        shown = Some(stopped);
+        steps += 1;
+        others += usize::from(stopped != index(acting));
+    }
+    (steps, others)
 }
 
 /// `last` calls `f`, which has the lines given, and `main` calls `last`.
@@ -239,11 +319,11 @@ fn a_step_over_takes_one_stop_however_long_the_line_runs() {
     c.set_breakpoints(0, &[line(&linked, "0..1000")]).unwrap();
     c.start(FIRST, Action::Continue).unwrap();
     assert!(matches!(c.wait().unwrap(), Event::Stopped(_, Reason::Breakpoint(_))));
-    let (resumed, executed) = (c.process().resumed, c.process().executed);
+    let (resumed, executed) = (c.process().resumed, c.process().executed(0));
     c.start(FIRST, Action::Over).unwrap();
     assert_eq!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Step));
     assert_eq!(at(&mut c), line(&linked, "0..1000") + 1);
-    assert_eq!((c.process().resumed - resumed, c.process().executed - executed), (1, 2001));
+    assert_eq!((c.process().resumed - resumed, c.process().executed(0) - executed), (1, 2001));
 }
 
 #[test]
@@ -258,8 +338,265 @@ fn a_broken_frame_pointer_cuts_the_stack_short_and_is_an_error_for_a_step_out() 
     assert!(c.start(FIRST, Action::Out).is_err());
 }
 
+/// Continues to a breakpoint on the line with this text.
+fn stopped_at(linked: &Linked, text: &str) -> Controller<Fake> {
+    let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 1, |_| {}), linked.map());
+    c.set_breakpoints(0, &[line(linked, text)]).unwrap();
+    c.start(FIRST, Action::Continue).unwrap();
+    assert!(matches!(c.wait().unwrap(), Event::Stopped(_, Reason::Breakpoint(_))));
+    c
+}
+
+/// The line that a step stops at.
+fn step(c: &mut Controller<Fake>, action: Action) -> u32 {
+    c.start(FIRST, action).unwrap();
+    assert_eq!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Step));
+    at(c)
+}
+
+const TIMES_3: [u32; 2] = [0xd280_0069, 0x9b09_7e73];
+
+#[test]
+fn regression_a_step_does_not_end_in_a_later_call_from_a_caller_without_source() {
+    let mut linked = with(|f| {
+        f.return_early();
+        f.line_of("    v *= 3;", &TIMES_3);
+        f.end();
+    });
+    linked = linked.changed(|functions| {
+        // Calls f(4), whose n is 0, and then f(5).
+        let mut last = Function::begin(&function_name(1));
+        last.call_line("", &[0xd280_0080], &function_name(0), &[]);
+        last.call_line("", &[0xd280_00a0], &function_name(0), &[0xaa00_03f3]);
+        last.end();
+        last.hidden = true;
+        functions[1] = last;
+    });
+    let mut c = stopped_at(&linked, "if n == 0");
+    c.set_breakpoints(0, &[]).unwrap();
+    // The call was the last instruction of its line, so it returns to the next one.
+    assert_eq!(step(&mut c, Action::Over), line(&linked, "out(r)"));
+}
+
+#[test]
+fn regression_a_body_that_starts_with_inlined_code_without_source_is_stepped_through() {
+    let linked = with(|f| {
+        f.marks[1].1 = FAIL.into();
+        f.line_of("    v *= 3;", &TIMES_3);
+        f.line_of("    v *= 9;", &TIMES_3);
+        f.end();
+    });
+    let mut c = stopped_at(&linked, "v = f(v)");
+    assert_eq!(step(&mut c, Action::In), line(&linked, "v *= 3"));
+    assert_eq!(step(&mut c, Action::Over), line(&linked, "v *= 9"));
+}
+
+#[test]
+fn regression_a_step_over_a_failing_check_ends_in_the_panic() {
+    for failing in 0..3 {
+        let linked = with(|f| {
+            let checks: Vec<_> = (0..3)
+                .map(|i| {
+                    f.line_of("    n = next;", &[0xd280_0014 | u32::from(i != failing) << 5]); // movz x20
+                    f.check(&format!("    check{i}(n);"))
+                })
+                .collect();
+            f.end();
+            f.failures(&checks);
+        });
+        let mut c = stopped_at(&linked, &format!("check{failing}"));
+        c.start(FIRST, Action::Over).unwrap();
+        assert_eq!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Trap));
+        // The user's and the next line's: none in the failures' code, where names may stand between the instructions.
+        assert_eq!(c.process().most, 2);
+        assert_eq!(c.stack(FIRST, 2).unwrap().frames[1].function, Some(function_name(0)));
+    }
+}
+
+/// A line calls a function without source, which goes to `g` by a tail call, and then `g` itself.
+#[test]
+fn a_step_in_enters_only_what_the_line_calls() {
+    let p = Program { functions: vec![Vec::new(); 3], data: Vec::new(), message: String::new() };
+    let linked = Linked::plain(&p, |functions| {
+        let name = |i| function_name(i);
+        let (mut g, mut h, mut last) = (Function::begin(&name(0)), Function::begin(&name(1)), Function::begin(&name(2)));
+        g.line_of("    v *= 3;", &TIMES_3);
+        g.end();
+        h.end_with(&name(0));
+        h.hidden = true;
+        last.call_line("    v = g(h(v));", &[0xaa13_03e0], &name(1), &[]);
+        last.call_on(&name(0));
+        last.end();
+        functions.splice(0..3, [g, h, last]);
+    });
+    let mut c = stopped_at(&linked, "v = g(h(v))");
+    c.set_breakpoints(0, &[]).unwrap();
+    step(&mut c, Action::In);
+    // From the line's last call it goes on to the next line.
+    let after = line(&linked, "v = g(h(v))") + 1;
+    assert_eq!(step(&mut c, Action::Out), after);
+}
+
+/// Everywhere in the program, the branch at the function's old address included.
+#[test]
+fn the_stack_of_a_moved_function_that_calls_itself_is_whole_at_every_instruction() {
+    let mut linked = with(|f| {
+        f.return_early();
+        let name = f.name.clone();
+        f.call_line("    v += f(n - 1);", &[0xd100_0680], &name, &[0x8b00_0273]);
+        f.end();
+    });
+    linked = linked.changed(|functions| {
+        functions[0].moved = true;
+        functions[1].code[6] = 0x9100_0a60; // add x0, x19, #2, for an n of 3
+    });
+    let (_, length) = length(&linked).unwrap();
+    let mut deepest = 0;
+    for n in 0..length {
+        let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 1, |_| {}), linked.map());
+        let mut r = Reference::new(&linked, SLIDE);
+        c.process().pause_at = Some(n.max(1));
+        c.start(FIRST, Action::Continue).unwrap();
+        r.start(Action::Continue);
+        assert_eq!(c.wait().unwrap(), Event::Paused);
+        assert_eq!(r.finish(Some(n.max(1))), Found::Limit);
+        let expected = r.stack();
+        assert_eq!(shown(&mut c, &linked, &expected), expected, "after {n}");
+        deepest = deepest.max(expected.len());
+    }
+    assert!(deepest >= 6, "{deepest}");
+}
+
+#[test]
+fn a_fault_is_shown_and_then_ends_the_program() {
+    let linked = with(|f| {
+        f.line_of("    fault();", &[0]);
+        f.end();
+    });
+    let mut c = Controller::new(Fake::new(&linked.image, 0, 1, |_| {}), linked.map());
+    c.start(FIRST, Action::Continue).unwrap();
+    assert_eq!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Fault("undefined instruction".into())));
+    assert_eq!(at(&mut c), line(&linked, "fault"));
+    c.start(FIRST, Action::Continue).unwrap();
+    assert_eq!(c.wait().unwrap(), Event::Exited(Exit::Signal(4)));
+}
+
+#[test]
+fn a_pause_shows_the_thread_that_was_stepping_out() {
+    let linked = with(|f| {
+        f.line_of("    loop { v += 1; }", &[0xd280_0029, 0x8b09_0273, 0x17ff_fffe]);
+        f.end();
+    });
+    let mut c = Controller::new(Fake::new(&linked.image, 0, 2, |_| {}), linked.map());
+    let second = ThreadId(FIRST.0 + 1);
+    c.start(second, Action::Out).unwrap();
+    c.pauser().pause();
+    assert_eq!(c.wait().unwrap(), Event::Paused);
+    assert_eq!(c.stay().unwrap(), Some(second));
+}
+
+#[test]
+fn regression_a_refused_list_of_breakpoints_changes_nothing() {
+    let linked = with(Function::end);
+    let mut c = stopped_at(&linked, "v = f(v)");
+    c.process().room = 2;
+    let lines = [line(&linked, "let r"), line(&linked, "out(r)"), line(&linked, "exit(r")];
+    assert!(c.set_breakpoints(0, &lines).is_err());
+    assert_eq!(c.process().planted(), 1);
+    c.process().room = 1;
+    assert!(c.start(FIRST, Action::Over).is_err(), "there is no room for a step's");
+    assert_eq!(c.process().planted(), 1);
+    c.set_breakpoints(0, &[]).unwrap();
+    assert_eq!(c.process().planted(), 0);
+    assert_eq!(step(&mut c, Action::Over), line(&linked, "v = f(v)") + 1);
+}
+
+#[test]
+fn regression_a_detach_that_fails_can_be_tried_again() {
+    let linked = with(Function::end);
+    let mut c = stopped_at(&linked, "v = f(v)");
+    c.set_breakpoints(0, &[line(&linked, "let r"), line(&linked, "out(r)"), line(&linked, "exit(r")]).unwrap();
+    c.process().stuck = 1;
+    assert!(c.detach().is_err());
+    assert_eq!(c.process().planted(), 1);
+    assert!(!c.process().let_go.load(Ordering::SeqCst));
+    c.detach().unwrap();
+    assert!(c.process().let_go.load(Ordering::SeqCst));
+}
+
+/// A program as rok compiles it: its text, the marks and the failures' code of the back end, and the parser's nodes.
+#[test]
+fn a_compiled_program_is_stepped_through_by_its_text() {
+    let text = "// Compiled by the test.
+
+fn sums(a: i64, b: i64) -> i64 {
+    let c = a + 1;
+    let d = b
+        + 1;
+    c + d
+}
+
+fn main() {
+    let x = sums(1, 2);
+    print_i64(sums(x, 9223372036854775807));
+}
+";
+    let mut db = Db::new();
+    let file = db.set_source("main.rok", text.to_string()).unwrap();
+    let view = db.sync();
+    let mut store = Artifacts::new(Target::AARCH64_MACOS);
+    let mut quick = Quick::new(&mut store).unwrap();
+    let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(view.def_key(def).name, Origin::Rok);
+    for def in view.items(file).defs.iter() {
+        quick.function(&mut store, symbols, *def, view.body(*def).unwrap()).unwrap();
+    }
+    let main = store.intern("main", Origin::Rok).unwrap();
+    runtime::add_to(&mut store, main, quick.used()).unwrap();
+    let entry = store.intern(runtime::Rt::Start.name(), Origin::Rok).unwrap();
+    let ids: Vec<ArtifactId> = store.ids().collect();
+    let (image, _) = Image::link(&[&store], &ids, &Options { entry, identifier: "test", spare: 0, threads: 1 }).unwrap();
+    let places: BTreeMap<String, u64> =
+        emulator::symbols(image.bytes()).into_iter().filter_map(|s| Some((s.name, emulator::BASE + s.at? as u64))).collect();
+    let part = |name: &str| {
+        let start = text.find(&format!("fn {name}")).unwrap();
+        let end = start + text[start..].find("\n}\n").unwrap() + 2;
+        (name.to_string(), Definition { file: 0, start: u32::try_from(start).unwrap(), end: u32::try_from(end).unwrap() })
+    };
+    let files = vec![File { path: "/w/main.rok".into(), text: text.into() }];
+    let map = Map::new(vec![Arc::new(store)], &ids, files, [part("sums"), part("main")], |name| places.get(name).copied()).unwrap();
+
+    let mut c = Controller::new(Fake::new(image.bytes(), SLIDE, 1, |_| {}), map);
+    assert_eq!(c.set_breakpoints(0, &[10]).unwrap()[0].line.unwrap().line, 10);
+    c.start(FIRST, Action::Continue).unwrap();
+    assert!(matches!(c.wait().unwrap(), Event::Stopped(_, Reason::Breakpoint(_))));
+    let mut lines = vec![at(&mut c)];
+    for action in [Action::In, Action::Over, Action::Over, Action::Out, Action::Over, Action::In, Action::Over] {
+        lines.push(step(&mut c, action));
+    }
+    assert_eq!(lines, [11, 4, 5, 7, 11, 12, 4, 5]);
+    // The addition on lines 5 and 6 fails, and its call of the runtime is one that the function's checks share.
+    c.start(FIRST, Action::Over).unwrap();
+    assert_eq!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Trap));
+    let stack = c.stack(FIRST, 10).unwrap();
+    let names: Vec<&str> = stack.frames.iter().filter_map(|f| f.function.as_deref()).collect();
+    assert_eq!(names, ["rok.rt.panic", "rok.rt.panic.overflow", "sums", "main", "rok.rt.start"]);
+}
+
 /// Makes fake processes of one program.
-struct Fakes(Linked);
+struct Fakes {
+    linked: Linked,
+    /// How many times one that was attached to won't let a breakpoint be taken out.
+    stuck: usize,
+    let_go: Arc<AtomicBool>,
+    /// `launch` waits for this first.
+    wait: Option<Receiver<()>>,
+}
+
+impl From<Linked> for Fakes {
+    fn from(linked: Linked) -> Self {
+        Self { linked, stuck: 0, let_go: Arc::default(), wait: None }
+    }
+}
 
 impl Connect for Fakes {
     type Process = Fake;
@@ -268,15 +605,20 @@ impl Connect for Fakes {
         if request.program != "/w/build/one" {
             return Err(format!("there is no {{program}} at {}", request.program));
         }
-        let process = Fake::new(&self.0.image, SLIDE, 1, move |bytes| output.write(bytes).unwrap());
-        Ok(Started { process, program: self.0.map() })
+        if let Some(wait) = self.wait.take() {
+            wait.recv().unwrap();
+        }
+        let process = Fake::new(&self.linked.image, SLIDE, 1, move |bytes| output.write(bytes).unwrap());
+        Ok(Started { process, program: self.linked.map() })
     }
 
     fn attach(&mut self, process_id: u32) -> Result<Started<Fake>, String> {
         if process_id != 7 {
             return Err("there is no such process".into());
         }
-        Ok(Started { process: Fake::new(&self.0.image, SLIDE, 1, |_| {}), program: self.0.map() })
+        let mut process = Fake::new(&self.linked.image, SLIDE, 1, |_| {});
+        (process.stuck, process.let_go) = (self.stuck, Arc::clone(&self.let_go));
+        Ok(Started { process, program: self.linked.map() })
     }
 }
 
@@ -296,10 +638,11 @@ fn object(text: &str) -> Json {
 }
 
 impl Editor {
-    fn new(linked: Linked) -> Self {
+    fn new(fakes: impl Into<Fakes>) -> Self {
+        let mut fakes = fakes.into();
         let (theirs, to) = std::io::pipe().unwrap();
         let (from, out) = std::io::pipe().unwrap();
-        let server = std::thread::spawn(move || run(BufReader::new(theirs), out, &mut Fakes(linked)));
+        let server = std::thread::spawn(move || run(BufReader::new(theirs), out, &mut fakes));
         Self { to, from: BufReader::new(from), schema: Schema::new(), sent: 0, received: 0, events: Vec::new(), server }
     }
 
@@ -497,7 +840,7 @@ fn a_running_program_takes_breakpoints_and_can_be_paused() {
 #[test]
 fn a_panic_stops_where_it_happened() {
     let linked = with(|f| {
-        f.call_line("    panic();", &[], "rok.panic", &[]);
+        f.call_line("    panic();", &[], FAIL, &[]);
     });
     let panics = line(&linked, "panic()");
     let mut e = Editor::new(linked);
@@ -507,7 +850,7 @@ fn a_panic_stops_where_it_happened() {
     e.ask("configurationDone", "{}");
     assert_eq!(e.stopped("exception").get("text"), Some(&"panic".into()));
     let stack = e.stack();
-    assert_eq!(names(&stack), ["rok.panic", &function_name(0), &function_name(1), "rok.main"]);
+    assert_eq!(names(&stack), [FAIL, &function_name(0), &function_name(1), "rok.main"]);
     assert_eq!(stack[1].1, panics.to_string());
     e.ask("continue", r#"{"threadId":1}"#);
     assert_eq!(e.event("exited").to_string(), r#"{"exitCode":133}"#);
@@ -560,15 +903,120 @@ fn what_cannot_be_answered_is_an_error() {
 
 #[test]
 fn a_broken_connection_ends_the_server_with_an_error() {
-    let serve = |bytes: &[u8]| run(std::io::Cursor::new(bytes.to_vec()), std::io::sink(), &mut Fakes(with(Function::end)));
+    let serve = |bytes: &[u8]| run(std::io::Cursor::new(bytes.to_vec()), std::io::sink(), &mut Fakes::from(with(Function::end)));
     assert!(matches!(serve(b""), Err(ServeError::Closed)));
-    for bad in
-        ["x\r\n\r\n", "Content-Length: 5\n\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1048577\r\n\r\n", "Other: 1\r\n\r\n", "\r\n"]
-    {
+    for bad in [
+        &*"A: 1\r\n".repeat(100),
+        "x\r\n\r\n",
+        "Content-Length: 5\n\n",
+        "Content-Length: -1\r\n\r\n",
+        "Content-Length: 1048577\r\n\r\n",
+        "Other: 1\r\n\r\n",
+        "\r\n",
+    ] {
         assert!(matches!(serve(bad.as_bytes()), Err(ServeError::Framing(_))), "{bad:?}");
     }
     assert!(matches!(serve(&[b'a'; 5000]), Err(ServeError::Framing(_))));
     assert!(matches!(serve(b"Content-Length: 9\r\n\r\n{}"), Err(ServeError::Io(_))));
+}
+
+#[test]
+fn regression_a_disconnect_that_fails_can_be_tried_again() {
+    let let_go = Arc::new(AtomicBool::new(false));
+    let linked = with(Function::end);
+    let set = format!(r#"{{"source":{{"path":"/w/one.rok"}},"breakpoints":[{{"line":{}}}]}}"#, line(&linked, "let r"));
+    let mut e = Editor::new(Fakes { stuck: 1, let_go: Arc::clone(&let_go), ..linked.into() });
+    e.ask("initialize", r#"{"adapterID":"rok"}"#);
+    e.ask("attach", r#"{"pid":7}"#);
+    e.ask("setBreakpoints", &set);
+    e.raw(br#"{"seq":4,"type":"request","command":"disconnect","arguments":{"terminateDebuggee":7}}"#);
+    assert!(e.receive().to_string().contains("isn't true or false"));
+    e.sent += 1;
+    assert_eq!(e.refused("disconnect", r#"{"terminateDebuggee":false}"#), "it is stuck");
+    assert!(!let_go.load(Ordering::SeqCst));
+    // `null` is as good as nothing.
+    e.raw(br#"{"seq":6,"type":"request","command":"disconnect","arguments":{"terminateDebuggee":null}}"#);
+    assert_eq!(e.receive().get("success"), Some(&true.into()));
+    e.server.join().unwrap().unwrap();
+    assert!(let_go.load(Ordering::SeqCst));
+}
+
+fn framed(messages: &[&str]) -> Vec<u8> {
+    messages.iter().flat_map(|m| format!("Content-Length: {}\r\n\r\n{m}", m.len()).into_bytes()).collect()
+}
+
+/// Fails to write the answer to `continue`, as when the editor has gone.
+struct Broken;
+
+impl std::io::Write for Broken {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let continues = bytes.windows(8).any(|w| w == b"continue");
+        if continues { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Ok(bytes.len()) }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn regression_an_editor_that_dies_leaves_no_breakpoint_in_a_running_program() {
+    let linked = with(|f| {
+        f.line_of("    loop { v += 1; }", &[0xd280_0029, 0x8b09_0273, 0x17ff_fffe]);
+        f.end();
+    });
+    let set = format!(
+        r#"{{"seq":2,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"/w/one.rok"}},"breakpoints":[{{"line":{}}}]}}}}"#,
+        line(&linked, "exit(r")
+    );
+    let input = framed(&[
+        r#"{"seq":1,"type":"request","command":"attach","arguments":{"pid":7,"stopOnEntry":true}}"#,
+        &set,
+        r#"{"seq":3,"type":"request","command":"configurationDone"}"#,
+        r#"{"seq":4,"type":"request","command":"continue","arguments":{"threadId":1}}"#,
+    ]);
+    for stuck in 0..3 {
+        // The third time the breakpoint can't be taken out at all, and the fake says so when it is let go all the same.
+        let mut fakes = Fakes { stuck, ..linked.clone().into() };
+        let input = std::io::Cursor::new(input.clone());
+        let let_go = Arc::clone(&fakes.let_go);
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(input, Broken, &mut fakes)));
+        assert_eq!((ended.is_ok(), let_go.load(Ordering::SeqCst)), (stuck < 2, stuck < 2));
+        assert!(stuck == 2 || matches!(ended, Ok(Err(ServeError::Io(_)))));
+    }
+}
+
+/// Tells when everything has been read.
+struct Told(std::io::Cursor<Vec<u8>>, Option<std::sync::mpsc::Sender<()>>);
+
+impl std::io::Read for Told {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(to)?;
+        if n == 0 {
+            // Held back until the test has what it wants: the end of the input would pause the program too.
+            if let Some(told) = self.1.take() {
+                told.send(()).unwrap();
+            }
+            std::thread::park();
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_message_that_came_before_the_program_ran_pauses_it() {
+    let linked = with(|f| {
+        f.line_of("    loop { v += 1; }", &[0xd280_0029, 0x8b09_0273, 0x17ff_fffe]);
+        f.end();
+    });
+    let input = framed(&[
+        r#"{"seq":1,"type":"request","command":"launch","arguments":{"program":"/w/build/one"}}"#,
+        r#"{"seq":2,"type":"request","command":"configurationDone"}"#,
+        r#"{"seq":3,"type":"request","command":"disconnect"}"#,
+    ]);
+    let (all_read, wait) = channel();
+    let input = Told(std::io::Cursor::new(input), Some(all_read));
+    run(BufReader::new(input), std::io::sink(), &mut Fakes { wait: Some(wait), ..linked.into() }).unwrap();
 }
 
 /// Remembers everything written, for the test to read afterwards.
@@ -638,7 +1086,7 @@ fn random_messages_never_panic_and_every_answer_fits_the_schema() {
         let (mut linked, ..) = random(&mut Rng(round));
         linked.files[0].path = "/w/one.rok".into();
         let out = Written::default();
-        assert!(matches!(run(std::io::Cursor::new(input), out.clone(), &mut Fakes(linked)), Err(ServeError::Closed)));
+        assert!(matches!(run(std::io::Cursor::new(input), out.clone(), &mut Fakes::from(linked)), Err(ServeError::Closed)));
         let out = out.0.lock().unwrap().clone();
         let mut rest = out.as_slice();
         while !rest.is_empty() {

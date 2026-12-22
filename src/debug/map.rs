@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use super::arm64::{Flow, flow};
 use crate::artifact::{Artifact, ArtifactId, ArtifactKind, Artifacts, NameIndex, SourceMark, SymbolId, hash_name};
+use crate::codegen::arm64::runtime::Rt;
+use crate::syntax::{self, NodeId};
 
 /// A source file, as it was compiled.
 #[derive(Clone, Debug)]
@@ -74,6 +77,15 @@ struct Row {
     id: ArtifactId,
 }
 
+/// Gives the byte that each node of a definition's text starts at. A mark names a node.
+type Starts = fn(&str) -> Vec<u32>;
+
+/// By the parser: a definition's tree has the same nodes when it is parsed alone.
+fn starts(text: &str) -> Vec<u32> {
+    let Ok(tree) = syntax::parse(text) else { return Vec::new() };
+    (0..u32::try_from(tree.len()).unwrap_or(0)).map(|n| tree.span(NodeId(n)).start).collect()
+}
+
 /// What a breakpoint's line needs, made when the first is set.
 #[derive(Debug)]
 struct Index {
@@ -82,6 +94,9 @@ struct Index {
     /// For each file, its definitions.
     in_file: Vec<Vec<usize>>,
 }
+
+/// The most instructions of a shared failure's call.
+const SHARED_FAILURE: usize = 8;
 
 /// The program as the debugger sees it: its functions by address, and their source.
 #[derive(Debug)]
@@ -93,6 +108,9 @@ pub struct Program {
     /// Where each file's lines start.
     lines: Vec<OnceLock<Vec<u32>>>,
     definitions: Vec<Definition>,
+    /// Where each definition's nodes start, from its first byte.
+    nodes: Vec<OnceLock<Vec<u32>>>,
+    starts: Starts,
     by_name: HashMap<String, usize>,
     index: OnceLock<Index>,
     /// The functions' names, made by the first step into a call.
@@ -138,6 +156,20 @@ impl Function<'_> {
         self.code.relocs.iter().find(|r| r.offset == offset).map(|r| r.target)
     }
 
+    /// Whether the call at `offset` ends the program: it is one of the runtime's that say why.
+    pub(super) fn never_returns(&self, offset: u32) -> bool {
+        self.callee(offset).is_some_and(|s| self.store.name(s).starts_with(Rt::Panic.name()))
+    }
+
+    /// Whether what `mark` begins is the call that failed checks of several places share. The back end marks that with
+    /// node 0, which says nothing about where one is (docs/codegen.md).
+    fn is_shared_failure(&self, mark: &SourceMark) -> bool {
+        // The place and the name are put in registers before the call, and nothing else.
+        let near = (mark.code..).step_by(4).take(SHARED_FAILURE);
+        let mut flows = near.map_while(|offset| Some((offset, flow(self.word(offset)?)))).skip_while(|(_, flow)| *flow == Flow::Next);
+        mark.source == 0 && mark.code >= self.body() && matches!(flows.next(), Some((at, Flow::Call)) if self.never_returns(at))
+    }
+
     fn marks(&self) -> &[SourceMark] {
         self.code.source_map
     }
@@ -174,12 +206,22 @@ impl Program {
             all.push(d);
         }
         let lines = files.iter().map(|_| OnceLock::new()).collect();
-        let program = Self { stores, rows, files, lines, definitions: all, by_name, index: OnceLock::new(), names: OnceLock::new() };
+        let nodes = all.iter().map(|_| OnceLock::new()).collect();
+        let (index, names) = (OnceLock::new(), OnceLock::new());
+        let program = Self { stores, rows, files, lines, definitions: all, nodes, starts, by_name, index, names };
         let overlap = program.rows.windows(2).position(|w| matches!(w, [a, b] if a.at.saturating_add(a.len.into()) > b.at));
         match overlap.and_then(|i| program.function(i.saturating_add(1))) {
             Some(f) => Err(MapError::Overlap(f.name().to_string())),
             None => Ok(program),
         }
+    }
+
+    /// For programs whose text isn't rok's, such as a test's: `starts` gives the byte in a definition's text that each
+    /// number in a mark stands for.
+    #[must_use]
+    pub fn with_starts(mut self, starts: fn(&str) -> Vec<u32>) -> Self {
+        self.starts = starts;
+        self
     }
 
     pub fn files(&self) -> &[File] {
@@ -218,12 +260,13 @@ impl Program {
         self.by_name.get(from.store.name(of)).copied()
     }
 
-    /// Whether the debugger stops in it: its body has a line.
+    /// Whether the debugger goes into it: its own text is there. Its body may still start with inlined code whose text
+    /// isn't.
     pub(super) fn has_source(&self, f: &Function<'_>) -> bool {
-        self.line(f, f.body()).is_some()
+        !f.marks().is_empty() && self.definition(f, f.code.symbol).is_some()
     }
 
-    /// The line of the instruction at `offset`.
+    /// The line of the instruction at `offset`, for a step or a breakpoint. `None` if it is of no line.
     pub(super) fn line(&self, f: &Function<'_>, offset: u32) -> Option<Line> {
         self.stretch(f, offset).0
     }
@@ -233,9 +276,11 @@ impl Program {
         let next = f.marks().partition_point(|m| m.code <= offset);
         let end = f.marks().get(next).map_or(u32::MAX, |m| m.code);
         let mark = next.checked_sub(1).and_then(|i| f.marks().get(i));
-        (mark.and_then(|m| Some(self.in_file(f, m)?.0)), end)
+        (mark.filter(|m| !f.is_shared_failure(m)).and_then(|m| Some(self.in_file(f, m)?.0)), end)
     }
 
+    /// What to show for the instruction at `offset`. For the call that failed checks share, that is where the definition
+    /// starts.
     pub(super) fn place(&self, f: &Function<'_>, offset: u32) -> Option<Place> {
         let mark = f.marks().partition_point(|m| m.code <= offset).checked_sub(1).and_then(|i| f.marks().get(i))?;
         let (line, at) = self.in_file(f, mark)?;
@@ -247,8 +292,13 @@ impl Program {
 
     /// A mark's line, and its byte in the file.
     fn in_file(&self, f: &Function<'_>, mark: &SourceMark) -> Option<(Line, u32)> {
-        let d = self.definitions.get(self.definition(f, mark.of)?)?;
-        let at = d.start.checked_add(mark.source).filter(|at| *at <= d.end)?;
+        let definition = self.definition(f, mark.of)?;
+        let d = self.definitions.get(definition)?;
+        let starts = self.nodes.get(definition)?.get_or_init(|| {
+            let text = self.files.get(d.file).and_then(|f| f.text.get(d.start as usize..d.end as usize));
+            text.map_or_default(self.starts)
+        });
+        let at = d.start.checked_add(*starts.get(mark.source as usize)?).filter(|at| *at <= d.end)?;
         Some((Line { file: d.file, line: self.line_of(d.file, at)? }, at))
     }
 
@@ -324,7 +374,10 @@ impl Program {
             if !std::mem::replace(&mut inside, true) && !own {
                 given = None;
             }
-            let Some((line, _)) = self.in_file(f, mark).filter(|(l, _)| *l >= asked && end > mark.code as usize) else { continue };
+            if end <= mark.code as usize || f.is_shared_failure(mark) {
+                continue;
+            }
+            let Some((line, _)) = self.in_file(f, mark).filter(|(l, _)| *l >= asked) else { continue };
             if found.is_none_or(|best| line < best) {
                 *found = Some(line);
                 at.clear();

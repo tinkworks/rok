@@ -89,7 +89,7 @@ impl Process for Timed {
     fn clear_breakpoint(&mut self, at: u64) -> Result<(), ProcessError> {
         self.time(|f| f.clear_breakpoint(at))
     }
-    fn run(&mut self, pass: Option<ThreadId>) -> Result<(), ProcessError> {
+    fn run(&mut self, pass: &[ThreadId]) -> Result<(), ProcessError> {
         self.asked.stops += 1;
         self.time(|f| f.run(pass))
     }

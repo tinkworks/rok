@@ -88,20 +88,20 @@ Tried and dropped: joining on every thread instead of the caller's, which took 0
 system calls under it. It steps through the linked program of `link.rs`, 9,213 functions with 304,787 lines in one file, in
 the tests' fake process. The time spent in that process is taken away, and what a real one would be asked is counted.
 
-2026-12-22, 00:35 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 7.2 to 7.8 (other builds
+2026-12-22, 04:41 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 17 to 20 (other builds
 running), rustc 1.100.1, `cargo bench --bench debug`, three runs:
 
 | | Median | 99th percentile | Stops | Breakpoints set | Memory reads |
 |---|---|---|---|---|---|
-| Step over (20,015) | 0.67 to 0.71 µs | 6.0 to 7.3 µs | 1.00, most 4 | 0.95 | 1.00 |
-| Step in (20,000) | 0.67 µs | 1.0 to 1.1 µs | 1.00 | 1.03 | 1.00 |
-| Step out (2,046) | 0.42 to 0.50 µs | 1.2 to 2.9 µs | 1.00 | 0.98 | 1.00 |
-| 20 frames of the stack | 4.3 µs | 4.6 to 5.7 µs | | | 2.00 |
-| A breakpoint, after the first | 7.8 to 8.0 µs | 9.1 to 10.3 µs | | 1.00 | |
-| The first breakpoint, once | 2.6 to 2.7 ms | | | | |
+| Step over (20,015) | 0.75 to 0.79 µs | 6.0 to 7.8 µs | 1.00, most 4 | 0.95 | 1.00 |
+| Step in (20,000) | 0.75 µs | 1.4 to 1.8 µs | 1.00 | 1.03 | 1.03 |
+| Step out (2,046) | 0.71 to 0.75 µs | 2.8 to 3.5 µs | 1.00 | 0.98 | 1.00 |
+| 20 frames of the stack | 4.4 to 4.5 µs | 4.5 to 5.7 µs | | | 2.00 |
+| A breakpoint, after the first | 8.8 to 9.0 µs | 10.6 to 11.7 µs | | 1.00 | |
+| The first breakpoint, once | 2.7 to 2.9 ms | | | | |
 
 **The controller takes about a thousandth of the 1 ms goal,** so the system's part decides. One step over in each run took
-1.6 to 1.7 ms: the slowest one. The likely reason is that the first step in a file finds where its 304,787 lines start. That
+1.7 to 1.8 ms, and one 19 ms in the busiest run: the slowest ones. The likely reason is that the first step in a file finds where its 304,787 lines start. That
 isn't confirmed.
 
 **The system's part, estimated.** Apple's `debugserver` (Command Line Tools), asked over a local socket about a C program that

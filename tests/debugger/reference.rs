@@ -164,14 +164,28 @@ impl<'a> Reference<'a> {
         }
         let depth = self.calls.len();
         let at_body = here.is_some_and(|(f, offset)| offset == self.linked.functions[f].body());
-        let line = here.and_then(|(f, offset)| self.linked.line(f, offset));
+        let line = here.and_then(|(f, offset)| self.linked.stops(f, offset));
         let returned = goal.caller == Some(depth);
         let stepped =
             !goal.out && goal.here && depth == goal.depth && if goal.prologue { at_body } else { line.is_some() && line != goal.line };
         let entered = goal.action == Action::In && !goal.out && at_body && goal.entered.is_some_and(|f| here.unwrap().0 == f)
             // A call opened one more, a tail call none.
             && depth == goal.depth + usize::from(goal.here);
-        (returned || stepped || entered).then_some(Found::Step)
+        if !(returned || stepped || entered) {
+            return None;
+        }
+        if line.is_none() {
+            // Inlined code without source is here: on to a line, or out.
+            self.start(Action::Over);
+            self.goal.as_mut().unwrap().moved = true;
+            return None;
+        }
+        Some(Found::Step)
+    }
+
+    /// Forgets the action. The program goes on until something else stops it.
+    pub(crate) fn forget(&mut self) {
+        self.goal.as_mut().unwrap().action = Action::Continue;
     }
 
     pub(crate) fn start(&mut self, action: Action) {
@@ -179,13 +193,14 @@ impl<'a> Reference<'a> {
         let depth = self.calls.len();
         let caller = (1..depth).rev().find(|d| self.has_source(self.calls[d - 1].function));
         let source = self.has_source(here.map(|(f, _)| f));
+        let line = here.and_then(|(f, offset)| self.linked.stops(f, offset));
         self.goal = Some(Goal {
             action,
             depth,
             caller,
-            line: here.and_then(|(f, offset)| self.linked.line(f, offset)),
-            prologue: here.is_some_and(|(f, offset)| offset < self.linked.functions[f].body()),
-            out: action == Action::Out || !source,
+            line,
+            prologue: source && here.is_some_and(|(f, offset)| offset < self.linked.functions[f].body()),
+            out: action == Action::Out || !source && line.is_none(),
             here: true,
             called: false,
             entered: None,
@@ -196,7 +211,7 @@ impl<'a> Reference<'a> {
     /// Goes on until the action is done, or `limit` instructions have run since the program's start.
     pub(crate) fn finish(&mut self, limit: Option<u64>) -> Found {
         loop {
-            if limit.is_some_and(|limit| self.fake.executed >= limit) {
+            if limit.is_some_and(|limit| self.fake.executed(0) >= limit) {
                 return Found::Limit;
             }
             if let Some(found) = self.done().or_else(|| self.tick()) {
