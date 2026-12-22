@@ -667,13 +667,24 @@ struct Fakes {
     /// How many times one that was attached to won't let a breakpoint be taken out.
     stuck: usize,
     let_go: Arc<AtomicBool>,
-    /// `launch` waits for this first.
+    /// The first program isn't there before this gets something, or can't any more.
     wait: Option<Receiver<()>>,
+    /// Makes pauses late, each by a number of instructions that this gives.
+    late: Option<Rng>,
 }
 
 impl From<Linked> for Fakes {
     fn from(linked: Linked) -> Self {
-        Self { linked, stuck: 0, let_go: Arc::default(), wait: None }
+        Self { linked, stuck: 0, let_go: Arc::default(), wait: None, late: None }
+    }
+}
+
+impl Fakes {
+    fn wait(&mut self) {
+        if let Some(wait) = self.wait.take() {
+            // An error says that the other end is gone, which is waited for too.
+            let _ = wait.recv();
+        }
     }
 }
 
@@ -684,10 +695,9 @@ impl Connect for Fakes {
         if request.program != "/w/build/one" {
             return Err(format!("there is no {{program}} at {}", request.program));
         }
-        if let Some(wait) = self.wait.take() {
-            wait.recv().unwrap();
-        }
-        let process = Fake::new(&self.linked.image, SLIDE, 1, move |bytes| output.write(bytes).unwrap());
+        self.wait();
+        let mut process = Fake::new(&self.linked.image, SLIDE, 1, move |bytes| output.write(bytes).unwrap());
+        process.late = self.late.take();
         Ok(Started { process, program: self.linked.map() })
     }
 
@@ -695,7 +705,9 @@ impl Connect for Fakes {
         if process_id != 7 {
             return Err("there is no such process".into());
         }
+        self.wait();
         let mut process = Fake::new(&self.linked.image, SLIDE, 1, |_| {});
+        process.late = self.late.take();
         (process.stuck, process.let_go) = (self.stuck, Arc::clone(&self.let_go));
         Ok(Started { process, program: self.linked.map() })
     }
@@ -897,6 +909,12 @@ fn a_running_program_takes_breakpoints_and_can_be_paused() {
     e.stopped("entry");
     e.ask("stepIn", r#"{"threadId":1}"#);
     e.stopped("step");
+    // Seen in the loop first: how far it gets before the pause is up to the machine.
+    let in_the_loop = format!(r#"{{"source":{{"path":"/w/one.rok"}},"breakpoints":[{{"line":{}}}]}}"#, looping - 1);
+    e.ask("setBreakpoints", &in_the_loop);
+    e.ask("continue", r#"{"threadId":1}"#);
+    e.stopped("breakpoint");
+    e.ask("setBreakpoints", r#"{"source":{"path":"/w/one.rok"},"breakpoints":[]}"#);
     e.ask("continue", r#"{"threadId":1}"#);
     assert_eq!(e.refused("next", r#"{"threadId":1}"#), "the program is running");
     e.ask("threads", "{}");
@@ -906,7 +924,7 @@ fn a_running_program_takes_breakpoints_and_can_be_paused() {
     assert_eq!(e.stack()[0], (function_name(0), (looping - 1).to_string()));
     // Nothing leaves the line, so this step runs until it is paused.
     e.ask("next", r#"{"threadId":1}"#);
-    e.ask("setBreakpoints", &format!(r#"{{"source":{{"path":"/w/one.rok"}},"breakpoints":[{{"line":{}}}]}}"#, looping - 1));
+    e.ask("setBreakpoints", &in_the_loop);
     // The loop goes back to the line's first instruction.
     e.stopped("breakpoint");
     e.ask("continue", r#"{"threadId":1}"#);
@@ -1113,6 +1131,34 @@ impl std::io::Write for Written {
     }
 }
 
+/// An input that is all there. The thread that reads it drops it when it is done with it, and with that the sender.
+struct Dropped(std::io::Cursor<Vec<u8>>, #[expect(dead_code, reason = "it is only dropped")] std::sync::mpsc::Sender<()>);
+
+impl std::io::Read for Dropped {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(to)
+    }
+}
+
+/// Every message in what a server wrote.
+fn messages(schema: &Schema, written: &Written) -> Vec<Json> {
+    let out = written.0.lock().unwrap();
+    let mut rest = out.as_slice();
+    let mut all = Vec::new();
+    while !rest.is_empty() {
+        let end = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let length: usize = std::str::from_utf8(&rest[16..end]).unwrap().parse().unwrap();
+        let message = object(std::str::from_utf8(&rest[end + 4..end + 4 + length]).unwrap());
+        schema.check(&message).unwrap_or_else(|why| panic!("{why}: {message}"));
+        all.push(message);
+        rest = &rest[end + 4 + length..];
+    }
+    all
+}
+
+/// Each round twice. Once as fast as the machine reads, where how far the program gets between two messages is chance, so
+/// nothing is counted. And once with every message there before the program is, and with pauses that come after so many
+/// instructions as the seed says: nothing is left to chance, and the counts are the same on every machine.
 #[test]
 fn random_messages_never_panic_and_every_answer_fits_the_schema() {
     let mut rng = Rng(16);
@@ -1165,19 +1211,21 @@ fn random_messages_never_panic_and_every_answer_fits_the_schema() {
         let (mut linked, ..) = random(&mut Rng(round));
         linked.files[0].path = "/w/one.rok".into();
         let out = Written::default();
-        assert!(matches!(run(std::io::Cursor::new(input), out.clone(), &mut Fakes::from(linked)), Err(ServeError::Closed)));
-        let out = out.0.lock().unwrap().clone();
-        let mut rest = out.as_slice();
-        while !rest.is_empty() {
-            let end = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let length: usize = std::str::from_utf8(&rest[16..end]).unwrap().parse().unwrap();
-            let message = object(std::str::from_utf8(&rest[end + 4..end + 4 + length]).unwrap());
-            schema.check(&message).unwrap_or_else(|why| panic!("{why}: {message}"));
+        let ended = run(std::io::Cursor::new(input.clone()), out.clone(), &mut Fakes::from(linked.clone()));
+        assert!(matches!(ended, Err(ServeError::Closed)));
+        messages(&schema, &out);
+
+        let out = Written::default();
+        let (all_read, wait) = channel();
+        let input = BufReader::new(Dropped(std::io::Cursor::new(input), all_read));
+        let mut fakes = Fakes { wait: Some(wait), late: Some(Rng(round)), ..linked.into() };
+        assert!(matches!(run(input, out.clone(), &mut fakes), Err(ServeError::Closed)));
+        for message in messages(&schema, &out) {
             answers += usize::from(message.get("type") == Some(&"response".into()));
             good += usize::from(message.get("success") == Some(&true.into()));
             stops += usize::from(message.get("event") == Some(&"stopped".into()));
-            rest = &rest[end + 4 + length..];
         }
     }
-    assert!(answers > 6000 && good > 800 && stops > 100, "{answers} answers, {good} good, {stops} stops");
+    // A change to the debugger, or to what is sent here, may change them. The machine must not.
+    assert_eq!((answers, good, stops), (6901, 1071, 207));
 }

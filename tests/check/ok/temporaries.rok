@@ -17,7 +17,11 @@ fn elements(c: bool) -> u64 {
     let _d: bool = loop {
         break alloc_array(1)[0];
     };
-    if c { alloc_array(1)[0] } else { 1 }
+    if c {
+        alloc_array(1)[0]
+    } else {
+        1
+    }
 }
 
 fn after_a_return(c: bool) -> i64 {

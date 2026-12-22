@@ -8,11 +8,14 @@ nothing = ["**"]
 # `changes` decides for another job, so an edit anywhere in ci.yml counts, not only one to its own lines.
 workflow_readers = ["changes"]
 
-# What can change an executable or how it is tested on a Mac. tests/macos_paths.rs fails when the linker uses
-# a file that isn't here. It knows exact paths and `folder/**`.
+# What can change an executable or how it is tested on a Mac, and what can change what clippy says there but not on
+# Linux. tests/macos_paths.rs fails when the linker uses a file that isn't here. It knows exact paths and `folder/**`.
 [check.macos]
-# A test that needs a Mac, in whichever file.
-contains = ["_on_macos("]
+# A test that needs a Mac, and code that is for one system, in whichever file.
+contains = [
+    "_on_macos(",
+    "target_os",
+]
 paths = [
     ".cargo/**",
     ".config/nextest.toml",
@@ -20,6 +23,7 @@ paths = [
     "Cargo.lock",
     "Cargo.toml",
     "build.rs",
+    "clippy.toml",
     "rust-toolchain.toml",
     "src/artifact.rs",
     "src/check/types.rs",
