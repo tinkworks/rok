@@ -21,10 +21,12 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [The arm64 machine layer](docs/codegen.md)
 - [Release builds through Cranelift](docs/cranelift.md)
 - [The linker](docs/link.md)
+- [Numbers](docs/numbers.md)
 - [Property and model tests](docs/testing.md)
 - [The debugger](docs/debug.md)
 - [Monitoring](docs/monitor.md)
 - [The Lean export, the first part of `rok verify`](docs/verify.md)
+- [Encryption from proven code: sources and ways, a study](docs/crypto.md)
 - [The GPU: a design](docs/gpu.md)
 - [Language reference](docs/reference/language.md) and [error codes](docs/reference/errors.md), and [llms.txt](llms.txt) to paste into a prompt
 - [How the standard library gets into a program: a design](docs/library.md)

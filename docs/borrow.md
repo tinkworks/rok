@@ -52,10 +52,19 @@ without breaking a program, or **proposed**.
    is refused, for nothing here knows two indexes to differ, not even two literals. *Refusal.* The library has
    `xs.swap(0, 1)`, and `xs.with_two(i, j, |a, b| { … })`, which checks that they differ ([generics.md](generics.md)).
 
-6. **A call's arguments may read what the call changes, and not change it.** `push(&mut s, s.len())` is right, and
-   `push(&mut s, pop(&mut s) * 2)` is wrong: work `pop(&mut s) * 2` out on a line before. *Settled 2026-12-22;* the exact rule is ours,
-   in [What arguments may do](#what-arguments-may-do). All arguments are needed when the call begins, so `add(&mut x, &x)` is wrong.
-   `xs.len()` can be read while an element of `xs` is borrowed, as `&mut` too (*settled 2026-12-22*).
+6. **A `&mut` argument counts from the moment the call begins,** so the other arguments may still read what it refers
+   to: `push(&mut s, s.len())`, `add(&mut x, x)` and, where `p` is a `&mut` already, `add(p, p.a)`. *Settled
+   2026-12-22; Rust allows this only where the `&mut` isn't written.* The exact rule is ours, in
+   [What arguments may do](#what-arguments-may-do).
+   - **What is read has to be done before the call.** `add(&mut x, &x)` stays wrong, for both references are needed in
+     it.
+   - **A change inside a change stays wrong:** `push(&mut s, pop(&mut s) * 2)`. *Settled 2026-12-22; as in Rust, whose
+     RFC 2025 leaves it out so that both changes stay visible.* The fix writes two lines: `let value = pop(&mut s) * 2;
+     push(&mut s, value);`.
+   - **`xs.len()` may be read while an element of `xs` is borrowed,** as `&mut` too, since nothing can change the length
+     meanwhile. *Settled 2026-12-22.*
+   - **The limit:** if these together make borrow checking of the 100k-line program more than 2% slower, or the random
+     programs find a hole, the question goes back to the owner. Measured on 2026-12-22: no slower, and no hole.
 
 7. **A `&mut` used by its name is lent, never moved.** `let q = r;` and `f(r)` borrow what `r` refers to, and `r` can be
    used again after the last use of `q`. *Proposed.*
