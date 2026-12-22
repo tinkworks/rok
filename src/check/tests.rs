@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use crate::query::{Db, QueryKind, View};
+use crate::query::{Db, QueryKind, ShownFix, View};
 use crate::testgen::{Mistake, Rng, damaged, mixed, program, typed};
 
 fn db(files: &[impl AsRef<str>]) -> Db {
@@ -112,6 +112,9 @@ fn verify(view: View<'_>, body: &Body) {
                     Builtin::Len => {
                         let slice = |to| matches!(t.kind(to), TypeKind::Slice { .. });
                         matches!(t.kind(ty(arg)), TypeKind::Ref { mutable: false, to, .. } if slice(to)) && e.ty == Ty::I64
+                    }
+                    Builtin::Copy => {
+                        matches!(t.kind(ty(arg)), TypeKind::Ref { mutable: false, to, .. } if to == e.ty && t.kind(to).storable())
                     }
                     Builtin::ToI64 | Builtin::ToU64 => false,
                 }
@@ -242,6 +245,10 @@ fn a_body_says_what_the_text_leaves_unsaid() {
             "fn f(a: [bool; 2], b: &mut [P], c: &[i64]) { print_i64(a.len() + b.len() + c.len()); let _ = [1].len(); let _ = (*c).len(); }",
             "{print_i64!(Add(Add(len!(<&[bool]>&_0), len!(<&[P]>_1)), len!(_2))); _3: i64 = len!(<&[i64]>&[1i64]); _4: i64 = len!(&(*_2)); }",
         ),
+        (
+            "fn f(p: &mut P, a: [P; 2], n: u64) -> P { let q = a.copy(); let _: [u64; 1] = [n.copy()]; let _ = q[0].x.copy(); p.copy() }",
+            "{_3: [P; 2] = copy!(&_1); _4: [u64; 1] = [copy!(&_2)]; _5: i64 = copy!(&_3[0i64].0); copy!(<&P>_0)}",
+        ),
         ("fn f(mut a: P) { ; while a.ok { continue; } a = P { x: 1, ok: false } }", "{while _0.1 {continue; }; _0 = P{0: 1i64, 1: false}}"),
     ] {
         let mut db = db(&[text, others]);
@@ -318,7 +325,7 @@ fn generated_typed_programs_have_no_error_and_their_bodies_hold_together() {
 
 #[test]
 fn one_word_changed_is_one_error_in_that_definition() {
-    let mut tried = 0;
+    let (mut tried, mut fixes) = (0, 0);
     for seed in 0..400 {
         let p = typed(seed);
         let mut db = db(&p.files);
@@ -335,12 +342,22 @@ fn one_word_changed_is_one_error_in_that_definition() {
                 .node_span(found[0].0, crate::syntax::NodeId(view.def_syntax(found[0].0).unwrap().0.as_ref().unwrap().tree.root().0))
                 .unwrap();
             assert_eq!(view.path(at), path);
+            let def = found[0].0;
+            let d = &view.type_check(def).unwrap().diagnostics[0];
+            if d.code == Code::UnusedVariable {
+                assert!(d.related.len() <= 8);
+                let fix = view.show(def, d).unwrap().fix.unwrap();
+                let after = apply(&text, &fix);
+                db.set_source(&path, after.clone()).unwrap();
+                assert_eq!(errors(db.sync()), [], "seed {seed}: {fix:?} of\n{text}\ngives\n{after}");
+                fixes += 1;
+            }
             assert!(span.start as usize <= start && start < span.end as usize, "seed {seed}: the error is in another definition");
             db.set_source(&path, p.files[file].clone()).unwrap();
             tried += 1;
         }
     }
-    assert!(tried > 2000, "{tried} mistakes");
+    assert!(tried > 2000 && fixes > 200, "{tried} mistakes, {fixes} fixed");
 }
 
 #[test]
@@ -492,6 +509,13 @@ fn a_body_with_a_flaw_is_found() {
     }
 }
 
+fn apply(text: &str, fix: &ShownFix) -> String {
+    let mut after = text.to_string();
+    assert!(fix.edits.is_sorted_by(|a, b| a.span.end <= b.span.start), "{fix:?}");
+    fix.edits.iter().rev().for_each(|e| after.replace_range(e.span.start as usize..e.span.end as usize, &e.message));
+    after
+}
+
 #[test]
 fn a_fix_makes_the_error_go_away() {
     for (text, fixed) in [
@@ -509,21 +533,50 @@ fn a_fix_makes_the_error_go_away() {
         ("fn f(c: bool) { if c { 1 } else { 2 }; }", "fn f(c: bool) { let _ = if c { 1 } else { 2 }; }"),
         ("fn f(c: bool) { if c {} /* é */ f(c); u64(1); }", "fn f(c: bool) { if c {} /* é */ f(c); let _ = u64(1); }"),
         ("fn f(x: i64) -> i64 { x + 1; }", "fn f(x: i64) -> i64 { x + 1 }"),
-        ("fn f() { let x = 1; }", "fn f() { let _x = 1; }"),
+        ("fn f() { let x = 1; }", "fn f() {  }"),
         ("fn f(a: i64, mut b: i64) -> i64 { a }", "fn f(a: i64, mut _b: i64) -> i64 { a }"),
+        ("fn f(mut b: [i64; 2]) { b[0] = 1; b = [2; 2]; }", "fn f(mut _b: [i64; 2]) { _b[0] = 1; _b = [2; 2]; }"),
+        // What it does stays, and so does what that needs.
+        ("fn f(c: bool) { let y = !c; let mut x = f(y); let _ = c; x = {}; }", "fn f(c: bool) { let y = !c; let _ = f(y); let _ = c;  }"),
+        (
+            "fn f(p: i64, c: bool) { let y = p * 2; let mut z = 0; z += y; let x = [z; 2]; if c { let _ = c; } else { z = 1 } }",
+            "fn f(_p: i64, c: bool) {     if c { let _ = c; } else {  } }",
+        ),
+        ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x = g(); }", "fn g() -> i64 { 1 } fn f() {  let _ = g(); }"),
+        // There is no other way to write these.
+        ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x += g(); }", "fn g() -> i64 { 1 } fn f() { let mut _x = 0; _x += g(); }"),
+        ("fn f() { let mut x = 0; let _ = { let _a = x = 1; }; }", "fn f() { let mut _x = 0; let _ = { let _a = _x = 1; }; }"),
+        ("fn f() { let x = { let mut y = 1; let z = y; y = z; 2 }; }", "fn f() {  }"),
+        ("fn f(xs: [i64; 2]) { let _ = xs.copy; }", "fn f(xs: [i64; 2]) { let _ = xs.copy(); }"),
         ("fn f(xs: &[i64]) -> i64 { xs.len }", "fn f(xs: &[i64]) -> i64 { xs.len() }"),
     ] {
         let mut db = db(&[text]);
         let view = db.sync();
-        let def = defs(view).next().unwrap();
+        let def = defs(view).find(|&d| !view.type_check(d).unwrap().diagnostics.is_empty()).unwrap_or_else(|| panic!("no error in {text}"));
         let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error in {text}") };
-        let fix = view.show(def, d).unwrap().fix.unwrap();
-        let mut after = text.to_string();
-        after.replace_range(fix.span.start as usize..fix.span.end as usize, &fix.message);
+        let fix = view.show(def, d).unwrap().fix.unwrap_or_else(|| panic!("no fix of {d:?} in {text}"));
+        let after = apply(text, &fix);
         assert_eq!(after, fixed);
         db.set_source("m0.rok", after).unwrap();
         assert_eq!(errors(db.sync()), []);
     }
+}
+
+/// The work grows with what goes, and not with its square.
+#[test]
+fn many_unused_variables_are_one_error_for_each_cause() {
+    let n = 20_000;
+    let mut db = db(&[format!("fn f(x: i64) {{ {} }}", "let x = x; ".repeat(n))]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error") };
+    assert_eq!((d.related.len(), d.fix.as_ref().unwrap().edits.len()), (8, n + 1));
+    let mut text = String::from("fn f(x: i64) { let mut y = x; ");
+    for i in 0..n {
+        write!(text, "let v{i} = y; y = 1; ").unwrap();
+    }
+    db.set_source("m0.rok", text + "}").unwrap();
+    assert_eq!(errors(db.sync()).len(), n);
 }
 
 /// Each error looks at what came before it, so this is the worst there is.

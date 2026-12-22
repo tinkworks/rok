@@ -3,7 +3,6 @@
 //! only a literal waits for its place to say which integer it is (infer.rs).
 
 use std::cell::Cell;
-use std::collections::HashSet;
 
 use super::ast::{Ast, NO_NAME, is_type};
 use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List, Local, LocalId, Lossy, UnOp};
@@ -12,6 +11,7 @@ use super::infer::{ALLOC, EMPTY, INT, Table, open};
 use super::resolve::{Res, Resolved, without_consequences};
 use super::signature::{Param, Reader, Sig, SigKind, signature};
 use super::types::{Space, Ty, TypeKind, index};
+use super::unread::{Unread, assigned};
 use super::{Env, flaw, literal, names, structs};
 use crate::query::{Cycle, DefId};
 use crate::syntax::{Kind, NodeId, unescape};
@@ -417,7 +417,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         let why = format!("`{name}` is an `i64` because nothing here says otherwise: write `{with}` to make it a `u64`");
         let mut d = Diagnostic::new(Code::Mismatch, Place::whole(at), message).with(None, Place::name(node), why);
-        d.fix = Some(Fix { at: place, with });
+        d.fix = Some(Fix::one(format!("write `{with}`"), place, with));
         self.report(d);
         // From here on it is what it should be, so that this is said once.
         self.locals[local.0 as usize].ty = Ty::U64;
@@ -668,7 +668,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         let message = format!("{what} is never used: write `let _ = …` if that is meant");
         let mut d = Diagnostic::new(Code::UnusedValue, Place::whole(node), message);
-        d.fix = Some(Fix { at: Place { node, part: Part::Before }, with: "let _ = ".into() });
+        d.fix = Some(Fix::one("write `let _ = ` before it", Place { node, part: Part::Before }, "let _ = "));
         self.report(d);
     }
 
@@ -836,20 +836,8 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         }
     }
 
-    /// The variable that all or a part of is assigned to: that is no use of it. What a reference points to is
-    /// another's.
-    fn assigned(&self, mut to: ExprId) -> Option<LocalId> {
-        loop {
-            to = match self.expr(to).kind {
-                ExprKind::Local(l) => return Some(l),
-                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => base,
-                _ => return None,
-            };
-        }
-    }
-
     fn wrote(&mut self, to: ExprId) {
-        if let Some(l) = self.assigned(to) {
+        if let Some(l) = assigned(|e| self.expr(e).kind, to) {
             self.reads[l.0 as usize] -= 1;
         }
     }
@@ -1028,9 +1016,17 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             self.unknown_field(n, name, def, sig);
         } else {
             let mut d = Diagnostic::new(Code::UnknownField, Place::name(n), format!("{} has no field `{name}`", self.describe(ty)));
-            if name == Builtin::Len.name() && matches!(self.table.kind(ty), TypeKind::Array { .. } | TypeKind::Slice { .. }) {
-                d.message.push_str(": write `len()`");
-                d.fix = Some(Fix { at: Place::name(n), with: "len()".into() });
+            let kind = self.table.kind(ty);
+            let has = match name {
+                "len" => matches!(kind, TypeKind::Array { .. } | TypeKind::Slice { .. }),
+                "copy" => kind.storable(),
+                _ => false,
+            };
+            if has {
+                let write = format!("write `{name}()`");
+                d.message.push_str(": ");
+                d.message.push_str(&write);
+                d.fix = Some(Fix::one(write, Place::name(n), format!("{name}()")));
             }
             self.abandon(base);
             self.report(d);
@@ -1160,7 +1156,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         Ok(self.push(n, ty, kind, ends))
     }
 
-    /// `x.name(…)`. The one method there is gives the length of an array or a slice.
+    /// `x.name(…)`. The methods there are: the length of an array or a slice, and a copy of simple data.
     #[inline(never)]
     fn method(&mut self, n: NodeId, callee: NodeId, args: List, ends: bool, at: Place) -> Result<ExprId, Cycle> {
         let base = self.operand(n, Some(callee));
@@ -1169,44 +1165,68 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let name = self.ast.name(callee).unwrap_or_default();
         let to = if let TypeKind::Ref { to, .. } = self.table.kind(ty) { to } else { ty };
         let kind = self.table.kind(to);
-        if let TypeKind::Array { elem, .. } | TypeKind::Slice { elem } = kind
-            && name == Builtin::Len.name()
-        {
-            if !self.count(args, 0, at, name, None) {
-                return Ok(self.push(n, Ty::I64, ExprKind::Error, ends));
+        if ty == Ty::ERROR || name.is_empty() {
+            self.drop_args(args);
+            return Ok(self.push(n, Ty::ERROR, ExprKind::Error, ends));
+        }
+        let (which, of, result) = match (name, kind) {
+            ("len", TypeKind::Array { elem, .. } | TypeKind::Slice { elem }) => {
+                (Builtin::Len, self.table.intern(TypeKind::Slice { elem }), Ty::I64)
             }
-            let reference = |to| TypeKind::Ref { space: Space::Host, mutable: false, to };
-            let whole = if to == ty {
-                let ty = self.table.intern(reference(ty));
-                self.push(self.expr(base).node, ty, ExprKind::Ref { mutable: false, to: base }, ends)
-            } else {
-                base
+            ("copy", _) if kind.storable() => (Builtin::Copy, to, to),
+            _ => {
+                self.drop_args(args);
+                let d = self.no_method(callee, name, to, kind)?;
+                self.report(d);
+                return Ok(self.push(n, Ty::ERROR, ExprKind::Error, ends));
+            }
+        };
+        if !self.count(args, 0, at, name, None) {
+            return Ok(self.push(n, result, ExprKind::Error, ends));
+        }
+        let reference = |to| TypeKind::Ref { space: Space::Host, mutable: false, to };
+        let whole = if to == ty {
+            let ty = self.table.intern(reference(ty));
+            self.push(self.expr(base).node, ty, ExprKind::Ref { mutable: false, to: base }, ends)
+        } else {
+            base
+        };
+        let want = self.table.intern(reference(of));
+        let of = self.coerce(whole, want, None);
+        let args = List { start: index(self.lists.len()), len: 1 };
+        self.lists.push(of);
+        Ok(self.push(n, result, ExprKind::CallBuiltin { which, args }, ends))
+    }
+
+    /// What is wrong with calling `name` on a value of type `ty`.
+    #[cold]
+    fn no_method(&mut self, callee: NodeId, name: &str, ty: Ty, kind: TypeKind) -> Result<Diagnostic, Cycle> {
+        let shown = self.describe(ty);
+        let at = Place::name(callee);
+        if name == Builtin::Copy.name() {
+            let why = match kind {
+                TypeKind::Slice { .. } => {
+                    "it has no size of its own, so there is no place for the copy: copy its elements into an array or an `alloc_array`"
+                }
+                TypeKind::Str => "it is part of the program, and can be used any number of times as it is",
+                TypeKind::Unit => "there is no value in it",
+                _ => "only numbers, `bool`s, structs and arrays can",
             };
-            let slice = self.table.intern(TypeKind::Slice { elem });
-            let slice = self.table.intern(reference(slice));
-            let of = self.coerce(whole, slice, None);
-            let args = List { start: index(self.lists.len()), len: 1 };
-            self.lists.push(of);
-            return Ok(self.push(n, Ty::I64, ExprKind::CallBuiltin { which: Builtin::Len, args }, ends));
+            return Ok(Diagnostic::new(Code::NotCopyable, at, format!("{shown} can't be copied: {why}")));
         }
-        self.drop_args(args);
-        if ty != Ty::ERROR && !name.is_empty() {
-            let shown = self.describe(to);
-            let field =
-                if let TypeKind::Struct(def) = kind { self.signature(def)?.fields().iter().any(|f| *f.name == *name) } else { false };
-            self.report(if field {
-                let message = format!("`{name}` is a field of {shown}, not a function: leave out the `()` to read it");
-                Diagnostic::new(Code::NotAFunction, Place::whole(callee), message)
-            } else {
-                let has = if matches!(kind, TypeKind::Array { .. } | TypeKind::Slice { .. }) {
-                    "the only one is `len()`"
-                } else {
-                    "only arrays and slices have one, `len()`"
-                };
-                Diagnostic::new(Code::UnknownMethod, Place::name(callee), format!("{shown} has no method `{name}`: {has}"))
-            });
+        if let TypeKind::Struct(def) = kind
+            && self.signature(def)?.fields().iter().any(|f| *f.name == *name)
+        {
+            let message = format!("`{name}` is a field of {shown}, not a function: leave out the `()` to read it");
+            return Ok(Diagnostic::new(Code::NotAFunction, Place::whole(callee), message));
         }
-        Ok(self.push(n, Ty::ERROR, ExprKind::Error, ends))
+        let has = match kind {
+            TypeKind::Array { .. } => "it has `len()` and `copy()`",
+            TypeKind::Slice { .. } => "the only one is `len()`",
+            _ if kind.storable() => "the only one is `copy()`",
+            _ => "it has none",
+        };
+        Ok(Diagnostic::new(Code::UnknownMethod, at, format!("{shown} has no method `{name}`: {has}")))
     }
 
     fn arg(&mut self, args: List, i: usize, want: Ty, why: Why) {
@@ -1250,7 +1270,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 let to = self.table.intern(TypeKind::Slice { elem: ALLOC });
                 self.table.intern(TypeKind::Ref { space: Space::Host, mutable: true, to })
             }
-            Builtin::ToI64 | Builtin::ToU64 | Builtin::Len => unreachable!("not called by its name alone"),
+            Builtin::ToI64 | Builtin::ToU64 | Builtin::Len | Builtin::Copy => unreachable!("not called by its name alone"),
         }
     }
 
@@ -1566,57 +1586,6 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         Some(last)
     }
 
-    /// Reports the variables and parameters that nothing reads, unless another error may be why.
-    #[cold]
-    fn unread(&mut self, params: u32, no_value: bool, wrong: &mut Vec<Diagnostic>) {
-        let ast = self.ast;
-        // An unknown name may be meant to be any of them. One that is called isn't.
-        let called = |n: NodeId| ast.token(ast.tree.token_range(n).1) == Kind::LParen;
-        let unknown = |d: &Diagnostic| matches!(d.code, Code::UnknownName | Code::UsedBeforeLet) && !called(d.at.node);
-        if self.names.diagnostics.iter().any(unknown) {
-            return;
-        }
-        let entry = wrong.iter().any(|d| d.code == Code::MainSignature);
-        // Those whose own `let`, parameter or first value is wrong.
-        let mut skip: HashSet<NodeId> = wrong.iter().chain(&self.wrong).map(|d| d.at.node).collect();
-        let mut written: HashSet<LocalId> = HashSet::new();
-        for e in &self.exprs {
-            match e.kind {
-                ExprKind::Let { init: Some(init), .. } if matches!(self.expr(init).kind, ExprKind::Error) => {
-                    skip.insert(e.node);
-                }
-                ExprKind::Assign { to, .. } | ExprKind::AssignOp { to, .. } => written.extend(self.assigned(to)),
-                _ => {}
-            }
-        }
-        let own = self.locals.iter().map(|l| l.node).chain(self.names.refs.iter().map(|r| r.0));
-        let taken: HashSet<&str> = own.filter_map(|n| ast.name(n)).filter(|n| n.starts_with('_')).collect();
-        for (i, l) in self.locals.iter().enumerate().filter(|&(i, _)| self.reads[i] == 0) {
-            let Some(name) = ast.name(l.node).filter(|n| !n.starts_with('_')) else { continue };
-            // Those of `main` have to go, which was said of the first.
-            if i < params as usize && entry {
-                continue;
-            }
-            // A body that ends without a value may have been meant to end with this one.
-            if l.ty == Ty::ERROR || (no_value && l.ty == self.ret) || skip.contains(&l.node) {
-                continue;
-            }
-            let other = format!("_{name}");
-            let written = written.contains(&LocalId(index(i)));
-            let what = if written { "is given values, but nothing reads them" } else { "is never used" };
-            let mut d = Diagnostic::new(
-                Code::UnusedVariable,
-                Place::name(l.node),
-                format!("`{name}` {what}: remove it, or name it `{other}` if that is meant"),
-            );
-            // The names that write it would have to change too, and one that is there already would mean another.
-            if !written && !taken.contains(&*other) {
-                d.fix = Some(Fix { at: Place::name(l.node), with: other });
-            }
-            wrong.push(d);
-        }
-    }
-
     /// The body, and whether the signatures it used are right.
     fn finish(mut self, block: NodeId, params: u32, wrong: &mut Vec<Diagnostic>) -> (Body, bool) {
         let root = self.operand(block, Some(block));
@@ -1627,7 +1596,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             if let Some(last) = self.dropped(block) {
                 let semi = Place { node: last, part: Part::End };
                 d = d.with(None, semi, "without this `;` the value before it is returned");
-                d.fix = Some(Fix { at: semi, with: String::new() });
+                d.fix = Some(Fix::one("remove the `;`", semi, ""));
             }
             self.report(d);
             root
@@ -1641,9 +1610,6 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         }
         for i in 0..self.unusual.len() {
             self.in_range(self.unusual[i]);
-        }
-        if self.reads.contains(&0) {
-            self.unread(params, no_value, wrong);
         }
         let sound = !self.sigs.iter().any(|s| s.1.broken);
         if !sound || !self.clean || !self.wrong.is_empty() {
@@ -1669,6 +1635,16 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             strings: self.strings,
             root,
         };
+        if self.reads.contains(&0) {
+            let from = wrong.len();
+            let env = &*self.env;
+            let def_name = |def| env.name(def);
+            let (ast, names, ret) = (self.ast, self.names, self.ret);
+            Unread { ast, body: &body, reads: &self.reads, names, ret, no_value, def_name: &def_name }.report(wrong);
+            // Those of an array's length, again.
+            let new = wrong.split_off(from);
+            wrong.extend(new.into_iter().filter(|d| !lengths.iter().any(|&(s, e)| (s..e).contains(&ast.tokens(d.at).0))));
+        }
         let Checker { exprs, ends, lists, locals, reads, slots, leaving, unusual, todo, guesses, .. } = self;
         ROOM.set(Room { exprs, ends, lists, locals, reads, slots, leaving, unusual, todo, guesses });
         (body, sound)

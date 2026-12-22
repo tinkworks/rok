@@ -245,7 +245,14 @@ impl Gen {
         if self.rng.chance(40)
             && let Some(var) = self.found(t)
         {
-            return self.put(&var);
+            self.put(&var);
+            if self.rng.chance(15) {
+                self.put(".");
+                let start = self.out.len();
+                self.put("copy()");
+                self.mistakes.push((start, self.out.len(), "size()"));
+            }
+            return;
         }
         if depth > 0 {
             let d = depth - 1;
@@ -734,6 +741,8 @@ const FORMS: &[&str] = &[
     "print_i64(@)",
     "print(\"\")",
     "@.len()",
+    "@.copy()",
+    "_p.copy()",
     "_a.len()",
     "_r.len()",
     "{ @ }",

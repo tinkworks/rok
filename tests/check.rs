@@ -8,7 +8,7 @@
 //! ```
 //!
 //! `^` is under an error's place, up to the end of its line, and `-` under a second place, which belongs to
-//! that error. `+` is under what its fix would replace, with the new text, if any; one that
+//! that error. `+` is under each part that its fix would replace, with the new text, if any; one that
 //! only puts text in is marked at the character after it. They are compared as sets: the order
 //! says nothing.
 //! There is no room under a line's first two columns: a place there is marked under the third.
@@ -83,7 +83,8 @@ fn found(view: View<'_>) -> BTreeSet<Said> {
             assert_eq!(shown.related.len(), d.related.len());
             out.insert(said(&shown.main, &format!("^ {}", shown.code.as_str())));
             out.extend(shown.related.iter().map(|r| said(r, "-")));
-            out.extend(shown.fix.iter().map(|f| said(f, "+")));
+            let fix = shown.fix.iter().inspect(|f| assert!(!f.message.is_empty() && !f.edits.is_empty()));
+            out.extend(fix.flat_map(|f| &f.edits).map(|e| said(e, "+")));
         }
     }
     out

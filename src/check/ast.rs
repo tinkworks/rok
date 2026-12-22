@@ -122,6 +122,9 @@ impl<'a> Ast<'a> {
             Part::Whole => None,
             Part::Name => self.name_token(place.node),
             Part::Before => return (whole.0, whole.0),
+            Part::Binding => {
+                return self.name_token(place.node).map_or(whole, |t| (t - usize::from(self.is_mut(place.node)), t + 1));
+            }
             Part::End => whole.1.checked_sub(1).filter(|&t| t >= whole.0),
             Part::Item => {
                 let item = self.item().unwrap_or(self.tree.root());

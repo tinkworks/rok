@@ -5,7 +5,7 @@
 use std::num::NonZeroU32;
 
 use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List, Local, LocalId, Lossy, UnOp};
-use super::code::{Code, Diagnostic, Fix, Part, Place, Related, Unknown};
+use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Unknown};
 use super::resolve::{Res, Resolved};
 use super::signature::{Sig, SigKind};
 use super::types::{Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types, index};
@@ -79,7 +79,8 @@ fields! {
     Place { node, part }
     Related { def, at, message }
     Unknown { ns, name, near }
-    Fix { at, with }
+    Edit { at, with }
+    Fix { message, edits }
     Diagnostic { code, at, message, related, unknown, fix }
     Local { node, ty, mutable }
     Expr { node, ty, kind }
@@ -120,7 +121,7 @@ macro_rules! variants {
 variants!(ScalarKind { 0 => Bool, 1 => Signed, 2 => Unsigned, });
 variants!(Space { 0 => Host, });
 variants!(Namespace { 0 => Value, 1 => Type, });
-variants!(Part { 0 => Whole, 1 => Name, 2 => End, 3 => Item, 4 => Before, });
+variants!(Part { 0 => Whole, 1 => Name, 2 => End, 3 => Item, 4 => Before, 5 => Binding, });
 variants!(Res { 0 => Error, 1 => Local(i), 2 => Def(def), 3 => Builtin(which), });
 variants!(TypeKind {
     0 => Error,

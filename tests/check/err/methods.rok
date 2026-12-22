@@ -11,7 +11,7 @@ fn size(xs: &[i64]) -> i64 {
 fn f(p: &P, n: i64, xs: &[i64], ys: [bool; 2]) -> i64 {
     let a = xs.lne() + ys.count(1, true);
 //             ^^^ R0222 `[i64]` has no method `lne`: the only one is `len()`
-//                        ^^^^^ R0222 `[bool; 2]` has no method `count`: the only one is `len()`
+//                        ^^^^^ R0222 `[bool; 2]` has no method `count`: it has `len()` and `copy()`
     let b = xs.len(1);
 //                ^^^ R0204 `len` takes 0 arguments, found 1
     let c = xs.len + ys.len;
@@ -20,9 +20,9 @@ fn f(p: &P, n: i64, xs: &[i64], ys: [bool; 2]) -> i64 {
 //                      ^^^ R0105 `[bool; 2]` has no field `len`: write `len()`
 //                      +++ len()
     let d = p.size() + n.max(2) + 1.abs();
-//            ^^^^ R0222 `P` has no method `size`: only arrays and slices have one, `len()`
-//                       ^^^ R0222 `i64` has no method `max`: only arrays and slices have one, `len()`
-//                                  ^^^ R0222 `i64` has no method `abs`: only arrays and slices have one, `len()`
+//            ^^^^ R0222 `P` has no method `size`: the only one is `copy()`
+//                       ^^^ R0222 `i64` has no method `max`: the only one is `copy()`
+//                                  ^^^ R0222 `i64` has no method `abs`: the only one is `copy()`
     let e = p.x() + p.len();
 //          ^^^ R0205 `x` is a field of `P`, not a function: leave out the `()` to read it
 //                  ^^^^^ R0205 `len` is a field of `P`, not a function: leave out the `()` to read it
@@ -39,7 +39,7 @@ fn f(p: &P, n: i64, xs: &[i64], ys: [bool; 2]) -> i64 {
 //         --- expected because of this type
 //               ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
     let l = "text".len();
-//                 ^^^ R0222 a string literal has no method `len`: only arrays and slices have one, `len()`
+//                 ^^^ R0222 a string literal has no method `len`: it has none
     xs.len() = 1;
 //  ^^^^^^^^ R0216 this is a value, not a variable or a part of one: it can't be assigned to
     len(xs)
