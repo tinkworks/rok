@@ -1,0 +1,38 @@
+# Three allocators that rok's runtime could have, measured against the system's and mimalloc in programs that act like a
+# compiler, a server and a tool (#111, ../../docs/memory.md). A workspace of its own: rok's crate and CI don't build it.
+[workspace]
+
+[package]
+name = "rok-memory-spike"
+description = "Prototypes of rok's allocator, measured. Not part of rok."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "FSL-1.1-ALv2"
+publish = false
+default-run = "compare"
+
+[[bin]]
+name = "program"
+path = "src/main.rs"
+
+# Which allocator `program` uses: one of these, or the system's. `compare` builds it with each.
+[features]
+lists = []
+pages = []
+arena = []
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+# What the prototypes are compared with.
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = "line-tables-only"
