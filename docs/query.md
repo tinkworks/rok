@@ -8,7 +8,7 @@ design [O1], our own implementation.
 
 Work alternates between two phases, and the borrow checker keeps them apart:
 
-1. **`Db::sync`** (`&mut Db`) takes the edits since the last one. It parses the changed files, on several
+1. **`Db::sync`** (`&mut Db`) takes the edits since the last one. It parses what changed in the files, on several
    threads if there are several, and updates the inputs below. If anything changed there is a new
    revision.
 2. **`View`** (shared, `Copy`) is what it returns. Queries are asked of it, from any number of threads. No
@@ -107,10 +107,10 @@ stopping at the first change never brings up to date something that the query wo
 Inside one process, results and texts are compared as values. A text or form is hashed at most once, and only
 when something asks for its name.
 
-So an edit inside one body parses its file, runs that definition's queries, and checks every other
+So an edit inside one body parses the items it touches, runs that definition's queries, and checks every other
 definition's memos without running them (`an_edit_in_one_body_runs_only_that_definitions_queries`). The
-whole file is parsed again, most of an edit's time (bench/README.md); reparsing one item alone is the next
-step if profiles call for it.
+file's tree is brought up to date by `Tree::update` ([syntax.md](syntax.md), "One item again"). It is changed in place, or in a
+copy if a caller still holds it.
 
 ## Threads
 

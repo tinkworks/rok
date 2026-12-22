@@ -6,11 +6,11 @@ use std::path::Path;
 
 use super::json::Json;
 use super::schema::{Field, Shape};
-use crate::syntax::Span;
+use crate::syntax::{self, NotUtf8, Span};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// Stable, and what `rok explain` will take. A syntax error, or a file that can't be read, has none yet.
+    /// Stable, and what `rok explain` will take. What is about no place in the code has none.
     pub code: Option<&'static str>,
     pub severity: Severity,
     /// `None` if it is about no file in particular.
@@ -121,6 +121,16 @@ impl Diagnostic {
 
     pub fn error(place: Option<Place>, message: impl Into<String>) -> Diagnostic {
         Diagnostic { code: None, severity: Severity::Error, place, source: None, message: message.into(), related: Vec::new(), fix: None }
+    }
+
+    /// A file that isn't UTF-8, at the first bytes that are no character. Shown as one column, since they are none.
+    pub fn not_utf8(path: &Path, e: &NotUtf8) -> Diagnostic {
+        let offset = |at: u32| usize::try_from(at).unwrap_or(usize::MAX);
+        let Span { start, end } = e.diagnostic.span;
+        let start = Position { offset: offset(start), line: e.line, column: e.column };
+        let end = Position { offset: offset(end), line: e.line, column: e.column.saturating_add(1) };
+        let place = Place { range: Some(Range { start, end }), ..Place::file(path) };
+        Diagnostic { code: Some(e.diagnostic.code.as_str()), ..Diagnostic::error(Some(place), e.diagnostic.message) }
     }
 
     pub fn to_json(&self) -> Json {
@@ -277,6 +287,10 @@ impl<'a> Source<'a> {
         let place = self.place(span);
         let source = place.range.as_ref().and_then(|range| self.line(range.start.line));
         Diagnostic { source, ..Diagnostic::error(Some(place), message) }
+    }
+
+    pub fn syntax(&mut self, e: &syntax::Diagnostic) -> Diagnostic {
+        Diagnostic { code: Some(e.code.as_str()), ..self.error(e.span, e.message) }
     }
 
     /// A line without its line break; `None` if it is longer than [`LONGEST_LINE`].

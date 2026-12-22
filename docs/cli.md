@@ -111,8 +111,8 @@ Every output has `exit`, the exit code, `omitted` (below) and `diagnostics`, a l
 }
 ```
 
-- `code` is there if the diagnostic has a stable one, such as `R0201` for a type that doesn't fit (`src/check/code.rs`). Syntax errors
-  have none yet (#29), nor has what borrow checking will report.
+- `code` is there if the diagnostic has a stable one, such as `R0021` for a name that is missing (`src/syntax/code.rs`) or
+  `R0201` for a type that doesn't fit (`src/check/code.rs`). What borrow checking will report has none yet.
 - `severity` is `error` or `warning`. A later rok may add words: take one you don't know for a warning.
 - `place` is left out if it is about no file in particular, and its `start` and `end` if it is about a whole file, such
   as one that can't be read. `offset` is in bytes from 0; `line` and `column` count from 1, and `column` in characters
@@ -124,7 +124,11 @@ Every output has `exit`, the exit code, `omitted` (below) and `diagnostics`, a l
 
 **Limits.** A file full of errors would fill the output with them, so at most 100 are reported for a file and 1,000 in
 all, but always the first of each file, so that every file with errors is named. `omitted` counts the others, and as
-text a last line does. `--all-errors` reports every one.
+text a last line does. `--all-errors` reports every one that is kept: of the syntax errors in a file, rok keeps the first 10,000,
+and as many about comments, and only counts the rest. `omitted` and the last line then say how many more there are.
+
+A file that isn't UTF-8 has one error, `R0001`, at the first bytes that are no character, and exit code 4 like any other file
+that can't be read.
 
 As text, `rok check` prints the same to stderr: `path:line:column: error[code]: message`, then the source line
 with the place marked. In messages, characters that a terminal would act on, such as an escape in a file's name, are

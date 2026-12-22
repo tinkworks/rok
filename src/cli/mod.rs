@@ -113,7 +113,11 @@ const COMMON: &[Field] = &[
         Shape::Array(&Diagnostic::SHAPE),
         "What is wrong, in the order it was found. At most 100 for a file and 1,000 in all, but always the first for each file.",
     ),
-    Field::new("omitted", Shape::Integer, "How many more diagnostics there were. With `all-errors`, none is left out."),
+    Field::new(
+        "omitted",
+        Shape::Integer,
+        "How many more diagnostics there were. With `all-errors`, only those that rok didn't keep: past 10,000 syntax errors in a file it only counts them.",
+    ),
 ];
 
 /// What a command answers: its exit code, and its own fields of the JSON output.
@@ -133,6 +137,8 @@ struct Context<'a> {
     /// How many errors in the code are reported so far, and how many were left out.
     reported: usize,
     omitted: usize,
+    /// How many of those left out nothing can show: a tree only counts them.
+    unkept: usize,
     /// How many files were read.
     read: usize,
 }
@@ -143,7 +149,7 @@ const PER_ANSWER: usize = 1000;
 
 impl<'a> Context<'a> {
     fn new(command: &'static str, text: bool, cancelled: &'a AtomicBool) -> Context<'a> {
-        Context { command, text, cancelled, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, read: 0 }
+        Context { command, text, cancelled, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, unkept: 0, read: 0 }
     }
 
     /// How many of a file's `errors` to report. The rest count as left out. It is never none of them, so that
@@ -154,6 +160,24 @@ impl<'a> Context<'a> {
         self.reported += room;
         self.omitted += errors - room;
         room
+    }
+
+    /// Counts errors in a file that its tree doesn't hold ([`Tree::omitted`](crate::syntax::Tree::omitted)).
+    fn unkept(&mut self, errors: usize) {
+        self.omitted += errors;
+        self.unkept += errors;
+    }
+
+    /// The last line of an answer that left errors out, as text.
+    fn more(&self) -> Option<String> {
+        let kept = self.omitted - self.unkept;
+        let how = match (kept, self.unkept) {
+            (0, 0) => return None,
+            (_, 0) => "`--all-errors` shows every one".into(),
+            (0, _) => format!("rok keeps only the first {} syntax errors of a file", crate::syntax::MAX_DIAGNOSTICS),
+            (_, _) => format!("`--all-errors` shows {kept} of them"),
+        };
+        Some(format!("rok {}: {} more not shown: {how}", self.command, self.omitted))
     }
 
     /// Prints a line of the answer, in text only; false if stdout can't be written. A closed pipe, as after
@@ -286,8 +310,8 @@ pub fn main() -> ExitCode {
         Run::Tool { run, .. } => {
             let mut context = Context::new(command.name, true, &cancelled);
             let exit = run(&args, &mut context).exit;
-            if context.omitted > 0 {
-                complain(&format!("rok {}: {} more not shown: `--all-errors` shows every one", command.name, context.omitted));
+            if let Some(more) = context.more() {
+                complain(&more);
             }
             exit
         }

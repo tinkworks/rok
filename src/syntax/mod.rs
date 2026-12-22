@@ -43,6 +43,11 @@ impl Diagnostic {
     fn new(span: Span, problem: code::Problem) -> Self {
         Diagnostic { code: problem.code(), span, message: problem.message() }
     }
+
+    /// Whether it is about a comment, and not about code.
+    fn in_comment(&self) -> bool {
+        self.code == Code::OpenComment || self.message == code::Problem::DirectionInComment.message()
+    }
 }
 
 /// The text is 4 GiB or more: offsets are `u32`.
@@ -376,6 +381,9 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
         }
         let t = tree("fn f() { if x == S { a: 1 } {} }");
         assert_eq!(t.diagnostics(), [Diagnostic::new(Span { start: 17, end: 18 }, code::Problem::BareStructLiteral)]);
+        // Without a body it was meant to be the body, and is still one error. The next one's is another.
+        assert_eq!(messages("fn f() { if a == b { c: d } g(); }"), [bare]);
+        assert_eq!(messages("fn f() { if a == S { b: 1 } {} if a g(); }"), [bare, "expected `{`"]);
         // What may be a body is one.
         clean("fn f() { if x { a } while y { a = 1; } if z {} if w { a } { b } }");
         // The end of a piece may be anywhere in it.
@@ -420,6 +428,16 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
                 assert!(edited == parse(&before).unwrap(), "{extra}");
             }
         }
+        // Those about comments have a limit of their own: they never take the place of one about code.
+        let comments = format!("fn f() {{ /* {} */ let = 1; }}", "\u{202E}".repeat(MAX_DIAGNOSTICS + 7));
+        let text = format!("{comments}\n{comments}\nfn g() {{}}");
+        let t = parse(&text).unwrap();
+        assert_eq!((t.diagnostics().len(), t.omitted()), (MAX_DIAGNOSTICS + 2, MAX_DIAGNOSTICS + 14));
+        assert_eq!(t.diagnostics().iter().filter(|d| d.code == Code::ExpectedName).count(), 2);
+        assert_eq!(pieces::parse_cut(&text, &[comments.len() + 1], &mut 0).unwrap(), t);
+        let mut edited = parse(&format!("fn f() {{}}\n{comments}\nfn g() {{}}")).unwrap();
+        edited.update(&format!("fn f() {{}}\n{comments}\nfn g() {{}}"), &text).unwrap();
+        assert_eq!(edited, t);
         // An edit of a file at the limit, in which the piece alone has too many.
         let many = format!("fn a() {{}}\nfn f() {{ {} }}\nfn b() {{ é }}", "é ".repeat(MAX_DIAGNOSTICS + 5));
         let mut t = parse("fn a() {}\nfn f() { }\nfn b() { é }").unwrap();

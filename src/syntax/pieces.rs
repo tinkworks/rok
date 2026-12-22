@@ -156,7 +156,7 @@ pub(super) struct Piece {
     pub(super) tokens: Tokens,
     /// Without the `File` node.
     pub(super) nodes: Vec<Node>,
-    /// The lexer's and the parser's, the first `MAX_DIAGNOSTICS`.
+    /// The lexer's and the parser's, those that `limit` keeps.
     pub(super) diagnostics: Vec<Diagnostic>,
     /// How many more there were.
     pub(super) omitted: usize,
@@ -232,19 +232,26 @@ impl Piece {
         }));
         // In order as they are: only the last errors of a piece can be at its end, on the keyword.
         self.diagnostics.extend(next.diagnostics.iter().map(|d| Diagnostic { span: moved(d.span), ..*d }));
-        // A piece that left some out is full by itself, so none after it is kept.
         self.omitted = self.omitted.saturating_add(next.omitted).saturating_add(limit(&mut self.diagnostics));
     }
 }
 
-/// Keeps the first `MAX_DIAGNOSTICS`, and says how many it dropped.
+/// Keeps the first `MAX_DIAGNOSTICS` about code and as many about comments, and says how many it dropped. Apart, so
+/// that what is wrong with code never depends on its comments. The first ones of a text are among the first ones of
+/// its pieces, so it doesn't matter whether pieces were limited before they are joined.
 pub(super) fn limit(diagnostics: &mut Vec<Diagnostic>) -> usize {
-    let omitted = diagnostics.len().saturating_sub(MAX_DIAGNOSTICS);
-    if omitted > 0 {
-        diagnostics.truncate(MAX_DIAGNOSTICS);
+    let all = diagnostics.len();
+    if all > MAX_DIAGNOSTICS {
+        let mut room = [MAX_DIAGNOSTICS; 2];
+        diagnostics.retain(|d| {
+            let room = &mut room[usize::from(d.in_comment())];
+            let keep = *room > 0;
+            *room = room.saturating_sub(1);
+            keep
+        });
         diagnostics.shrink_to_fit();
     }
-    omitted
+    all.saturating_sub(diagnostics.len())
 }
 
 #[cfg(test)]

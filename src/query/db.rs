@@ -439,7 +439,15 @@ impl Db {
         }
     }
 
+    /// The files' trees for their texts of now. One that had a tree gets that one brought up to date, which reads
+    /// only the items that changed; a copy of it, if someone else still holds it.
     fn parse(&mut self, files: &[FileId]) -> Vec<Option<Parsed>> {
+        let before = files.iter().map(|f| {
+            let parsed = self.files[f.0 as usize].parsed.as_mut()?;
+            Some(Parsed { text: parsed.text.clone(), tree: Some(parsed.tree.take()?) })
+        });
+        // Each is taken once, by the thread that gets its index.
+        let before: Vec<Mutex<Option<Parsed>>> = before.map(Mutex::new).collect();
         let parsed: Vec<OnceLock<Parsed>> = files.iter().map(|_| OnceLock::new()).collect();
         let timed = AtomicU64::new(0);
         threads::each(
@@ -451,7 +459,10 @@ impl Db {
             |(), i| {
                 let Some(text) = &self.files[files[i].0 as usize].text else { return false };
                 let start = Instant::now();
-                let tree = parse(text).ok().map(Arc::new);
+                let tree = match lock(&before[i]).take() {
+                    Some(Parsed { text: old, tree: Some(mut tree) }) => Arc::make_mut(&mut tree).update(&old, text).ok().map(|()| tree),
+                    _ => parse(text).ok().map(Arc::new),
+                };
                 let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 timed.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
                 // Each index is given out once.

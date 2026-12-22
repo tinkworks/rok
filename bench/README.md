@@ -182,20 +182,23 @@ a check of every one of the 10,526 definitions, on 1, 4 and 16 threads: its pars
 asserts first that an edit parses one definition again, then takes 200 edits after 10 to warm up, and 30 cold
 checks after 3.
 
-2026-12-21, 23:29 to 23:32 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.9 to 10.6 (other
-builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs:
+2026-12-22, 02:48 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 9.5 to 11.2 (other
+builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs, in turn
+with the version before, which parsed the whole file again after an edit:
 
 | | 1 thread | 4 threads | 16 threads |
 |---|---|---|---|
-| Edit and check | 5.74 to 6.30 ms | 5.57 to 6.17 ms | 5.81 to 6.17 ms |
-| Of it the check | 0.78 to 0.86 ms | 0.73 to 0.94 ms | 0.71 to 0.90 ms |
-| Cold check: set the text, then every query | 26.7 to 28.1 ms | 15.1 to 15.4 ms | 11.2 to 12.4 ms |
+| Edit and check, before | 6.00 to 6.22 ms | 6.07 to 6.54 ms | 6.22 to 6.57 ms |
+| Edit and check | 1.27 to 1.59 ms | 1.21 to 1.54 ms | 1.18 to 1.57 ms |
+| Of it the check | 0.68 to 0.69 ms | 0.68 to 0.70 ms | 0.66 to 0.69 ms |
+| Cold check: set the text, then every query | 30.5 to 32.2 ms | 17.3 to 18.9 ms | 12.1 to 15.0 ms |
 
-**The 20 ms goal for an edit is met** for the stages that exist, on one thread. Parsing the file takes most of an
-edit (4.2 to 4.4 ms); the one definition's own queries, type check included, take a few microseconds, and the
-rest of the check finds that nothing else changed. An edit starts no thread, so more of them don't help it or cost it.
+**The 20 ms goal for an edit is met** for these stages, on one thread. Bringing the file's tree up to date takes
+0.11 ms of an edit, from 4.4 ms for a full parse; cutting it into items takes 0.56 to 0.70 ms, and the check, which finds that
+nothing else changed, about as much. Both grow with the number of definitions. An edit starts no thread, so more of them
+don't help it or cost it.
 
-With placeholders in place of names and types, and an idler machine (load 4.3 to 6.2, the same day), an edit took
+With placeholders in place of names and types, a full parse after an edit and an idler machine (2026-12-21, load 4.3 to 6.2), an edit took
 5.13 to 5.34 ms and a cold check on one thread 22.4 to 22.6 ms.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one

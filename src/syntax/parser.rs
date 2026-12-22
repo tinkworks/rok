@@ -31,6 +31,8 @@ pub(super) struct Parser<'t> {
     pub(super) diagnostics: Vec<Diagnostic>,
     /// One more than the last token with an error of the parser, or 0.
     reported: usize,
+    /// The condition being read has a struct literal without parentheses, which may have taken the body's `{`.
+    bare: bool,
     /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
     if_marks: Vec<Mark>,
 }
@@ -131,6 +133,7 @@ impl<'t> Parser<'t> {
             nodes,
             diagnostics: Vec::new(),
             reported: 0,
+            bare: false,
             if_marks: Vec::new(),
         }
     }
@@ -701,14 +704,16 @@ impl<'t> Parser<'t> {
         let bare = self.nth(2) == Kind::Ident && self.nth(3) == Kind::Colon;
         if bare {
             self.error(Problem::BareStructLiteral);
+            self.bare = true;
         }
         bare
     }
 
     fn body(&mut self) {
+        let bare = std::mem::take(&mut self.bare);
         if self.at(Kind::LBrace) {
             self.block();
-        } else {
+        } else if !bare {
             self.missing(Problem::MissingLBrace);
         }
     }

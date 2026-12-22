@@ -77,7 +77,7 @@ fn fmt_leaves_a_file_with_a_reserved_string_prefix_alone() {
     let d = dir("fmt-prefix", &[("bad.rok", text)]);
     let (code, out, err) = rok(&["fmt", d.to_str().unwrap()]);
     assert_eq!((code, out.as_str()), (Some(3), ""));
-    assert!(err.contains("bad.rok:1:13: reserved string prefix\n"), "{err}");
+    assert!(err.contains("bad.rok:1:13: error[R0011]: reserved string prefix\n"), "{err}");
     assert_eq!(std::fs::read_to_string(d.join("bad.rok")).unwrap(), text);
 }
 
@@ -471,7 +471,7 @@ mod table {
         let file = d.join("bad.rok");
         let (code, stdout, stderr) = rok(&["check", d.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str()), (Some(3), ""));
-        assert!(stderr.starts_with(&format!("{}:2:10: error: ", file.display())), "{stderr}");
+        assert!(stderr.starts_with(&format!("{}:2:10: error[R0003]: ", file.display())), "{stderr}");
         assert!(stderr.contains("\n2 | fn f() { é; }\n  |          ^\n"), "{stderr}");
         let json = parse(rok(&["check", "--json", file.to_str().unwrap()]).1.trim_end()).unwrap();
         let place = at(&json, "diagnostics.0.place");
@@ -498,6 +498,61 @@ mod table {
             let last = format!("rok {command}: {} more not shown: `--all-errors` shows every one", total - 200);
             assert_eq!(stderr.lines().last(), Some(last.as_str()));
             assert!(!rok(&[command, "--all-errors", folder]).2.contains("not shown"));
+        }
+    }
+
+    /// Past 10,000 in a file they are only counted, and every command that reads it says how many.
+    #[test]
+    fn errors_that_are_not_kept_are_counted() {
+        let text = (0..12_345).fold(String::new(), |all, i| all + &format!("fn f{i}() {{ let = 1; }}\n"));
+        let d = dir("table-unkept", &[("a.rok", &text)]);
+        let file = d.join("a.rok");
+        let file = file.to_str().unwrap();
+        for command in [&["check"][..], &["fmt", "--check"], &["fmt"], &["build"], &["run"]] {
+            for (flags, shown) in [(&["--all-errors"][..], 10_000), (&[], 100)] {
+                let args = |json: &[&'static str]| [command, flags, json].concat();
+                let run = |json| rok(&args(json).into_iter().chain([file]).collect::<Vec<_>>());
+                let json = parse(run(&["--json"]).1.trim_end()).unwrap();
+                assert_eq!(at(&json, "diagnostics").as_array().unwrap().len(), shown, "{command:?}");
+                assert_eq!(at(&json, "omitted").to_string(), (12_345 - shown).to_string(), "{command:?}");
+                let (code, _, stderr) = run(&[]);
+                let how = if shown == 100 {
+                    "`--all-errors` shows 9900 of them"
+                } else {
+                    "rok keeps only the first 10000 syntax errors of a file"
+                };
+                let last = format!("rok {}: {} more not shown: {how}", command[0], 12_345 - shown);
+                assert_eq!((code, stderr.lines().last()), (Some(3), Some(last.as_str())), "{command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf_8_has_one_error_with_its_place() {
+        let d = dir("table-utf-8", &[]);
+        let file = d.join("a.rok");
+        std::fs::write(&file, b"fn f() {}\n// \xc3\xa9\xe9 x\n").unwrap();
+        let name = file.to_str().unwrap();
+        for command in ["check", "fmt", "build", "run"] {
+            let line = format!("{name}:2:5: error[R0001]: not UTF-8 text\n");
+            assert_eq!(rok(&[command, name]), (Some(4), String::new(), line), "{command}");
+            let json = parse(rok(&[command, "--json", name]).1.trim_end()).unwrap();
+            assert_eq!(at(&json, "diagnostics").as_array().unwrap().len(), 1);
+            assert_eq!(at(&json, "diagnostics.0.code").as_str(), Some("R0001"));
+            assert_eq!(at(&json, "diagnostics.0.place.start").to_string(), r#"{"offset":15,"line":2,"column":5}"#);
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_shows_its_code() {
+        let d = dir("table-code", &[("a.rok", "fn f() { let = 1; }\n")]);
+        let file = d.join("a.rok");
+        let name = file.to_str().unwrap();
+        for command in ["check", "fmt", "build", "run"] {
+            let stderr = rok(&[command, name]).2;
+            assert!(stderr.starts_with(&format!("{name}:1:14: error[R0021]: expected a name\n")), "{stderr}");
+            let json = parse(rok(&[command, "--json", name]).1.trim_end()).unwrap();
+            assert_eq!(at(&json, "diagnostics.0.code").as_str(), Some("R0021"), "{command}");
         }
     }
 
@@ -856,7 +911,7 @@ fn main() {
                 let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
                 let stderr = String::from_utf8(out.stderr).unwrap();
                 assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
-                assert!(stderr.starts_with("a.rok:") && stderr.contains(": error: "), "{stderr}");
+                assert!(stderr.starts_with("a.rok:") && stderr.contains(": error[R0004]: "), "{stderr}");
             }
             assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
         }

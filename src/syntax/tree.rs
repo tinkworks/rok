@@ -20,7 +20,7 @@ pub(super) struct Node {
     pub(super) first: u32,
 }
 
-/// The most diagnostics a tree keeps, so that a file that isn't rok at all can't fill the memory with them.
+/// The most diagnostics about code that a tree keeps, and as many about comments, so that a file that isn't rok at all can't fill the memory with them.
 /// How many are shown is for whoever shows them, and is less.
 pub const MAX_DIAGNOSTICS: usize = 10_000;
 

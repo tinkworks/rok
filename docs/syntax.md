@@ -15,8 +15,8 @@ token's span and the next, so the tokens and their gaps give the text back. `Tok
 gives a token's gap and `trivia` splits it into whitespace and comments.
 
 A file that isn't UTF-8 never reaches the lexer: `decode` takes its bytes and gives the text, or one error,
-`R0001`, with the line, the column and the bytes that are no character. Every command and the language server
-are to read files through it.
+`R0001`, with the line, the column and the bytes that are no character. Every command reads files through it, and
+the language server is to.
 
 A byte-order mark (U+FEFF) at the start of a file is one error of its own, `R0002`, and the rest is parsed as
 if it weren't there. Open, for the owner: refusing it is the cautious choice for now, because accepting it later
@@ -177,10 +177,11 @@ The parser never stops. At an error it records a diagnostic and goes on:
 
 So every token is in the tree whatever the input, and printing the tree gives the text back.
 
-A tree keeps its first 10,000 diagnostics, in the order of where they start, and `Tree::omitted` counts the
-rest, so that a wrong file can't leave millions in memory. While a file is parsed there are more. This limit is
-only about memory. How many are shown is for whoever shows them (#89) and is less; what they count as left out
-has to include `omitted`.
+A tree keeps its first 10,000 diagnostics about code and its first 10,000 about comments, in the order of where they
+start, and `Tree::omitted` counts the rest, so that a wrong file can't leave millions in memory. They are apart so that
+a comment never hides an error in the code after it. While a file is parsed there are more. This limit is only about
+memory: how many are shown is for the commands ([cli.md](cli.md)), and is less. What they count as left out includes
+`omitted`.
 
 ## The tree
 
@@ -260,7 +261,7 @@ allows, and gives the same tree, spans and diagnostics for any number:
 - A tree that left errors out is parsed whole, since nobody knows where they were.
 
 What the grammar must keep for this is what the pieces need, above. How long it takes is in
-[bench](../bench/README.md). The query layer doesn't use it yet.
+[bench](../bench/README.md). `Db::sync` uses it ([query.md](query.md)).
 
 ## Tests
 
