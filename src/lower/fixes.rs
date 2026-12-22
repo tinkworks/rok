@@ -2,7 +2,7 @@
 
 use super::tests::{function, renamed};
 use crate::check::Code;
-use crate::mir::{Limits, Stop, run};
+use crate::mir::{Limits, Stop, Why, run};
 use crate::query::{Db, ShownFix, View};
 use crate::target::Target;
 use crate::testgen::unread;
@@ -28,8 +28,8 @@ fn apply(text: &str, fix: &ShownFix) -> String {
 }
 
 /// What a program does, whatever nothing reads in it: its names all begin with `_` for that. `None` if it has no MIR,
-/// or runs too long.
-fn does(text: &str) -> Option<(String, bool)> {
+/// or runs too long. If it stops, that is said with the reason.
+pub(crate) fn does(text: &str) -> Option<(String, Option<Why>)> {
     let is_var = |name: &str| name.strip_prefix('v').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let text = renamed(text, &|n| is_var(n) || n == "n" || n == "k");
     let mut db = db(&text);
@@ -39,15 +39,10 @@ fn does(text: &str) -> Option<(String, bool)> {
     let ran = run(&view, &Target::AARCH64_MACOS, Limits { steps: 100_000, memory: 8 << 20 }, function(view, "main"), &[]);
     let output = String::from_utf8(ran.output).unwrap();
     match ran.result {
-        Ok(_) => Some((output, true)),
-        Err(Stop::Panic { .. }) => Some((output, false)),
+        Ok(_) => Some((output, None)),
+        Err(Stop::Panic { why, .. }) => Some((output, Some(why))),
         Err(_) => None,
     }
-}
-
-/// Whether `after` does what `before` did. Where that stopped, the reason may be gone, as docs/types.md says.
-fn same(before: &(String, bool), after: &(String, bool)) -> bool {
-    if before.1 { before == after } else { after.0.starts_with(&before.0) }
 }
 
 #[test]
@@ -60,12 +55,12 @@ fn a_fix_changes_nothing_that_a_program_does() {
         let found = errors(view);
         assert!(found.iter().all(|e| e.0 == Code::UnusedVariable), "seed {seed}: {found:?}\n{text}");
         let Some(before) = (!found.is_empty()).then(|| does(&text)).flatten() else { continue };
-        stopped += usize::from(!before.1);
+        stopped += usize::from(before.1.is_some());
         for (.., fix) in &found {
             let fix = fix.as_ref().unwrap();
             let after = apply(&text, fix);
             let did = does(&after).unwrap_or_else(|| panic!("seed {seed}: it runs no more\n{text}{after}"));
-            assert!(same(&before, &did), "seed {seed}: {did:?}, not {before:?}, after {fix:?}\n{text}{after}");
+            assert_eq!(before, did, "seed {seed}: after {fix:?}\n{text}{after}");
             one += 1;
         }
         // One after the other until none is left.
@@ -78,7 +73,7 @@ fn a_fix_changes_nothing_that_a_program_does() {
         } {
             now = apply(&now, &fix);
         }
-        assert!(same(&before, &does(&now).unwrap()), "seed {seed}: all together\n{text}{now}");
+        assert_eq!(before, does(&now).unwrap(), "seed {seed}: all together\n{text}{now}");
         all += 1;
     }
     println!("{one} fixes, {all} programs, {stopped} stopped");

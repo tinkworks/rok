@@ -1,5 +1,6 @@
-//! The paths in `ci-verdict.toml` that run CI's `macos` job hold every file the linker uses. Linux can't tell:
-//! a change to a file that isn't listed would skip the tests that run an executable.
+//! The paths in `ci-verdict.toml` that run CI's `macos` job, and those that install an emulator for the arm64 Linux programs of
+//! `tests/elf.rs`, hold every file the linker uses. Nothing else can tell: a change to a file that isn't listed would skip the
+//! tests that run an executable.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,9 +10,10 @@ use std::path::{Path, PathBuf};
 const LINKER: [&str; 3] = ["src/artifact.rs", "src/link", "src/target.rs"];
 
 #[test]
-fn every_file_the_linker_uses_runs_the_macos_job() {
+fn every_file_the_linker_uses_runs_both_checks() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let listed = listed(&read(&root.join("ci-verdict.toml")));
+    let config = read(&root.join("ci-verdict.toml"));
+    let checks = ["macos", "elf"].map(|check| (check, listed(&config, check)));
     let mut todo: Vec<_> = LINKER.iter().flat_map(|path| files(&root.join(path))).collect();
     let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
@@ -20,17 +22,29 @@ fn every_file_the_linker_uses_runs_the_macos_job() {
             continue;
         }
         let name = file.strip_prefix(root).expect("a file of this repository").to_str().expect("UTF-8").replace('\\', "/");
-        if !covers(&listed, &name) {
-            missing.push(name);
-        }
+        missing.extend(checks.iter().filter(|(_, listed)| !covers(listed, &name)).map(|(check, _)| format!("{name} in [check.{check}]")));
         for path in uses(&read(&file)) {
             let found = defined_in(&root.join("src"), &path);
             assert!(!found.is_empty(), "{}: can't find where `crate::{}` is defined", file.display(), path.join("::"));
             todo.extend(found);
         }
     }
-    assert!(missing.is_empty(), "the linker uses {missing:?}: add them to [check.macos] in ci-verdict.toml");
+    assert!(missing.is_empty(), "the linker uses files that ci-verdict.toml doesn't list: {missing:?}");
     assert!(seen.contains(&root.join("src/query/hash.rs")), "it names constants, through a re-export");
+}
+
+/// So a new test of ELF programs is listed too.
+#[test]
+fn every_file_that_names_the_elf_writer_runs_its_check() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let listed = listed(&read(&root.join("ci-verdict.toml")), "elf");
+    let all = ["bench", "src", "tests"].iter().flat_map(|folder| files(&root.join(folder)));
+    let naming: Vec<_> = all.filter(|file| words(&read(file)).windows(3).any(|three| three == ["link", "::", "elf"])).collect();
+    assert!(naming.contains(&root.join("tests/elf.rs")), "{naming:?}");
+    for file in naming {
+        let name = file.strip_prefix(root).expect("a file of this repository").to_str().expect("UTF-8").replace('\\', "/");
+        assert!(covers(&listed, &name), "{name} uses the ELF writer: add it to [check.elf] in ci-verdict.toml");
+    }
 }
 
 #[test]
@@ -42,16 +56,19 @@ fn a_use_is_read_in_every_form() {
 
 #[test]
 fn a_path_is_covered_by_its_name_or_its_folder() {
-    let listed = listed("nothing = [\"**\"]\n[check.macos]\ncontains = [\"x\"]\npaths = [\n    \"src/a.rs\",\n    \"src/b/**\",\n]\n");
+    let config = "nothing = [\"**\"]\n[check.elf]\npaths = [\n    \"c\",\n]\n\n[check.macos]\ncontains = [\"x\"]\npaths = [\n    \"src/a.rs\",\n    \"src/b/**\",\n]\n";
+    assert_eq!(listed(config, "elf"), ["c"]);
+    let listed = listed(config, "macos");
     assert_eq!(listed, ["src/a.rs", "src/b/**"]);
     for (path, covered) in [("src/a.rs", true), ("src/b/c/d.rs", true), ("src/bc.rs", false), ("src/b.rs", false)] {
         assert_eq!(covers(&listed, path), covered, "{path}");
     }
 }
 
-/// `paths` of `[check.macos]`, one a line.
-fn listed(config: &str) -> Vec<String> {
-    let (_, check) = config.split_once("\n[check.macos]\n").expect("[check.macos]");
+/// `paths` of a check, one a line.
+fn listed(config: &str, check: &str) -> Vec<String> {
+    let (_, check) = config.split_once(&format!("\n[check.{check}]")).expect("the check");
+    let check = check.split("\n[").next().unwrap_or_default();
     let (_, paths) = check.split_once("\npaths = [\n").expect("its paths, one a line");
     let (paths, _) = paths.split_once("\n]").expect("the end of its paths");
     paths.lines().filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\",")).map(str::to_owned).collect()
