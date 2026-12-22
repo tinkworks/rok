@@ -130,14 +130,14 @@ struct Decl {
     parts: Vec<Ty>,
     /// Of a function.
     ret: Option<Ty>,
-    exits: u32,
+    exits: Vec<Ty>,
 }
 
 /// What comes before a function's body.
 struct Header {
     params: Vec<(Ty, NodeId)>,
     ret: Ty,
-    exits: u32,
+    exits: Vec<Ty>,
 }
 
 /// Everything a text names.
@@ -160,8 +160,8 @@ impl Defs for Decls {
         self.items.get(def.0 as usize).and_then(|d| d.ret).unwrap_or(Ty::ERROR)
     }
 
-    fn exits(&self, def: DefId) -> u32 {
-        self.items.get(def.0 as usize).map_or(0, |d| d.exits)
+    fn exit(&self, def: DefId, i: usize) -> Option<Ty> {
+        self.items.get(def.0 as usize)?.exits.get(i).copied()
     }
 }
 
@@ -275,7 +275,7 @@ impl<'t> Parser<'t> {
                         return self.fail(format!("`{name}` is defined twice"));
                     }
                     let ret = (w == "fn").then_some(Ty::UNIT);
-                    self.decls.items.push(Decl { name: name.into(), parts: Vec::new(), ret, exits: 0 });
+                    self.decls.items.push(Decl { name: name.into(), parts: Vec::new(), ret, exits: Vec::new() });
                 }
                 _ => {}
             }
@@ -355,8 +355,17 @@ impl<'t> Parser<'t> {
             Ok((p.ty(0)?, p.node()?))
         })?;
         let ret = if self.eat(Token::Arrow) { self.ty(0)? } else { Ty::UNIT };
-        let exits = if self.eat(Token::Word("exits")) { self.number()? } else { 0 };
+        let exits = if self.eat(Token::Word("exits")) { self.exits()? } else { Vec::new() };
         Ok(Header { params, ret, exits })
+    }
+
+    /// How many exits there are, or what each carries: `2`, or `(_, i64)`.
+    fn exits(&mut self) -> Parse<Vec<Ty>> {
+        if self.eat(Token::Sign('(')) {
+            return self.list(')', |p| if p.eat(Token::Word("_")) { Ok(Ty::UNIT) } else { p.ty(0) });
+        }
+        let n: u16 = self.number()?;
+        Ok(vec![Ty::UNIT; n.into()])
     }
 
     // Types.
@@ -413,7 +422,8 @@ impl<'t> Parser<'t> {
         debug_assert_eq!(self.decls.ret(def), ret);
         let ret = b.ty(&self.decls.types, ret, &self.decls);
         b.returns(ret);
-        b.exits(exits);
+        let exits: Vec<Ty> = exits.into_iter().map(|ty| b.ty(&self.decls.types, ty, &self.decls)).collect();
+        b.exits(&exits);
         self.sign('{')?;
         let mut names = Names::default();
         let mut lines = Vec::new();
@@ -465,13 +475,7 @@ impl<'t> Parser<'t> {
             }
             Token::Word(w) if w.starts_with('_') && w != "_" => self.assignment(w, b, names)?,
             Token::Word("live") => {
-                let w = self.word()?;
-                if w != format!("_{}", b.locals()) {
-                    return self.fail(format!("the next local is _{}", b.locals()));
-                }
-                self.sign(':')?;
-                let ty = self.ty(0)?;
-                let ty = b.ty(&self.decls.types, ty, &self.decls);
+                let ty = self.new_local(b)?;
                 b.local(ty);
             }
             Token::Word("dead") => {
@@ -510,8 +514,9 @@ impl<'t> Parser<'t> {
             }
             Token::Word("on_exit") => {
                 let exit = self.number()?;
+                let carries = if self.eat(Token::Sign(',')) { self.new_local(b)? } else { Ty::UNIT };
                 self.sign('{')?;
-                b.begin_on_exit(exit);
+                b.begin_on_exit(exit, carries);
                 names.regions.push(Region::OnExit);
             }
             Token::Word("break") => {
@@ -533,10 +538,25 @@ impl<'t> Parser<'t> {
                 let value = if none { None } else { Some(self.arg(b, names)?) };
                 b.ret(value);
             }
-            Token::Word("exit") => b.exit(self.number()?),
+            Token::Word("exit") => {
+                let exit = self.number()?;
+                let value = if self.eat(Token::Sign(',')) { Some(self.arg(b, names)?) } else { None };
+                b.exit(exit, value);
+            }
             t => return self.fail(format!("no operation begins with {t:?}")),
         }
         Ok(())
+    }
+
+    /// The next local's name and type, which it gives.
+    fn new_local(&mut self, b: &mut Builder) -> Parse<Ty> {
+        let w = self.word()?;
+        if w != format!("_{}", b.locals()) {
+            return self.fail(format!("the next local is _{}", b.locals()));
+        }
+        self.sign(':')?;
+        let ty = self.ty(0)?;
+        Ok(b.ty(&self.decls.types, ty, &self.decls))
     }
 
     fn close(&mut self, b: &mut Builder, names: &mut Names<'t>) -> Parse {
