@@ -1,0 +1,15 @@
+fn takes(xs: &[i64]) {}
+
+fn f() {
+    let x;
+//      ^ R0211 nothing says what type this variable has: give it a type or a value
+    let y = [];
+//          ^^ R0211 nothing says what the elements of this array are: give the `let` a type
+    let z: i64;
+    let w = &[];
+//          ^^^ R0211 nothing says what the elements of this array are: give the `let` a type
+    let v = [[], []];
+//          ^^^^^^^^ R0211 nothing says what the elements of this array are: give the `let` a type
+    takes(&[]);
+    x + 1;
+}

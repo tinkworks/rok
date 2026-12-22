@@ -1,0 +1,56 @@
+// Structs and arrays by value: passed, returned, copied from place to place, and changed without changing the original.
+struct Point {i64, u8, i64}
+
+struct Pair {Point, [Point; 2], bool}
+
+fn moved(_0: Point, _1: i64) -> Point {
+  %0 = load _0.0
+  %1 = checked_add %0, _1
+  _0.0 = %1
+  return _0
+}
+
+fn sum(_0: Pair) -> i64 {
+  live _1: i64
+  %0 = load _0.0.0
+  _1 = %0
+  live _2: u64
+  _2 = 0u64
+  loop '0 {
+    %1 = lt _2, 2u64
+    break '0 unless %1
+    %2 = bounds _2, 2u64
+    %3 = load _0.1[%2].0
+    %4 = checked_add _1, %3
+    _1 = %4
+    %5 = checked_add _2, 1u64
+    _2 = %5
+  }
+  dead _2
+  return _1
+}
+
+fn main() {
+  live _0: Point
+  _0 = make(1i64, 7u8, 3i64)
+  live _1: Point
+  _1 = call moved(_0, 10i64)
+  live _2: Pair
+  live _3: [Point; 2]
+  _3 = make(_1, _0)
+  _2 = make(_0, _3, true)
+  dead _3
+  %0 = call sum(_2)
+  print_i64 %0
+  _2.1[0u64] = copy _2.0
+  %1 = call sum(_2)
+  print_i64 %1
+  live _4: Point
+  _4 = copy _2.1[1u64]
+  %2 = load _4.1
+  %3 = checked_convert %2 to i64
+  print_i64 %3
+  %4 = load _0.0
+  print_i64 %4
+  return
+}

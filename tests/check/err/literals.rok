@@ -1,0 +1,32 @@
+fn f(u: u64) {
+    let a = 9223372036854775808;
+//          ^^^^^^^^^^^^^^^^^^^ R0209 `9223372036854775808` doesn't fit `i64`, which goes from -9223372036854775808 to 9223372036854775807
+    let b = -9223372036854775808;
+    let c = -9223372036854775809;
+//          ^^^^^^^^^^^^^^^^^^^^ R0209 `-9223372036854775809` doesn't fit `i64`, which goes from -9223372036854775808 to 9223372036854775807
+    let d: u64 = -1;
+//               ^^ R0209 `-1` doesn't fit `u64`, which goes from 0 to 18446744073709551615
+    let e: u64 = 18446744073709551616;
+//               ^^^^^^^^^^^^^^^^^^^^ R0209 `18446744073709551616` doesn't fit in 64 bits
+    let g = 9223372036854775808i64;
+//          ^^^^^^^^^^^^^^^^^^^^^^ R0209 `9223372036854775808` doesn't fit `i64`, which goes from -9223372036854775808 to 9223372036854775807
+    let h = -5u64;
+//          ^^^^^ R0203 `-` takes an `i64`, found `u64`
+    let o = u64(-1) + u64(5 - 10);
+//              ^^ R0209 `-1` doesn't fit `u64`, which goes from 0 to 18446744073709551615
+    let p = i64(18446744073709551615) + i64(-9223372036854775808);
+//              ^^^^^^^^^^^^^^^^^^^^ R0209 `18446744073709551615` doesn't fit `i64`, which goes from -9223372036854775808 to 9223372036854775807
+    let i = 1.5;
+//          ^^^ R0210 `1.5`: there are no floating-point numbers yet
+    let j = 7i32;
+//          ^^^^ R0210 `7i32` isn't a number: only `i64` or `u64` can follow the digits
+    let k = 0b12;
+//          ^^^^ R0210 `0b12` isn't a number in the base its prefix names
+    let l = 0x;
+//          ^^ R0210 `0x` isn't a number in the base its prefix names
+    let m = u + -1;
+//              ^^ R0209 `-1` doesn't fit `u64`, which goes from 0 to 18446744073709551615
+    let n = 12ab + 1.5;
+//          ^^^^ R0210 `12ab` isn't a number: only `i64` or `u64` can follow the digits
+//                 ^^^ R0210 `1.5`: there are no floating-point numbers yet
+}

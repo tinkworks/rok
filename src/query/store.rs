@@ -80,6 +80,11 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 
 fn put_dep(out: &mut Vec<u8>, kind: QueryKind, key: KeyName<'_>) {
     put_str(out, kind.name());
+    put_key(out, key);
+}
+
+/// A key by name, tagged with what it names.
+pub(super) fn put_key(out: &mut Vec<u8>, key: KeyName<'_>) {
     match key {
         KeyName::Workspace => out.push(0),
         KeyName::File(path) => {
@@ -94,6 +99,10 @@ fn put_dep(out: &mut Vec<u8>, kind: QueryKind, key: KeyName<'_>) {
             put_str(out, k.file);
             put_str(out, k.name);
             out.extend_from_slice(&k.nth.to_le_bytes());
+        }
+        KeyName::Name(name) => {
+            out.push(4);
+            put_str(out, name);
         }
     }
 }
@@ -143,24 +152,14 @@ pub(super) fn open(name: ContentHash, kind: QueryKind, bytes: &[u8]) -> Option<E
     for _ in 0..count {
         let kind = rest.str()?;
         let kind = *QueryKind::ALL.iter().find(|k| k.name() == kind)?;
-        let key = match rest.array::<1>()? {
-            [0] => KeyName::Workspace,
-            [1] => KeyName::File(rest.str()?),
-            [tag @ (2 | 3)] => KeyName::Def(DefKey {
-                ns: if tag == 2 { Namespace::Value } else { Namespace::Type },
-                file: rest.str()?,
-                name: rest.str()?,
-                nth: u32::from_le_bytes(rest.array()?),
-            }),
-            _ => return None,
-        };
+        let key = rest.key()?;
         reads.push((kind, key, ContentHash(rest.array()?)));
     }
     Some(Entry { reads, value: rest.0 })
 }
 
 /// Bytes not read yet.
-struct Bytes<'a>(&'a [u8]);
+pub(super) struct Bytes<'a>(pub(super) &'a [u8]);
 
 impl<'a> Bytes<'a> {
     fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -178,6 +177,22 @@ impl<'a> Bytes<'a> {
         let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
         std::str::from_utf8(head).ok()
+    }
+
+    /// What [`put_key`] wrote.
+    pub(super) fn key(&mut self) -> Option<KeyName<'a>> {
+        Some(match self.array::<1>()? {
+            [0] => KeyName::Workspace,
+            [1] => KeyName::File(self.str()?),
+            [tag @ (2 | 3)] => KeyName::Def(DefKey {
+                ns: if tag == 2 { Namespace::Value } else { Namespace::Type },
+                file: self.str()?,
+                name: self.str()?,
+                nth: u32::from_le_bytes(self.array()?),
+            }),
+            [4] => KeyName::Name(self.str()?),
+            _ => return None,
+        })
     }
 }
 

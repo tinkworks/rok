@@ -1,0 +1,5 @@
+fn main(a: i64, b: bool) -> bool {
+//      ^^^^^^ R0219 `main` takes no parameters
+//                       ^^^^^^^ R0219 `main` returns nothing, or an `i64` for the program to exit with
+    true
+}
