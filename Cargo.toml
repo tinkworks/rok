@@ -9,6 +9,16 @@ repository = "https://github.com/tinkworks/rok"
 publish = false
 
 [[bench]]
+name = "build"
+path = "bench/build.rs"
+harness = false
+
+[[bench]]
+name = "cache"
+path = "bench/cache.rs"
+harness = false
+
+[[bench]]
 name = "check"
 path = "bench/check.rs"
 harness = false
@@ -65,6 +75,12 @@ clap = { version = "4", default-features = false, features = ["std", "help", "us
 # Page hashes in the code signature that arm64 macOS asks of every executable (docs/link.md).
 sha2 = { version = "0.11", default-features = false }
 
+# What ends a program that `rok run` runs, with rok itself (docs/cli.md). std can neither catch a signal nor send one to a process
+# group, and rok has no `unsafe`.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
@@ -110,6 +126,6 @@ codegen-units = 1
 lto = "thin"
 strip = true
 
-# bench/fib.rs and bench/sieve.rs are programs the benchmark harness runs (bench/README.md), not targets.
+# Programs that benchmarks compile and run (bench/README.md), not targets.
 [package.metadata.cargo-shear]
-ignored-paths = ["bench/fib.rs", "bench/sieve.rs"]
+ignored-paths = ["bench/fib.rs", "bench/levenshtein/*.rs", "bench/rules/*.rs", "bench/sieve.rs"]

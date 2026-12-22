@@ -87,6 +87,10 @@ pub enum Kind {
     ParamList,
     Param,
     RetType,
+    /// A `requires` clause: the word, an `Ident`, and its condition.
+    Requires,
+    /// An `ensures` clause.
+    Ensures,
     Struct,
     FieldList,
     FieldDef,

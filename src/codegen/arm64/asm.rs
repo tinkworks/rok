@@ -74,9 +74,10 @@ pub enum Operand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trap {
     Bounds,
-    /// Also the least number divided by -1.
     Overflow,
     DivideByZero,
+    /// The least number of a signed type divided by -1. It stops in every build, unlike `Overflow`.
+    DivideOverflow,
     /// A shift by the type's width or more, or by less than 0.
     Shift,
     /// A conversion to a type that doesn't hold the number.
@@ -93,6 +94,7 @@ impl Trap {
             Self::Bounds => Rt::PanicBounds,
             Self::Overflow => Rt::PanicOverflow,
             Self::DivideByZero => Rt::PanicDivide,
+            Self::DivideOverflow => Rt::PanicDivideOverflow,
             Self::Shift => Rt::PanicShift,
             Self::Convert => Rt::PanicConvert,
             Self::Memory => Rt::PanicMemory,
@@ -719,7 +721,7 @@ impl Asm {
             // If m is -1, n - 1 overflows only for the least n. Else the flags are cleared.
             self.put_fitting(adds_imm(w, ZR, m, 1));
             self.put_fitting(ccmp_imm(w, n, 1, 0, Cond::Eq));
-            self.trap_if(Cond::Vs, Trap::Overflow);
+            self.trap_if(Cond::Vs, Trap::DivideOverflow);
         }
     }
 
