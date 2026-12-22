@@ -7,7 +7,7 @@ use super::Env;
 use super::ast::NO_NAME;
 use super::code::{Code, Diagnostic, Place};
 use super::signature::{Field, Sig};
-use super::types::{Ty, TypeKind, Types};
+use super::types::{Instance, Ty, TypeKind, Types};
 use crate::query::{Cycle, DefId};
 
 pub(super) fn check<'a>(env: &mut impl Env<'a>, def: DefId, sig: &'a Sig, wrong: &mut Vec<Diagnostic>) -> Result<(), Cycle> {
@@ -39,7 +39,8 @@ pub(super) fn check<'a>(env: &mut impl Env<'a>, def: DefId, sig: &'a Sig, wrong:
 /// with one is reported there.
 pub(super) fn sound<'a>(env: &mut impl Env<'a>, types: &Types) -> Result<bool, Cycle> {
     let named = |types: &Types| {
-        let defs = types.more.iter().filter_map(|t| if let TypeKind::Struct(def) = t.kind { Some((def, false)) } else { None });
+        let defs =
+            types.more.iter().filter_map(|t| if let TypeKind::Struct(Instance { def, .. }) = t.kind { Some((def, false)) } else { None });
         defs.collect::<Vec<_>>()
     };
     let mut todo = named(types);
@@ -72,7 +73,7 @@ fn inside(types: &Types, mut ty: Ty) -> Option<DefId> {
     loop {
         match types.kind(ty) {
             TypeKind::Array { elem, .. } => ty = elem,
-            TypeKind::Struct(def) => return Some(def),
+            TypeKind::Struct(Instance { def, .. }) => return Some(def),
             _ => return None,
         }
     }

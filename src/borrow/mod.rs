@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use crate::check::{Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, Layout, List, LocalId, Sig, Target, Ty, TypeKind, Types};
+use crate::check::{
+    Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, Instance, Layout, List, LocalId, Sig, Target, Ty, TypeKind, Types,
+};
 use crate::query::{Cycle, DefId};
 use state::{Cell, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Waits, Way, either};
 
@@ -72,7 +74,7 @@ pub(crate) fn moves<'a>(types: &Types, ty: Ty, env: &mut impl Structs<'a>) -> Re
         loop {
             match types.kind(ty) {
                 TypeKind::Array { elem, .. } => ty = elem,
-                TypeKind::Struct(def) => return Some(def),
+                TypeKind::Struct(Instance { def, .. }) => return Some(def),
                 _ => return None,
             }
         }
@@ -94,7 +96,7 @@ pub(crate) fn moves<'a>(types: &Types, ty: Ty, env: &mut impl Structs<'a>) -> Re
         if ready {
             let mut fields = Vec::with_capacity(sig.fields().len());
             for f in sig.fields() {
-                fields.push(Layout::of(&sig.types, f.ty, &COUNTED_ON, &mut |d| known.get(&d).copied().flatten()));
+                fields.push(Layout::of(&sig.types, f.ty, &COUNTED_ON, &mut |of| known.get(&of.def).copied().flatten()));
             }
             let layout = fields.into_iter().collect::<Option<Vec<_>>>().and_then(|f| Layout::fields(f, |_| ()));
             known.insert(def, layout);
@@ -104,7 +106,7 @@ pub(crate) fn moves<'a>(types: &Types, ty: Ty, env: &mut impl Structs<'a>) -> Re
         todo.push((def, true));
         todo.extend(sig.fields().iter().filter_map(|f| inside(&sig.types, f.ty)).map(|d| (d, false)));
     }
-    let layout = Layout::of(types, ty, &COUNTED_ON, &mut |d| known.get(&d).copied().flatten());
+    let layout = Layout::of(types, ty, &COUNTED_ON, &mut |of| known.get(&of.def).copied().flatten());
     let size = layout.map(|l| l.size);
     Ok(size.is_none_or(|s| s > COPIED_BYTES).then_some(Moves::Large(size)))
 }

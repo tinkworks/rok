@@ -1,15 +1,18 @@
 //! MIR of the size of the generated 100k-line program (docs/mir.md): `cargo bench --bench mir`. See bench/README.md.
 //!
 //! Lowering doesn't exist yet, so each function of bench/program.rs is made with the builder, by the calls that
-//! lowering its text would come to. Prints the size, and the minimum and median of each step on one thread.
+//! lowering its text would come to. Prints the size, and the minimum and median of each step on one thread. Then the same of
+//! filling the type parameters of a function in, and of making its code.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use rok::artifact::{Artifacts, Origin};
 use rok::check::{Space, Ty, TypeKind, Types};
+use rok::codegen::quick::Quick;
 use rok::mir::{
-    Arg, BinOp, Body, Builder, CmpOp, Defs, InstId, Limits, Op, Operand, Overflow, PlaceId, Proj, Step, Use, decode, encode, parse, run,
-    validate,
+    Arg, BinOp, Body, Bounds, Builder, Called, CmpOp, Defs, InstId, Instances, Key, Limits, Op, Operand, Overflow, PlaceId, Proj, Step,
+    Use, decode, encode, fill, parse, run, validate,
 };
 use rok::query::{DefId, StableHasher};
 use rok::syntax::NodeId;
@@ -227,6 +230,79 @@ fn take_def(from: &mut &[u8]) -> Option<DefId> {
     Some(DefId(u32::from_le_bytes(*head)))
 }
 
+/// A function with a type parameter, of the size of those that docs/generics.md measured.
+const REVERSE: &str = "fn reverse<T0>(_0: &mut [T0]) {
+  live _1: u64
+  _1 = 0u64
+  live _2: u64
+  %0 = len _0
+  _2 = %0
+  loop '0 {
+    %1 = eq _2, 0u64
+    if %1 {
+      break '0
+    }
+    %2 = checked_sub _2, 1u64
+    _2 = %2
+    %3 = lt _1, _2
+    break '0 unless %3
+    live _3: T0
+    %4 = len _0
+    %5 = bounds _1, %4
+    _3 = copy _0.*[%5]
+    %6 = len _0
+    %7 = bounds _1, %6
+    %8 = len _0
+    %9 = bounds _2, %8
+    _0.*[%7] = copy _0.*[%9]
+    %10 = len _0
+    %11 = bounds _2, %10
+    _0.*[%11] = _3
+    dead _3
+    %12 = checked_add _1, 1u64
+    _1 = %12
+  }
+  return
+}
+";
+
+/// What an instance costs: `count` of them, each of another struct of 32 bytes.
+fn instances(count: usize) {
+    use std::fmt::Write;
+    let mut text = String::from("struct Pair<T0, T1> {T0, T1}\nstruct Id<T0> {T0}\n");
+    text.push_str(REVERSE);
+    for i in 0..count {
+        writeln!(text, "struct S{i} {{u64, u64}}").expect("text takes it");
+    }
+    text.push_str("fn main() {\n");
+    for i in 0..count {
+        let ty = format!("Pair<S{i}, Id<S{i}>>");
+        write!(text, "  live _{i}: &mut [{ty}]\n  %{i} = alloc_array 4i64 to &mut [{ty}]\n  _{i} = %{i}\n").expect("text takes it");
+        writeln!(text, "  call reverse<{ty}>(_{i})").expect("text takes it");
+    }
+    text.push_str("  return\n}\n");
+    let p = parse(&text).expect("it is valid");
+    let body = |name: &str| rok::mir::Code::body(&p, p.def(name).expect("it is there")).expect("it has one");
+    let (generic, main) = (body("reverse"), body("main"));
+    let Called::Fn(of) = main.callees[0].of;
+    let key = Key::of(main, of).expect("it can be given");
+    println!("one instance: {} operations", generic.insts.len());
+    time("one instance: fill", 10_000, || fill(generic, &key));
+    let all = || Instances::of(&p, &[p.def("main").expect("it is there")], Bounds::default(), &|d| p.names[d.0 as usize].clone());
+    let made = all().expect("they end");
+    assert_eq!(made.made().len(), count);
+    time(&format!("{count} instances: find and fill"), RUNS, || all().map(|i| i.made().len()));
+    time(&format!("{count} instances: quick"), RUNS, || {
+        let mut store = Artifacts::new(Target::AARCH64_MACOS);
+        let mut quick = Quick::new(&mut store).expect("it can be made");
+        for m in made.made() {
+            let symbols = &mut |store: &mut Artifacts, _: DefId| store.intern(&m.name, Origin::Rok);
+            quick.function(&mut store, symbols, m.key.def, &m.body).expect("there is code for it");
+        }
+        store
+    });
+}
+
 fn main() {
     let text = program::program();
     let count = text.lines().filter(|l| l.starts_with("fn ")).count();
@@ -273,4 +349,6 @@ fn main() {
     let ran = run(&fib, &Target::AARCH64_MACOS, Limits::default(), main, &[]);
     assert_eq!(ran.output, b"6765\n");
     println!("interpret fib(20): {} steps in {:.3?}", ran.steps, took.elapsed());
+
+    instances(1000);
 }

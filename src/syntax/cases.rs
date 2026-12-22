@@ -250,7 +250,7 @@ fn a_form_written_as_in_another_language_is_one_error_that_says_so() {
         assert_eq!(codes(&body(text)), [Code::NotBuilt], "{text}");
     }
     // A name that is `match`, which is no reserved word.
-    for text in ["let match = 1; g(match);", "match(x);", "match.a = match;", "let a = match\n - 1;"] {
+    for text in ["let match = 1; g(match);", "match(x);", "match.a = match;", "let a = match\n - 1;", "let a = match - S { a: 1 }.a;"] {
         assert_eq!(codes(&body(text)), [], "{text}");
     }
     // An arm of this form may have a condition, which `else` can't.

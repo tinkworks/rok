@@ -214,7 +214,7 @@ fn run(args: &Args, context: &mut Context) -> Answer {
         // It is only the name of a file that is gone at once, so any will do for a path without one.
         let name = output::name(Path::new(""), args.paths("paths")).unwrap_or_else(|_| "program".into());
         let image = executable(&mut program, args, &name.to_string_lossy(), context)?;
-        let ended = launch::launch(image.bytes(), &name, args.rest("args"), args.seconds("timeout"), context)?;
+        let ended = launch::launch(image.bytes(), &name, args.rest("args"), args.seconds("timeout"), &mut program, context)?;
         launch::explain(&ended, &mut program, context);
         context.finish(program);
         Ok(ended)

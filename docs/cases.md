@@ -65,6 +65,7 @@ later without breaking a program). *(owner)* stands behind what design.md alread
      operator on bits and `bool`s. So a condition is for all the patterns before it, and it runs once, with the names of the pattern that fitted, even if another fits too. *Ours.*
    - **What an arm may begin with:** a name, `_`, `none`, `true`, `false`, a number or `(`; without a value, whatever may begin an expression. Not with `|`, `-`, `*`, `&` or another sign that is also an
      operator between two values, for that goes on with the value of the arm above. So `(-1) -> …`, and no `|` before the first pattern, as Rust allows: that is an error, with a fix once J6 is built. *Ours, from design.md's rule on line breaks.*
+   - **Also *ours*:** an arm's value may stand on the line below its `->`, `_ ->` without a condition is an error (`else` takes what is left), and a condition holds no assignment.
    - **Long ones** `rok fmt` fills up to 100 characters, as a list of short values. A new line begins with `|`, one level deeper, as with other operators; `if` and its condition go on a line of their own if they don't fit:
 
      ```rok

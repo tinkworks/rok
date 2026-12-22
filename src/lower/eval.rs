@@ -2,7 +2,7 @@
 //! values that are trees too. It shares no rule with lowering, but asks it which functions have MIR. Nothing it makes
 //! ever ends, so storage that ends too early is a difference.
 
-use crate::check::{BinOp, Body, Builtin, Expr, ExprId, ExprKind, List, Sig, SigKind, Ty, TypeKind, Types, UnOp};
+use crate::check::{BinOp, Body, Builtin, Expr, ExprId, ExprKind, Instance, List, Sig, SigKind, Ty, TypeKind, Types, UnOp};
 use crate::mir::{Code, Why};
 use crate::query::{DefId, View};
 use crate::syntax::NodeId;
@@ -52,6 +52,8 @@ pub(super) struct Eval<'v> {
     code: &'v dyn Code,
     cells: Vec<V>,
     pub(super) output: String,
+    /// What `debug` showed, as a compiled program writes it.
+    pub(super) debugged: String,
     fuel: u32,
     depth: u32,
 }
@@ -109,7 +111,7 @@ fn operate(op: BinOp, ty: Ty, a: u64, by: Ty, b: u64) -> Result<u64, Why> {
 
 impl<'v> Eval<'v> {
     pub(super) fn new(view: View<'v>, code: &'v dyn Code) -> Self {
-        Eval { view, code, cells: Vec::new(), output: String::new(), fuel: 5_000, depth: 0 }
+        Eval { view, code, cells: Vec::new(), output: String::new(), debugged: String::new(), fuel: 5_000, depth: 0 }
     }
 
     /// Runs a function.
@@ -260,6 +262,16 @@ impl<'v> Eval<'v> {
                 match (which, arg) {
                     (Builtin::Print, V::Text(s)) => self.output += &(s + "\n"),
                     (Builtin::PrintI64, V::Bits(x)) => self.output += &format!("{}\n", x.cast_signed()),
+                    (Builtin::Debug, shown) => {
+                        let shown = match (shown, is(body.list(args)[0])) {
+                            (V::Text(s), _) => s,
+                            (V::Bits(x), Ty::BOOL) => (x == 1).to_string(),
+                            (V::Bits(x), ty) => number(ty, x).to_string(),
+                            (other, _) => panic!("debug of {other:?}"),
+                        };
+                        let (at, name) = (body.expr(e).node.0, self.view.def_key(f.def).name);
+                        self.debugged += &format!("debug at node {at} of {name}: {shown}\n");
+                    }
                     (Builtin::AllocArray, V::Bits(n)) => {
                         let TypeKind::Ref { to, .. } = body.types.kind(ty) else { panic!("no reference to an array") };
                         let TypeKind::Slice { elem } = body.types.kind(to) else { panic!("no slice") };
@@ -371,7 +383,7 @@ fn size(view: View<'_>, types: &Types, ty: Ty) -> (u64, u64) {
             let (s, a) = size(view, types, elem);
             (s * len, a)
         }
-        TypeKind::Struct(def) => {
+        TypeKind::Struct(Instance { def, .. }) => {
             let (sig, tys) = fields(view, def);
             let (end, align) = tys.iter().fold((0u64, 1), |(at, align), &t| {
                 let (s, a) = size(view, &sig.types, t);
@@ -387,7 +399,7 @@ fn size(view: View<'_>, types: &Types, ty: Ty) -> (u64, u64) {
 pub(super) fn value(view: View<'_>, types: &Types, ty: Ty, scalar: &mut dyn FnMut(Ty) -> u64) -> V {
     match types.kind(ty) {
         TypeKind::Array { elem, len } => V::Parts((0..len).map(|_| value(view, types, elem, scalar)).collect()),
-        TypeKind::Struct(def) => {
+        TypeKind::Struct(Instance { def, .. }) => {
             let (sig, tys) = fields(view, def);
             V::Parts(tys.iter().map(|&t| value(view, &sig.types, t, scalar)).collect())
         }
@@ -404,7 +416,7 @@ fn zero(view: View<'_>, types: &Types, ty: Ty) -> V {
 pub(super) fn bytes(view: View<'_>, types: &Types, ty: Ty, v: &V, out: &mut Vec<u8>) {
     match (types.kind(ty), v) {
         (TypeKind::Array { elem, .. }, V::Parts(parts)) => parts.iter().for_each(|p| bytes(view, types, elem, p, out)),
-        (TypeKind::Struct(def), V::Parts(parts)) => {
+        (TypeKind::Struct(Instance { def, .. }), V::Parts(parts)) => {
             let ((sig, tys), start) = (fields(view, def), out.len());
             let pad = |out: &mut Vec<u8>, align: u64| {
                 let to = (out.len() - start).next_multiple_of(usize::try_from(align).unwrap());

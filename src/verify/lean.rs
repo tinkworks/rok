@@ -135,6 +135,10 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
     bodies.sort_by_key(|&(d, _)| d);
     bodies.dedup_by_key(|&mut (d, _)| d);
 
+    if let Some(&(def, _)) = bodies.iter().find(|b| b.1.type_params > 0) {
+        return Err(Unsupported { function: names.def(def), node: NodeId(0), what: "a function with type parameters".into() });
+    }
+
     // Structs in the order they are first used, the inner ones first, as each body lists them.
     let mut structs: Vec<(DefId, &Body, usize)> = Vec::new();
     let mut seen = HashSet::new();
@@ -179,7 +183,7 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
     for &(d, body, i) in &structs {
         let s = &body.structs[i];
         let no = |what: &str| Unsupported { function: names.def(d), node: NodeId(0), what: what.to_string() };
-        if s.of.args.len != 0 {
+        if !s.of.args.is_none() {
             return Err(no("a generic struct"));
         }
         out.push_str(&format!("\nstructure {} where\n", global[&d]));
@@ -290,7 +294,9 @@ fn type_text(body: &Body, ty: Ty, global: &HashMap<DefId, String>) -> Result<Str
             (k, 8 | 16 | 32 | 64) => format!("{}{}", if k == ScalarKind::Signed { "i" } else { "u" }, s.bits),
             (k, bits) => format!("(Word {} {bits})", k == ScalarKind::Signed),
         },
-        TypeKind::Struct(d) => global.get(&d).cloned().ok_or("a struct that the body doesn't list")?,
+        TypeKind::Struct(of) if !of.args.is_none() => return Err("a generic struct".into()),
+        TypeKind::Struct(of) => global.get(&of.def).cloned().ok_or("a struct that the body doesn't list")?,
+        TypeKind::Param(_) => return Err("a type parameter".into()),
         TypeKind::Array { elem, len } => format!("(Vector {} {len})", type_text(body, elem, global)?),
         TypeKind::Slice { elem } => format!("(Array {})", type_text(body, elem, global)?),
         TypeKind::Ref { to, .. } => type_text(body, to, global)?,
@@ -613,8 +619,8 @@ impl<'a> Fun<'a> {
         };
         for &s in rest {
             match (s, self.kind(path.ty)) {
-                (Step::Field(i), TypeKind::Struct(d)) => {
-                    let name = self.fields.get(&d).and_then(|f| f.get(i as usize)).cloned();
+                (Step::Field(i), TypeKind::Struct(of)) => {
+                    let name = self.fields.get(&of.def).and_then(|f| f.get(i as usize)).cloned();
                     let ty = self.body.fields(path.ty).and_then(|f| f.get(i as usize).copied());
                     let (Some(name), Some(ty)) = (name, ty) else { return self.no(at, "a field that isn't there") };
                     path.steps.push(PathStep::Field(name));
@@ -880,8 +886,8 @@ impl<'a> Fun<'a> {
             Op::Make { to, parts } => {
                 let ty = self.local_ty(to);
                 let text = match self.kind(ty) {
-                    TypeKind::Struct(d) => {
-                        let names = self.fields.get(&d).cloned().unwrap_or_default();
+                    TypeKind::Struct(of) => {
+                        let names = self.fields.get(&of.def).cloned().unwrap_or_default();
                         let given = self.body.args(parts, names.len()).unwrap_or_default();
                         let mut fields = Vec::new();
                         for (n, &o) in names.iter().zip(given) {
@@ -925,7 +931,7 @@ impl<'a> Fun<'a> {
             | Op::Convert { .. }
             | Op::Call { .. }
             | Op::CallBuiltin { .. } => {
-                if let Op::CallBuiltin { which: Builtin::Print | Builtin::PrintI64, .. } = self.op(id) {
+                if let Op::CallBuiltin { which: Builtin::Print | Builtin::PrintI64 | Builtin::Debug, .. } = self.op(id) {
                     return self.no(id, PRINTING);
                 }
                 if !self.inline[i] {
@@ -1260,7 +1266,7 @@ impl<'a> Fun<'a> {
     fn call_text(&mut self, at: InstId, callee: crate::mir::CalleeId, args: crate::mir::ArgsId) -> Res<(String, Vec<Path>)> {
         let Some(c) = self.body.callees.get(callee.index()).copied() else { return self.no(at, "a callee that isn't there") };
         let crate::mir::Called::Fn(of) = c.of;
-        if of.args.len != 0 {
+        if !of.args.is_none() {
             return self.no(at, "a call of a generic function");
         }
         let Some(name) = self.global.get(&of.def).cloned() else {

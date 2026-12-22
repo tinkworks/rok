@@ -112,6 +112,7 @@ fn agree(view: View<'_>, code: &dyn Code, def: DefId, args: Vec<V>) -> Option<bo
     let ran = run(code, &Target::AARCH64_MACOS, limits, def, &given);
     let mut eval = Eval::new(view, code);
     let want = eval.run(def, args);
+    let debugged = String::from_utf8(ran.debugged.lines(|d| view.def_key(d).name)).unwrap();
     let (found, printed) = (ran.result, String::from_utf8(ran.output).unwrap());
     let text = || view.files().iter().map(|&f| view.parse_file(f).unwrap().text.to_string()).collect::<String>();
     let same = match (&found, &want) {
@@ -126,7 +127,7 @@ fn agree(view: View<'_>, code: &dyn Code, def: DefId, args: Vec<V>) -> Option<bo
         _ => false,
     };
     assert!(
-        same && printed == eval.output,
+        same && printed == eval.output && debugged == eval.debugged,
         "{:?}: {found:?} after {printed:?}, not {want:?} after {:?}\n{}\n{}",
         view.def_key(def),
         eval.output,

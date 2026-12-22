@@ -160,6 +160,18 @@ impl Files for Disk {
     }
 }
 
+/// The largest file this process may write, by its limit (`ulimit -f`), which is read anew each time: the process may
+/// change it.
+#[cfg(unix)]
+pub(super) fn largest_file() -> u64 {
+    rustix::process::getrlimit(rustix::process::Resource::Fsize).current.unwrap_or(u64::MAX)
+}
+
+#[cfg(not(unix))]
+pub(super) fn largest_file() -> u64 {
+    u64::MAX
+}
+
 /// Makes a folder and those it is in, each for this user only. Fine if it is there.
 pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
