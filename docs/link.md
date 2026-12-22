@@ -29,7 +29,8 @@ crash tables. Locals for the debugger have no place yet.
 
 **Several stores make one program.** Each back-end thread fills its own, without locks, and `Image::link` and
 `Image::patch` take them all, uncopied. A name means the same definition in every store. The ids to link come in
-the definitions' order, so neither the number of threads nor who made what changes the output.
+the order of the definitions' keys (folder, namespace, name; docs/query.md), so neither the number of threads, nor who made
+what, nor the files the definitions are in change the output.
 
 **An id belongs to one store,** and says which. Any other store refuses it, so code can't call what another store
 has under the same number.
@@ -74,7 +75,7 @@ format is #13's work.
 11. **System libraries** other than libSystem's functions: see "Imports" below. `Artifacts::import` gives the id for a library's path and a name. Call
     a function with `Call`. Load any import's address with `adrp` and `PointerPage`, then an 8-byte `ldr` and
     `PointerPageOffset`: the only way to data, and to learn whether a weak import is there.
-12. `Image::link` all ids, in the definitions' order. After an edit, `Image::patch` with the changed ids and `write`; on
+12. `Image::link` all ids, in the order of the definitions' keys. After an edit, `Image::patch` with the changed ids and `write`; on
     `Relink`, link all.
 
 **The runtime** is a few functions the compiler adds as artifacts of its own, only those a program uses, linked after the
@@ -257,8 +258,9 @@ for them); and an x86-64 back end, whose code this writer has only seen hand-ass
 
 **In CI** the `rust` job runs the programs of `tests/elf.rs` for both processors: x86-64 by itself, arm64 under
 `qemu-aarch64`, from Ubuntu's package `qemu-user`. That is an emulator of the processor and of Linux's system calls, with a loader of its own, so no
-arm64 kernel has loaded these files there. With `ROK_ELF_RUNS=all`, as CI sets it, a program that can't be run is a failure. Elsewhere it
-is skipped, which the test says on stderr.
+arm64 kernel has loaded these files there. With `ROK_ELF_RUNS=all`, which CI sets when it installs the emulator, a program that can't be run is
+a failure. Elsewhere it is skipped, which the test says on stderr. A pull request that changes no path of `[check.elf]` in `ci-verdict.toml` goes
+without the emulator, and so without the arm64 runs; every run on main has it.
 
 ## Patching (`src/link/patch.rs`)
 
@@ -315,8 +317,9 @@ file and ask `codesign --verify --strict` end in `_on_macos`; elsewhere they are
 them as `SKIP`, and `cargo test` prints why. CI's `macos` job runs them on Apple silicon when a path in
 `ci-verdict.toml` or a file with such a test changes, and fails if fewer ran than there are. They must pass on a Mac before the pinned hash changes.
 
-**`strip`:** `tests/strip/` links 500 random programs and checks on any host that the parts of `__LINKEDIT` are where `strip` looks for them. On a
-Mac it strips 30 others, which must then pass `codesign` and run.
+**`strip`:** `tests/strip/` links 500 random programs, about half with an odd number of imported variables, and checks on any host that the
+parts of `__LINKEDIT` are where `strip` looks for them. On a Mac it strips 30 others and three made from rok sources, two of them from
+`bench/compare`, which must then pass `codesign` and run.
 
 **Imports and entitlements:** `tests/macho/` reads the tables without the linker's code. What it reads is compared with
 `tests/fixtures/imports.txt`, which `otool` and `dyld_info` printed on a Mac, and the two forms of the entitlements with the hashes of

@@ -387,11 +387,11 @@ The milestone's common order: a letter is a lane with files of its own (cases.md
 | A1, A3, A5, A6 | Words; then `trait` and `impl`, with the cuts; types; closures, type arguments, `for` and `a..b` | `src/syntax`, `src/fmt` | |
 | E1 | MIR: type arguments, filling in the tables, `copy` and `make` of any type | `src/mir`, `src/check/types.rs` | |
 | H1 | MIR: fusing a call, by hand-written MIR against the interpreter | `src/mir/fuse.rs` | E1 |
-| C3 | Methods as definitions, the `methods` row, receivers | `src/query/{db,names}.rs`, `src/check/methods.rs` | A3, folders |
-| B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `checker/calls.rs` | E1, `throws` and `T?` |
-| B9 | Traits and bounds, `Copy`, `Number`; what types can do by themselves; trait bodies, `type Item` | `src/check/traits.rs`, `src/query/names.rs` | B7, C3 |
+| C3 | Methods as definitions, the `methods` row, receivers | `src/query/{db,names}.rs`, `src/check/checker/methods.rs` | A3, folders |
+| B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `src/check/checker/calls.rs` | E1, `throws` and `T?` |
+| B9 | Traits and bounds, `Copy`, `Number`; what types can do by themselves; trait bodies, `type Item` | `src/check/traits.rs`, `src/check/checker/methods.rs`, `src/query/names.rs` | B7, C3 |
 | C6 | Instances and shapes | `src/query/{instances,codegen}.rs` | B9, drops |
-| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1 |
+| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/checker/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1 |
 | E5, F4 | Closures that aren't fused | `src/mir`, `src/codegen/quick/call.rs` | the exit number leaves x8 |
 | J3 | `Seq`, `Sequence`, then `Iterator`, `Items`, merging | `std/{seq,iter}.rok` | views, H1 |
 

@@ -1,5 +1,6 @@
-//! The paths in `ci-verdict.toml` that run CI's `macos` job hold every file the linker uses. Linux can't tell:
-//! a change to a file that isn't listed would skip the tests that run an executable.
+//! The paths in `ci-verdict.toml` that run CI's `macos` job, and those that install an emulator for the arm64 Linux programs of
+//! `tests/elf.rs`, hold every file the linker uses. Nothing else can tell: a change to a file that isn't listed would skip the
+//! tests that run an executable.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,9 +10,10 @@ use std::path::{Path, PathBuf};
 const LINKER: [&str; 3] = ["src/artifact.rs", "src/link", "src/target.rs"];
 
 #[test]
-fn every_file_the_linker_uses_runs_the_macos_job() {
+fn every_file_the_linker_uses_runs_both_checks() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let listed = listed(&read(&root.join("ci-verdict.toml")));
+    let config = read(&root.join("ci-verdict.toml"));
+    let checks = ["macos", "elf"].map(|check| (check, listed(&config, check)));
     let mut todo: Vec<_> = LINKER.iter().flat_map(|path| files(&root.join(path))).collect();
     let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
@@ -20,17 +22,51 @@ fn every_file_the_linker_uses_runs_the_macos_job() {
             continue;
         }
         let name = file.strip_prefix(root).expect("a file of this repository").to_str().expect("UTF-8").replace('\\', "/");
-        if !covers(&listed, &name) {
-            missing.push(name);
-        }
+        missing.extend(checks.iter().filter(|(_, listed)| !covers(listed, &name)).map(|(check, _)| format!("{name} in [check.{check}]")));
         for path in uses(&read(&file)) {
             let found = defined_in(&root.join("src"), &path);
             assert!(!found.is_empty(), "{}: can't find where `crate::{}` is defined", file.display(), path.join("::"));
             todo.extend(found);
         }
     }
-    assert!(missing.is_empty(), "the linker uses {missing:?}: add them to [check.macos] in ci-verdict.toml");
+    assert!(missing.is_empty(), "the linker uses files that ci-verdict.toml doesn't list: {missing:?}");
     assert!(seen.contains(&root.join("src/query/hash.rs")), "it names constants, through a re-export");
+}
+
+/// So a new test of ELF programs is listed too.
+#[test]
+fn every_file_that_names_the_elf_writer_runs_its_check() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let listed = listed(&read(&root.join("ci-verdict.toml")), "elf");
+    let all = ["bench", "src", "tests"].iter().flat_map(|folder| files(&root.join(folder)));
+    // This one only has such paths as text.
+    let all = all.filter(|file| *file != root.join("tests/macos_paths.rs"));
+    let naming: Vec<_> = all.filter(|file| names_the_elf_writer(&read(file))).collect();
+    assert!(naming.contains(&root.join("tests/elf.rs")), "{naming:?}");
+    for file in naming {
+        let name = file.strip_prefix(root).expect("a file of this repository").to_str().expect("UTF-8").replace('\\', "/");
+        assert!(covers(&listed, &name), "{name} uses the ELF writer: add it to [check.elf] in ci-verdict.toml");
+    }
+}
+
+#[test]
+fn the_elf_writer_is_found_in_every_form_of_its_path() {
+    for text in [
+        "use rok::link::elf::{X86_64_LINUX, link};",
+        "use rok::link::{LinkError, elf::{AARCH64_LINUX, link}};",
+        "use rok::{artifact::Artifacts, link::{self, elf}};",
+        "use crate::{link::{elf as writer}};",
+        "use rok :: { link :: { Image, elf } };",
+        "let made = rok::link::elf::link(&stores);",
+        "use super::{\n    // The linker.\n    link::{\n        Image, elf,\n    },\n};",
+        // Whatever it takes from there may be the writer.
+        "use rok::link::*;",
+    ] {
+        assert!(names_the_elf_writer(text), "{text}");
+    }
+    for text in ["use rok::link::{Image, macho};", "use rok::{link::Image, elf::X};", "// link::elf", "fn link() { elf(); }"] {
+        assert!(!names_the_elf_writer(text), "{text}");
+    }
 }
 
 #[test]
@@ -42,16 +78,19 @@ fn a_use_is_read_in_every_form() {
 
 #[test]
 fn a_path_is_covered_by_its_name_or_its_folder() {
-    let listed = listed("nothing = [\"**\"]\n[check.macos]\ncontains = [\"x\"]\npaths = [\n    \"src/a.rs\",\n    \"src/b/**\",\n]\n");
+    let config = "nothing = [\"**\"]\n[check.elf]\npaths = [\n    \"c\",\n]\n\n[check.macos]\ncontains = [\"x\"]\npaths = [\n    \"src/a.rs\",\n    \"src/b/**\",\n]\n";
+    assert_eq!(listed(config, "elf"), ["c"]);
+    let listed = listed(config, "macos");
     assert_eq!(listed, ["src/a.rs", "src/b/**"]);
     for (path, covered) in [("src/a.rs", true), ("src/b/c/d.rs", true), ("src/bc.rs", false), ("src/b.rs", false)] {
         assert_eq!(covers(&listed, path), covered, "{path}");
     }
 }
 
-/// `paths` of `[check.macos]`, one a line.
-fn listed(config: &str) -> Vec<String> {
-    let (_, check) = config.split_once("\n[check.macos]\n").expect("[check.macos]");
+/// `paths` of a check, one a line.
+fn listed(config: &str, check: &str) -> Vec<String> {
+    let (_, check) = config.split_once(&format!("\n[check.{check}]")).expect("the check");
+    let check = check.split("\n[").next().unwrap_or_default();
     let (_, paths) = check.split_once("\npaths = [\n").expect("its paths, one a line");
     let (paths, _) = paths.split_once("\n]").expect("the end of its paths");
     paths.lines().filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\",")).map(str::to_owned).collect()
@@ -66,12 +105,22 @@ fn covers(listed: &[String], path: &str) -> bool {
 
 /// What follows each `crate::` outside line comments, with groups written out.
 fn uses(text: &str) -> Vec<Vec<String>> {
+    after(text, "crate")
+}
+
+/// Whether a file has `link::elf` in a path, in a group or not, or all that `link` has.
+fn names_the_elf_writer(text: &str) -> bool {
+    after(text, "link").iter().any(|path| matches!(path[0].as_str(), "elf" | "*"))
+}
+
+/// What follows each `name::`, as `uses` has it for `crate`.
+fn after(text: &str, name: &str) -> Vec<Vec<String>> {
     let code: String =
         text.lines().map(|line| line.split("//").next().unwrap_or_default()).fold(String::new(), |code, line| code + line + "\n");
     let words = words(&code);
     let mut found = Vec::new();
     for (at, pair) in words.windows(2).enumerate() {
-        if pair == ["crate", "::"] {
+        if pair == [name, "::"] {
             expand(&words, at + 2, &[], &mut found);
         }
     }

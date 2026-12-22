@@ -5,11 +5,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::ast::Ast;
-use super::body::{Body, Builtin, ExprId, ExprKind, LocalId};
+use super::body::{BinOp, Body, Builtin, ExprId, ExprKind, LocalId, UnOp};
 use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Suggestion};
 use super::flaw::first;
 use super::resolve::Resolved;
-use super::types::{Ty, TypeKind, index};
+use super::types::{ScalarKind, Ty, TypeKind, index};
 use crate::query::DefId;
 use crate::syntax::{Kind, NodeId};
 
@@ -160,20 +160,18 @@ impl<'a> Unread<'_, 'a> {
             None
         } else if let Some(edits) = gone.edits {
             let message = if gone.others { format!("remove `{name}` and what only it uses") } else { format!("remove `{name}`") };
-            Some(Fix { message, edits: self.outermost(edits) })
+            Some((Suggestion::Unused, Fix { message, edits: self.outermost(edits) }))
         } else if known.taken.contains(&*other) {
             // It would mean the one that is there already.
             None
         } else {
             let targets = writes.iter().filter_map(|&i| self.target(i));
             let places = std::iter::once(Place::name(node)).chain(targets.map(|e| Place::name(self.body.expr(e).node)));
-            Some(Fix {
-                message: format!("name it `{other}`"),
-                edits: self.outermost(places.map(|at| Edit { at, with: other.clone() }).collect()),
-            })
+            let edits = self.outermost(places.map(|at| Edit { at, with: other.clone() }).collect());
+            Some((Suggestion::NameUnused, Fix { message: format!("name it `{other}`"), edits }))
         };
-        if let Some(fix) = fix {
-            d.suggest(Suggestion::Unused, fix);
+        if let Some((what, fix)) = fix {
+            d.suggest(what, fix);
         }
         bound(&mut d.related, PLACES);
         d
@@ -189,7 +187,8 @@ impl<'a> Unread<'_, 'a> {
     }
 
     /// Takes a variable out, and all that is unused then. What does more than give a value stays, with nothing
-    /// reading its value; with `beyond`, what would follow if that went too is noted as well.
+    /// reading its value, and so does another variable that can't be taken out: it has an error of its own then. With
+    /// `beyond`, what would follow if what stays went too is noted as well.
     fn follow(&self, gone: &mut Gone, known: &Known<'_>, root: LocalId, beyond: bool) {
         let mut todo = VecDeque::from([root]);
         gone.vars.insert(root);
@@ -204,15 +203,13 @@ impl<'a> Unread<'_, 'a> {
                 continue;
             };
             let Given { by_let, by_assigning } = &known.given[local.0 as usize];
-            let name = self.name(local);
-            gone.others |= stays && local != root;
-            if by_let.is_none() && stays {
-                // A parameter keeps its place.
-                let other = format!("_{name}");
-                if known.taken.contains(&*other) {
-                    gone.edits = None;
+            if stays && local != root {
+                // A parameter does: its callers give it.
+                let goes = |&i: &usize| self.is_unclear(i, known) || self.without(i, self.effect(i, &known.given)).is_some();
+                if by_let.is_none() || !by_assigning.iter().all(goes) {
+                    continue;
                 }
-                gone.edit(Place::name(self.body.locals[local.0 as usize].node), &other);
+                gone.others = true;
             }
             for &i in by_let.iter().chain(by_assigning) {
                 if self.is_unclear(i, known) {
@@ -220,15 +217,18 @@ impl<'a> Unread<'_, 'a> {
                     continue;
                 }
                 let effect = self.effect(i, &known.given);
+                if stays {
+                    match (self.without(i, effect), &mut gone.edits) {
+                        (Some(edit), Some(edits)) => edits.push(edit),
+                        _ => gone.edits = None,
+                    }
+                }
                 if let Some(e) = effect {
-                    gone.notes.push(self.left(e));
+                    gone.notes.push(self.left(e, i));
                     if stays {
-                        self.keep(gone, i);
                         kept.push_back(i);
                         continue;
                     }
-                } else if stays {
-                    self.remove(gone, i);
                 }
                 self.reads_gone(gone, i, &mut todo, "`{}` is used only for that: it is unused too");
             }
@@ -269,7 +269,8 @@ impl<'a> Unread<'_, 'a> {
         known.errors.get(known.errors.partition_point(|&t| t < start)).is_some_and(|&t| t < end)
     }
 
-    /// The last thing in what a variable is given that does more than give a value: a call, first of all.
+    /// The last thing in what a variable is given that does more than give a value: a call, first of all, and what may stop
+    /// the program, last.
     fn effect(&self, i: usize, given: &[Given]) -> Option<ExprId> {
         let from = first(self.body, i);
         // An assignment to a variable from in there does nothing outside.
@@ -287,15 +288,103 @@ impl<'a> Unread<'_, 'a> {
         };
         let inside = || (from..i).rev().map(ExprId::new);
         let is_call = |e: &ExprId| matches!(self.body.expr(*e).kind, ExprKind::Call { .. });
-        inside().find(is_call).or_else(|| inside().find(|&e| does(self.body.expr(e).kind)))
+        inside().find(is_call).or_else(|| inside().find(|&e| does(self.body.expr(e).kind))).or_else(|| self.stop(from, i))
     }
 
-    fn left(&self, e: ExprId) -> Related {
+    /// The last expression from `from` to `to`, which is one itself, that can stop the program. What is made of numbers that
+    /// are written there is worked out: `60 * 60` can't.
+    fn stop(&self, from: usize, to: usize) -> Option<ExprId> {
+        let mut numbers: Vec<Option<i128>> = Vec::with_capacity(to - from + 1);
+        let mut last = None;
+        for at in from..=to {
+            let number = |e: ExprId| e.index().checked_sub(from).and_then(|i| numbers.get(i).copied().flatten());
+            let e = self.body.exprs()[at];
+            let (stops, value) = match e.kind {
+                ExprKind::Int { value, negative } => (false, Some(if negative { -i128::from(value) } else { i128::from(value) })),
+                ExprKind::Binary { op, left, right } => self.operation(op, e.ty, number(left), number(right)),
+                // What it had is another's to know.
+                ExprKind::AssignOp { op, to, value } => (self.operation(op, self.body.expr(to).ty, None, number(value)).0, None),
+                ExprKind::Unary { op: UnOp::Neg, of } => self.fits(e.ty, number(of).map(|n| -n)),
+                ExprKind::Convert { of, .. } => match (self.range(self.body.expr(of).ty), self.range(e.ty)) {
+                    (Some(a), Some(b)) if b.0 <= a.0 && a.1 <= b.1 => (false, number(of)),
+                    _ => self.fits(e.ty, number(of)),
+                },
+                ExprKind::Index { base, index } => match self.body.types.kind(self.body.expr(base).ty) {
+                    TypeKind::Array { len, .. } => (!number(index).is_some_and(|n| (0..i128::from(len)).contains(&n)), None),
+                    _ => (true, None),
+                },
+                // Of a negative length, or of more memory than there is.
+                ExprKind::CallBuiltin { which: Builtin::AllocArray, .. } => (true, None),
+                _ => (false, None),
+            };
+            numbers.push(value);
+            if stops {
+                last = Some(ExprId::new(at));
+            }
+        }
+        last
+    }
+
+    /// Whether an operation on numbers of a type can stop the program, and its value if both are known and it is.
+    fn operation(&self, op: BinOp, ty: Ty, left: Option<i128>, right: Option<i128>) -> (bool, Option<i128>) {
+        let both = |f: fn(i128, i128) -> Option<i128>| self.fits(ty, left.zip(right).and_then(|(a, b)| f(a, b)));
+        match op {
+            BinOp::Add => both(i128::checked_add),
+            BinOp::Sub => both(i128::checked_sub),
+            BinOp::Mul => both(i128::checked_mul),
+            BinOp::Div | BinOp::Rem => match right {
+                None | Some(0) => (true, None),
+                // Of the smallest number, that is.
+                Some(-1) => (self.fits(ty, left.map(|n| -n)).0, None),
+                Some(_) => (false, both(if op == BinOp::Div { i128::checked_div } else { i128::checked_rem }).1),
+            },
+            BinOp::Shl | BinOp::Shr => {
+                let TypeKind::Scalar(s) = self.body.types.kind(ty) else { return (true, None) };
+                (!right.is_some_and(|n| (0..i128::from(s.bits)).contains(&n)), None)
+            }
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => (false, None),
+        }
+    }
+
+    /// Whether a number may not fit its type, and the number if it does.
+    fn fits(&self, ty: Ty, number: Option<i128>) -> (bool, Option<i128>) {
+        let number = number.filter(|&n| self.range(ty).is_some_and(|(least, most)| (least..=most).contains(&n)));
+        (number.is_none(), number)
+    }
+
+    /// The least and the largest number of an integer type.
+    fn range(&self, ty: Ty) -> Option<(i128, i128)> {
+        let TypeKind::Scalar(s) = self.body.types.kind(ty) else { return None };
+        let bits = u32::from(s.bits);
+        match s.kind {
+            ScalarKind::Signed => Some((-(1i128.checked_shl(bits.checked_sub(1)?)?), 1i128.checked_shl(bits - 1)?.checked_sub(1)?)),
+            ScalarKind::Unsigned => Some((0, 1i128.checked_shl(bits)?.checked_sub(1)?)),
+            ScalarKind::Bool => None,
+        }
+    }
+
+    /// What to do about an expression that does something, in the statement `i`.
+    fn left(&self, e: ExprId, i: usize) -> Related {
+        let kind = self.body.expr(e).kind;
         let at = Place::whole(self.body.expr(e).node);
         note(
             at,
-            if let ExprKind::Call { def, .. } = self.body.expr(e).kind {
+            if let ExprKind::Call { def, .. } = kind {
                 format!("what `{}` returns is unused too: keep the call with `let _ = …`, or remove it", (self.def_name)(def))
+            } else if e.index() == i {
+                "this can stop the program, so no fix removes it".into()
+            } else if !matches!(kind, ExprKind::AssignOp { .. }) && self.stop(e.index(), e.index()).is_some() {
+                "this can stop the program: keep it with `let _ = …`, or remove it".into()
             } else {
                 "this does more than give a value: keep it with `let _ = …`, or remove it".into()
             },
@@ -316,20 +405,14 @@ impl<'a> Unread<'_, 'a> {
         }
     }
 
-    fn remove(&self, gone: &mut Gone, i: usize) {
+    /// What takes the statement `i` out, or if it has an `effect` lets it give its value to nobody. `None` if that can't be written.
+    fn without(&self, i: usize, effect: Option<ExprId>) -> Option<Edit> {
         let e = self.body.exprs()[i];
-        let node = if matches!(e.kind, ExprKind::Let { .. }) { Some(e.node) } else { self.statement(i).map(|s| s.0) };
-        match node {
-            Some(node) => gone.edit(Place::whole(node), ""),
-            None => gone.edits = None,
-        }
-    }
-
-    /// Lets a statement give its value to nobody.
-    fn keep(&self, gone: &mut Gone, i: usize) {
-        let e = self.body.exprs()[i];
+        let edit = |at, with: &str| Some(Edit { at, with: with.into() });
         match e.kind {
-            ExprKind::Let { .. } => gone.edit(Place { node: e.node, part: Part::Binding }, "_"),
+            ExprKind::Let { .. } if effect.is_none() => edit(Place::whole(e.node), ""),
+            _ if effect.is_none() => edit(Place::whole(self.statement(i)?.0), ""),
+            ExprKind::Let { .. } => edit(Place { node: e.node, part: Part::Binding }, "_"),
             ExprKind::Assign { to, value }
                 if matches!(self.body.expr(to).kind, ExprKind::Local(_)) && self.ast.kind(NodeId(e.node.0 + 1)) == Kind::ExprStmt =>
             {
@@ -339,9 +422,9 @@ impl<'a> Unread<'_, 'a> {
                 let plain = matches!(self.body.expr(value).kind, ExprKind::Call { .. })
                     || matches!(types.kind(ty), TypeKind::Unit | TypeKind::Str | TypeKind::Never);
                 let with = if plain { "let _".into() } else { format!("let _: {}", types.show(ty, self.def_name)) };
-                gone.edit(Place::whole(self.body.expr(to).node), &with);
+                edit(Place::whole(self.body.expr(to).node), &with)
             }
-            _ => gone.edits = None,
+            _ => None,
         }
     }
 
@@ -370,14 +453,6 @@ impl<'a> Unread<'_, 'a> {
             last.related.push(note(n.at, format!("`{name}` is used only by variables that are unused: it is unused without them")));
         }
         bound(&mut last.related, PLACES);
-    }
-}
-
-impl Gone {
-    fn edit(&mut self, at: Place, with: &str) {
-        if let Some(edits) = &mut self.edits {
-            edits.push(Edit { at, with: with.into() });
-        }
     }
 }
 

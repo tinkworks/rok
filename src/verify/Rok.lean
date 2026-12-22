@@ -109,7 +109,7 @@ def neg (x : Word s b) : M (Word s b) := check .overflow (-x.val)
 def div (x y : Word s b) : M (Word s b) :=
   if y.val = 0 then throw .divideByZero else check .divideOverflow (x.val.tdiv y.val)
 
-/-- With the sign of `x`. It overflows where `div` does. -/
+/-- With the sign of `x`. It stops where `div` does, and with the same reasons, though the result would fit. -/
 def rem (x y : Word s b) : M (Word s b) :=
   if y.val = 0 then throw .divideByZero
   else if lo s b ≤ x.val.tdiv y.val ∧ x.val.tdiv y.val < hi s b then pure (wrap (x.val.tmod y.val))

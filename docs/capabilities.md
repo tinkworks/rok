@@ -355,13 +355,13 @@ G runtime, I library, J library and tools. Inside a lane they go one after the o
 | A1 | Reserve `with` and the rest; the ranges of codes | `syntax/{kind,lexer,string}.rs`, docs/syntax.md | #126 |
 | A4, A6 | `needs` on the first line; `with` among the expressions; both formatted | `parser/`, `fmt/`: `first_line.rs`, `exprs.rs` | A2, the split of the parser |
 | B4 | The set in the signature; R0501 to R0503; `print` needs `Out`, `main` has it | `check/{signature,needs}.rs` | A4, B3 (folders) |
-| D1 | `debug(x)` for numbers, `bool`s and literals | `lower/function.rs`, `check/checker/calls.rs` | B2, the split of the checker |
+| D1 | `debug(x)` for numbers, `bool`s and literals | `lower/function.rs`, `check/checker/calls.rs` | |
 | G2 | The start function's record; `Clock.now`, `Clock.date`, `Random.u64`, `Env.cores` | `arm64/runtime.rs`, `std/clock.rok` | G1 (`alloc`) |
 | D2 | The hidden parameter, and `print` through it | `lower/needs.rs`, `arm64/runtime.rs` | B4, G2 |
 | J1 | The one fix for a whole chain, and the chain on hovering | `cli/fix`, `lsp/` | B4, #130 |
 | G3 | The stubs for files | `arm64/runtime.rs`, `tests/emulator` | G2 |
 | I4 | `Fs` and `IoError`, whose path needs `String`; then `Env`, `In` | `std/{fs,env}.rok` | I2 (`String`), D5 (failures), G3, #40 |
-| I5 | `with`, `Fs.folder`, `Fs.read_only` | `check/with.rs`, `lower/with.rs`, `std/fs.rok` | I4, A6 |
+| I5 | `with`, `Fs.folder`, `Fs.read_only` | `check/checker/with.rs`, `lower/with.rs`, `std/fs.rok` | I4, A6 |
 | J5 | Fakes under `rok test`, `Fs.scratch`, `Fs.fixture`; then reuse of results | `std/fake.rok`, the test runner | I5, J2 (`Map`), D7 (closures, `for`) |
 | B11 | Closures and kept functions; traits; `needs W` last | `check/needs.rs` | B10 (closures) |
 | last | `needs` on `extern`, and the key in `rok.toml`: not in the common order yet | `check/needs.rs`, `project.rs` | B4, C1 (`rok.toml`), #41 |
