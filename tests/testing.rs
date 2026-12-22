@@ -1,14 +1,15 @@
 //! The property engine with its saved failures on disk, as `rok test` will drive it.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use rok::testing::run::{Config, Replay, Report, check};
-use rok::testing::saved::{DIR, Entry, Saved, save};
+use rok::testing::saved::{DIR, Entry, Folder, Saved, save};
 use rok::testing::shape::{Param, Shape, Value};
 use rok::testing::tape;
 use rok::testing::{Failure, Outcome, Property};
@@ -29,6 +30,11 @@ fn files(project: &Path) -> Vec<String> {
     names
 }
 
+/// The saved failures of `property`, as a run of it alone reads them.
+fn load(project: &Path, property: &str) -> io::Result<Saved> {
+    Folder::open(project)?.of(property)
+}
+
 /// One `rok test` of a property that fails when a list's sum is above `limit`, with the check in line `line`.
 fn rok_test(project: &Path, limit: i128, line: u32) -> io::Result<Report> {
     let body = |values: &[Value]| {
@@ -40,7 +46,7 @@ fn rok_test(project: &Path, limit: i128, line: u32) -> io::Result<Report> {
         Outcome::Fail(Failure { place: format!("shop.rok:{line}"), message: format!("the total is {total}") })
     };
     let mut test = Property { params: vec![Param::new("prices", Shape::Slice(Box::new(Shape::I64)))], body };
-    let saved = Saved::load(project, NAME)?;
+    let saved = load(project, NAME)?;
     let report = check(&mut test, &saved, &Config::default(), &|| Duration::ZERO);
     if let Some(found) = report.new_failure() {
         save(project, NAME, &found.into())?;
@@ -73,7 +79,7 @@ fn a_failure_is_saved_and_runs_first_until_it_is_fixed() {
 #[test]
 fn a_file_that_cannot_be_read_is_an_error() {
     // Also one that was renamed, or put there by hand.
-    for name in ["shop.total_is_small.0123456789abcdef.txt", "shop.total_is_small.mine.txt"] {
+    for name in ["shop.total_is_small.0123456789abcdef.txt", "shop.total_is_small.mine.txt", "Shop.total_is_small.TXT"] {
         let project = fresh_dir("unreadable");
         fs::create_dir_all(project.join(DIR)).unwrap();
         let path = project.join(DIR).join(name);
@@ -96,7 +102,7 @@ fn save_many(project: &Path, property: &str, numbers: Range<u32>) {
     for n in numbers {
         save(project, property, &failure(n)).unwrap();
         // It is whole, and what others do at once is too.
-        assert!(Saved::load(project, property).unwrap().entries.contains(&failure(n)), "{n}");
+        assert!(load(project, property).unwrap().entries.contains(&failure(n)), "{n}");
     }
 }
 
@@ -105,7 +111,7 @@ const WRITERS: [(&str, Range<u32>); 3] = [("bank::a", 0..40), ("bank::b", 0..40)
 
 fn assert_all_are_there(project: &Path) {
     for (property, count) in [("bank::a", 40), ("bank::b", 60)] {
-        let saved = Saved::load(project, property).unwrap();
+        let saved = load(project, property).unwrap();
         assert_eq!(saved.entries.len(), count, "{property}");
         assert!((0..60).take(count).all(|n| saved.entries.contains(&failure(n))), "{property}");
     }
@@ -129,19 +135,41 @@ fn processes_that_save_at_once_keep_every_failure() {
     const WRITER: &str = "ROK_TEST_SAVES_AS";
     if let Ok(nth) = std::env::var(WRITER) {
         let project = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("testing").join("processes");
+        if nth == "loader" {
+            // Never pauses, and ends with the test, however that ends: its input is a pipe from there.
+            let ended = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _ = io::stdin().read(&mut [0]);
+                    ended.store(true, Ordering::Relaxed);
+                });
+                while !ended.load(Ordering::Relaxed) {
+                    let folder = Folder::open(&project).unwrap();
+                    assert!(folder.of("bank::a").is_ok() && folder.unused(&["bank::a", "bank::b"]).is_empty());
+                }
+            });
+            return;
+        }
         let (property, numbers) = WRITERS[nth.parse::<usize>().unwrap()].clone();
         return save_many(&project, property, numbers);
     }
     let project = fresh_dir("processes");
-    let children: Vec<_> = (0..WRITERS.len())
-        .map(|nth| {
-            let mut this = Command::new(std::env::current_exe().unwrap());
-            this.args(["--exact", "processes_that_save_at_once_keep_every_failure"]).env(WRITER, nth.to_string()).spawn().unwrap()
-        })
-        .collect();
-    let ends: Vec<_> = children.into_iter().map(|mut child| child.wait().unwrap()).collect();
+    let start = |role: String| {
+        let mut this = Command::new(std::env::current_exe().unwrap());
+        this.args(["--exact", "processes_that_save_at_once_keep_every_failure"]).env(WRITER, role).stdin(Stdio::piped()).spawn().unwrap()
+    };
+    let loaders: Vec<_> = (0..2).map(|_| start("loader".to_owned())).collect();
+    let writers: Vec<_> = (0..WRITERS.len()).map(|nth| start(nth.to_string())).collect();
+    // `wait` closes a child's input first, which ends a loader.
+    let ends: Vec<_> = writers.into_iter().chain(loaders).map(|mut child| child.wait().unwrap()).collect();
     assert!(ends.iter().all(std::process::ExitStatus::success), "{ends:?}");
     assert_all_are_there(&project);
+}
+
+/// Sets the time a file was written to `seconds` ago.
+fn make_older(path: &Path, seconds: u64) {
+    let then = SystemTime::now().checked_sub(Duration::from_secs(seconds)).unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
 }
 
 #[test]
@@ -150,10 +178,118 @@ fn a_file_that_a_killed_run_left_is_removed_and_never_read() {
     save(&project, "bank::a", &failure(1)).unwrap();
     let names = files(&project);
     let dir = project.join(DIR);
-    fs::write(dir.join(format!("{}.1.0.tmp", names[0])), "rok saved fai").unwrap();
-    fs::write(dir.join("README.md"), "ours").unwrap();
-    assert_eq!(Saved::load(&project, "bank::a").unwrap().entries, [failure(1)]);
-    assert_eq!(files(&project), ["README.md", names[0].as_str()]);
+    let [old, new] = ["0123456789abcdef", "fedcba9876543210"].map(|unique| format!("{}.{unique}.tmp", names[0]));
+    for name in [&old, &new, "README.md", "ours.tmp"] {
+        fs::write(dir.join(name), "rok saved fai").unwrap();
+        make_older(&dir.join(name), if name == new { 30 } else { 90 });
+    }
+    // The new one may be of a run that is saving, and of another property's run too.
+    assert_eq!(load(&project, "bank::b").unwrap().entries, []);
+    assert_eq!(files(&project), ["README.md", names[0].as_str(), new.as_str(), "ours.tmp"]);
+    assert_eq!(load(&project, "bank::a").unwrap().entries, [failure(1)]);
+    make_older(&dir.join(&new), 90);
+    let folder = Folder::open(&project).unwrap();
+    assert_eq!(folder.unused(&["bank::a"]), [""; 0], "the project's own files are its own");
+    assert_eq!(files(&project), ["README.md", names[0].as_str(), "ours.tmp"]);
+}
+
+#[test]
+fn a_renamed_file_runs_or_is_named() {
+    let project = fresh_dir("renamed");
+    let dir = project.join(DIR);
+    let properties = ["p::q", "p::q::bug", "p::r"];
+    save(&project, "p::q::bug", &failure(1)).unwrap();
+    let saved = dir.join(&files(&project)[0]);
+    let text = fs::read_to_string(&saved).unwrap();
+    let only = |name: &str, text: &str| {
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(name), text).unwrap();
+        Folder::open(&project).unwrap()
+    };
+    // The name still starts with the property's, so there is no doubt whose it is.
+    for name in ["p.q.bug.2.txt", "p.q.bug.0123456789abcdef.TXT", "P.Q.bug.txt", "p.q.bug.0123456789abcdef.txt.txt"] {
+        let folder = only(name, &text);
+        assert_eq!(folder.of("p::q::bug").unwrap().entries, [failure(1)], "{name}");
+        assert_eq!(folder.of("p::q").unwrap().entries, [], "{name}");
+        assert_eq!(folder.unused(&properties), [""; 0], "{name}");
+        // Nor is it lost when the property is.
+        let unused = folder.unused(&["p::q"]);
+        assert!(matches!(&unused[..], [why] if why.contains(name) && why.contains("belongs to no property")), "{unused:?}");
+    }
+    // The name says another property, or none, than the file does.
+    let error = |folder: &Folder, property: &str| folder.of(property).unwrap_err().to_string();
+    let folder = only("p.r.2.txt", &text);
+    assert!(error(&folder, "p::r").contains("p.r.2.txt: line 2: the failure of another property"));
+    assert!(error(&folder, "p::q::bug").contains("p.r.2.txt: has a failure of `p::q::bug`, so its name has to start with `p.q.bug.`"));
+    assert_eq!(folder.of("p::q").unwrap().entries, []);
+    assert!(error(&only("bug 2.txt", &text), "p::q::bug").contains("bug 2.txt: has a failure"));
+    let folder = only("p.r.0123456789abcdef.txt", &text);
+    assert!(error(&folder, "p::r").contains("the failure of another property"));
+    // One that is damaged may be of either.
+    let folder = only("p.q.bug.2.txt", "<<<<<<< ours");
+    assert!(["p::q", "p::q::bug"].iter().all(|p| error(&folder, p).contains("p.q.bug.2.txt: line 1")));
+    assert_eq!(folder.of("p::r").unwrap().entries, []);
+    // What rok doesn't read at all.
+    for (name, text, why) in [
+        ("p.q.bug.0123456789abcdef.txt.orig", &*text, "a saved failure that didn't run"),
+        ("p.q.bug.0123456789abcdef", &text, "a saved failure that didn't run"),
+        ("gone.0123456789abcdef.txt", &text, "belongs to no property"),
+        ("notes.txt", "ours", "belongs to no property"),
+    ] {
+        let unused = only(name, text).unused(&properties);
+        assert!(matches!(&unused[..], [line] if line.starts_with(&format!("{DIR}/{name}: ")) && line.contains(why)), "{unused:?}");
+    }
+    let folder = only(".gitattributes", "* text");
+    assert_eq!(folder.unused(&properties), [""; 0]);
+    fs::create_dir(dir.join("old")).unwrap();
+    assert_eq!(Folder::open(&project).unwrap().unused(&properties), [format!("{DIR}/old: not a file")]);
+}
+
+#[test]
+fn a_property_with_a_long_name_has_files_of_its_own() {
+    let project = fresh_dir("long");
+    let long = |end: &str| format!("{}::{}{end}", "Module".repeat(20), "é_long_Name".repeat(30));
+    let names = [long("a"), long("b"), "x".repeat(150), "x".repeat(151), "x".repeat(300), "X".repeat(300)];
+    for (n, name) in (0..).zip(&names) {
+        save(&project, name, &failure(n)).unwrap();
+    }
+    let folder = Folder::open(&project).unwrap();
+    for (n, name) in (0..).zip(&names) {
+        assert_eq!(folder.of(name).unwrap().entries, [failure(n)], "{name}");
+    }
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(folder.unused(&all), [""; 0]);
+    assert_eq!(folder.unused(&all[1..]).len(), 1);
+    assert!(files(&project).iter().all(|name| name.len() <= 171), "{:?}", files(&project));
+}
+
+#[test]
+fn a_failure_is_not_called_saved_when_its_file_has_something_else() {
+    let project = fresh_dir("taken");
+    save(&project, "p", &failure(1)).unwrap();
+    let path = project.join(DIR).join(&files(&project)[0]);
+    let text = fs::read_to_string(&path).unwrap();
+    for (text, why) in [(&text[..40], "line"), (&failure(2).to_text("p"), "has another failure"), (&failure(1).to_text("q"), "line 2")] {
+        fs::write(&path, text).unwrap();
+        let error = save(&project, "p", &failure(1)).unwrap_err().to_string();
+        assert!(error.contains(why) && error.contains(DIR), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text, "what someone wrote stays");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_nothing_is_an_error_and_a_deleted_file_is_not() {
+    let project = fresh_dir("link");
+    save(&project, "p", &failure(1)).unwrap();
+    let path = project.join(DIR).join(&files(&project)[0]);
+    let folder = Folder::open(&project).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(folder.of("p").unwrap().entries, []);
+    std::os::unix::fs::symlink("nowhere", &path).unwrap();
+    assert!(folder.of("p").is_err());
+    assert!(save(&project, "p", &failure(1)).is_err());
 }
 
 #[test]
@@ -164,7 +300,7 @@ fn a_comment_in_a_saved_failure_stays() {
     let text = format!("# See #12.\n{}", fs::read_to_string(&path).unwrap());
     fs::write(&path, &text).unwrap();
     save(&project, "p", &failure(1)).unwrap();
-    assert_eq!(Saved::load(&project, "p").unwrap().entries, [failure(1)]);
+    assert_eq!(load(&project, "p").unwrap().entries, [failure(1)]);
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
 }
 
@@ -198,7 +334,7 @@ fn failures_found_on_two_branches_merge_without_a_conflict() {
         commit();
     }
     git(&project, &["merge", "-q", "--no-edit", "ours"]);
-    assert_eq!(Saved::load(&project, "p").unwrap().entries, [failure(1), failure(2), failure(7)]);
+    assert_eq!(load(&project, "p").unwrap().entries, [failure(1), failure(2), failure(7)]);
     // The same case twice is one.
     assert_eq!(files(&project).len(), 5);
     let report = rok_test(&project, 1_000, 5).unwrap();

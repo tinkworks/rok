@@ -143,6 +143,9 @@ isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` he
 
 - **Nothing is removed.** A failure that passes now stays and keeps running, as a regression test. To remove one, delete
   its file.
+- **A run lists the folder once** and reads a property's files when the property runs. For 500 properties with 5,000 files
+  that took 0.13 s in all, and 3.0 s when each property listed the folder (a debug build on an Apple M3 Max, 2026-12-22,
+  load average 13, a test that isn't kept).
 - **A damaged file is an error,** because its failure didn't run. `hash` covers `case` and `choices`, so a file that was
   cut short or edited isn't taken for one whose types changed. `failed` and `at` may be edited, and lines that start
   with `#` are comments. A whole file that is missing can't be noticed: that is how one is removed.
@@ -150,11 +153,22 @@ isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` he
   runs, or two branches, write different files or the same one, and Git merges them without a conflict.
 - **The same case is one failure,** also when two branches found it with the check in different lines. Both files stay,
   and it runs once. To remove it, delete both.
-- **A run that is killed while it saves** leaves a file that ends in `.tmp`. It is never read, and the property's next
-  run removes it.
+- **A run that is killed while it saves** leaves a file that ends in `.tmp`. It is never read, and a run that starts a
+  minute later or more removes it. A newer one stays, since its run may still be saving. A run that was stopped for so
+  long that its file is gone saves again.
 - **File names** start differently for any two properties, also where `A` and `a` are the same name. They end in `.txt`,
-  because many projects tell Git to ignore names such as `bank.o`. A property that is renamed leaves its files
-  behind; `rok test` must report a file that belongs to no property.
+  because many projects tell Git to ignore names such as `bank.o`. The start has at most 150 bytes: a longer one is cut and
+  ends with a hash of the property's name, as in `=h0123456789abcdef=`. The whole name is in the file.
+- **A file that someone renamed still runs,** if its name starts as the property's do and ends in `.txt`, as
+  `shop.total_is_small.2.txt` or `shop.total_is_small.TXT` does. If the name says one property and the file another, it runs
+  for neither: it is an error of one of them or of both, or among the files that no property gets. A damaged file is an error
+  of each property that its name may mean.
+- **What no property gets is named.** `Folder::unused` lists the files that belong to no property, as after a property was
+  renamed; saved failures whose names don't end in `.txt`; and what can't be read, such as a folder. `rok test` must report
+  them. Other files, such as a README, are the project's own.
+
+`saved_model.rs` runs this code on a file system in memory and tries thousands of orders in which runs save, list the folder,
+are killed or are stopped for a minute. `tests/testing.rs` does it with real processes.
 
 **Open: the defaults.** `Config` has proposals: 1,000 cases, 5 s a property, 10 skips for each pass, and 10,000 runs
 or 5 s to shrink.
