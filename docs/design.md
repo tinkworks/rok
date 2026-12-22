@@ -481,8 +481,8 @@ later without breaking code. The subset under First milestone says what is built
   `throws LoadError, NetError`, and `throw LoadError.NotFound` does it. A call that can throw is either marked with
   `?`, which passes the error on, or handled on the spot, so every exit is visible. It is an ordinary return, with no
   unwinding. An error that leaves `main` is printed, and the program exits with 1. Where two enums have a case of one
-  name, `when load(path)` names the enum too, `IoError.NotFound`. Errors aren't in milestone 1; the MIR leaves room for a
-  function with two ways out.
+  name, `when load(path)` names the enum too, `IoError.NotFound`. Errors aren't in milestone 1; the MIR leaves room
+  for a function with two ways out.
 - **An error can be handled on the spot:** `load(path) else default_config()`, or `when load(path) { ok(c) -> c … }`
   to treat each kind on its own. Every kind has to be covered.
 - **`User?` is a value that may be missing,** and `none` is the missing one. `let user = find(id) else return` and `if
