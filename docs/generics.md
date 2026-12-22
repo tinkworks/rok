@@ -103,10 +103,14 @@ free).
   in one place.
 - **The error names the part,** since a new field can break a `==` far away: ``this needs `==`, and `User` has none: its field `login` is a `Login`, whose
   field `key` is `secret` (src/login.rok:4)``.
-- **Printed as the code that makes it,** with all fields (**question 1**) and texts in quotes: `User { name: "Ann", age: 17 }`, `Payment.Card(number: 42,
-  bank: Bank.Home)`. So `Show` has a second method, `show_part`, which is `show` unless a type says otherwise; texts add the quotes in it.
-- **`debug(x)` and the debugger need no `Show`:** they show any value, and write `secret` for such a part. `print` and `debug` lend what they are given, so
-  `print(user.name)` moves nothing.
+- **Printed as the code that makes it,** with texts in quotes: `User { name: "Ann", age: 17 }`, `Payment.Card(number: 42, bank: Bank.Home)`. In the folder
+  of the type every field shows. In any other folder, one below it too, only its `pub` fields do, and `..` stands for the rest: `User { name: "Ann", .. }`
+  (*owner's*). So a value that is shown cut short says so.
+- **The folder that counts** is the one in which the `print` or the `f"…"` is written (*ours*). A generic function that prints a `T` is in its own folder,
+  so it shows a `User` from outside; a `User` in a list or in another struct follows the same rule. An own `Show` prints the same everywhere. `Show` has a
+  second method for a value inside another, `show_part`, which is `show` unless a type says otherwise; texts add the quotes in it.
+- **`debug(x)` and the debugger need no `Show`:** they show any value with all its fields, in every folder, and write `secret` for such a part. `print` and
+  `debug` lend what they are given, so `print(user.name)` moves nothing.
 
 **What the parts are made of** (*ours*). "If `T`" means: if its parts have it. A `T?` prints as `none` or as its value, a list as `[1, 2]`, a map as `{"a": 1}` in
 its own order.
@@ -392,10 +396,3 @@ The milestone's common order: a letter is a lane with files of its own (cases.md
 **Tests.** A counter shows that finding an impl takes one lookup with 10 impls and with 10,000. Generated generic programs answer as with each `T` written
 out, and chains as loops, with `break`, `return` and drops, in the interpreter and both back ends. With the check switched off, the interpreter has to stop at
 the programs that rules 3 and 4 of Closures refuse.
-
-## Question for the owner
-
-1. **Does printing by itself show private fields in another folder?** `f"{user}"` works for every struct that can be printed.
-   - (a) **Yes, all fields. Recommended;** as Kotlin's data classes do. Only `secret` hides a value from a person, and whoever wants to show less writes their
-     own `Show`. The text above follows this.
-   - (b) Only `pub` fields. Then two values that differ can look the same.

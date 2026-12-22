@@ -83,6 +83,11 @@ name = "quick"
 path = "bench/quick.rs"
 harness = false
 
+[[bench]]
+name = "sums"
+path = "bench/sums.rs"
+harness = false
+
 [dependencies]
 # Names and compares query results (docs/query.md). `pure`: Rust only, so no C compiler is needed.
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
