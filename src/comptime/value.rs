@@ -1,18 +1,15 @@
 //! What a compile-time function is given and gives: a value on its own, with no address and nothing of the run that made it.
 //!
 //! It is the value's bytes as they lie in the target's memory, zeros between the fields, so that a table is what will be
-//! in the program, and two values are equal exactly when their bytes and shapes are. Where a text is, the bytes hold its
-//! place among the value's texts and its length.
+//! in the program, and two values are equal exactly when their bytes and shapes are.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use crate::check::{Layout, Marks, Scalar, ScalarKind, Target as Sizes, Ty, TypeKind};
+use crate::check::{Layout, Marks, Scalar, ScalarKind, Ty, TypeKind};
 use crate::mir::Body;
 use crate::query::DefId;
 
-/// Every target so far has pointers of 8 bytes. `run` asks for this again when there is a new architecture.
-const SIZES: Sizes = Sizes::AARCH64_DARWIN;
 /// A shape is a tree, though a struct may be in it many times: this many parts, and as deep as a type may be.
 const MAX_PARTS: u32 = 10_000;
 const MAX_DEPTH: u32 = crate::lower::MAX_NESTING;
@@ -22,7 +19,6 @@ const MAX_DEPTH: u32 = crate::lower::MAX_NESTING;
 pub enum Shape {
     /// An integer or a `bool`.
     Scalar(Scalar),
-    Text,
     Array {
         elem: Arc<Shape>,
         len: u64,
@@ -52,7 +48,6 @@ impl Shape {
         }
         Some(match data.kind {
             TypeKind::Scalar(s) if s.lanes == 1 => Shape::Scalar(s),
-            TypeKind::Str => Shape::Text,
             TypeKind::Array { elem, len } => Shape::Array { elem: Shape::read(body, elem, depth + 1, parts)?.into(), len },
             TypeKind::Struct(def) => {
                 let fields = body.fields(ty)?.iter().map(|&f| Shape::read(body, f, depth + 1, parts));
@@ -62,23 +57,34 @@ impl Shape {
         })
     }
 
-    pub(super) fn has_text(&self) -> bool {
+    /// How many parts the type has, a struct in it each time that it is there.
+    fn parts(&self) -> u64 {
         match self {
-            Shape::Scalar(_) => false,
-            Shape::Text => true,
-            Shape::Array { elem, .. } => elem.has_text(),
-            Shape::Struct { fields, .. } => fields.iter().any(Shape::has_text),
+            Shape::Scalar(_) => 1,
+            Shape::Array { elem, .. } => 1 + elem.parts(),
+            Shape::Struct { fields, .. } => 1 + fields.iter().map(Shape::parts).sum::<u64>(),
         }
     }
 
+    /// The steps that [`Value::new`] takes at most: it finds the layout of each part of the value.
+    pub(super) fn work(&self) -> u64 {
+        let inner = match self {
+            Shape::Scalar(_) => 0,
+            Shape::Array { elem, .. } if size(elem) == 0 => 0,
+            // Nothing to look at, or one pass over the bytes.
+            Shape::Array { elem, len } if matches!(**elem, Shape::Scalar(_)) => len / 8,
+            Shape::Array { elem, len } => elem.work().saturating_mul(*len),
+            Shape::Struct { fields, .. } => fields.iter().fold(0, |all, f| f.work().saturating_add(all)),
+        };
+        inner.saturating_add(self.parts())
+    }
+
     fn layout(&self) -> Option<Layout> {
-        let (types, none) = (crate::check::Types::default(), &mut |_| None);
         match self {
             Shape::Scalar(s) => {
                 let size = u64::from(s.bits).div_ceil(8).next_power_of_two();
                 Some(Layout { size, align: size })
             }
-            Shape::Text => Layout::of(&types, Ty::STR, &SIZES, none),
             Shape::Array { elem, len } => {
                 let elem = elem.layout()?;
                 Some(Layout { size: elem.size.checked_mul(*len)?, align: elem.align })
@@ -91,28 +97,12 @@ impl Shape {
     fn offsets(fields: &[Shape], at: impl FnMut(u64)) -> Option<Layout> {
         Layout::fields(fields.iter().map(Shape::layout).collect::<Option<Vec<_>>>()?, at)
     }
-
-    /// The type as it is written, `name` giving a struct's.
-    pub fn show<'n>(&self, name: &dyn Fn(DefId) -> &'n str) -> String {
-        match self {
-            Shape::Scalar(s) => match s.kind {
-                ScalarKind::Bool => "bool".into(),
-                ScalarKind::Signed => format!("i{}", s.bits),
-                ScalarKind::Unsigned => format!("u{}", s.bits),
-            },
-            Shape::Text => "a string literal".into(),
-            Shape::Array { elem, len } => format!("[{}; {len}]", elem.show(name)),
-            Shape::Struct { def, .. } => name(*def).into(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Value {
     shape: Shape,
     bytes: Box<[u8]>,
-    /// In the order they are in the value, each where it is used.
-    texts: Box<[Box<str>]>,
 }
 
 /// A part of a value, or all of it.
@@ -125,10 +115,9 @@ pub struct Part<'v> {
 
 /// What a part is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind<'v> {
+pub enum Kind {
     Int(i128),
     Bool(bool),
-    Text(&'v str),
     /// So many elements, for [`Part::part`].
     Array(u64),
     /// So many fields.
@@ -137,19 +126,15 @@ pub enum Kind<'v> {
 
 impl Value {
     pub fn i64(x: i64) -> Value {
-        Value { shape: Shape::I64, bytes: x.to_le_bytes().into(), texts: [].into() }
+        Value { shape: Shape::I64, bytes: x.to_le_bytes().into() }
     }
 
     pub fn u64(x: u64) -> Value {
-        Value { shape: Shape::U64, bytes: x.to_le_bytes().into(), texts: [].into() }
+        Value { shape: Shape::U64, bytes: x.to_le_bytes().into() }
     }
 
     pub fn bool(x: bool) -> Value {
-        Value { shape: Shape::BOOL, bytes: [u8::from(x)].into(), texts: [].into() }
-    }
-
-    pub fn text(s: &str) -> Value {
-        Value { shape: Shape::Text, bytes: slot(0, s).into(), texts: [s.into()].into() }
+        Value { shape: Shape::BOOL, bytes: [u8::from(x)].into() }
     }
 
     /// `None` if they aren't all of the shape `elem`.
@@ -166,7 +151,6 @@ impl Value {
 
     fn of_parts(shape: Shape, parts: &[Value]) -> Option<Value> {
         let mut bytes = vec![0; usize::try_from(shape.layout()?.size).ok()?];
-        let mut texts = Vec::new();
         let mut offsets = Vec::with_capacity(parts.len());
         match &shape {
             Shape::Struct { fields, .. } => drop(Shape::offsets(fields, |at| offsets.push(at))?),
@@ -177,34 +161,22 @@ impl Value {
                 }
                 offsets.extend((0..parts.len() as u64).map(|i| i * size));
             }
-            Shape::Scalar(_) | Shape::Text => return None,
+            Shape::Scalar(_) => return None,
         }
         for (part, at) in parts.iter().zip(offsets) {
             let at = usize::try_from(at).ok()?;
             bytes.get_mut(at..at + part.bytes.len())?.copy_from_slice(&part.bytes);
-            if !part.texts.is_empty() {
-                // Its texts go after those before it.
-                let mut n = texts.len() as u64;
-                each_text(&part.shape, 0, &mut |inner| {
-                    let place = bytes.get_mut(at + inner..at + inner + 8)?;
-                    place.copy_from_slice(&n.to_le_bytes());
-                    n += 1;
-                    Some(())
-                })?;
-                texts.extend(part.texts.iter().cloned());
-            }
         }
-        Some(Value { shape, bytes: bytes.into(), texts: texts.into() })
+        Some(Value { shape, bytes: bytes.into() })
     }
 
     /// A value of these bytes, if they are ones that a value of this shape has: no other bytes mean the same.
-    pub(super) fn new(shape: Shape, bytes: Vec<u8>, texts: Vec<Box<str>>) -> Option<Value> {
-        let value = Value { shape, bytes: bytes.into(), texts: texts.into() };
-        let mut seen = Seen { texts: 0, end: 0 };
+    pub(super) fn new(shape: Shape, bytes: Vec<u8>) -> Option<Value> {
+        let value = Value { shape, bytes: bytes.into() };
+        let mut end = 0;
         let right = value.shape.layout().is_some_and(|l| l.size == value.bytes.len() as u64)
-            && value.is_right(&value.shape, 0, &mut seen)
-            && value.zeros(seen.end, value.bytes.len())
-            && seen.texts == value.texts.len();
+            && value.is_right(&value.shape, 0, &mut end)
+            && value.zeros(end, value.bytes.len());
         right.then_some(value)
     }
 
@@ -212,34 +184,31 @@ impl Value {
         self.bytes.get(from..to).is_some_and(|b| b.iter().all(|&b| b == 0))
     }
 
-    fn is_right(&self, shape: &Shape, at: usize, seen: &mut Seen) -> bool {
+    /// `end` is that of the last scalar before, and then of the last one in this.
+    fn is_right(&self, shape: &Shape, at: usize, end: &mut usize) -> bool {
         match shape {
-            Shape::Scalar(_) | Shape::Text => {
-                let gap = self.zeros(seen.end, at);
-                let part = Part { value: self, shape, at };
-                let right = match shape {
-                    Shape::Scalar(s) => {
-                        seen.end = at + size(shape);
-                        let bits = part.word(0, size(shape));
-                        s.bits >= 64 || bits >> s.bits == 0
-                    }
-                    _ => {
-                        seen.end = at + 16;
-                        seen.texts += 1;
-                        let len = self.texts.get(seen.texts - 1).map(|t| t.len() as u64);
-                        part.word(0, 8) == seen.texts as u64 - 1 && Some(part.word(8, 8)) == len
-                    }
-                };
-                gap && right
+            Shape::Scalar(s) => {
+                let gap = self.zeros(*end, at);
+                *end = at + size(shape);
+                let bits = Part { value: self, shape, at }.bits();
+                gap && (s.bits >= 64 || bits >> s.bits == 0)
             }
             Shape::Array { elem, len } => {
                 let step = size(elem);
-                step == 0 || (0..*len).all(|i| self.is_right(elem, at + step * usize::try_from(i).unwrap_or(0), seen))
+                if let Shape::Scalar(s) = &**elem {
+                    let gap = self.zeros(*end, at);
+                    *end = at + step * usize::try_from(*len).unwrap_or(0);
+                    // Every pattern is a number, as long as all of its bits are in the type.
+                    let whole = u64::from(s.bits) == 8 * step as u64;
+                    let right = |b: &[u8]| whole || s.kind == ScalarKind::Bool && b.iter().all(|&b| b <= 1);
+                    return gap && self.bytes.get(at..*end).is_some_and(right);
+                }
+                step == 0 || (0..*len).all(|i| self.is_right(elem, at + step * usize::try_from(i).unwrap_or(0), end))
             }
             Shape::Struct { fields, .. } => {
                 let mut offsets = Vec::with_capacity(fields.len());
                 let known = Shape::offsets(fields, |o| offsets.push(usize::try_from(o).unwrap_or(usize::MAX))).is_some();
-                known && fields.iter().zip(offsets).all(|(f, o)| self.is_right(f, at + o, seen))
+                known && fields.iter().zip(offsets).all(|(f, o)| self.is_right(f, at + o, end))
             }
         }
     }
@@ -248,14 +217,9 @@ impl Value {
         &self.shape
     }
 
-    /// Its bytes in the target's memory, for constant data. Where a text is, they hold its place in [`Value::texts`] and
-    /// not an address.
+    /// Its bytes in the target's memory, for constant data.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
-    }
-
-    pub fn texts(&self) -> &[Box<str>] {
-        &self.texts
     }
 
     pub fn whole(&self) -> Part<'_> {
@@ -270,41 +234,9 @@ impl Value {
     }
 }
 
-/// How far a check is.
-struct Seen {
-    texts: usize,
-    /// The end of the last scalar or text.
-    end: usize,
-}
-
-/// A text's place and length.
-fn slot(place: u64, s: &str) -> [u8; 16] {
-    (u128::from(place) | u128::from(s.len() as u64) << 64).to_le_bytes()
-}
-
 /// A size of a shape that is a part of a value: it is known, and fits.
 fn size(shape: &Shape) -> usize {
     shape.layout().and_then(|l| usize::try_from(l.size).ok()).unwrap_or(0)
-}
-
-/// Calls `f` with where each text is, in order.
-fn each_text(shape: &Shape, at: usize, f: &mut dyn FnMut(usize) -> Option<()>) -> Option<()> {
-    match shape {
-        Shape::Scalar(_) => Some(()),
-        Shape::Text => f(at),
-        Shape::Array { elem, len } => {
-            if !elem.has_text() {
-                return Some(());
-            }
-            let step = size(elem);
-            (0..usize::try_from(*len).ok()?).try_for_each(|i| each_text(elem, at + i * step, f))
-        }
-        Shape::Struct { fields, .. } => {
-            let mut offsets = Vec::with_capacity(fields.len());
-            Shape::offsets(fields, |o| offsets.push(o))?;
-            fields.iter().zip(offsets).try_for_each(|(field, o)| each_text(field, at + usize::try_from(o).ok()?, f))
-        }
-    }
 }
 
 impl<'v> Part<'v> {
@@ -322,11 +254,11 @@ impl<'v> Part<'v> {
     }
 
     /// The bits of an integer or a `bool`, those above it zero.
-    pub(super) fn bits(self) -> u64 {
+    fn bits(self) -> u64 {
         self.word(0, size(self.shape))
     }
 
-    pub fn kind(self) -> Kind<'v> {
+    pub fn kind(self) -> Kind {
         match self.shape {
             Shape::Scalar(s) => match s.kind {
                 ScalarKind::Bool => Kind::Bool(self.bits() != 0),
@@ -336,10 +268,6 @@ impl<'v> Part<'v> {
                     Kind::Int(((self.bits() << above).cast_signed() >> above).into())
                 }
             },
-            Shape::Text => {
-                let text = usize::try_from(self.word(0, 8)).ok().and_then(|i| self.value.texts.get(i));
-                Kind::Text(text.map_or("", |t| t))
-            }
             Shape::Array { len, .. } => Kind::Array(*len),
             Shape::Struct { def, fields } => Kind::Struct(*def, fields.len() as u64),
         }
@@ -360,29 +288,15 @@ impl<'v> Part<'v> {
         Some(Part { shape, at: self.at + usize::try_from(offset).ok()?, ..self })
     }
 
-    /// Its elements or fields, in order; none for a scalar or a text.
+    /// Its elements or fields, in order; none for a scalar.
     pub fn parts(self) -> impl Iterator<Item = Part<'v>> {
         (0..).map_while(move |i| self.part(i))
-    }
-
-    /// The first element of an array whose elements are all the same.
-    pub(super) fn same(self) -> Option<Part<'v>> {
-        let first = self.part(0)?;
-        let step = size(first.shape);
-        if step == 0 {
-            return Some(first);
-        }
-        // Two texts that are the same are in two places.
-        let all = self.value.bytes.get(self.at..self.at + size(self.shape))?;
-        let same = !first.shape.has_text() && all.chunks_exact(step).all(|e| *e == all[..step]);
-        same.then_some(first)
     }
 
     fn show<'n>(self, name: &dyn Fn(DefId) -> &'n str, field: &dyn Fn(DefId, u64) -> &'n str, limit: usize, out: &mut String) {
         let (def, n) = match self.kind() {
             Kind::Int(x) => return out.push_str(&x.to_string()),
             Kind::Bool(x) => return out.push_str(if x { "true" } else { "false" }),
-            Kind::Text(s) => return show_text(s, limit.saturating_sub(out.len()), out),
             Kind::Array(n) => (None, n),
             Kind::Struct(def, n) => (Some(def), n),
         };
@@ -412,28 +326,4 @@ impl<'v> Part<'v> {
             None => "]",
         });
     }
-}
-
-/// A text as a literal of rok's (docs/syntax.md), cut after about `limit` bytes.
-fn show_text(s: &str, limit: usize, out: &mut String) {
-    let start = out.len();
-    out.push('"');
-    for (i, c) in s.char_indices() {
-        if out.len() - start > limit {
-            let _ = write!(out, "\"… {} more bytes", s.len() - i);
-            return;
-        }
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            '\\' | '"' => out.extend(['\\', c]),
-            c if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') => {
-                let _ = write!(out, "\\u{{{:X}}}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }

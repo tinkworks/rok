@@ -17,22 +17,10 @@ fn put(out: &mut Vec<u8>, x: u64) {
     out.extend_from_slice(&x.to_le_bytes());
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
 fn take(from: &mut &[u8]) -> Option<u64> {
     let (head, rest) = from.split_first_chunk()?;
     *from = rest;
     Some(u64::from_le_bytes(*head))
-}
-
-fn take_bytes<'b>(from: &mut &'b [u8]) -> Option<&'b [u8]> {
-    let n = usize::try_from(take(from)?).ok()?;
-    let (head, rest) = from.split_at_checked(n)?;
-    *from = rest;
-    Some(head)
 }
 
 /// Equal values have equal bytes, and different ones don't.
@@ -44,23 +32,16 @@ pub(crate) fn encode(value: &Value, def: PutDef<'_>) -> Vec<u8> {
 
 fn put_value(value: &Value, def: PutDef<'_>, out: &mut Vec<u8>) {
     put_shape(value.shape(), def, out);
-    put_bytes(out, value.bytes());
-    put(out, value.texts().len() as u64);
-    for t in value.texts() {
-        put_bytes(out, t.as_bytes());
-    }
+    put(out, value.bytes().len() as u64);
+    out.extend_from_slice(value.bytes());
 }
 
 /// `None` for bytes that [`encode`] doesn't make, or with a definition that `def` doesn't know.
 pub(crate) fn decode(mut bytes: &[u8], def: TakeDef<'_>) -> Option<Value> {
     let from = &mut bytes;
     let shape = take_shape(from, def, 0)?;
-    let data = take_bytes(from)?.to_vec();
-    let mut texts = Vec::new();
-    for _ in 0..take(from)? {
-        texts.push(std::str::from_utf8(take_bytes(from)?).ok()?.into());
-    }
-    Value::new(shape, data, texts).filter(|_| from.is_empty())
+    let len = usize::try_from(take(from)?).ok()?;
+    Value::new(shape, Some(*from).filter(|rest| rest.len() == len)?.to_vec())
 }
 
 fn put_shape(shape: &Shape, def: PutDef<'_>, out: &mut Vec<u8>) {
@@ -73,14 +54,13 @@ fn put_shape(shape: &Shape, def: PutDef<'_>, out: &mut Vec<u8>) {
             });
             put(out, u64::from(*bits) | u64::from(*lanes) << 16);
         }
-        Shape::Text => out.push(3),
         Shape::Array { elem, len } => {
-            out.push(4);
+            out.push(3);
             put(out, *len);
             put_shape(elem, def, out);
         }
         Shape::Struct { def: d, fields } => {
-            out.push(5);
+            out.push(4);
             def(*d, out);
             put(out, fields.len() as u64);
             fields.iter().for_each(|f| put_shape(f, def, out));
@@ -97,15 +77,16 @@ fn take_shape(from: &mut &[u8], def: TakeDef<'_>, depth: u32) -> Option<Shape> {
     Some(match tag {
         0..=2 => {
             let kind = [ScalarKind::Bool, ScalarKind::Signed, ScalarKind::Unsigned][usize::from(tag)];
-            let bits = u16::try_from(take(from)?.checked_sub(1 << 16)?).ok().filter(|b| (1..=64).contains(b))?;
+            let bits = u16::try_from(take(from)?.checked_sub(1 << 16)?).ok()?;
+            let known = if tag == 0 { bits == 1 } else { matches!(bits, 8 | 16 | 32 | 64) };
+            known.then_some(())?;
             Shape::Scalar(Scalar { kind, bits, lanes: 1 })
         }
-        3 => Shape::Text,
-        4 => {
+        3 => {
             let len = take(from)?;
             Shape::Array { elem: Arc::new(take_shape(from, def, depth + 1)?), len }
         }
-        5 => {
+        4 => {
             let d = def(from)?;
             let n = take(from)?;
             Shape::Struct { def: d, fields: (0..n).map(|_| take_shape(from, def, depth + 1)).collect::<Option<_>>()? }
@@ -116,14 +97,17 @@ fn take_shape(from: &mut &[u8], def: TakeDef<'_>, depth: u32) -> Option<Shape> {
 
 /// Everything that decides what a call gives, but for the functions that run: those are what it reads.
 pub(crate) fn encode_call(call: &Call, def: PutDef<'_>) -> Vec<u8> {
-    let Call { def: of, args, target, limits: Limits { steps, memory } } = call;
+    let Call { def: of, args, target, limits: Limits { steps, memory, depth } } = call;
     let mut out = Vec::new();
     def(*of, &mut out);
     put_target(target, &mut out);
     put(&mut out, *steps);
     put(&mut out, *memory);
+    put(&mut out, *depth);
     put(&mut out, args.len() as u64);
-    args.iter().for_each(|a| put_value(a, def, &mut out));
+    for a in args {
+        put_value(a, def, &mut out);
+    }
     out
 }
 

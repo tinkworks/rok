@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::*;
 use crate::check::{Ty, TypeKind, Types};
-use crate::mir::{Arg, Builder, Defs, Program, parse, validate};
+use crate::mir::{Arg, Builder, Defs, parse};
 use crate::query::{Db, Namespace};
 use crate::testgen::Rng;
 
@@ -104,30 +104,6 @@ fn f(s: S, n: i64) -> S {
 }
 
 #[test]
-fn text_goes_in_and_comes_out() {
-    let text = "fn f(_0: Pair, _1: str) -> [Pair; 2] {
-  live _2: Pair
-  %0 = len _1
-  _2 = make(_1, %0)
-  live _3: [Pair; 2]
-  _3 = make(_2, _0)
-  return _3
-}
-struct Pair {str, u64}
-";
-    let pair = |p: &Program, s: &str, n| Value::record(p.def("Pair").unwrap(), &[Value::text(s), Value::u64(n)]).unwrap();
-    let p = parse(text).unwrap();
-    for (a, b) in [("one", "zw\u{f6}lf \"\n\u{202E}"), ("", ""), ("same", "same")] {
-        let ran = mir(text, vec![pair(&p, a, 1), Value::text(b)]);
-        let want = [pair(&p, b, b.len() as u64), pair(&p, a, 1)];
-        assert_eq!(ran.result, Ok(Value::array(want[0].shape().clone(), &want).unwrap()));
-    }
-    let shown = show(&Value::text("a\"\\\n\u{202E}\u{7}é"));
-    assert_eq!(shown, "\"a\\\"\\\\\\n\\u{202E}\\u{7}é\"");
-    assert_eq!(Value::text("abcdefgh").show(&|_| "", &|_, _| "", 4), "\"abcd\"… 4 more bytes");
-}
-
-#[test]
 fn what_stops_a_function_is_an_error_at_that_place_with_the_calls_that_led_there() {
     let text = "fn f(n: i64) -> i64 { g(n) + 1 }
 fn g(n: i64) -> i64 {
@@ -152,17 +128,41 @@ fn an_endless_function_is_stopped() {
     assert_eq!(ran.steps, 5000);
     let why = failed(ran);
     assert_eq!((&why.why, why.calls.len(), why.at.unwrap().0), (&Cause::Steps(5000), 1, DefId(1)));
-    // One that uses up its memory instead, by two functions that call each other.
+    // Two that call each other for ever.
     let text = "fn f() -> i64 { g(1) }\nfn g(n: i64) -> i64 { h(n) + 1 }\nfn h(n: i64) -> i64 { g(n) + 2 }\n";
     let why = failed(rok(text, vec![], LIMITS));
-    assert_eq!(why.why, Cause::Memory(LIMITS.memory));
-    assert_eq!(why.calls.len(), mir::MAX_CALLS);
-    assert!(why.calls_left_out > 10_000);
+    assert_eq!(why.why, Cause::Depth(10_000));
+    assert_eq!((why.calls.len(), why.calls_left_out), (mir::MAX_CALLS, 9_999 - mir::MAX_CALLS as u64));
     let notes = why.notes(&|d| ["f", "g", "h"][d.0 as usize]);
     assert_eq!(notes.iter().filter(|n| n.2.contains("are left out")).count(), 1, "{notes:?}");
     // And one that asks for all of it at once.
     let text = "fn f() -> i64 { let a: &mut [i64] = alloc_array(100000000); a[0] }";
     assert_eq!(failed(rok(text, vec![], LIMITS)).why, Cause::Memory(LIMITS.memory));
+}
+
+#[test]
+fn a_function_may_go_as_deep_as_the_limit_and_no_deeper() {
+    let text = "fn f(n: i64) -> i64 { if n == 0 { 0 } else { f(n - 1) + 1 } }\n";
+    let go = |n, depth| rok(text, vec![Value::i64(n)], Limits { depth, ..LIMITS });
+    assert_eq!(go(4, 5).result, Ok(Value::i64(4)));
+    let why = failed(go(5, 5));
+    assert_eq!((why.why.clone(), why.calls.len()), (Cause::Depth(5), 1));
+    assert_eq!(why.calls[0].times, 4, "and the place where it was stopped");
+    assert_eq!(failed(go(0, 0)).why, Cause::Depth(0));
+    assert_eq!(go(9_999, LIMITS.depth).result, Ok(Value::i64(9_999)));
+}
+
+/// Taking a value out is work that counts: here, each of the elements is a byte with 5,000 parts that have no size.
+#[test]
+fn regression_parts_without_a_size_cannot_keep_the_compiler_busy() {
+    let [fields, values] = ["E", "E {}"].map(|e| (0..5_000).fold(String::new(), |all, i| all + &format!("a{i}: {e}, ")));
+    let text = format!("struct E {{}}\nstruct S {{ {fields}b: bool }}\nfn f() -> [S; 1000000] {{ [S {{ {values}b: true }}; 1000000] }}\n");
+    let start = std::time::Instant::now();
+    let ran = rok(&text, vec![], LIMITS);
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    assert_eq!((failed(ran.clone()).why, ran.steps), (Cause::Steps(LIMITS.steps), LIMITS.steps));
+    let ran = rok(&text.replace("1000000", "10"), vec![], LIMITS);
+    assert_eq!(ran.result.unwrap().bytes(), [1; 10]);
 }
 
 #[test]
@@ -210,22 +210,21 @@ impl Defs for World {
 impl World {
     /// A random value and its type.
     fn value(&mut self, rng: &mut Rng, depth: usize) -> (Ty, Value) {
-        match rng.below(if depth == 0 { 4 } else { 8 }) {
+        match rng.below(if depth == 0 { 3 } else { 7 }) {
             0 => (Ty::BOOL, Value::bool(rng.below(2) == 0)),
             1 => (Ty::I64, Value::i64(rng.next().cast_signed())),
             2 => (Ty::U64, Value::u64(rng.next() % 3)),
-            3 => (Ty::STR, Value::text(["", "a", "two words", "é\0\""][rng.below(4)])),
-            4 | 5 => {
+            3 | 4 => {
                 let (elem, first) = self.value(rng, depth - 1);
                 // Of the same value, or of the same shape with other numbers.
-                let n = rng.below(4);
+                let n = rng.below(5);
                 let same = rng.below(2) == 0;
                 let elems: Vec<_> = (0..n).map(|i| if same || i == 0 { first.clone() } else { changed(&first, rng) }).collect();
                 let ty = self.b.kind(TypeKind::Array { elem, len: n as u64 });
                 (ty, Value::array(first.shape().clone(), &elems).unwrap())
             }
             _ => {
-                let fields: Vec<_> = (0..rng.below(4)).map(|_| self.value(rng, depth - 1)).collect();
+                let fields: Vec<_> = (0..rng.below(6)).map(|_| self.value(rng, depth - 1)).collect();
                 let def = DefId(u32::try_from(self.structs.len()).unwrap());
                 self.structs.push(fields.iter().map(|f| f.0).collect());
                 let values: Vec<_> = fields.into_iter().map(|f| f.1).collect();
@@ -235,7 +234,7 @@ impl World {
     }
 }
 
-/// A value of the same shape with other numbers and texts.
+/// A value of the same shape with other numbers.
 fn changed(v: &Value, rng: &mut Rng) -> Value {
     let parts = |rng: &mut Rng| v.whole().parts().map(|p| changed(&own(p), rng)).collect::<Vec<_>>();
     match v.shape() {
@@ -244,7 +243,6 @@ fn changed(v: &Value, rng: &mut Rng) -> Value {
             _ if *v.shape() == Shape::I64 => Value::i64(rng.next().cast_signed()),
             _ => Value::u64(rng.next()),
         },
-        Shape::Text => Value::text(["x", "", "yy"][rng.below(3)]),
         Shape::Array { elem, .. } => Value::array((**elem).clone(), &parts(rng)).unwrap(),
         Shape::Struct { def, .. } => Value::record(*def, &parts(rng)).unwrap(),
     }
@@ -257,7 +255,6 @@ fn own(p: Part<'_>) -> Value {
         (Kind::Bool(b), _) => Value::bool(b),
         (Kind::Int(x), s) if *s == Shape::I64 => Value::i64(x.try_into().unwrap()),
         (Kind::Int(x), _) => Value::u64(x.try_into().unwrap()),
-        (Kind::Text(s), _) => Value::text(s),
         (Kind::Struct(def, _), _) => Value::record(def, &parts()).unwrap(),
         (Kind::Array(_), Shape::Array { elem, .. }) => Value::array((**elem).clone(), &parts()).unwrap(),
         (Kind::Array(_), _) => panic!("an array has an array's shape"),
@@ -272,7 +269,7 @@ impl Code for One {
     }
 }
 
-/// Any value is itself again after its bytes, its parts, a function that takes it and gives it back, and its constant in MIR.
+/// Any value is itself again after its bytes, its parts, and a function that takes it and gives it back.
 #[test]
 fn random_values_survive_everything() {
     let put = |def: DefId, out: &mut Vec<u8>| out.extend(def.0.to_le_bytes());
@@ -281,14 +278,13 @@ fn random_values_survive_everything() {
         *from = rest;
         Some(DefId(u32::from_le_bytes(*head)))
     };
-    let (mut texts, mut large) = (0, 0);
+    let mut large = 0;
     for seed in 0..600 {
         let mut rng = Rng(seed + 1);
         let mut w = World::default();
         let (ty, value) = w.value(&mut rng, 4);
         w.types = w.b.types().clone();
         w.b = Builder::new();
-        texts += usize::from(value.texts().len() > 1);
         large += usize::from(value.bytes().len() > 100);
 
         assert_eq!(own(value.whole()), value, "seed {seed}");
@@ -314,19 +310,8 @@ fn random_values_survive_everything() {
         b.ret(Some(Arg::Copy(p)));
         let body = One(b.finish());
         assert_eq!(run(&body, &call(DefId(0), vec![value.clone()])).result.as_ref(), Ok(&value), "seed {seed}");
-        // One that returns the constant.
-        let own_ty = b.ty(&w.types, ty, &w);
-        b.returns(own_ty);
-        let arg = value.emit(&mut b, &w.types, ty, &w).unwrap();
-        b.ret(Some(arg));
-        let body = b.finish();
-        assert_eq!(validate(&body), Ok(()), "seed {seed}");
-        assert_eq!(run(&One(body), &call(DefId(0), vec![])).result.as_ref(), Ok(&value), "seed {seed}");
-        if value.shape() != &Shape::I64 {
-            assert!(Value::i64(1).emit(&mut Builder::new(), &w.types, ty, &w).is_none());
-        }
     }
-    assert!(texts > 50 && large > 50, "{texts} values with texts and {large} large ones");
+    assert!(large > 50, "{large}");
 }
 
 #[test]
@@ -338,6 +323,6 @@ fn a_long_value_is_cut_when_it_is_shown() {
     // Elements that take no room don't make it endless either.
     let nothing = Value::record(DefId(0), &[]).unwrap();
     let shape = Shape::Array { elem: std::sync::Arc::new(nothing.shape().clone()), len: u64::MAX };
-    let many = Value::new(shape, Vec::new(), Vec::new()).unwrap();
+    let many = Value::new(shape, Vec::new()).unwrap();
     assert_eq!(many.show(&|_| "N", &|_, _| "", 8), "[N {}, N {}, … 18446744073709551613 more]");
 }

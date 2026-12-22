@@ -1,23 +1,14 @@
-//! Times functions that run while compiling (#31), and the same functions as native code of the `quick` back end:
-//! `cargo bench --bench comptime`. See bench/README.md. The native part needs a Mac with Apple silicon.
+//! Times functions that run while compiling (#31): `cargo bench --bench comptime`. See docs/comptime.md.
 
-use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rok::artifact::{ArtifactId, Artifacts, Origin};
-use rok::codegen::arm64::runtime::{self, Rt};
-use rok::codegen::quick::Quick;
-use rok::comptime::{Call, Ran, Value, run};
-use rok::link::{DEFAULT_SPARE, Image, Options, write};
-use rok::mir::{Limits, parse, print};
+use rok::comptime::{Call, Limits, Ran, Value, run};
 use rok::query::{Db, DefId, Namespace, View};
 use rok::target::Target;
 
 const PATH: &str = "main.rok";
-const LIMITS: Limits = Limits { steps: u64::MAX, memory: 1 << 30 };
+const LIMITS: Limits = Limits { steps: u64::MAX, memory: 1 << 30, depth: 1 << 20 };
 
 /// A table of 65,536 checksums, and a parser of lines such as `width = 640` over 4,096 characters.
 const TEXT: &str = "fn table() -> [u64; 65536] {
@@ -79,15 +70,9 @@ fn read(text: &[i64]) -> Found {
 }
 fn parsed(text: [i64; 4096]) -> Found { read(&text) }
 fn one() -> i64 { 1 }
+fn deep(n: i64) -> i64 { if n == 0 { 0 } else { deep(n - 1) + 1 } }
 fn endless() -> i64 { let mut x = 1; while true { x = x ^ 1; } x }
 ";
-
-/// The programs that run each function natively, `TIMES` times over.
-const NATIVE: [(&str, u32, &str); 3] = [
-    ("table", 200, "let t = table(); sum = (sum + i64(t[i * 97 % 65536])) % 1000003;"),
-    ("squares", 1000, "let t = squares(); sum = (sum + t[i * 97 % 65536]) % 1000003;"),
-    ("parsed", 2000, "let f = parsed(text); sum = (sum + f.total + i) % 1000003;"),
-];
 
 fn sample(runs: usize, mut f: impl FnMut() -> Duration) -> (Duration, Duration) {
     (0..runs.div_ceil(10)).for_each(|_| _ = f());
@@ -124,34 +109,6 @@ fn find(view: View<'_>, name: &str) -> DefId {
     *defs(view).iter().find(|&&d| view.def_key(d).ns == Namespace::Value && view.def_key(d).name == name).expect("it is there")
 }
 
-/// Compiles and links a program with `quick`, and gives how long it takes, by the best and the middle of ten runs.
-fn native(text: &str) -> (Duration, Duration) {
-    let mut db = db(text);
-    let view = db.sync();
-    let bodies: Vec<_> = defs(view).into_iter().filter_map(|d| Some((d, view.mir(d).expect("no cycle").body()?.clone()))).collect();
-    let bodies: Vec<_> = bodies.iter().map(|(d, b)| (*d, b)).collect();
-    let p = parse(&print(&bodies, &|d| view.def_key(d).name.to_string())).expect("it is valid");
-    let mut store = Artifacts::new(Target::AARCH64_MACOS);
-    let mut quick = Quick::new(&mut store).expect("it can be made");
-    let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
-    for (def, body) in &p.bodies {
-        quick.function(&mut store, symbols, *def, body).expect("it is right");
-    }
-    let main = store.intern("main", Origin::Rok).expect("a name");
-    runtime::add_to(&mut store, main, quick.used()).expect("they are right");
-    let entry = store.intern(Rt::Start.name(), Origin::Rok).expect("a name");
-    let ids: Vec<ArtifactId> = store.ids().collect();
-    let options = Options { entry, identifier: "bench", spare: DEFAULT_SPARE, threads: 1 };
-    let image = Image::link(&[&store], &ids, &options).expect("it links").0;
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench-comptime");
-    fs::create_dir_all(&folder).expect("the folder can be made");
-    let path = folder.join("rok");
-    write(&path, &image).expect("it is written");
-    let took = sample(10, || timed(|| assert!(Command::new(&path).output().expect("it starts").status.success())));
-    fs::remove_dir_all(&folder).expect("the folder can be removed");
-    took
-}
-
 fn main() {
     let mut db = db(TEXT);
     let view = db.sync();
@@ -162,14 +119,16 @@ fn main() {
     };
     let input = go(&call("input", vec![])).0;
     let calls = [call("table", vec![]), call("squares", vec![]), call("parsed", vec![input])];
-    let names = NATIVE.map(|n| n.0);
-    let mut interpreted = Vec::new();
-    for (name, call) in names.iter().zip(&calls) {
+    for (name, call) in ["table", "squares", "parsed"].iter().zip(&calls) {
         let (value, steps) = go(call);
         let (min, median) = sample(20, || timed(|| go(call)));
-        let each = median.as_secs_f64() * 1e9 / steps as f64;
-        println!("{name}: {steps} steps, {} bytes; min {min:.2?}  median {median:.2?}, {each:.1} ns a step", value.bytes().len());
-        interpreted.push(median);
+        let each = median.as_nanos() * 10 / u128::from(steps);
+        println!(
+            "{name}: {steps} steps, {} bytes; min {min:.2?}  median {median:.2?}, {}.{} ns a step",
+            value.bytes().len(),
+            each / 10,
+            each % 10
+        );
     }
     let one = call("one", vec![]);
     println!("one: median {:.2?}", sample(2000, || timed(|| go(&one))).1);
@@ -178,18 +137,7 @@ fn main() {
         println!("endless, {steps} steps: median {:.2?}", sample(5, || timed(|| run(&view, &endless))).1);
     }
 
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        for ((name, times, body), interpreted) in NATIVE.iter().zip(&interpreted) {
-            let program = |n: u32| {
-                let text = if *name == "parsed" { "let text = input();" } else { "" };
-                format!("{TEXT}fn main() {{ {text} let mut sum = 0; let mut i = 0; while i < {n} {{ {body} i += 1; }} print_i64(sum); }}\n")
-            };
-            // Without what starting a process takes.
-            let (many, one) = (native(&program(times + 1)).1, native(&program(1)).1);
-            let each = many.saturating_sub(one) / *times;
-            println!("{name}: natively {each:.2?}, so {:.0} times faster", interpreted.as_secs_f64() / each.as_secs_f64());
-        }
-    }
+    println!("9,999 calls inside each other: median {:.2?}", sample(100, || timed(|| go(&call("deep", vec![Value::i64(9_998)])))).1);
 
     // As a query: the first time, and when nothing or something else changed.
     let mut fresh = self::db(&format!("{TEXT}fn other(n: i64) -> i64 {{ n }}\n"));

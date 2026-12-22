@@ -206,6 +206,7 @@ fn table(n: i64) -> [i64; 4] {
 fn big(i: i64) -> i64 { i + 1000 }
 fn small(i: i64) -> i64 { i * i }
 fn pair(x: i64) -> P { P { x: small(x), ok: true } }
+fn wrong(x: i64) -> i64 { x + 9223372036854775807 }
 ";
 
     fn db(text: &str) -> Db {
@@ -259,6 +260,48 @@ fn pair(x: i64) -> P { P { x: small(x), ok: true } }
         assert_eq!(ask(&TEXT.replace("n > 10", "true")), ("[1000, 1001, 1002, 1003]".into(), 1, 0));
     }
 
+    /// Nothing else is looked at, not even the function's MIR.
+    #[test]
+    fn an_unchanged_call_costs_one_lookup() {
+        let mut db = db(TEXT);
+        let id = call(&mut db, "table", vec![V::i64(2)]);
+        let first = db.sync().comptime(id).unwrap().clone();
+        let before = db.stats();
+        assert_eq!(id, call(&mut db, "table", vec![V::i64(2)]));
+        assert_eq!(*db.sync().comptime(id).unwrap(), first);
+        for &kind in QueryKind::ALL {
+            let did = db.stats().get(kind) - before.get(kind);
+            let want = QueryStats { hits: u64::from(kind == QueryKind::Comptime), ..QueryStats::default() };
+            assert_eq!(did, want, "{}", kind.name());
+        }
+    }
+
+    /// A store without this value, with a damaged one or with one that means nothing gives the same answer: the call runs.
+    /// Why a call has no value isn't stored.
+    #[test]
+    fn a_store_that_does_not_help_changes_no_answer() {
+        let store = Arc::new(MemStore::default());
+        let go = |name: &str| {
+            let mut db = db(TEXT);
+            db.set_store(store.clone());
+            let id = call(&mut db, name, vec![V::i64(3)]);
+            (shown(db.sync(), id), since(&db, &Stats::default()).executed)
+        };
+        let table = ("[0, 3, 12, 27]".to_string(), 1);
+        assert_eq!(go("table"), table);
+        assert_eq!(go("table"), (table.0.clone(), 0));
+        for entry in store.entries.lock().unwrap().values_mut() {
+            entry.truncate(entry.len() / 2);
+        }
+        assert_eq!(go("table"), table);
+        assert_eq!(go("table"), (table.0, 0), "put right by the run");
+        let wrong = ("a number doesn't fit its type", 1);
+        for _ in 0..2 {
+            let (said, ran) = go("wrong");
+            assert!(said.ends_with(wrong.0) && ran == wrong.1, "{said}, {ran}");
+        }
+    }
+
     #[test]
     fn a_struct_shows_the_names_of_its_fields() {
         let mut db = db(TEXT);
@@ -274,8 +317,10 @@ fn pair(x: i64) -> P { P { x: small(x), ok: true } }
         let mut ids = vec![id];
         ids.push(db.call(Call { target: Target { os: Os::Ios, ..of.target }, ..of.clone() }));
         ids.push(db.call(Call { target: Target { page_size: 4096, ..of.target }, ..of.clone() }));
-        ids.push(db.call(Call { limits: crate::mir::Limits { steps: 7, ..LIMITS }, ..of.clone() }));
-        ids.push(db.call(Call { args: vec![V::u64(3)], ..of }));
+        ids.push(db.call(Call { limits: crate::comptime::Limits { steps: 7, ..LIMITS }, ..of.clone() }));
+        ids.push(db.call(Call { args: vec![V::u64(3)], ..of.clone() }));
+        ids.push(db.call(Call { limits: crate::comptime::Limits { memory: 7, ..LIMITS }, ..of.clone() }));
+        ids.push(db.call(Call { limits: crate::comptime::Limits { depth: 1, ..LIMITS }, ..of }));
         let names: std::collections::HashSet<_> = ids.iter().map(|&i| db.calls.name(i)).collect();
         assert_eq!(names.len(), ids.len());
         let view = db.sync();
@@ -298,7 +343,9 @@ fn pair(x: i64) -> P { P { x: small(x), ok: true } }
         let mut said = Vec::new();
         for (db, ids) in [(&mut one, ids[0]), (&mut other, ids[1])] {
             let view = db.sync();
-            said.push(ids.map(|i| (shown(view, i), view.result_name::<Comptime>(i).unwrap(), view.comptime(i).unwrap().fingerprint(view.0))));
+            said.push(
+                ids.map(|i| (shown(view, i), view.result_name::<Comptime>(i).unwrap(), view.comptime(i).unwrap().fingerprint(view.0))),
+            );
         }
         assert_eq!(said[0], said[1]);
         let ran = |db: &Db| (since(db, &Stats::default()).executed, since(db, &Stats::default()).loaded);
@@ -346,7 +393,7 @@ fn user() {}
         let line = |n: &Note| text[..n.span.start as usize].lines().count();
         let words: Vec<_> = notes.iter().map(|n| (&text[n.span.start as usize..n.span.end as usize], &*n.message)).collect();
         assert_eq!(words.len(), 4, "{words:?}");
-        assert!(words[0].1.starts_with("this needs more than 67108864 bytes"), "{words:?}");
+        assert!(words[0].1.starts_with("this needs more than 10000 functions"), "{words:?}");
         assert_eq!(words[1], ("deep(n)", "`start` calls `deep` here"));
         assert_eq!((words[2].0, line(&notes[2])), ("deep(n + 1)", 2));
         assert!(words[2].1.starts_with("`deep` calls itself here, ") && words[2].1.ends_with(" times inside each other"), "{words:?}");

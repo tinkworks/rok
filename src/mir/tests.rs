@@ -1050,20 +1050,3 @@ fn a_stop_says_which_calls_led_to_it() {
     assert_eq!((r.result.clone(), calls(&r)), (Err(Stop::NoBody(DefId(3))), vec![(0, 1, 1), (1, 2, 1)]));
     assert_eq!(calls(&main_of(&parse("fn main() {\nreturn\n}\n").unwrap(), Limits::default())), []);
 }
-
-/// A text of an argument is its place in a list and its length, and so is one of a result. Any other is refused.
-#[test]
-fn text_comes_from_outside_and_goes_back() {
-    let p = parse("fn main(_0: [str; 2]) -> [str; 2] {\n%0 = load _0[1u64]\n%1 = load _0[0u64]\nlive _1: [str; 2]\n_1 = make(%0, %1)\nreturn _1\n}\n").unwrap();
-    let texts: [Box<str>; 2] = ["one".into(), "three".into()];
-    let go = |slots: [u64; 4]| {
-        let bytes: Vec<u8> = slots.iter().flat_map(|x| x.to_le_bytes()).collect();
-        run_given(&p, &Target::AARCH64_MACOS, Limits::default(), DefId(0), &[Given { bytes: &bytes, texts: &texts }])
-    };
-    let r = go([0, 3, 1, 5]);
-    assert_eq!(r.result.unwrap(), [0u64, 5, 1, 3].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
-    assert_eq!(r.texts, ["three".into(), "one".into()] as [Box<str>; 2]);
-    for wrong in [[0, 3, 2, 5], [0, 4, 1, 5], [0, 3, 1, 0], [u64::MAX, 3, 1, 5]] {
-        assert!(matches!(go(wrong).result, Err(Stop::Wrong { .. })), "{wrong:?}");
-    }
-}

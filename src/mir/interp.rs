@@ -87,6 +87,8 @@ pub enum Stop {
     Steps { def: DefId, node: NodeId },
     /// It took more memory than it may.
     Memory { def: DefId, node: NodeId },
+    /// It called more functions inside each other than it may.
+    Depth { def: DefId, node: NodeId },
     /// A function is called that has no body.
     NoBody(DefId),
     /// It did what no MIR may do: a bug in what made it, not in the program.
@@ -100,9 +102,6 @@ pub struct Run {
     pub result: Result<Vec<u8>, Stop>,
     /// The bytes of what it carried, if it left by an exit.
     pub carried: Vec<u8>,
-    /// The texts in the result or in what was carried, in the order they are there. Where each is, the bytes hold its
-    /// place here and its length.
-    pub texts: Vec<Box<str>>,
     pub output: Vec<u8>,
     pub steps: u64,
     /// If it stopped itself or was stopped, the calls that it was in the middle of, the first first. Of more than
@@ -124,25 +123,18 @@ pub struct CallSite {
 /// How many entries [`Run::calls`] has at most.
 pub const MAX_CALLS: usize = 16;
 
-/// An argument: the bytes of a value in the target's layout. Where a text is, they hold its place in `texts` and
-/// its length.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Given<'a> {
-    pub bytes: &'a [u8],
-    pub texts: &'a [Box<str>],
-}
-
-/// Runs a function on arguments without texts, each the bytes of a value in the target's layout.
+/// Runs a function on arguments, each the bytes of a value in the target's layout. None can hold a reference,
+/// since there is nothing outside to refer to.
 pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &[&[u8]]) -> Run {
-    let args: Vec<_> = args.iter().map(|&bytes| Given { bytes, texts: &[] }).collect();
-    run_given(code, target, limits, def, &args)
+    run_within(code, target, limits, u64::MAX, def, args)
 }
 
-/// Runs a function on arguments. None can hold a reference, since there is nothing outside to refer to.
-pub fn run_given(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &[Given<'_>]) -> Run {
+/// [`run`], with at most `depth` functions inside each other, the first included.
+pub fn run_within(code: &dyn Code, target: &Target, limits: Limits, depth: u64, def: DefId, args: &[&[u8]]) -> Run {
     let mut it = Interp::new(code, target, limits);
+    it.depth = depth;
     let mut carried = Vec::new();
-    let mut calls = (Vec::new(), 0);
+    let (mut calls, mut calls_left_out) = (Vec::new(), 0);
     let result = match it.start(def, args).and_then(|()| it.run()) {
         Ok(None) => Ok(std::mem::take(&mut it.result)),
         Ok(Some(exit)) => {
@@ -150,20 +142,20 @@ pub fn run_given(code: &dyn Code, target: &Target, limits: Limits, def: DefId, a
             Err(Stop::Exit(exit))
         }
         Err(halt) => {
-            calls = it.calls(matches!(halt, Halt::NoBody(_)));
+            (calls, calls_left_out) = it.calls(matches!(halt, Halt::NoBody(_)));
             let at = it.frames.last().map(|f| (&it.loaded[f.code as usize], f.pc as usize));
             let (def, node) = at.map_or((def, NodeId(0)), |(l, pc)| (l.def, l.body.insts.get(pc).map_or(NodeId(0), |i| i.node)));
             Err(match halt {
                 Halt::Panic(why) => Stop::Panic { why, def, node },
                 Halt::Steps => Stop::Steps { def, node },
                 Halt::Memory => Stop::Memory { def, node },
+                Halt::Depth => Stop::Depth { def, node },
                 Halt::NoBody(def) => Stop::NoBody(def),
                 Halt::Wrong(what) => Stop::Wrong { what, def, node },
             })
         }
     };
-    let (calls, calls_left_out) = calls;
-    Run { result, carried, texts: it.texts, output: it.output, steps: limits.steps - it.steps, calls, calls_left_out }
+    Run { result, carried, output: it.output, steps: limits.steps - it.steps, calls, calls_left_out }
 }
 
 /// More than each entry of a body's tables takes in [`Loaded`].
@@ -175,6 +167,7 @@ enum Halt {
     Panic(Why),
     Steps,
     Memory,
+    Depth,
     NoBody(DefId),
     Wrong(&'static str),
 }
@@ -258,9 +251,10 @@ struct Interp<'c> {
     slots: Vec<Val>,
     memory: Memory,
     steps: u64,
+    /// The most frames there may be.
+    depth: u64,
     output: Vec<u8>,
     result: Vec<u8>,
-    texts: Vec<Box<str>>,
 }
 
 impl<'c> Interp<'c> {
@@ -275,9 +269,9 @@ impl<'c> Interp<'c> {
             slots: Vec::new(),
             memory: Memory::new(limits.memory),
             steps: limits.steps,
+            depth: u64::MAX,
             output: Vec::new(),
             result: Vec::new(),
-            texts: Vec::new(),
         }
     }
 
@@ -354,19 +348,19 @@ impl<'c> Interp<'c> {
     }
 
     /// Begins the first function.
-    fn start(&mut self, def: DefId, args: &[Given<'_>]) -> Do {
+    fn start(&mut self, def: DefId, args: &[&[u8]]) -> Do {
         let code = self.load(def)?;
         let l = Rc::clone(&self.loaded[code as usize]);
         let params = &l.locals[..(l.body.params as usize).min(l.locals.len())];
-        if params.len() != args.len() || params.iter().zip(args).any(|(p, a)| p.size != a.bytes.len() as u64) {
+        if params.len() != args.len() || params.iter().zip(args).any(|(p, a)| p.size != a.len() as u64) {
             return Err(Halt::Wrong("the arguments aren't those the function takes"));
         }
-        if l.body.locals[..params.len()].iter().any(|p| matches!(l.body.types.kind(p.ty), TypeKind::Ref { .. })) {
+        if l.body.locals[..params.len()].iter().any(|p| matches!(l.body.types.kind(p.ty), TypeKind::Ref { .. } | TypeKind::Str)) {
             return Err(Halt::Wrong("a reference comes from outside"));
         }
         self.push_frame(code)?;
-        for (i, &a) in args.iter().enumerate() {
-            let buf = self.memory.alloc(a.bytes.len() as u64)?;
+        for (i, a) in args.iter().enumerate() {
+            let buf = self.memory.alloc(a.len() as u64)?;
             let at = Addr { buf, at: 0 };
             self.argument(&l, l.body.locals[i].ty, a, buf)?;
             if l.locals[i].memory {
@@ -380,10 +374,9 @@ impl<'c> Interp<'c> {
     }
 
     /// Writes an argument to a buffer of zeros, but not what is between its fields.
-    fn argument(&mut self, c: &Loaded<'_>, ty: Ty, given: Given<'_>, buf: BufId) -> Do {
+    fn argument(&mut self, c: &Loaded<'_>, ty: Ty, given: &[u8], buf: BufId) -> Do {
         // So many of a type, one after the other.
         let mut todo = vec![(ty, 0, 1)];
-        let mut texts = 0;
         while let Some((ty, at, n)) = todo.pop() {
             let size = size(c.layouts.of(c.body, ty))?;
             self.tick(1)?;
@@ -396,24 +389,12 @@ impl<'c> Interp<'c> {
             match c.body.types.kind(ty) {
                 TypeKind::Scalar(s) => {
                     let range = usize::try_from(at).ok().zip(usize::try_from(at + size * n).ok()).ok_or(INVALID)?;
-                    let bytes = given.bytes.get(range.0..range.1).ok_or(INVALID)?;
+                    let bytes = given.get(range.0..range.1).ok_or(INVALID)?;
                     if s.kind == ScalarKind::Bool && bytes.iter().any(|&b| b > 1) {
                         return Err(Halt::Wrong("an argument is a `bool` that is neither true nor false"));
                     }
                     self.work(size * n)?;
                     self.memory.write(Addr { buf, at }, bytes)?;
-                }
-                TypeKind::Str => {
-                    let slot = usize::try_from(at).ok().and_then(|at| given.bytes.get(at..)?.first_chunk::<16>()).ok_or(INVALID)?;
-                    let (place, len) = words(u128::from_le_bytes(*slot));
-                    let text = usize::try_from(place).ok().and_then(|i| given.texts.get(i)).filter(|t| t.len() as u64 == len);
-                    let text = text.ok_or(Halt::Wrong("a reference comes from outside"))?;
-                    // The buffer looks through its pointers for each one that it gets.
-                    self.work(len + 64 * (texts / 64))?;
-                    texts += 1;
-                    let of = self.memory.alloc(len)?;
-                    self.memory.write(Addr { buf: of, at: 0 }, text.as_bytes())?;
-                    self.memory.store(Addr { buf, at }, 16, Val { bits: from_words(0, len), buf: Some(of) })?;
                 }
                 TypeKind::Array { elem, len } => todo.push((elem, at, len)),
                 TypeKind::Struct(_) => {
@@ -787,6 +768,9 @@ impl<'c> Interp<'c> {
     // Calls and regions.
 
     fn push_frame(&mut self, code: u32) -> Do {
+        if self.frames.len() as u64 >= self.depth {
+            return Err(Halt::Depth);
+        }
         let l = &self.loaded[code as usize];
         let (vals, slots) = (l.body.insts.len(), l.locals.len());
         self.work(64 + ((vals + slots) * size_of::<Val>()) as u64)?;
@@ -890,51 +874,10 @@ impl<'c> Interp<'c> {
         let buf = self.memory.alloc(size)?;
         let at = Addr { buf, at: 0 };
         self.write(at, size, from)?;
-        let texts = if self.memory.has_pointer(at, size) { self.take_texts(c, ty, buf)? } else { Vec::new() };
-        let mut bytes = self.memory.take(buf)?;
-        for (at, slot) in texts {
-            let at = usize::try_from(at).map_err(|_| INVALID)?;
-            bytes.get_mut(at..at + slot.len()).ok_or(INVALID)?.copy_from_slice(&slot);
+        if self.memory.has_pointer(at, size) {
+            return Err(Halt::Wrong("a reference is returned to outside"));
         }
-        Ok(bytes)
-    }
-
-    /// Takes the texts out of a value: where each is, and what the bytes have to hold there.
-    fn take_texts(&mut self, c: &Loaded<'_>, ty: Ty, buf: BufId) -> Do<Vec<(u64, [u8; 16])>> {
-        let mut slots = Vec::new();
-        // So many of a type, one after the other; the first is last.
-        let mut todo = vec![(ty, 0, 1)];
-        while let Some((ty, at, n)) = todo.pop() {
-            let size = size(c.layouts.of(c.body, ty))?;
-            self.tick(1)?;
-            if size == 0 || n == 0 || !self.memory.has_pointer(Addr { buf, at }, size.saturating_mul(n)) {
-                continue;
-            }
-            if n > 1 {
-                todo.push((ty, at + size, n - 1));
-            }
-            match c.body.types.kind(ty) {
-                TypeKind::Str => {
-                    let v = self.memory.load(Addr { buf, at }, size)?;
-                    let (start, len) = words(v.bits);
-                    self.work(len)?;
-                    self.memory.charge(PER_ENTRY + len)?;
-                    let bytes = self.memory.bytes(Addr { buf: v.buf.ok_or(INVALID)?, at: start }, len)?;
-                    let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?.into();
-                    slots.push((at, from_words(self.texts.len() as u64, len).to_le_bytes()));
-                    self.texts.push(text);
-                }
-                TypeKind::Array { elem, len } => todo.push((elem, at, len)),
-                TypeKind::Struct(_) => {
-                    for (i, &f) in c.layouts.fields(c.body, ty).ok_or(INVALID)?.iter().enumerate().rev() {
-                        todo.push((f, at + c.layouts.field(c.body, ty, super::index(i)).ok_or(INVALID)?, 1));
-                    }
-                }
-                TypeKind::Ref { .. } => return Err(Halt::Wrong("a reference is returned to outside")),
-                _ => {}
-            }
-        }
-        Ok(slots)
+        Ok(self.memory.take(buf)?)
     }
 
     /// Leaves the last frame by an exit, to the region of the caller that handles it, with what it carries.
