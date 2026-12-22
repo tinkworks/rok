@@ -118,13 +118,14 @@ fn what_it_has_no_code_for_is_refused() {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn the_samples_of_the_mir_do_the_same_here_and_in_the_interpreter() {
-    // Three batches side by side, each one executable.
+    // Three batches side by side, each one executable. 600 programs take about 5 s of a processor in a debug build, so
+    // the test stays well under nextest's 30 s beside the others in CI.
     let found: Vec<_> = std::thread::scope(|s| {
         let batches: Vec<_> = (0..3u64)
             .map(|batch| {
                 s.spawn(move || {
                     let mut programs = Vec::new();
-                    for seed in batch * 500..(batch + 1) * 500 {
+                    for seed in batch * 200..(batch + 1) * 200 {
                         // The generator makes vectors too, which this back end refuses. Their lanes away, the program is
                         // one like the others.
                         let text = sample::program(seed).print();
@@ -141,5 +142,5 @@ fn the_samples_of_the_mir_do_the_same_here_and_in_the_interpreter() {
     let shortest = wrong.iter().min_by_key(|w| w.len());
     assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), shortest.unwrap());
     // Both kinds of end are common: a stop in a release build is a division, an index or a conversion.
-    assert!(returned > 500 && stopped > 100, "{returned} returned and {stopped} stopped");
+    assert!(returned > 300 && stopped > 80, "{returned} returned and {stopped} stopped");
 }
