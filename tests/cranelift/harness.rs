@@ -201,7 +201,7 @@ fn cc(args: &[&Path], out: &Path, compile_only: bool) {
         c.arg("-c");
     }
     let status = c.args(args).arg("-o").arg(out).status().expect("the system's C compiler, cc");
-    assert!(status.success(), "cc failed for {out:?}");
+    assert!(status.success(), "cc failed for {}", out.display());
 }
 
 /// The runtime, compiled once.
@@ -217,7 +217,7 @@ fn runtime() -> &'static Path {
 }
 
 /// Links programs into one executable, which runs the one whose number it is given.
-fn linked(name: &str, programs: &[(String, &Program)]) -> Result<PathBuf, Error> {
+pub(crate) fn linked(name: &str, programs: &[(String, &Program)]) -> Result<PathBuf, Error> {
     let (store, data) = compiled(programs)?;
     let dir = folder();
     let (obj, main, exe) = (dir.join(format!("{name}.o")), dir.join(format!("{name}.c")), dir.join(name));

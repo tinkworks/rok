@@ -199,7 +199,7 @@ fn reloc(r: &MachReloc, func: &Function, names: &[SymbolId], relocs: &mut Vec<Re
     match (r.kind, r.addend) {
         // The field of a `call`, which counts from its own end: the artifact's `Call`, with nothing added.
         (Kind::X86CallPCRel4 | Kind::X86CallPLTRel4, -4) => {
-            relocs.push(Reloc { offset: r.offset, kind: RelocKind::Call, target, addend: 0 })
+            relocs.push(Reloc { offset: r.offset, kind: RelocKind::Call, target, addend: 0 });
         }
         (Kind::X86PCRel4, addend) => {
             let addend = i32::try_from(addend).map_err(|_| Error::Unsupported("an addend this large"))?;

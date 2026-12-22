@@ -29,6 +29,11 @@ path = "bench/codegen.rs"
 harness = false
 
 [[bench]]
+name = "cranelift"
+path = "bench/cranelift.rs"
+harness = false
+
+[[bench]]
 name = "debug"
 path = "bench/debug.rs"
 harness = false
