@@ -280,7 +280,7 @@ Small pull requests, each useful by itself. 1, 2, 3 and 8 can start at once and 
 | | What | Files | Waits for |
 |---|---|---|---|
 | 1 | Marks in the emulator, with the planted leaks, on today's `quick` | `tests/emulator`, a new `tests/secret.rs` | |
-| 2 | Parse and format `secret T` | `src/syntax`, `src/fmt.rs`, docs/syntax.md | |
+| 2 | Parse and format `secret T` | `src/syntax`, `src/fmt/`, docs/syntax.md | |
 | 3 | MIR: marked results, `choose`, `reveal`, `validate`'s refusals, text form, interpreter | `src/mir` | |
 | 4 | The type, what spreads, `R0701` to `R0706`, `choose`, `reveal`; lowering | `src/check`, `src/borrow`, `src/lower` | 2, 3, `+%` (#40) |
 | 5 | `quick`: the list of instructions, slots for secrets, wiping frames and registers; `panic` clears registers | `src/codegen/quick`, `runtime.rs` | 1, 3 |
