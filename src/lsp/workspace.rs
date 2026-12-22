@@ -1,17 +1,18 @@
 //! The files of the workspace: those open in the editor as it has them, the others as they are on disk.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::buffer::{Buffer, Change};
-use super::features::{self, Document, Failure, Feature, Problem};
-use super::position::{Encoding, Lines, Locator};
+use super::features::{Client, Document, Failure, Feature};
+use super::position::{Encoding, Locator};
 use super::wire::Cancel;
 use super::{uri, wire};
 use crate::cli::json::Json;
-use crate::query::Db;
-use crate::syntax::{self, BYTE_ORDER_MARK, NotUtf8, Span};
+use crate::cli::program::{Fault, Near, built, faults_while};
+use crate::query::{ContentHash, Db, FileId, View, hash_str};
+use crate::syntax::{self, BYTE_ORDER_MARK, NotUtf8, Span, TooLarge};
 
 /// What a program is made of. One folder's comes before that of a folder in it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,8 +35,29 @@ struct Program {
     unreadable: BTreeMap<String, Unreadable>,
     /// The open documents' URIs, by the file's name here.
     open: BTreeMap<String, String>,
-    /// Files whose diagnostics the client hasn't been told.
-    changed: BTreeSet<String>,
+    /// A folder or a name in it can't be read, so files may be missing.
+    unlisted: bool,
+    /// Something changed since `faults` were found.
+    changed: bool,
+    /// What is wrong, by file and then by place, and the names that it took a search to find.
+    faults: Vec<Fault>,
+    near: Near,
+    /// Files whose diagnostics may be others than the client was told. The last one that was looked at.
+    queue: VecDeque<String>,
+    last: String,
+    /// Why only the syntax is checked, as the client's log was told.
+    partly: Option<&'static str>,
+    /// How many rows the database had once all was checked in it for the first time.
+    rows: Option<usize>,
+}
+
+/// Something about a whole file that isn't what the compiler finds in its code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Problem {
+    /// As `rok check` prints it.
+    code: Option<&'static str>,
+    span: Span,
+    message: String,
 }
 
 /// Why a file has no text, and the text before the place where that is.
@@ -46,14 +68,15 @@ struct Unreadable {
 
 impl Unreadable {
     fn new(e: &dyn std::fmt::Display) -> Unreadable {
-        Unreadable { problem: Problem::whole(e.to_string()), before: String::new() }
+        Unreadable { problem: Problem { code: None, span: Span::default(), message: e.to_string() }, before: String::new() }
     }
 
     /// The range is empty: the bytes there are no character.
     fn not_utf8(e: NotUtf8) -> Unreadable {
         let before = without_mark(e.before);
         let at = u32::try_from(before.len()).unwrap_or(u32::MAX);
-        Unreadable { problem: Problem { span: Span { start: at, end: at }, ..Problem::from(&e.diagnostic) }, before }
+        let (code, message) = (Some(e.diagnostic.code.as_str()), e.diagnostic.message.into());
+        Unreadable { problem: Problem { code, span: Span { start: at, end: at }, message }, before }
     }
 }
 
@@ -75,36 +98,115 @@ struct Open {
     buffer: Buffer,
     /// The text has edits that the database hasn't.
     ahead: bool,
+    /// The client hasn't heard what is wrong with this text.
+    untold: bool,
 }
 
 pub(super) struct Workspace {
     encoding: Encoding,
+    client: Client,
     folders: Vec<PathBuf>,
     programs: BTreeMap<Home, Program>,
     documents: BTreeMap<String, Open>,
-    /// The URIs of documents that the client was told have problems.
-    published: BTreeSet<String>,
+    /// The files that the client was told have problems, by URI, and the hash of those.
+    told: BTreeMap<String, ContentHash>,
     /// Some of those may be in no program any more.
     review: bool,
+    /// How many rows for names that are gone a database may keep ([`Program::renew`]).
+    pub(super) spare_rows: usize,
 }
+
+/// The most problems sent for one file. The next is how many more there are. VS Code shows no more either.
+const MOST: usize = 1000;
+
+/// How many files are looked at before messages are again.
+const AT_ONCE: usize = 32;
 
 /// The protocol's severity of an error. The compiler has no warnings yet.
 const ERROR: usize = 1;
 
-fn publish(uri: &str, version: Option<Json>, problems: &[Problem], mut places: Locator<'_>) -> Json {
-    let one = |p: &Problem| {
-        let mut fields = vec![
-            ("range", places.range(p.span.start as usize, p.span.end as usize)),
-            ("severity", ERROR.into()),
-            ("source", "rok".into()),
-            ("message", (&*p.message).into()),
-        ];
-        fields.extend(p.code.map(|code| ("code", code.into())));
-        Json::object(fields)
-    };
-    let mut fields = vec![("uri", uri.into()), ("diagnostics", Json::Array(problems.iter().map(one).collect()))];
+fn publish(uri: &str, version: Option<Json>, diagnostics: Json) -> Json {
+    let mut fields = vec![("uri", uri.into()), ("diagnostics", diagnostics)];
     fields.extend(version.map(|v| ("version", v)));
     wire::notification("textDocument/publishDiagnostics", Json::object(fields))
+}
+
+/// As the protocol's `Diagnostic`.
+fn diagnostic(range: Json, code: Option<&'static str>, message: &str) -> Vec<(&'static str, Json)> {
+    let mut fields = vec![("range", range), ("severity", ERROR.into()), ("source", "rok".into()), ("message", message.into())];
+    fields.extend(code.map(|code| ("code", code.into())));
+    fields
+}
+
+/// The files of one program, to put places in them in the client's terms.
+struct Places<'a> {
+    view: View<'a>,
+    home: &'a Home,
+    open: &'a BTreeMap<String, String>,
+    documents: &'a BTreeMap<String, Open>,
+    encoding: Encoding,
+    /// Those looked at so far.
+    found: HashMap<FileId, Locator<'a>>,
+}
+
+impl<'a> Places<'a> {
+    fn range(&mut self, file: FileId, span: Span) -> Json {
+        let places = self.found.entry(file).or_insert_with(|| {
+            let text = self.view.parse_file(file).map_or("", |p| &*p.text);
+            match self.open.get(self.view.path(file)).and_then(|uri| self.documents.get(uri)) {
+                // The database has its text of now: that is what was checked.
+                Some(open) => Locator::new(text, &open.buffer.lines, self.encoding),
+                None => Locator::of(text, self.encoding),
+            }
+        });
+        places.range(span.start as usize, span.end as usize)
+    }
+
+    fn uri(&self, name: &str) -> String {
+        match (self.open.get(name), self.home) {
+            (Some(uri), _) | (None, Home::Alone(uri)) => uri.clone(),
+            (None, Home::Folder(folder)) => uri::from_path(&folder.join(name)),
+        }
+    }
+
+    /// What is wrong with a file, as the protocol's `Diagnostic[]`.
+    fn diagnostics(&mut self, file: FileId, faults: &[Fault], near: &mut Near, client: Client) -> Json {
+        let of = faults.partition_point(|f| f.file < file)..faults.partition_point(|f| f.file <= file);
+        let faults = faults.get(of).unwrap_or_default();
+        let mut out = Vec::new();
+        for fault in faults.iter().take(MOST) {
+            let words = fault.words(self.view, near);
+            let mut message = words.main.message;
+            let mut related = Vec::new();
+            for note in &words.related {
+                let (range, name) = (self.range(note.file, note.span), self.view.path(note.file));
+                if client.related {
+                    let place = Json::object([("uri", self.uri(name).into()), ("range", range)]);
+                    related.push(Json::object([("location", place), ("message", note.message.as_str().into())]));
+                } else {
+                    // As `rok check` prints it, but for the column.
+                    let line = range.get("start").and_then(|s| s.get("line")?.to_string().parse::<usize>().ok()).unwrap_or(0);
+                    message.push_str(&format!("\n{name}:{}: note: {}", line.saturating_add(1), note.message));
+                }
+            }
+            let mut fields = diagnostic(self.range(words.main.file, words.main.span), words.code, &message);
+            if !related.is_empty() {
+                fields.push(("relatedInformation", Json::Array(related)));
+            }
+            out.push(Json::object(fields));
+        }
+        let tree = self.view.parse_file(file).map(|p| p.tree.as_ref());
+        if let Some(None) = tree {
+            out.push(Json::object(diagnostic(self.range(file, Span::default()), None, &TooLarge.to_string())));
+        }
+        // Of too many syntax errors, the tree itself only counts the last.
+        let more = faults.len().saturating_sub(MOST).saturating_add(tree.flatten().map_or(0, |t| t.omitted()));
+        if more > 0 {
+            let last = faults.iter().take(MOST).next_back().map_or(Span::default(), |f| f.span);
+            out.push(Json::object(diagnostic(self.range(file, last), None, &format!("{more} more not shown"))));
+        }
+        Json::Array(out)
+    }
 }
 
 /// Whether the compiler takes the file at `name` for one of the folder's, as `rok fmt` and `rok check` search
@@ -144,7 +246,7 @@ impl Program {
                 self.on_disk.remove(&name);
                 // Not a name the database knows, or gone.
                 let _ = self.db.remove_source(&name);
-                self.changed.insert(name);
+                self.changed = true;
                 return;
             }
         };
@@ -152,23 +254,34 @@ impl Program {
             let _ = self.db.remove_source(&name);
             self.unreadable.insert(name.clone(), problem);
         }
-        self.on_disk.insert(name.clone());
-        self.changed.insert(name);
+        self.on_disk.insert(name);
+        self.changed = true;
     }
 
     /// Reads the `.rok` files of one folder and leaves the folders in it for later. Returns what went wrong.
     fn search(&mut self, folder: &Path, dir: &Path) -> Vec<String> {
+        // Also without a file here: after the last folder all names can be checked.
+        self.changed = true;
         let mut failed = Vec::new();
         let mut entries = match fs::read_dir(dir) {
             Ok(entries) => entries.filter_map(|e| e.map_err(|e| failed.push(format!("{}: {e}", dir.display()))).ok()).collect(),
-            Err(e) => return vec![format!("{}: {e}", dir.display())],
+            Err(e) => {
+                self.unlisted = true;
+                return vec![format!("{}: {e}", dir.display())];
+            }
         };
         let by_name: &mut Vec<fs::DirEntry> = &mut entries;
         by_name.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             let (path, hidden) = (entry.path(), entry.file_name().to_string_lossy().starts_with('.'));
             // Not through a symlink: this is about the entry itself.
-            let Ok(kind) = entry.file_type() else { continue };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) => {
+                    failed.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
             if kind.is_dir() && !hidden {
                 self.unsearched.push(path);
             } else if kind.is_file() && is_rok(&path) {
@@ -178,19 +291,70 @@ impl Program {
                 }
             }
         }
+        self.unlisted |= !failed.is_empty();
         failed
+    }
+
+    /// Whether every file is there, so that a name that nobody defines is an error. `rok check` has the same rule.
+    fn is_whole(&self) -> bool {
+        self.unsearched.is_empty() && !self.unlisted && self.unreadable.is_empty()
+    }
+
+    /// Whether the database keeps more rows for what is gone than for what is there, and more than `spare`.
+    fn is_worn(&self, spare: usize) -> bool {
+        self.rows.is_some_and(|rows| self.db.rows() > rows.saturating_add(rows.max(spare)))
+    }
+
+    /// Starts a new database, since one never gives back the rows of names that are gone. All is checked again in it.
+    fn renew(&mut self) {
+        let mut db = Db::new();
+        let view = self.db.sync();
+        for &file in view.files() {
+            if let Some(parsed) = view.parse_file(file) {
+                // The name was one before.
+                let _ = db.set_source(view.path(file), parsed.text.to_string());
+            }
+        }
+        // They point into the old one.
+        self.faults.clear();
+        (self.db, self.rows, self.changed) = (db, None, true);
+    }
+
+    /// Finds everything that is wrong, as `rok check` does. `None` if it was stopped, else whether the client's log should
+    /// say why only the syntax was checked.
+    fn check(&mut self, go_on: &(dyn Fn() -> bool + Sync)) -> Option<Option<&'static str>> {
+        let (is_whole, is_loading) = (self.is_whole(), !self.unsearched.is_empty());
+        let view = self.db.sync();
+        let whole = is_whole && view.files().iter().all(|&f| view.parse_file(f).is_some_and(|p| p.tree.is_some()));
+        self.faults = faults_while(view, whole, go_on)?;
+        self.near = Near::default();
+        self.changed = false;
+        let partly = match (whole, built(view)) {
+            (false, _) if is_loading => None,
+            (false, _) => Some("not every file of the program can be read"),
+            (true, false) => Some("a part of the program isn't built yet"),
+            (true, true) => None,
+        };
+        if whole && partly.is_none() && self.rows.is_none() {
+            self.rows = Some(self.db.rows());
+        }
+        let is_new = partly != self.partly;
+        self.partly = partly;
+        Some(partly.filter(|_| is_new))
     }
 }
 
 impl Workspace {
-    pub(super) fn new(encoding: Encoding) -> Workspace {
+    pub(super) fn new(encoding: Encoding, client: Client) -> Workspace {
         Workspace {
             encoding,
+            client,
             folders: Vec::new(),
             programs: BTreeMap::new(),
             documents: BTreeMap::new(),
-            published: BTreeSet::new(),
+            told: BTreeMap::new(),
             review: false,
+            spare_rows: 10_000,
         }
     }
 
@@ -255,9 +419,9 @@ impl Workspace {
         program.open.insert(name.clone(), uri.clone());
         program.unreadable.remove(&name);
         program.on_disk.remove(&name);
-        program.changed.insert(name.clone());
+        program.changed = true;
         self.review = true;
-        self.documents.insert(uri, Open { home, name, version, buffer: Buffer::new(text), ahead: true });
+        self.documents.insert(uri, Open { home, name, version, buffer: Buffer::new(text), ahead: true, untold: true });
     }
 
     /// Makes the changes in order. False if the document isn't open.
@@ -267,9 +431,9 @@ impl Workspace {
             open.buffer.apply(change, self.encoding);
         }
         open.version = version;
-        open.ahead = true;
+        (open.ahead, open.untold) = (true, true);
         if let Some(program) = self.programs.get_mut(&open.home) {
-            program.changed.insert(open.name.clone());
+            program.changed = true;
         }
         true
     }
@@ -309,28 +473,121 @@ impl Workspace {
         }
     }
 
-    /// Whether there are folders still to search.
-    pub(super) fn is_loading(&self) -> bool {
-        self.programs.values().any(|p| !p.unsearched.is_empty())
+    /// Whether [`Workspace::work`] has something to do.
+    pub(super) fn is_busy(&self) -> bool {
+        let is_busy = |p: &Program| p.changed || !p.queue.is_empty() || !p.unsearched.is_empty() || p.is_worn(self.spare_rows);
+        self.review || self.programs.values().any(is_busy)
     }
 
-    pub(super) fn has_news(&self) -> bool {
-        self.review || self.programs.values().any(|p| !p.changed.is_empty())
-    }
-
-    /// Reads the files of one more folder, so that messages can be handled between two. Returns what couldn't be
-    /// read.
-    pub(super) fn search_one(&mut self) -> Vec<String> {
+    /// Does the next piece of what there is to do, so that messages can be handled between two: what a person waits for
+    /// first. Returns false if a check was stopped, and lines for the client's log.
+    pub(super) fn work(&mut self, go_on: &(dyn Fn() -> bool + Sync), out: &mut Vec<Json>) -> (bool, Vec<String>) {
+        if std::mem::take(&mut self.review) {
+            // Files that no program has any more, as after a document on its own is closed.
+            let gone: Vec<String> = self.told.keys().filter(|uri| !self.has(uri)).cloned().collect();
+            for uri in gone {
+                self.told.remove(&uri);
+                out.push(publish(&uri, None, Json::Array(Vec::new())));
+            }
+        }
+        // While folders are read, only for what is open: all is checked once they are.
+        let waits = |p: &Program| p.open.values().any(|uri| self.documents.get(uri).is_some_and(|o| o.untold));
+        let next = self.programs.iter().find(|(_, p)| p.changed && (p.unsearched.is_empty() || waits(p)));
+        if let Some(home) = next.map(|(home, _)| home.clone()) {
+            return self.check(&home, go_on, out);
+        }
+        if let Some(home) = self.programs.iter().find(|(_, p)| !p.changed && !p.queue.is_empty()).map(|(home, _)| home.clone()) {
+            self.tell(&home, AT_ONCE, out);
+            return (true, Vec::new());
+        }
         for (home, program) in &mut self.programs {
             if let Home::Folder(folder) = home
                 && let Some(next) = program.unsearched.pop()
             {
                 // What was there before the folders changed, and isn't now.
-                self.review = true;
-                return program.search(folder, &next);
+                self.review |= program.unsearched.is_empty();
+                return (true, program.search(folder, &next));
             }
         }
-        Vec::new()
+        if let Some(program) = self.programs.values_mut().find(|p| p.is_worn(self.spare_rows)) {
+            program.renew();
+        }
+        (true, Vec::new())
+    }
+
+    /// Checks a program, tells what is wrong with its open documents, and leaves its other files for later.
+    fn check(&mut self, home: &Home, go_on: &(dyn Fn() -> bool + Sync), out: &mut Vec<Json>) -> (bool, Vec<String>) {
+        self.update(home);
+        let Some(program) = self.programs.get_mut(home) else { return (true, Vec::new()) };
+        let Some(partly) = program.check(go_on) else { return (false, Vec::new()) };
+        let (mut first, mut open) = (VecDeque::new(), Vec::new());
+        for (name, uri) in &program.open {
+            if self.documents.get(uri).is_some_and(|o| o.untold) { first.push_back(name.clone()) } else { open.push(name.clone()) }
+        }
+        first.extend(open);
+        let count = first.len();
+        if let (Home::Folder(folder), true) = (home, program.unsearched.is_empty()) {
+            let view = program.db.sync();
+            let mut others: BTreeSet<String> = program.unreadable.keys().cloned().collect();
+            others.extend(program.faults.chunk_by(|a, b| a.file == b.file).filter_map(|f| Some(view.path(f.first()?.file).to_string())));
+            let bare = |&&f: &&FileId| view.parse_file(f).is_some_and(|p| p.tree.is_none());
+            others.extend(view.files().iter().filter(bare).map(|&f| view.path(f).to_string()));
+            others.extend(self.told.keys().filter_map(|uri| uri::below(folder, &uri::to_path(uri)?)));
+            others.retain(|name| !program.open.contains_key(name));
+            // Those after the last one that was looked at come first, so that each has its turn however often this starts over.
+            let from = others.split_off(&program.last);
+            first.extend(from.into_iter().chain(others));
+        }
+        program.queue = first;
+        self.tell(home, count, out);
+        let folder = if let Home::Folder(folder) = home { folder.display().to_string() } else { "a file of its own".into() };
+        (true, partly.map(|why| format!("{folder}: names and types were not checked: {why}")).into_iter().collect())
+    }
+
+    /// Looks at the next files of a program's queue, and tells the client what is wrong with each that has other problems
+    /// than it was told, or that is open and was edited.
+    fn tell(&mut self, home: &Home, count: usize, out: &mut Vec<Json>) {
+        let Some(program) = self.programs.get_mut(home) else { return };
+        let names: Vec<String> = program.queue.drain(..count.min(program.queue.len())).collect();
+        let view = program.db.sync();
+        let (open, documents) = (&program.open, &self.documents);
+        let mut places = Places { view, home, open, documents, encoding: self.encoding, found: HashMap::new() };
+        let mut heard = Vec::new();
+        for name in names {
+            let uri = places.uri(&name);
+            let document = open.get(&name).and_then(|uri| self.documents.get(uri));
+            if document.is_none() && self.documents.contains_key(&uri) {
+                // Open, but in a program of its own: what is on disk says nothing about it.
+                continue;
+            }
+            let diagnostics = match (program.unreadable.get(&name), view.file(&name)) {
+                (Some(Unreadable { problem, before }), _) => {
+                    let range = Locator::of(before, self.encoding).range(problem.span.start as usize, problem.span.end as usize);
+                    Json::Array(vec![Json::object(diagnostic(range, problem.code, &problem.message))])
+                }
+                (None, Some(file)) => places.diagnostics(file, &program.faults, &mut program.near, self.client),
+                (None, None) => Json::Array(Vec::new()),
+            };
+            let is_right = diagnostics.as_array().is_none_or(<[Json]>::is_empty);
+            let hash = (!is_right).then(|| hash_str(&diagnostics.to_string()));
+            if document.is_some_and(|o| o.untold) || self.told.get(&uri) != hash.as_ref() {
+                let version = document.map(|o| o.version.clone()).filter(|v| self.client.versions && *v != Json::Null);
+                out.push(publish(&uri, version, diagnostics));
+            }
+            if document.is_none() {
+                program.last = name;
+            }
+            match hash {
+                Some(hash) => _ = self.told.insert(uri.clone(), hash),
+                None => _ = self.told.remove(&uri),
+            }
+            heard.push(uri);
+        }
+        for uri in heard {
+            if let Some(open) = self.documents.get_mut(&uri) {
+                open.untold = false;
+            }
+        }
     }
 
     /// Brings the document's program up to date and asks the feature.
@@ -339,10 +596,26 @@ impl Workspace {
         let home = self.documents.get(uri).ok_or_else(not_open)?.home.clone();
         self.update(&home);
         let open = self.documents.get(uri).ok_or_else(not_open)?;
-        let view = self.programs.get_mut(&home).ok_or_else(not_open)?.db.sync();
-        let file = view.file(&open.name).ok_or_else(not_open)?;
-        let (text, lines) = (open.buffer.text.as_str(), &open.buffer.lines);
-        (feature.run)(&Document { view, file, text, lines, encoding: self.encoding, cancel }, params)
+        let program = self.programs.get_mut(&home).ok_or_else(not_open)?;
+        let file = program.db.sync().file(&open.name).ok_or_else(not_open)?;
+        let revision = program.db.revision();
+        let mut document = Document {
+            file,
+            uri,
+            version: &open.version,
+            whole: program.is_whole(),
+            checked: !program.changed,
+            db: &mut program.db,
+            text: &open.buffer.text,
+            lines: &open.buffer.lines,
+            encoding: self.encoding,
+            client: self.client,
+            cancel,
+        };
+        let answer = (feature.run)(&mut document, params);
+        // It tried something and took it back. That is checked again, which finds what it did before.
+        program.changed |= program.db.revision() != revision;
+        answer
     }
 
     /// Gives the database the open documents' texts. Edits since the last time are one.
@@ -355,61 +628,6 @@ impl Workspace {
                 let _ = program.db.set_source(&open.name, open.buffer.text.clone());
             }
         }
-    }
-
-    /// The `publishDiagnostics` for every file that changed: one for each open document, and for others when
-    /// they have problems or no longer do. `versions`: whether the client wants the document's version.
-    pub(super) fn news(&mut self, versions: bool) -> Vec<Json> {
-        let homes: Vec<Home> = self.programs.iter().filter(|(_, p)| !p.changed.is_empty()).map(|(h, _)| h.clone()).collect();
-        let mut out = Vec::new();
-        for home in homes {
-            self.update(&home);
-            let Some(program) = self.programs.get_mut(&home) else { continue };
-            let changed = std::mem::take(&mut program.changed);
-            let view = program.db.sync();
-            for name in changed {
-                let open = program.open.get(&name).and_then(|uri| Some((uri, self.documents.get(uri)?)));
-                let uri = match (&home, open) {
-                    (Home::Folder(folder), None) => uri::from_path(&folder.join(&name)),
-                    (_, Some((uri, _))) | (Home::Alone(uri), None) => uri.clone(),
-                };
-                if open.is_none() && self.documents.contains_key(&uri) {
-                    // Open, but in a program of its own: what is on disk says nothing about it.
-                    continue;
-                }
-                let file = view.file(&name);
-                let unreadable = program.unreadable.get(&name);
-                let problems = match (file, unreadable) {
-                    (_, Some(why)) => vec![why.problem.clone()],
-                    (Some(file), None) => features::problems(view, file),
-                    (None, None) => Vec::new(),
-                };
-                if !problems.is_empty() {
-                    self.published.insert(uri.clone());
-                } else if !self.published.remove(&uri) && open.is_none() {
-                    continue;
-                }
-                let parsed = file.and_then(|f| view.parse_file(f)).map_or("", |p| &*p.text);
-                let text = unreadable.map_or(parsed, |why| &why.before);
-                let own;
-                let lines = if let Some((_, open)) = open {
-                    &open.buffer.lines
-                } else {
-                    own = Lines::new(if problems.is_empty() { "" } else { text });
-                    &own
-                };
-                let version = open.map(|(_, o)| o.version.clone()).filter(|v| versions && *v != Json::Null);
-                out.push(publish(&uri, version, &problems, Locator::new(text, lines, self.encoding)));
-            }
-        }
-        if !std::mem::take(&mut self.review) {
-            return out;
-        }
-        // Files that no program has any more, as after a document on its own is closed.
-        let (kept, gone) = std::mem::take(&mut self.published).into_iter().partition(|uri| self.has(uri));
-        self.published = kept;
-        out.extend(gone.iter().map(|uri| publish(uri, None, &[], Locator::new("", &Lines::new(""), self.encoding))));
-        out
     }
 
     /// Whether the diagnostics told for this URI are about a document that is open, or a file that a program has or

@@ -2,11 +2,12 @@
 //!
 //! One thread reads messages and another handles them, so a client never waits to send an edit. The second
 //! takes everything that has come at once, makes the edits, and only then looks for what is wrong: edits in
-//! quick succession are one.
+//! quick succession are one, and a message that comes meanwhile stops the search.
 
 // Offsets, positions and lengths come from the client: checked math only.
 #![deny(clippy::arithmetic_side_effects)]
 
+mod actions;
 mod buffer;
 mod features;
 mod inbox;
@@ -21,6 +22,7 @@ mod workspace;
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use inbox::{Inbox, Incoming};
 use server::Server;
@@ -52,8 +54,13 @@ pub fn run(input: impl Read + Send + 'static, output: impl Write) -> io::Result<
     }
 }
 
+/// How long the search for errors goes on after a message has come, once one was stopped. It doubles each time one is
+/// stopped again, so that messages without a pause can't put it off for ever.
+const PATIENCE: Duration = Duration::from_millis(5);
+
 fn serve(inbox: &Inbox, output: &mut impl Write) -> io::Result<End> {
     let mut server = Server::new();
+    let mut patience = Duration::ZERO;
     loop {
         for incoming in inbox.take(!server.is_busy()) {
             let message = match incoming {
@@ -71,7 +78,9 @@ fn serve(inbox: &Inbox, output: &mut impl Write) -> io::Result<End> {
                 return Ok(end);
             }
         }
-        server.work();
+        let start = Instant::now();
+        let done = server.work(&|| !inbox.is_waiting() || start.elapsed() < patience);
+        patience = if done { Duration::ZERO } else { patience.saturating_mul(2).max(PATIENCE) };
         send(&mut server, output)?;
     }
 }

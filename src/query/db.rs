@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
 use crate::artifact::{ArtifactError, Artifacts, SymbolId};
-use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
+use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, Unknown, builtin_names, closest};
 use crate::lower::Lowered;
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
@@ -386,6 +386,12 @@ impl Db {
 
     pub fn stats(&self) -> Stats {
         lock(&self.done).stats.clone()
+    }
+
+    /// How many rows it keeps for files, definitions and names, with those that are gone: it never gives one back
+    /// (docs/query.md, "What goes away").
+    pub(crate) fn rows(&self) -> usize {
+        self.files.len() + self.defs.len() + self.names.count()
     }
 
     /// Times one run in `n` of each kind of query on each thread; 0 times none. The counters are always on.
@@ -989,14 +995,22 @@ impl<'db> View<'db> {
     /// One of [`View::type_check`]'s or [`View::borrow_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
     /// the definition is gone.
     pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
+        self.show_with(def, d, |u| self.near(u))
+    }
+
+    /// The name that an unknown one is close to, among all there are now: a search of every one of them.
+    pub(crate) fn near(self, u: &Unknown) -> Option<String> {
+        let defs = self.files().iter().flat_map(|&f| self.items(f).defs.iter()).map(|&d| self.def_key(d));
+        let globals = defs.filter(|k| k.ns == u.ns).map(|k| k.name).chain(builtin_names(u.ns));
+        closest(&u.name, globals.chain(u.near.as_deref())).map(Into::into)
+    }
+
+    /// [`View::show`] with what [`View::near`] says from `near`, for a caller that remembers it.
+    pub(crate) fn show_with(self, def: DefId, d: &Diagnostic, near: impl FnOnce(&Unknown) -> Option<String>) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
         let mut message = d.message.clone();
-        if let Some(u) = &d.unknown {
-            let defs = self.files().iter().flat_map(|&f| self.items(f).defs.iter()).map(|&d| self.def_key(d));
-            let globals = defs.filter(|k| k.ns == u.ns).map(|k| k.name).chain(builtin_names(u.ns));
-            if let Some(near) = closest(&u.name, globals.chain(u.near.as_deref())) {
-                message.push_str(&format!(": did you mean `{near}`?"));
-            }
+        if let Some(near) = d.unknown.as_ref().and_then(near) {
+            message.push_str(&format!(": did you mean `{near}`?"));
         }
         let related = d.related.iter().filter_map(|r| {
             let (file, span) = self.place_span(r.def.unwrap_or(def), r.at)?;
@@ -1011,22 +1025,58 @@ impl<'db> View<'db> {
 
     /// Checks every definition of every file, on [`Db::set_threads`] threads. Returns how many there are.
     pub fn check(self) -> usize {
-        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
-        self.each(&defs, |cx, def| {
+        self.check_while(&|| true);
+        self.count()
+    }
+
+    /// [`View::check`] for as long as `go_on` says so, which is asked before each definition. Whether it checked them all.
+    /// What it did is kept, so the next call goes on from there.
+    pub(crate) fn check_while(self, go_on: &(dyn Fn() -> bool + Sync)) -> bool {
+        self.each_while(go_on, |cx, def| {
             // A cycle is each definition's own to report.
             let _ = cx.get::<BorrowCheck>(def);
-        });
-        defs.len()
+        })
     }
 
     /// Lowers every function of every file that has no error, on [`Db::set_threads`] threads. Returns how many
     /// definitions there are.
     pub fn lower(self) -> usize {
-        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
-        self.each(&defs, |cx, def| {
+        self.lower_while(&|| true);
+        self.count()
+    }
+
+    /// [`View::lower`], as [`View::check_while`] is [`View::check`].
+    pub(crate) fn lower_while(self, go_on: &(dyn Fn() -> bool + Sync)) -> bool {
+        self.each_while(go_on, |cx, def| {
             let _ = cx.get::<Mir>(def);
+        })
+    }
+
+    fn count(self) -> usize {
+        self.files().iter().map(|&f| self.items(f).defs.len()).sum()
+    }
+
+    fn each_while(self, go_on: &(dyn Fn() -> bool + Sync), work: impl Fn(&mut Cx<'db>, DefId) + Sync) -> bool {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        let stopped = AtomicBool::new(false);
+        self.each(&defs, |cx, def| {
+            if stopped.load(Ordering::Relaxed) {
+            } else if go_on() {
+                work(cx, def);
+            } else {
+                stopped.store(true, Ordering::Relaxed);
+            }
         });
-        defs.len()
+        !stopped.into_inner()
+    }
+
+    /// The definitions of a file whose text meets `at`, or touches it.
+    pub(crate) fn defs_at(self, file: FileId, at: Span) -> impl Iterator<Item = DefId> {
+        self.items(file).defs.iter().copied().filter(move |def| {
+            let row = &self.0.defs[def.0 as usize];
+            let length = row.text.as_ref().map_or(0, |t| u32::try_from(t.len()).unwrap_or(u32::MAX));
+            row.start <= at.end && row.start.saturating_add(length) >= at.start
+        })
     }
 
     /// Makes the code of every function of every file that has no error, on [`Db::set_threads`] threads. Returns how

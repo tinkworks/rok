@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{Context, Diagnostic, Edit, Exit, Fix, Related, Source};
 use crate::artifact::{ArtifactId, Artifacts, Origin};
-use crate::check::{self, BinOp, Code, ExprId, ExprKind, Place, ScalarKind, SigKind, Suggestion, Ty, TypeKind};
+use crate::check::{self, BinOp, Code, ExprId, ExprKind, Place, ScalarKind, SigKind, Suggestion, Ty, TypeKind, Unknown};
 use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::fixes::{self, Fixed, Why};
 use crate::link::{Image, Options};
@@ -56,6 +56,46 @@ pub struct Fault {
     pub file: FileId,
     pub span: Span,
     what: What,
+}
+
+/// What a [`Fault`] says, before a command or the language server puts it in its own terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Words {
+    /// What isn't about the program's rules has none.
+    pub(crate) code: Option<&'static str>,
+    pub(crate) main: Note,
+    pub(crate) related: Vec<Note>,
+    pub(crate) fix: Option<ShownFix>,
+    /// Whether the fix can only be what was meant ([`Suggestion::is_safe`]).
+    pub(crate) safe: bool,
+}
+
+/// The names that unknown ones are close to, once looked for: each takes a search of all names. Right for one [`View`].
+#[derive(Default)]
+pub(crate) struct Near(HashMap<(Namespace, Box<str>, Option<Box<str>>), Option<String>>);
+
+impl Fault {
+    pub(crate) fn words(&self, view: View<'_>, near: &mut Near) -> Words {
+        let plain = |code, message: String| Words {
+            code,
+            main: Note { file: self.file, span: self.span, message },
+            related: Vec::new(),
+            fix: None,
+            safe: false,
+        };
+        let mistake = || plain(Some(Code::Internal.as_str()), MISTAKE.into());
+        let (def, checked, nth) = match self.what {
+            What::Said(ref message) => return plain(None, message.clone()),
+            What::Syntax(error) => return plain(Some(error.code.as_str()), error.message.into()),
+            What::Mistake => return mistake(),
+            What::Checked(def, nth) => (def, view.type_check(def), nth),
+            What::Borrowed(def, nth) => (def, view.borrow_check(def), nth),
+        };
+        let Some(d) = checked.ok().and_then(|c| c.diagnostics.get(nth)) else { return mistake() };
+        let known = |u: &Unknown| near.0.entry((u.ns, u.name.clone(), u.near.clone())).or_insert_with(|| view.near(u)).clone();
+        let Some(Shown { code, main, related, fix }) = view.show_with(def, d, known) else { return mistake() };
+        Words { code: Some(code.as_str()), main, related, fix, safe: is_safe(d) }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,13 +151,8 @@ impl Program {
         if view.files().iter().any(|&f| tree(view, f).is_none_or(|t| t.omitted() > 0)) || !built(view) {
             return Vec::new();
         }
-        // If a name could mean two things, so could what the errors say of its uses. Several programs in one folder each have a
-        // `main`: that gives no `u64` and no array, so it misleads no safe fix.
-        let twice = definitions(view).find(|&def| {
-            let found = view.type_check(def).is_ok_and(|c| c.diagnostics.iter().any(|d| d.code == Code::DefinedTwice));
-            found && view.def_key(def).name != "main"
-        });
-        if let Some(def) = twice {
+        // If a name could mean two things, so could what the errors say of its uses.
+        if let Some(def) = defined_twice(view) {
             let name = view.def_key(def).name;
             self.left =
                 Some(Leaving::All(format!("`{name}` is defined more than once, so what it means isn't sure. Is this one program?")));
@@ -279,7 +314,7 @@ fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
 
 /// Whether rok can read all that the program is written with. What isn't built yet may define names, so without it others
 /// would seem to be missing, or to be something else.
-fn built(view: View<'_>) -> bool {
+pub(crate) fn built(view: View<'_>) -> bool {
     let not_built = |d: &syntax::Diagnostic| d.code == syntax::Code::NotBuilt;
     !view.files().iter().filter_map(|&f| tree(view, f)).any(|t| t.diagnostics().iter().any(not_built))
 }
@@ -287,6 +322,11 @@ fn built(view: View<'_>) -> bool {
 /// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
 /// [`Program::report`]. Of a file's syntax errors, those its tree keeps. A syntax error in a comment is only here, not in what the queries say of a definition.
 pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
+    faults_while(view, whole, &|| true).unwrap_or_default()
+}
+
+/// [`faults`] for as long as `go_on` says so; `None` if it stopped. What was checked by then isn't checked again.
+pub(crate) fn faults_while(view: View<'_>, whole: bool, go_on: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Fault>> {
     let mut found = Vec::new();
     for &file in view.files() {
         let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
@@ -294,28 +334,78 @@ pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
         found.extend(errors.map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
     }
     if whole && built(view) {
-        view.check();
+        if !view.check_while(go_on) {
+            return None;
+        }
         for def in definitions(view) {
-            let (Ok(checked), Ok(borrows)) = (view.type_check(def), view.borrow_check(def)) else {
-                found.extend(mistake(at_name(view, def)));
-                continue;
-            };
-            // Borrow checking says nothing of a definition in which type checking found something.
-            let types = checked.diagnostics.iter().enumerate().map(|(nth, d)| (d, What::Checked(def, nth)));
-            let borrows = borrows.diagnostics.iter().enumerate().map(|(nth, d)| (d, What::Borrowed(def, nth)));
-            for (d, what) in types.chain(borrows) {
-                let place = view.place_span(def, d.at);
-                found.extend(place.map(|(file, span)| Fault { file, span, what }));
-            }
+            faults_of(view, def, &mut found);
         }
         // Only what is right is lowered.
         if found.is_empty() {
-            view.lower();
+            if !view.lower_while(go_on) {
+                return None;
+            }
             found.extend(functions(view).filter_map(|def| refused(view, def)));
         }
     }
     found.sort_by_key(|f| (f.file, f.span.start));
-    found
+    Some(found)
+}
+
+/// What type and borrow checking find in a definition.
+fn faults_of(view: View<'_>, def: DefId, found: &mut Vec<Fault>) {
+    let (Ok(checked), Ok(borrows)) = (view.type_check(def), view.borrow_check(def)) else {
+        found.extend(mistake(at_name(view, def)));
+        return;
+    };
+    // Borrow checking says nothing of a definition in which type checking found something.
+    let types = checked.diagnostics.iter().enumerate().map(|(nth, d)| (d, What::Checked(def, nth)));
+    let borrows = borrows.diagnostics.iter().enumerate().map(|(nth, d)| (d, What::Borrowed(def, nth)));
+    for (d, what) in types.chain(borrows) {
+        let place = view.place_span(def, d.at);
+        found.extend(place.map(|(file, span)| Fault { file, span, what }));
+    }
+}
+
+/// Those of [`faults`] in a whole program that have a fix and meet `at`, or touch it. Only the definitions there are checked.
+pub(crate) fn fixable_at(view: View<'_>, file: FileId, at: Span) -> Vec<Words> {
+    if !built(view) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for def in view.defs_at(file, at) {
+        faults_of(view, def, &mut found);
+    }
+    found.retain(|f| f.span.start <= at.end && f.span.end >= at.start);
+    found.sort_by_key(|f| f.span.start);
+    let mut near = Near::default();
+    found.iter().map(|f| f.words(view, &mut near)).filter(|w| w.fix.is_some()).collect()
+}
+
+/// The fixes that `rok fix` would make in a file of a whole program. The database has the texts it had.
+pub(crate) fn made_by_fix(db: &mut Db, file: FileId) -> Vec<fixes::Fix> {
+    let view = db.sync();
+    if has_syntax_errors(view, file) || !built(view) || view.files().iter().any(|&f| tree(view, f).is_none()) || defined_twice(view).is_some()
+    {
+        return Vec::new();
+    }
+    let mut program = Program { db: std::mem::take(db), ..Program::default() };
+    let fixed = program.fix_file(file, fixes::Options::default());
+    let applied = fixed.map_or(Vec::new(), |(before, fixed)| {
+        program.set(file, before);
+        fixed.applied
+    });
+    *db = program.db;
+    applied
+}
+
+/// A definition whose name another has too. Several programs in one folder each have a `main`: that gives no `u64` and no
+/// array, so it misleads no safe fix.
+fn defined_twice(view: View<'_>) -> Option<DefId> {
+    definitions(view).find(|&def| {
+        let found = view.type_check(def).is_ok_and(|c| c.diagnostics.iter().any(|d| d.code == Code::DefinedTwice));
+        found && view.def_key(def).name != "main"
+    })
 }
 
 fn said(place: Option<(FileId, Span)>, message: impl Into<String>) -> Option<Fault> {
@@ -349,22 +439,10 @@ fn refused(view: View<'_>, def: DefId) -> Option<Fault> {
 /// Reports faults, as many of each file as there is room for.
 fn show(view: View<'_>, paths: &[PathBuf], left: Option<&Leaving>, faults: &[Fault], context: &mut Context) -> Exit {
     let mut sources = Sources { view, paths, left, open: HashMap::new() };
+    let mut near = Near::default();
     for of_file in faults.chunk_by(|a, b| a.file == b.file) {
         for fault in &of_file[..context.room(of_file.len())] {
-            let diagnostic = match &fault.what {
-                What::Said(message) => sources.of(fault.file).error(fault.span, message),
-                What::Syntax(error) => sources.of(fault.file).syntax(error),
-                What::Mistake => sources.mistake(fault),
-                What::Checked(def, nth) | What::Borrowed(def, nth) => {
-                    let types = matches!(fault.what, What::Checked(..));
-                    let checked = if types { view.type_check(*def) } else { view.borrow_check(*def) };
-                    let found = checked.ok().and_then(|c| c.diagnostics.get(*nth));
-                    match found.and_then(|d| Some((view.show(*def, d)?, is_safe(d)))) {
-                        Some((shown, safe)) => sources.shown(shown, safe),
-                        None => sources.mistake(fault),
-                    }
-                }
-            };
+            let diagnostic = sources.shown(fault.words(view, &mut near));
             context.complain(&diagnostic.to_string());
             context.diagnostics.push(diagnostic);
         }
@@ -435,12 +513,6 @@ impl<'v> Sources<'v> {
         self.open.entry(file).or_insert_with(|| Source::new(&paths[file.0 as usize], text(view, file)))
     }
 
-    fn mistake(&mut self, fault: &Fault) -> Diagnostic {
-        let mut diagnostic = self.of(fault.file).error(fault.span, MISTAKE);
-        diagnostic.code = Some(Code::Internal.as_str());
-        diagnostic
-    }
-
     /// Why `rok fix` left this fix; `None` if it didn't run.
     fn why(&self, file: FileId, fix: &ShownFix, safe: bool) -> Option<String> {
         let left = match self.left? {
@@ -461,11 +533,11 @@ impl<'v> Sources<'v> {
         })
     }
 
-    fn shown(&mut self, shown: Shown, safe: bool) -> Diagnostic {
-        let Shown { code, main, related, fix } = shown;
+    fn shown(&mut self, words: Words) -> Diagnostic {
+        let Words { code, main, related, fix, safe } = words;
         let not_applied = fix.as_ref().and_then(|fix| self.why(main.file, fix, safe));
         let mut diagnostic = self.of(main.file).error(main.span, main.message);
-        diagnostic.code = Some(code.as_str());
+        diagnostic.code = code;
         diagnostic.related = related.into_iter().map(|n| Related { place: self.of(n.file).place(n.span), message: n.message }).collect();
         diagnostic.fix = fix.map(|ShownFix { message, edits }| {
             let edit = |n: Note| Edit { place: self.of(n.file).place(n.span), replacement: n.message };
