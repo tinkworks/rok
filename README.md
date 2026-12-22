@@ -11,6 +11,7 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Syntax of the first subset](docs/syntax.md)
 - [Names and types](docs/types.md)
 - [Enums, missing values and failures: a design](docs/cases.md)
+- [Values and references](docs/borrow.md)
 - [The `rok` commands, `--json` and `rok mcp`](docs/cli.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
 - [The language server](docs/lsp.md)

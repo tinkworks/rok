@@ -305,6 +305,25 @@ Medians of three runs, and the fastest run:
 help less and less; what they wait for has not been measured.
 
 - **Hello world**, from its text to a checked result: 2.4 µs.
+
+These are from before borrow checking ([../docs/borrow.md](../docs/borrow.md)), which the benchmark now includes. With it, 2026-12-22,
+03:30 to 03:32 UTC, on the same machine, 1-minute load 13 to 15 (other builds running), medians of two runs:
+
+| Threads | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| All, ms | 23.4 to 24.6 | 17.0 to 18.0 | 8.8 to 9.2 | 5.0 to 5.1 | 4.0 to 4.2 | 3.7 to 4.1 |
+| Borrow checking alone, ms | 6.6 to 6.7 | 3.8 to 4.2 | 2.1 to 2.3 | 1.3 | 1.2 | 1.1 to 1.2 |
+
+- **Hello world** then takes 3.1 µs.
+- **Two more references in each function**, each made, read once and passed to a call: borrow checking alone takes 11.7 to 12.5 ms on
+  one thread, and 7.8 to 8.2 ms with numbers in their place.
+- **Many references in one function**, all needed to its end: 100 take 31 µs, 1,000 1.0 ms and 4,000 16 ms, since each access
+  looks at all of them. 30,000 that come one after the other take 5.5 ms.
+- **References passed round in a loop**, each to the next, are the worst found: 100 take 7.5 ms and 300 154 ms. 600 are refused
+  (`R0309`) after 0.57 s; before there was a limit they took two minutes.
+
+Without borrow checking:
+
 - **Names nobody defines.** Only looking for such a name takes a lock. The worst case is a program that uses nothing
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
@@ -450,20 +469,20 @@ unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 s
 ## Lowering
 
 `lower.rs` times lowering ([../docs/mir.md](../docs/mir.md)) of the 100k-line program: the `mir` query of all 10,526
-definitions, type checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
-took 2.8 ms on one thread in the same minutes, so finding out what to build, and the queries, take 5 ms.
+definitions, type and borrow checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
+took 2.8 ms on one thread in an earlier run, so finding out what to build, and the queries, take about 5.5 ms.
 
-2026-12-22, 01:50 to 01:53 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 5 to 6 (other builds
+2026-12-22, 02:57 to 02:59 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 7.7 to 8 (other builds
 running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), three runs of 60 each:
 
 | Threads | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| Median, ms | 7.7 to 7.9 | 6.3 to 6.4 | 3.7 to 3.9 | 1.9 to 2.1 | 1.4 to 1.6 |
-| Fastest, ms | 7.4 | 4.6 | 3.3 | 1.8 | 1.3 |
+| Median, ms | 8.3 to 8.4 | 6.3 to 6.7 | 3.5 to 3.9 | 2.1 to 2.2 | 1.7 to 1.8 |
+| Fastest, ms | 7.9 | 5.0 | 3.4 | 1.9 | 1.6 |
 
-- **Hello world**, inside one process: 2.8 to 2.9 µs from its text to its MIR, and 3.1 to 3.3 µs to its output in
+- **Hello world**, inside one process: 3.0 to 3.1 µs from its text to its MIR, and 3.4 to 3.5 µs to its output in
   the interpreter (medians of 1000).
-- **An edit in one body** of that program, up to all its MIR, on one thread: 6.7 to 7.0 ms. That parses the file, which is
+- **An edit in one body** of that program, up to all its MIR, on one thread: 7.0 to 7.4 ms. That parses the file, which is
   the whole program, and checks every memo.
 
 ## Build
@@ -492,6 +511,16 @@ don't have:
 | `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms | 81.2 ms, 1.58 ms |
 
 The program has 33,554 bytes, and rustc's 471,736 to 472,264.
+
+**These are from before `rok build` checked borrows.** With it and without it (`3d1419c`), one after the other, 2026-12-22, 05:22 to 05:23 UTC,
+beside more builds than above (1-minute load 14.9 to 15.7), medians of the same numbers of runs (4 to warm up for the 100k lines), three times:
+
+| Command | Without | With |
+|---|---|---|
+| `rok build hello.rok`, with no `build/` yet | 5.65 to 6.00 ms | 5.53 to 6.11 ms: no difference to see |
+| `rok build` of the 100k-line program with a `main` | 35.4 to 37.2 ms | 37.9 to 39.5 ms: 2.1 to 2.5 ms more |
+
+Compare the columns, not these with the table above: the machine was busier. On a quiet one it is still to measure.
 
 ```bash
 cd "$(mktemp -d)" && cp ~/rok/tests/fixtures/hello.rok . # rok is ~/rok/target/release/rok

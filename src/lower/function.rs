@@ -9,8 +9,9 @@ use std::cell::Cell;
 
 use super::Refused;
 use super::scan::{NAMED, scan};
-use super::storage::{extended, outlived};
+use super::storage::extended;
 use super::uses::Sigs;
+use crate::borrow;
 use crate::check::{self, BinOp, Body, Expr, ExprId, ExprKind, List, Ty, TypeKind, UnOp};
 use crate::mir::{self, Arg, Builder, CmpOp, Defs as _, Fit, Label, LocalId, Overflow, Proj};
 use crate::query::DefId;
@@ -39,6 +40,8 @@ struct Room {
     kept: Vec<(ExprId, LocalId)>,
     /// Where in `kept` those of the innermost `let` start.
     kept_from: usize,
+    /// Of each type that fits in no register and was asked about, whether it is copied.
+    copied: Vec<(Ty, bool)>,
 }
 
 thread_local! {
@@ -88,11 +91,8 @@ struct Lower<'t> {
 
 pub(super) fn lower(body: &Body, def: DefId, sigs: &Sigs<'_>) -> Result<mir::Body, Refused> {
     let mut r = ROOM.take().unwrap_or_default();
-    if scan(body, &mut r.writes, &mut r.changed)
-        && let Some(node) = outlived(body)
-    {
-        return Err(Refused::Outlives(node));
-    }
+    scan(body, &mut r.writes, &mut r.changed);
+    r.copied.clear();
     r.homes.clear();
     r.homes.resize(body.locals.len(), NO_HOME);
     r.changes.clear();
@@ -158,10 +158,12 @@ impl Lower<'_> {
         self.run(body.root, Want::Return);
     }
 
-    fn refuse(&mut self, why: Refused) {
+    /// Something that borrow checking should have refused.
+    fn mistake(&mut self, node: NodeId, what: &str) {
         // What is never reached isn't made, and nothing in it can go wrong.
         if self.r.b.reachable() {
-            self.refused.get_or_insert(why);
+            debug_assert!(false, "borrow checking let this through: {what}, at {node:?}");
+            self.refused.get_or_insert(Refused::Mistake(node));
         }
     }
 
@@ -209,11 +211,18 @@ impl Lower<'_> {
         }
     }
 
-    /// Whether a value of this type is copied when a variable is used, and not moved out of it. **The one place that
-    /// says so**, for `borrow::copied` to answer. For now any is: no struct can own memory (docs/mir.md).
-    #[expect(clippy::unused_self, reason = "what a type holds will decide")]
-    fn is_copied(&self, _ty: Ty) -> bool {
-        true
+    /// Whether a value of this type is copied when a variable is used, and not moved out of it: as borrow checking says.
+    fn is_copied(&mut self, ty: Ty) -> bool {
+        if !self.is_whole(ty) {
+            return true;
+        }
+        if let Some(known) = self.r.copied.iter().find(|c| c.0 == ty) {
+            return known.1;
+        }
+        let mut sigs = self.sigs;
+        let copied = borrow::copied(&self.body.types, ty, &mut sigs).expect("nothing is asked that could be a cycle");
+        self.r.copied.push((ty, copied));
+        copied
     }
 
     /// A local that lowering made for one use, as its operand.
@@ -225,14 +234,14 @@ impl Lower<'_> {
     fn home(&mut self, l: check::LocalId, node: NodeId) -> LocalId {
         let home = self.r.homes[l.0 as usize];
         if self.r.unset.binary_search(&home).is_ok() {
-            self.refuse(Refused::Unset(node));
+            self.mistake(node, "a variable is read that may have no value");
         }
         home
     }
 
     /// An operand that is used after something that does `later`: a variable that it may write to is copied first.
     fn hold(&mut self, arg: Arg, later: u8) -> Arg {
-        let Arg::Copy(l) = arg else { return arg };
+        let (Arg::Copy(l) | Arg::Move(l)) = arg else { return arg };
         if later == 0 || !self.r.b.reachable() || self.r.changes[l.index()] & later == 0 {
             return arg;
         }
@@ -669,7 +678,7 @@ impl Lower<'_> {
             ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_) if self.is_whole(ty) => self.copy_out(e, to),
             _ => {
                 let value = if let ExprKind::Binary { .. } = kind { self.binary(e, fresh.then_some(to)) } else { self.operand(e) };
-                if value != Arg::Copy(to) {
+                if value != Arg::Copy(to) && value != Arg::Move(to) {
                     self.at(node);
                     self.r.b.set(to, value);
                 }
@@ -917,7 +926,7 @@ impl Lower<'_> {
 
     fn writes_to(&mut self, p: Place, e: ExprId) {
         if p.shared {
-            self.refuse(Refused::Shared(self.body.expr(e).node));
+            self.mistake(self.body.expr(e).node, "something behind a `&` is written to");
         }
     }
 
