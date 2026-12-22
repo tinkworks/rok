@@ -1,0 +1,35 @@
+// Order doesn't matter between items, nor which file they are in.
+fn main() {
+    let x = later(1);
+    let x = x + 1; // hides the one before
+    {
+        let x = true;
+        let y = !x;
+    }
+    print_i64(x);
+    let area = area(Size { width: 2, height: 3 }); // a variable hides a function
+    print_i64(area);
+}
+
+fn later(x: i64) -> i64 {
+    elsewhere(x) + x
+}
+
+// A struct and a function may share a name.
+struct Size {
+    width: i64,
+    height: i64,
+}
+
+fn Size(s: Size) -> Size {
+    s
+}
+
+//# b.rok
+fn elsewhere(x: i64) -> i64 {
+    x * 2
+}
+
+fn area(s: Size) -> i64 {
+    s.width * s.height
+}

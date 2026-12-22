@@ -9,6 +9,11 @@ repository = "https://github.com/tinkworks/rok"
 publish = false
 
 [[bench]]
+name = "check"
+path = "bench/check.rs"
+harness = false
+
+[[bench]]
 name = "codegen"
 path = "bench/codegen.rs"
 harness = false
@@ -16,6 +21,11 @@ harness = false
 [[bench]]
 name = "link"
 path = "bench/link.rs"
+harness = false
+
+[[bench]]
+name = "mir"
+path = "bench/mir.rs"
 harness = false
 
 [[bench]]

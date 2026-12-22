@@ -1,0 +1,29 @@
+struct P {
+    x: i64,
+}
+
+fn f(c: bool) -> i64 {
+    if c {
+        *return 1;
+//       ^^^^^^^^ R0208 `*` takes a reference, found something that never gives a value
+        &return 1;
+//      ^^^^^^^^^ R0213 this never gives a value that a reference could point to
+        &mut (return 1);
+//      ^^^^^^^^^^^^^^^ R0213 this never gives a value that a reference could point to
+        (return 1)[0];
+//       ^^^^^^^^ R0207 only arrays and slices can be indexed, found something that never gives a value
+        (return 1).x;
+//                 ^ R0105 something that never gives a value has no field `x`
+        (return 1)(2);
+//       ^^^^^^^^ R0205 only a function can be called, found something that never gives a value
+        let a = [return 1];
+//              ^^^^^^^^^^ R0211 nothing says what the elements of this array are: give the `let` a type
+        let b = [loop {}; 3];
+//              ^^^^^^^^^^^^ R0211 nothing says what the elements of this array are: give the `let` a type
+        let e = [return 1, { return 2; }][0];
+//              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ R0211 nothing says what the elements of this array are: give the `let` a type
+    }
+    let d: [i64; 1] = [return 1];
+    let g: &[bool] = &[return 1; 2];
+    1
+}

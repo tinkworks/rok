@@ -1,0 +1,22 @@
+fn f(n: i64) {
+    break;
+//  ^^^^^ R0217 `break` outside a loop
+    continue;
+//  ^^^^^^^^ R0217 `continue` outside a loop
+    if n > 0 {
+        break 1;
+//      ^^^^^^^ R0217 `break` outside a loop
+    }
+    while n > 0 {
+        break 2;
+//            ^ R0218 a `while` gives no value, so its `break` can't have one: use `loop`
+        loop {
+//      ^^^^^^ R0201 expected `()`, found an integer
+            break 3;
+        }
+    }
+//  - a loop's body gives no value
+    while true {
+        break;
+    }
+}

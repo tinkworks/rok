@@ -1,0 +1,29 @@
+struct Point {
+//     ----- defined here
+    x: i64,
+}
+
+fn total(count: i64) -> i64 {
+    let sum = cuont + 1;
+//            ^^^^^ R0101 unknown name `cuont`: did you mean `count`?
+    let again = cuont + sum;
+    let y: Pint = tootal(sum);
+//         ^^^^ R0102 unknown type `Pint`: did you mean `Point`?
+//                ^^^^^^ R0101 unknown function `tootal`: did you mean `total`?
+    let z = zebra(y) + again;
+//          ^^^^^ R0101 unknown function `zebra`
+    z.x + y.x
+}
+
+fn structs(p: Pointt, q: i32, r: Vec) -> f64 {
+//            ^^^^^^ R0102 unknown type `Pointt`: did you mean `Point`?
+//                       ^^^ R0102 there is no type `i32` yet: the built-in types are `i64`, `u64`, `bool`
+//                               ^^^ R0102 there is no type `Vec` yet: the built-in types are `i64`, `u64`, `bool`
+//                                       ^^^ R0102 there is no type `f64` yet: the built-in types are `i64`, `u64`, `bool`
+    let v = Point(1);
+//          ^^^^^ R0101 `Point` is a struct, not a value: write `Point { … }`
+    let w = Paint { x: missing };
+//          ^^^^^ R0102 unknown type `Paint`: did you mean `Point`?
+//                     ^^^^^^^ R0101 unknown name `missing`
+    v
+}
