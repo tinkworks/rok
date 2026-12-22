@@ -1,0 +1,194 @@
+OpCapability Shader
+OpCapability Float16
+OpCapability Float64
+OpCapability Int64
+OpCapability Int16
+OpCapability Int8
+OpCapability StorageBuffer16BitAccess
+OpCapability StoragePushConstant16
+OpCapability StorageBuffer8BitAccess
+OpCapability StoragePushConstant8
+OpCapability DenormPreserve
+OpCapability SignedZeroInfNanPreserve
+OpCapability RoundingModeRTE
+OpExtension "SPV_KHR_8bit_storage"
+OpExtension "SPV_KHR_float_controls"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %56 "rest" %60 %102
+OpExecutionMode %56 LocalSize 4 2 1
+OpExecutionMode %56 DenormPreserve 32
+OpExecutionMode %56 SignedZeroInfNanPreserve 32
+OpExecutionMode %56 RoundingModeRTE 32
+OpExecutionMode %56 RoundingModeRTE 64
+OpDecorate %10 ArrayStride 4
+OpMemberDecorate %11 0 Offset 0
+OpMemberDecorate %11 1 Offset 2
+OpMemberDecorate %11 2 Offset 4
+OpMemberDecorate %11 3 Offset 8
+OpMemberDecorate %11 4 Offset 16
+OpMemberDecorate %11 5 Offset 32
+OpDecorate %12 ArrayStride 48
+OpMemberDecorate %13 0 Offset 0
+OpDecorate %13 Block
+OpDecorate %15 DescriptorSet 1
+OpDecorate %15 Binding 0
+OpDecorate %16 ArrayStride 2
+OpMemberDecorate %17 0 Offset 0
+OpDecorate %17 Block
+OpDecorate %19 DescriptorSet 1
+OpDecorate %19 Binding 1
+OpMemberDecorate %20 0 Offset 0
+OpMemberDecorate %20 1 Offset 2
+OpMemberDecorate %20 2 Offset 8
+OpDecorate %20 Block
+OpDecorate %60 BuiltIn GlobalInvocationId
+OpDecorate %102 BuiltIn LocalInvocationIndex
+OpDecorate %97 NoContraction
+OpDecorate %110 NoContraction
+%1 = OpTypeInt 8 0
+%2 = OpTypeInt 16 0
+%3 = OpTypeInt 32 0
+%4 = OpTypeInt 64 0
+%5 = OpTypeFloat 16
+%6 = OpTypeFloat 32
+%7 = OpTypeFloat 64
+%8 = OpTypeVector %6 4
+%9 = OpConstant %3 4
+%10 = OpTypeArray %6 %9
+%11 = OpTypeStruct %1 %2 %3 %4 %10 %8
+%12 = OpTypeRuntimeArray %11
+%13 = OpTypeStruct %12
+%14 = OpTypePointer StorageBuffer %13
+%15 = OpVariable %14 StorageBuffer
+%16 = OpTypeRuntimeArray %5
+%17 = OpTypeStruct %16
+%18 = OpTypePointer StorageBuffer %17
+%19 = OpVariable %18 StorageBuffer
+%20 = OpTypeStruct %1 %2 %7
+%21 = OpTypePointer PushConstant %20
+%22 = OpVariable %21 PushConstant
+%23 = OpTypeStruct %3 %8
+%24 = OpConstant %3 2
+%25 = OpTypeArray %23 %24
+%26 = OpTypePointer Workgroup %25
+%27 = OpVariable %26 Workgroup
+%28 = OpTypeFunction %6 %6 %6
+%33 = OpTypePointer Function %3
+%35 = OpConstant %3 0
+%36 = OpConstant %3 1
+%37 = OpConstant %3 10
+%44 = OpTypeBool
+%54 = OpTypeVoid
+%55 = OpTypeFunction %54
+%58 = OpTypeVector %3 3
+%59 = OpTypePointer Input %58
+%60 = OpVariable %59 Input
+%67 = OpTypePointer StorageBuffer %1
+%70 = OpConstant %1 0
+%71 = OpConstant %1 1
+%75 = OpTypePointer StorageBuffer %2
+%79 = OpConstant %3 3
+%80 = OpTypePointer StorageBuffer %4
+%86 = OpTypePointer StorageBuffer %6
+%91 = OpTypePointer StorageBuffer %5
+%93 = OpTypePointer PushConstant %7
+%101 = OpTypePointer Input %3
+%102 = OpVariable %101 Input
+%106 = OpConstant %3 5
+%107 = OpTypePointer StorageBuffer %8
+%111 = OpTypePointer Workgroup %8
+%115 = OpConstant %3 328
+%29 = OpFunction %6 None %28
+%30 = OpFunctionParameter %6
+%31 = OpFunctionParameter %6
+%32 = OpLabel
+%34 = OpVariable %33 Function
+OpStore %34 %35
+OpBranch %38
+%38 = OpLabel
+OpLoopMerge %41 %40 None
+OpBranch %39
+%39 = OpLabel
+%42 = OpLoad %3 %34
+%43 = OpBitwiseAnd %3 %42 %36
+%45 = OpIEqual %44 %43 %35
+OpSelectionMerge %47 None
+OpBranchConditional %45 %46 %47
+%46 = OpLabel
+OpBranch %40
+%47 = OpLabel
+%48 = OpUGreaterThan %44 %42 %37
+OpSelectionMerge %50 None
+OpBranchConditional %48 %49 %50
+%49 = OpLabel
+%51 = OpFMul %6 %30 %31
+OpReturnValue %51
+%50 = OpLabel
+OpBranch %40
+%40 = OpLabel
+%52 = OpLoad %3 %34
+%53 = OpIAdd %3 %52 %36
+OpStore %34 %53
+OpBranch %38
+%41 = OpLabel
+OpUnreachable
+OpFunctionEnd
+%56 = OpFunction %54 None %55
+%57 = OpLabel
+%61 = OpLoad %58 %60
+%62 = OpCompositeExtract %3 %61 0
+%63 = OpArrayLength %3 %15 0
+%64 = OpUGreaterThanEqual %44 %62 %63
+OpSelectionMerge %66 None
+OpBranchConditional %64 %65 %66
+%65 = OpLabel
+OpReturn
+%66 = OpLabel
+%68 = OpAccessChain %67 %15 %35 %62 %35
+%69 = OpLoad %1 %68
+%72 = OpINotEqual %44 %69 %70
+%73 = OpLogicalNot %44 %72
+%74 = OpSelect %1 %73 %71 %70
+OpStore %68 %74
+%76 = OpAccessChain %75 %15 %35 %62 %36
+%77 = OpLoad %2 %76
+%78 = OpSConvert %4 %77
+%81 = OpAccessChain %80 %15 %35 %62 %79
+%82 = OpLoad %4 %81
+%83 = OpISub %4 %82 %78
+%84 = OpSNegate %4 %83
+OpStore %81 %84
+%85 = OpUConvert %2 %84
+OpStore %76 %85
+%87 = OpAccessChain %86 %15 %35 %62 %9 %78
+%88 = OpLoad %6 %87
+%89 = OpFunctionCall %6 %29 %88 %88
+OpStore %87 %89
+%90 = OpFConvert %5 %89
+%92 = OpAccessChain %91 %19 %35 %62
+OpStore %92 %90
+%94 = OpAccessChain %93 %22 %24
+%95 = OpLoad %7 %94
+%96 = OpFConvert %7 %89
+%97 = OpFDiv %7 %96 %95
+%98 = OpFUnordNotEqual %44 %97 %95
+%99 = OpBitcast %4 %97
+%100 = OpConvertSToF %6 %99
+%103 = OpLoad %3 %102
+%104 = OpBitwiseAnd %3 %103 %36
+%105 = OpCompositeConstruct %8 %88 %89 %100 %100
+%108 = OpAccessChain %107 %15 %35 %62 %106
+%109 = OpLoad %8 %108
+%110 = OpFSub %8 %105 %109
+%112 = OpAccessChain %111 %27 %104 %36
+OpSelectionMerge %114 None
+OpBranchConditional %98 %113 %114
+%113 = OpLabel
+OpStore %112 %110
+OpBranch %114
+%114 = OpLabel
+OpControlBarrier %24 %24 %115
+%116 = OpLoad %8 %112
+OpStore %108 %116
+OpReturn
+OpFunctionEnd

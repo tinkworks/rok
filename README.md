@@ -7,4 +7,5 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
 - [The formatter, `rok fmt`](docs/fmt.md)
 - [The query core](docs/query.md)
 - [The linker](docs/link.md)
+- [SPIR-V, for Vulkan](docs/spirv.md)
 - [Benchmarks and the rustc baseline](bench/README.md)

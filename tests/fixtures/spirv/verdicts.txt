@@ -1,0 +1,27 @@
+5893f4f8e2f96cacba6c466a4115a8b0 valid   add
+c7c73e2148df868c074c2e6350aec7b0 valid   find
+8fbbe05002d6e1425547e224c458af37 valid   sum
+2d6809a7d92385884459da85fde5f161 valid   rest
+6f683d024243c91c560b4ddfd3e2cef8 invalid rest, a missing capability
+769ae83f23b335962d8b5eb61fd4f958 invalid rest, a missing extension
+048d1cc3fb9977a33e94532cfe1a84d3 invalid add, a type declared twice
+7d0ed955a5ae17722f9ca3f94f80ba8e invalid add, no stride
+a477002e6e94b20550e9db4b422e6c56 invalid add, no offset
+d95d1b6df669712195c3a5c691b38b8c invalid find, an offset between two words
+99da1e1875717ef138ab48a7a05f99f9 invalid find, fields on top of each other
+d9fc7cd455e57b8cd5997610b66577ec invalid add, no descriptor set
+81bd4e10397c1c0b0ce3ee7daed1adaf invalid add, no block
+1f888e7fc787492ca69dd1bdf91993c9 invalid add, an input the kernel doesn't list
+746c6d19a821af62fc1166f50d3cecc2 invalid add, a condition without a merge
+9d4f48dbb55e1571d70b40f8e65b4d48 invalid find, a loop without a merge
+d41360b9179c91db1d20483cbb0f1530 invalid find, a way back from the middle of a loop
+3f4cbf88b8e4647065ad4e91c7d29918 invalid sum, a branch into another region
+210d6f3e327d5ff05ee73adeb8e19f44 invalid sum, a value from one side of a condition
+7d76519efa1d3a17fafe5d5c3297ca1c invalid add, a value before it is made
+d4b8b466a5ff25b4733799bec6f85e57 invalid add, a float added as an int
+a19abd4b742aad27791cac0dd9452b11 invalid add, a comparison that gives no bool
+960aa72ecb84291b7951ac503b8d384f invalid add, a write to push constants
+8c318cbecf87d5a47589d8bd55d61198 invalid rest, a function that calls itself
+f99f6e37f7e84d735f085936ec7875b3 invalid add, a block that doesn't end
+051dcc94a3da4148e72e78d5956b9c45 invalid find, a variable after other code
+f719e5d14666e241744d8e622c1898ed invalid sum, a barrier for the whole device

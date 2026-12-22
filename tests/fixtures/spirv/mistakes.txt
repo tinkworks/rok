@@ -1,0 +1,23 @@
+a missing capability: a capability is missing
+a missing extension: an extension is missing, or isn't needed
+a type declared twice: a type declared twice
+no stride: a type made of parts that don't fit, or laid out as Vulkan doesn't allow
+no offset: a type made of parts that don't fit, or laid out as Vulkan doesn't allow
+an offset between two words: a type made of parts that don't fit, or laid out as Vulkan doesn't allow
+fields on top of each other: a type made of parts that don't fit, or laid out as Vulkan doesn't allow
+no descriptor set: a variable that doesn't fit its memory
+no block: a type made of parts that don't fit, or laid out as Vulkan doesn't allow
+an input the kernel doesn't list: the kernel doesn't list its inputs
+a condition without a merge: a condition without a merge
+a loop without a merge: a branch that leaves its region in a way SPIR-V doesn't have
+a way back from the middle of a loop: a branch that leaves its region in a way SPIR-V doesn't have
+a branch into another region: a merge block that isn't its own, or that something else leads to
+a value from one side of a condition: a value that isn't made on every way here
+a value before it is made: a value that isn't made on every way here
+a float added as an int: operands that don't fit the instruction
+a comparison that gives no bool: operands that don't fit the instruction
+a write to push constants: operands that don't fit the instruction
+a function that calls itself: a value that isn't made on every way here
+a block that doesn't end: a block that doesn't end
+a variable after other code: a variable that isn't at the start of its function
+a barrier for the whole device: operands that don't fit the instruction
