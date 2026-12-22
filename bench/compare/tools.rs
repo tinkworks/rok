@@ -21,6 +21,7 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
             version: version.clone(),
             language: Language::Rust,
             compile: base.iter().chain(flags).map(|&a| a.to_owned()).collect(),
+            env: vec![],
             incremental,
             missing,
             hidden: vec![("<sysroot>", sysroot.clone())],
@@ -43,29 +44,29 @@ pub(crate) fn all(rok_path: Option<&Path>) -> Result<Vec<Tool>, String> {
     Ok(tools)
 }
 
-/// rok, from `path` or as cargo built it. Once `rok build` works here, a program it can't compile is a failure and not a
-/// gap. An option it doesn't have yet is left out, and a release build without one is "not yet".
+/// rok, from `path` or as cargo built it. Where `rok build` works, a program it can't compile is a failure and not a gap.
 fn rok(path: Option<&Path>) -> Result<[Tool; 2], String> {
     let rok = path.map_or_else(|| env!("CARGO_BIN_EXE_rok").to_owned(), |p| p.display().to_string());
     let mut version = answer(&[&rok, "--version"]).ok_or_else(|| format!("{rok} is no rok"))?;
     if path.is_some() {
         version.push_str(", given with --rok");
     }
-    let works = builds(&rok)?;
-    let help = if works { answer(&[&rok, "help", "build"]) } else { None };
-    let has = |option: &str| help.as_ref().is_some_and(|h| h.split_whitespace().any(|word| word == option));
-    let cache: &[&str] = if has("--cache") { &["--cache", "{cache}"] } else { &[] };
-    let tool = |name: &str, options: &[&str], exists: bool| Tool {
+    let no_back_end = (!builds(&rok)?).then_some(Gap::NotYet("no back end for this system"));
+    let release = answer(&[&rok, "help", "build"]).is_some_and(|help| help.split_whitespace().any(|word| word == "--release"));
+    let no_release = no_back_end.clone().or((!release).then_some(Gap::NotYet("no release build")));
+    let tool = |name: &str, options: &[&str], missing| Tool {
         name: name.to_owned(),
         version: version.clone(),
         language: Language::Rok,
-        compile: [&["<rok>", "build", "{src}", "-o", "{out}"], cache, options].concat().into_iter().map(str::to_owned).collect(),
+        compile: [&["<rok>", "build", "{src}", "-o", "{out}"], options].concat().into_iter().map(str::to_owned).collect(),
+        // docs/cache.md. No command uses it yet, and without it the user's own would make a cold build warm, once one does.
+        env: vec![("ROK_CACHE", "{cache}")],
         // Without a cache an edit costs a whole build, and that is what its user waits for.
         incremental: true,
-        missing: (!exists).then_some(Gap::NotYet),
+        missing,
         hidden: vec![("<rok>", rok.clone())],
     };
-    Ok([tool("rok", &[], works), tool("rok release", &["--release"], has("--release"))])
+    Ok([tool("rok", &[], no_back_end), tool("rok release", &["--release"], no_release)])
 }
 
 /// Whether `rok build` can make programs here at all. If not, it says so with a status of its own (docs/cli.md).

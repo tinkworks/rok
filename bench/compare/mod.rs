@@ -23,8 +23,8 @@ pub(crate) enum Language {
 /// Why there is no number. Never a number in its place.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Gap {
-    /// It can't be done yet, by a compiler that is still being built.
-    NotYet,
+    /// It can't be done yet, by a compiler that is still being built, and what is missing.
+    NotYet(&'static str),
     NotInstalled,
     /// It was tried and went wrong: the whole run then exits with an error.
     Failed(String),
@@ -39,6 +39,8 @@ pub(crate) struct Tool {
     /// folder for what may be reused. "Edit and rebuild" is the same command with the cache kept, and "run
     /// that" is `{out}` itself.
     pub(crate) compile: Vec<String>,
+    /// What its commands get in their environment besides `process::ENVIRONMENT`. `{cache}` is filled in here too.
+    pub(crate) env: Vec<(&'static str, &'static str)>,
     /// It keeps something between builds, so a build after an edit is worth timing.
     pub(crate) incremental: bool,
     pub(crate) missing: Option<Gap>,
@@ -58,6 +60,7 @@ pub(crate) struct Plan {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Metric {
     Compile,
+    Warm,
     Edit,
     EditToOutput,
     Run,
@@ -65,6 +68,14 @@ pub(crate) enum Metric {
     Stripped,
     CompileMemory,
     RunMemory,
+}
+
+impl Tool {
+    /// The command as people read it, with what it gets in its environment.
+    pub(crate) fn shown(&self) -> String {
+        let env = self.env.iter().map(|(name, value)| format!("{name}={value}"));
+        env.chain(self.compile.iter().cloned()).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// One program, one tool, one metric: every sample in the order taken, in ms or bytes.
@@ -127,8 +138,17 @@ fn measure_program(plan: &Plan, program: &Program, jobs: &mut [Job], rows: &mut 
         sample(Metric::RunMemory, MEMORY_RUNS, &|| job.memory(Metric::RunMemory));
         sample(Metric::CompileMemory, MEMORY_RUNS, &|| job.memory(Metric::CompileMemory));
     }
-    let Some(edit) = &program.edit else { return };
     all.retain(|job| job.tool.incremental);
+    // The last cold build has filled the cache, if the compiler keeps anything.
+    let (mut keep, nothing): (Vec<&mut Job>, Vec<&mut Job>) =
+        all.iter_mut().map(|job| &mut **job).partition(|job| job.gap.is_some() || job.kept());
+    for job in nothing {
+        add(job.index, Metric::Warm, Err(Gap::NotYet("it keeps nothing between builds")));
+    }
+    for (tool, samples) in rounds(&mut keep, count, |job, _| Ok(job.build(&job.command())?.elapsed)) {
+        add(tool, Metric::Warm, samples.map(|s| ms(&s[plan.warmups..])));
+    }
+    let Some(edit) = &program.edit else { return };
     let mut version = edit(0);
     let mut of = 0;
     let results = rounds(&mut all, count, |job, n| {
@@ -232,17 +252,25 @@ impl<'t> Job<'t> {
         )
     }
 
-    fn command(&self) -> Vec<String> {
+    fn fill(&self, arg: &str) -> String {
         let path = |p: &Path| p.display().to_string();
-        let fill =
-            |arg: &str| arg.replace("{src}", &path(&self.src)).replace("{out}", &path(&self.out)).replace("{cache}", &path(&self.cache));
-        let real = |arg: String| self.tool.hidden.iter().fold(arg, |arg, (name, path)| arg.replace(name, path));
-        self.tool.compile.iter().map(|arg| fill(&real(arg.clone()))).collect()
+        arg.replace("{src}", &path(&self.src)).replace("{out}", &path(&self.out)).replace("{cache}", &path(&self.cache))
+    }
+
+    fn command(&self) -> Vec<String> {
+        let real = |arg: &String| self.tool.hidden.iter().fold(arg.clone(), |arg, (name, path)| arg.replace(name, path));
+        self.tool.compile.iter().map(|arg| self.fill(&real(arg))).collect()
+    }
+
+    /// Whether the compiler has put anything in its cache.
+    fn kept(&self) -> bool {
+        fs::read_dir(&self.cache).is_ok_and(|mut files| files.next().is_some())
     }
 
     /// Runs a command. What it says when it fails goes in the results, so no path of this machine may be in it.
     fn start(&self, command: &[String]) -> Result<Done, String> {
-        self.runner.run(command).map_err(|e| {
+        let env: Vec<_> = self.tool.env.iter().map(|&(name, value)| (name.to_owned(), self.fill(value))).collect();
+        self.runner.run(command, &env).map_err(|e| {
             let e = e.replace(&self.dir.display().to_string(), "<work>");
             self.tool.hidden.iter().fold(e, |e, (name, path)| e.replace(path, name))
         })

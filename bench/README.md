@@ -218,7 +218,7 @@ printed without looking for the lists and operators in it.
 
 ## rok against rustc
 
-`cargo bench --bench compare` times rustc, and rok once it can compile, on six programs: compile, rebuild after an edit, run,
+`cargo bench --bench compare` times rok and rustc on six programs: compile, rebuild after an edit, run,
 size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
 
 ## rustc baseline

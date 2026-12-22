@@ -63,12 +63,13 @@ impl Runner {
         Ok(Self { limit, guard, groups })
     }
 
-    /// Runs `command` with `ENVIRONMENT` only. An exit status other than 0, and one that hangs for the limit, are errors.
-    pub(crate) fn run(&self, command: &[String]) -> Result<Done, String> {
+    /// Runs `command` with `ENVIRONMENT` and `more` only. An exit status other than 0, and one that hangs for the limit, are errors.
+    pub(crate) fn run(&self, command: &[String], more: &[(String, String)]) -> Result<Done, String> {
         let (program, args) = command.split_first().ok_or("an empty command")?;
         let mut command = Command::new(program);
         command.args(args).env_clear();
         command.envs(ENVIRONMENT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        command.envs(more.iter().map(|(name, value)| (name, value)));
         let done = run(program, &mut command, self.limit, |group| self.tell(&group.to_string()));
         self.tell("");
         done

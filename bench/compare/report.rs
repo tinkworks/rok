@@ -19,13 +19,23 @@ pub(crate) struct Context {
 }
 
 impl Metric {
-    const ALL: [Self; 8] =
-        [Self::Compile, Self::Edit, Self::EditToOutput, Self::Run, Self::Size, Self::Stripped, Self::CompileMemory, Self::RunMemory];
+    const ALL: [Self; 9] = [
+        Self::Compile,
+        Self::Warm,
+        Self::Edit,
+        Self::EditToOutput,
+        Self::Run,
+        Self::Size,
+        Self::Stripped,
+        Self::CompileMemory,
+        Self::RunMemory,
+    ];
 
     /// Its heading, its name in the files, and its unit there.
     fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Compile => ("Cold compile to a runnable file", "compile", "ms"),
+            Self::Warm => ("The same command again, nothing changed", "warm", "ms"),
             Self::Edit => ("Compile after editing one function's body", "edit", "ms"),
             Self::EditToOutput => ("The same, and the new program's first run to its end", "edit to output", "ms"),
             Self::Run => ("Run (for `hello`, this is start-up)", "run", "ms"),
@@ -59,7 +69,7 @@ impl Context {
 
 fn gap(gap: &Gap) -> String {
     match gap {
-        Gap::NotYet => "not yet".to_owned(),
+        Gap::NotYet(why) => format!("not yet: {why}"),
         Gap::NotInstalled => "not installed".to_owned(),
         Gap::Failed(why) => format!("failed: {}", why.replace('|', "\\|").replace('\n', " ")),
     }
@@ -111,7 +121,7 @@ pub(crate) fn markdown(context: &Context, tools: &[Tool], rows: &[Row]) -> Strin
         writeln!(out, "{warning}\n").expect("a String");
     }
     for tool in tools {
-        writeln!(out, "- {}: `{}`, {}", tool.name, tool.compile.join(" "), tool.version).expect("a String");
+        writeln!(out, "- {}: `{}`, {}", tool.name, tool.shown(), tool.version).expect("a String");
     }
     for metric in Metric::ALL {
         let of: Vec<&Row> = rows.iter().filter(|r| r.metric == metric).collect();
@@ -156,9 +166,9 @@ fn metric_name(tools: &[Tool], row: &Row) -> String {
 pub(crate) fn samples_json(context: &Context, tools: &[Tool], rows: &[Row]) -> String {
     let Context { machine, date, commit, warmups, runs, load } = context;
     let load = load.map_or_else(|| "null".to_owned(), |(low, high)| format!("[{low}, {high}]"));
-    let tools_json = tools.iter().map(|t| {
-        format!("    {{ \"name\": {}, \"version\": {}, \"command\": {} }}", quote(&t.name), quote(&t.version), quote(&t.compile.join(" ")))
-    });
+    let tools_json = tools
+        .iter()
+        .map(|t| format!("    {{ \"name\": {}, \"version\": {}, \"command\": {} }}", quote(&t.name), quote(&t.version), quote(&t.shown())));
     let rows_json = rows.iter().map(|row| {
         let unit = row.metric.names().2;
         let result = match &row.samples {

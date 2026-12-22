@@ -36,6 +36,7 @@ fn tool(name: &str, script: &str) -> Tool {
         version: "1.0".to_owned(),
         language: Language::Rust,
         compile: ["sh", "-c", script, "sh", "{src}", "{out}", "{cache}"].map(str::to_owned).to_vec(),
+        env: vec![],
         incremental: false,
         missing: None,
         hidden: vec![],
@@ -141,7 +142,7 @@ fn warm_ups_are_dropped_and_only_an_edit_finds_the_cache() {
     let mut heard = Vec::new();
     let rows = measure(&plan(&dir), &[program(true)], &tools, |name| heard.push(name.to_owned())).unwrap();
     assert_eq!(heard, ["fake"]);
-    for metric in [Metric::Compile, Metric::Run, Metric::Edit, Metric::EditToOutput] {
+    for metric in [Metric::Compile, Metric::Run, Metric::Warm, Metric::Edit, Metric::EditToOutput] {
         let samples = samples(&rows, 0, metric).as_ref().unwrap();
         assert_eq!(samples.len(), 3, "{metric:?}");
         assert!(samples.iter().all(|&s| s > 0.0));
@@ -154,7 +155,7 @@ fn warm_ups_are_dropped_and_only_an_edit_finds_the_cache() {
 
     let log = fs::read_to_string(log).unwrap();
     let memory = if Path::new("/usr/bin/time").exists() { 3 } else { 0 };
-    assert_eq!(log, "empty none\n".repeat(5 + memory) + &"kept old\n".repeat(5));
+    assert_eq!(log, "empty none\n".repeat(5 + memory) + &"kept old\n".repeat(5 + 5));
     assert!(!dir.join("work").exists(), "the work folder was left behind");
 }
 
@@ -172,6 +173,7 @@ fn an_edit_that_changes_nothing_gives_no_time() {
     let script = format!("test -e \"$2\" || {{ {COPY}; }}");
     let tools = [Tool { incremental: true, ..tool("stale", &script) }];
     let rows = measure(&plan(&dir), &[program(true)], &tools, |_| {}).unwrap();
+    assert_eq!(samples(&rows, 0, Metric::Warm), &Err(Gap::NotYet("it keeps nothing between builds")));
     assert!(samples(&rows, 0, Metric::Run).is_ok());
     let wrong = Err(Gap::Failed(r#"wrong output: "42\n" instead of "edit 0\n""#.to_owned()));
     assert_eq!(samples(&rows, 0, Metric::Edit), &wrong);
@@ -193,7 +195,7 @@ fn a_command_that_hangs_is_stopped_with_what_it_started() {
     let runner = Runner::new(Duration::from_millis(200), &scratch("hangs").join("work")).unwrap();
     // The process in the background holds the output open: if it were left alive, `run` would say so.
     let argv = ["sh", "-c", "sleep 1000 & sleep 1000"].map(str::to_owned);
-    assert_eq!(runner.run(&argv).err().unwrap(), "still running after 200ms");
+    assert_eq!(runner.run(&argv, &[]).err().unwrap(), "still running after 200ms");
 }
 
 /// Set for `measures_a_compiler_that_hangs` by the test that starts it.
@@ -239,11 +241,11 @@ fn a_timed_command_sees_only_the_named_part_of_the_environment() {
     // Cargo sets this for every test, as a build queue sets MAKEFLAGS.
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
     let runner = Runner::new(Duration::from_secs(20), &scratch("environment").join("work")).unwrap();
-    let done = runner.run(&["/usr/bin/env".to_owned()]).unwrap();
+    let done = runner.run(&["/usr/bin/env".to_owned()], &[("MORE".to_owned(), "1".to_owned())]).unwrap();
     let seen = String::from_utf8(done.stdout).unwrap();
     let names: Vec<&str> = seen.lines().filter_map(|l| Some(l.split_once('=')?.0)).collect();
-    assert!(names.contains(&"PATH"), "{seen}");
-    assert!(names.iter().all(|n| ENVIRONMENT.contains(n) || n.starts_with("__CF")), "{seen}");
+    assert!(names.contains(&"PATH") && names.contains(&"MORE"), "{seen}");
+    assert!(names.iter().all(|n| ENVIRONMENT.contains(n) || *n == "MORE" || n.starts_with("__CF")), "{seen}");
 }
 
 #[test]
@@ -279,10 +281,10 @@ fn a_missing_compiler_is_never_started() {
     let marker = dir.join("started");
     let script = format!("touch '{}'", marker.display());
     let missing = |gap| Tool { incremental: true, missing: Some(gap), language: Language::Rok, ..tool("none", &script) };
-    let tools = [missing(Gap::NotYet), missing(Gap::NotInstalled)];
+    let tools = [missing(Gap::NotYet("no x")), missing(Gap::NotInstalled)];
     let rows = measure(&plan(&dir), &[program(true)], &tools, |_| {}).unwrap();
-    assert_eq!(rows.len(), 16);
-    assert!(rows.iter().all(|r| r.samples == Err(if r.tool == 0 { Gap::NotYet } else { Gap::NotInstalled })));
+    assert_eq!(rows.len(), 18);
+    assert!(rows.iter().all(|r| r.samples == Err(if r.tool == 0 { Gap::NotYet("no x") } else { Gap::NotInstalled })));
     assert!(!marker.exists());
 }
 
@@ -297,19 +299,19 @@ fn reports_hold_every_sample_and_no_number_for_a_gap() {
     let tools = [tool("a", COPY), tool("b", COPY)];
     let rows = [
         row(0, Metric::Compile, Ok(vec![90.0, 85.06, 100.4])),
-        row(1, Metric::Compile, Err(Gap::NotYet)),
+        row(1, Metric::Compile, Err(Gap::NotYet("no x"))),
         row(0, Metric::Size, Ok(vec![497_000.0])),
         row(1, Metric::Size, Err(Gap::Failed("a | b".to_owned()))),
         row(1, Metric::Edit, Err(Gap::NotInstalled)),
     ];
     let table = markdown(&context(1.5), &tools, &rows);
-    assert!(table.contains("| Program | a | b |\n|---|---|---|\n| fib | 90.0 ms (85.1 to 100) | not yet |\n"), "{table}");
+    assert!(table.contains("| Program | a | b |\n|---|---|---|\n| fib | 90.0 ms (85.1 to 100) | not yet: no x |\n"), "{table}");
     assert!(table.contains("| fib | 497 kB | failed: a \\| b |\n"), "{table}");
     assert!(table.contains("| Program | b |\n|---|---|\n| fib | not installed |\n"), "{table}");
 
     let json = samples_json(&context(1.5), &tools, &rows);
     assert!(json.contains(r#"{ "name": "fib / a / compile", "unit": "ms", "samples": [90.0000, 85.0600, 100.4000] }"#), "{json}");
-    assert!(json.contains(r#"{ "name": "fib / b / compile", "unit": "ms", "missing": "not yet" }"#), "{json}");
+    assert!(json.contains(r#"{ "name": "fib / b / compile", "unit": "ms", "missing": "not yet: no x" }"#), "{json}");
 
     let could_use = r#""compiler": { "cpus": 16, "jobserver": null, "environment": ["DEVELOPER_DIR", "HOME", "PATH", "TMPDIR"] }"#;
     assert!(json.contains(could_use), "{json}");
