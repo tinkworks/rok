@@ -111,14 +111,14 @@ shared the machine, so the medians spread:
 | 8 | 1.59 to 1.93 ms | 1.69 to 2.25 ms | 1.29 to 1.69 | 0.38 to 0.51 |
 | 16 | 1.35 to 1.65 ms | 1.46 to 2.07 ms | 1.63 to 1.76 | 0.33 to 0.46 |
 
-**The goal, by how it is read:** both on one thread against the parse on one: not met, 1.75. Both against the parse on
-as many threads: not met, mostly 1.6 to 1.7. Both on two threads or more against the parse on one: met. Formatting alone
-against the parse: met, 0.75, but that was so before (1.3).
+**The goal is met on several threads**, which is how the owner reads the speed goals: from two threads on, both take 0.98 to
+1.16 times the parse on one thread or less, when that many cores are free. On one thread it is not met, at 1.75 to
+1.86, nor against the parse on as many threads, mostly 1.6 to 1.7.
 
 Where the time of one thread goes, by timing each part (load 8 to 23): 0.9 ms to mark the tokens from the
 nodes, 1.0 ms to look at the space before each token, and 1.3 ms for the rest: starting lines, printing those that
 change, and copying. It is instructions, about 6 a cycle, not cache misses: a 16 KiB text takes about as long a token.
-One thread would need another 1 ms less.
+To meet it on one thread would take another 1 ms less.
 
 No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
 same machine and command, 2026-12-21 20:48 UTC, load 5 to 9), the second 5.6 ms: the space between two tokens

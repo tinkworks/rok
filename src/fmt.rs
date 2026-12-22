@@ -22,6 +22,9 @@ use crate::syntax::{self, Diagnostic, Kind, NodeId, Span, TooLarge, Tree};
 /// The widest a line may be, in characters, before it is broken where it can be.
 pub const WIDTH: usize = 100;
 
+/// Some editors write it at the start of a UTF-8 file.
+const BYTE_ORDER_MARK: char = '\u{FEFF}';
+
 const INDENT: &str = "    ";
 /// A blank line and the indentation of the next: a line break and `n` levels are a part of it.
 const BREAKS: &str = "\n\n                                                              ";
@@ -60,10 +63,22 @@ pub fn format_tree(tree: &Tree, text: &str) -> Result<String, Error> {
 }
 
 /// Parses and formats a whole file as [`format()`] does, on up to `threads` threads, the caller's included.
-/// The result is the same for any number.
+/// The result is the same for any number. A byte-order mark at the start of the text is left out.
 pub fn format_on(text: &str, threads: NonZeroUsize) -> Result<String, Error> {
-    let tree = syntax::parse_on(text, threads).map_err(|TooLarge| Error::TooLarge)?;
-    format_tree_on(&tree, text, threads)
+    let rest = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    let tree = syntax::parse_on(rest, threads).map_err(|TooLarge| Error::TooLarge)?;
+    format_tree_on(&tree, rest, threads).map_err(|e| match e {
+        // Places are in the text as it was given.
+        Error::Syntax(mut errors) if rest.len() < text.len() => {
+            let mark = u32::try_from(BYTE_ORDER_MARK.len_utf8()).unwrap_or(0);
+            for e in &mut errors {
+                e.span.start = e.span.start.saturating_add(mark);
+                e.span.end = e.span.end.saturating_add(mark);
+            }
+            Error::Syntax(errors)
+        }
+        e => e,
+    })
 }
 
 /// Formats a file already parsed as [`format_tree`] does, on up to `threads` threads, the caller's
@@ -711,7 +726,8 @@ impl<'a> Layout<'a> {
         let mut labels = before;
         for (kind, span) in syntax::trivia(self.text, self.tree.tokens().trivia_before(t)) {
             let piece = self.text.get(span.start as usize..span.end as usize).unwrap_or_default();
-            if kind == Kind::Whitespace {
+            // Not a comment: whitespace, or a byte-order mark in a tree that has one.
+            if !matches!(kind, Kind::LineComment | Kind::BlockComment) {
                 newlines = newlines.saturating_add(piece.bytes().filter(|&b| b == b'\n').count());
                 if newlines > 0 {
                     labels = out.len();
@@ -1921,6 +1937,29 @@ mod tests {
             "fn f() { let a = & &x; let b = t.0 .1; let c = - -x; let d = &&x; }",
             "fn f() {\n    let a = & &x;\n    let b = t.0 .1;\n    let c = - -x;\n    let d = &&x;\n}\n",
         );
+        // On a line that is otherwise right, and would be copied.
+        check("fn f() {\n    let b = t.0  .1;\n}\n", "fn f() {\n    let b = t.0 .1;\n}\n");
+    }
+
+    #[test]
+    fn spaces_after_a_comment_go_where_all_else_is_right() {
+        for end in ["  ", "\t", "\r"] {
+            check(&format!("fn f() {{\n    // c{end}\n    a;\n}}\n"), "fn f() {\n    // c\n    a;\n}\n");
+            check(&format!("fn f() {{}}\n\n// c{end}\nfn g() {{}}\n"), "fn f() {}\n\n// c\nfn g() {}\n");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_at_the_start_is_removed() {
+        check("\u{FEFF}", "");
+        check("\u{FEFF}fn f() {}\n", "fn f() {}\n");
+        check("\u{FEFF}\n// c\nfn f(){}", "// c\nfn f() {}\n");
+        // An error is where it is in the text given, and one mark is all there may be.
+        let Err(Error::Syntax(with)) = format("\u{FEFF}fn f() { let = 1; }") else { panic!("formatted") };
+        let Err(Error::Syntax(without)) = format("fn f() { let = 1; }") else { panic!("formatted") };
+        assert_eq!((with[0].span.start, with[0].span.end), (without[0].span.start + 3, without[0].span.end + 3));
+        assert!(format("\u{FEFF}\u{FEFF}fn f() {}").is_err());
+        assert!(format("fn f() {}\u{FEFF}").is_err());
     }
 
     #[test]
@@ -2241,20 +2280,26 @@ mod props {
         assert!(seen.iter().all(|&n| n > 10), "of each kind of break: {seen:?}");
     }
 
-    /// The hash of each definition of the one file, by its key. Every stage has run for it.
+    /// The hash of each definition of the one file, by its key. Every one of `STAGES` has run for it.
     fn hashes(db: &mut Db, text: &str) -> Vec<(String, ContentHash)> {
         db.set_source("a.rok", text.to_owned()).unwrap();
         let view = db.sync();
         view.check();
-        // Until names are resolved (#4), this result is the definition's hash, hashed.
-        view.items(FileId(0)).defs.iter().map(|&d| (format!("{:?}", view.def_key(d)), view.resolve(d).unwrap().0)).collect()
+        let defs = &view.items(FileId(0)).defs;
+        defs.iter()
+            .map(|&d| {
+                let _ = (view.mir(d), view.codegen(d));
+                (format!("{:?}", view.def_key(d)), view.said(QueryKind::DefForm, d))
+            })
+            .collect()
     }
 
-    /// Formatting changes no definition's hash, and after it no definition's signature, names, types or code
-    /// are worked out again. The definitions whose text changed are parsed, which is how that is found out.
+    /// What must not run again. Code generation is a placeholder so far (#6), and only shows that it isn't asked.
+    const STAGES: [QueryKind; 4] = [QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Mir, QueryKind::Codegen];
+
+    /// Formatting changes no definition's hash, and after it no definition's names, types, MIR or code are worked out again. The definitions whose text changed are parsed, which is how that is found out.
     #[test]
     fn formatting_changes_no_definitions_hash_and_nothing_is_checked_again() {
-        const STAGES: [QueryKind; 3] = [QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Codegen];
         let (mut definitions, mut parsed) = (0u64, 0u64);
         for seed in 0..cases() {
             for wide in [false, true] {

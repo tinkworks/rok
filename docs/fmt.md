@@ -35,6 +35,8 @@ fails leaves the file as it was.
   the rename: an edit in the instant between the two would still be lost. If the file holds the formatted
   text by then, another run was first, and that is no error.
 
+A byte-order mark (U+FEFF) at the start of a file is removed, so there is still one way to write a file.
+
 ## Layout
 
 - **Indent** 4 spaces, never tabs. Lines end in `\n`, with no trailing spaces; the file ends in one
@@ -206,7 +208,7 @@ elements: short ones, tables with comments and long numbers, and arguments with 
 - `fmt(fmt(x)) == fmt(x)`;
 - the tokens are the same, but for a list's trailing comma;
 - no definition's hash changes ([query.md](query.md) leaves out trivia and that comma), and after formatting
-  no definition is resolved, type-checked or compiled again, by the query engine's own counts;
+  no definition is resolved, type-checked or lowered to MIR again, by the query engine's own counts;
 - the result is the same on any number of threads;
 - the comments are the same, in the same order, but for the two changes above;
 - without comments, the result is the same whatever spaces and line breaks were between the tokens;
@@ -216,7 +218,6 @@ elements: short ones, tables with comments and long numbers, and arguments with 
 - no line over the width has a place left where it could break;
 - the result parses without an error, and a file with errors is refused, not changed.
 
-Speed, on [bench](../bench/README.md#format)'s 100,000-line program: on one thread, formatting the parsed tree
-takes about 0.75 times as long as parsing, and both together about 1.75 times. The goal (#26) is 1.5 for both:
-not met on one thread. `format_on` splits the items over threads, as the parser does, and on two both take about
-as long as the parse alone does on one; `rok fmt` doesn't use it yet.
+Speed, on [bench](../bench/README.md#format)'s 100,000-line program: `rok fmt` parses and formats a large file on
+all the cores there are. The goal (#26) is both in at most 1.5 times the parse on one thread, and is met on two threads
+or more: 1.0 to 1.2 times on two, 0.4 to 0.5 on eight, when those cores are free. On one thread it is 1.75 to 1.86.

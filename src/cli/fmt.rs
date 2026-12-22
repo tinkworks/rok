@@ -62,7 +62,7 @@ fn run(args: &Args, context: &mut Context) -> Answer {
 /// not formatted.
 fn one(path: &Path, check: bool, written: &mut BTreeSet<PathBuf>, listed: &mut Vec<String>, context: &mut Context) -> Exit {
     let Some(text) = input::read(path, context) else { return Exit::Input };
-    let formatted = match fmt::format(&text) {
+    let formatted = match fmt::format_on(&text, std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN)) {
         Ok(f) => f,
         Err(fmt::Error::Syntax(errors)) => {
             let mut source = Source::new(path, &text);
