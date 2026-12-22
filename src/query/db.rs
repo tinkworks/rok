@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use super::build_id::{BuildId, NoBuildId};
 use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
+use super::mir::Mir;
 use super::names::Names;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
@@ -23,6 +24,7 @@ use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
 use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
+use crate::lower::Lowered;
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
 /// Counts edits: a [`Db::sync`] that finds an input changed makes a new revision.
@@ -66,6 +68,8 @@ pub enum QueryKind {
     Resolve,
     /// Its typed body and everything that is wrong with it.
     TypeCheck,
+    /// Its MIR, if nothing is wrong with it.
+    Mir,
     /// Placeholder until code generation exists (#6).
     Codegen,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
@@ -87,6 +91,7 @@ impl QueryKind {
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::Mir,
         QueryKind::Codegen,
         #[cfg(test)]
         QueryKind::Names,
@@ -107,6 +112,7 @@ impl QueryKind {
             QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
+            QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
             QueryKind::Names => "names",
@@ -676,8 +682,17 @@ pub struct Shown {
     pub code: Code,
     pub main: Note,
     pub related: Vec<Note>,
-    /// The text to put in place of what is there, as its message, to make the error go away.
-    pub fix: Option<Note>,
+    pub fix: Option<ShownFix>,
+}
+
+/// What makes an error go away, all of its edits together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownFix {
+    /// What it does.
+    pub message: String,
+    /// Each with the text to put in place of what is there as its message, in the order of the file, and none in
+    /// another.
+    pub edits: Vec<Note>,
 }
 
 fn item_name<'a>(tree: &Tree, item: NodeId, text: &'a str) -> &'a str {
@@ -750,6 +765,11 @@ impl<'db> View<'db> {
         self.get::<TypeCheck>(def)
     }
 
+    /// Its MIR, or why it has none (docs/mir.md).
+    pub fn mir(self, def: DefId) -> Result<&'db Lowered, Cycle> {
+        self.get::<Mir>(def)
+    }
+
     pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
         self.get::<Codegen>(def)
     }
@@ -790,7 +810,10 @@ impl<'db> View<'db> {
             let (file, span) = self.place_span(r.def.unwrap_or(def), r.at)?;
             Some(Note { file, span, message: r.message.clone() })
         });
-        let fix = d.fix.as_ref().and_then(|f| place(f.at, f.with.clone()));
+        let fix = d.fix.as_ref().and_then(|f| {
+            let edits = f.edits.iter().map(|e| place(e.at, e.with.clone())).collect::<Option<_>>()?;
+            Some(ShownFix { message: f.message.clone(), edits })
+        });
         Some(Shown { code: d.code, main: place(d.at, message)?, related: related.collect(), fix })
     }
 
@@ -800,6 +823,16 @@ impl<'db> View<'db> {
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
             let _ = cx.get::<TypeCheck>(def);
+        });
+        defs.len()
+    }
+
+    /// Lowers every function of every file that has no error, on [`Db::set_threads`] threads. Returns how many
+    /// definitions there are.
+    pub fn lower(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            let _ = cx.get::<Mir>(def);
         });
         defs.len()
     }
