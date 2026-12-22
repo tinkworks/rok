@@ -1,7 +1,5 @@
 #![expect(clippy::arithmetic_side_effects, reason = "small numbers, and a panic fails the test")]
 
-use std::fs;
-
 use super::*;
 use crate::syntax::{Kind, Tree, parse, trivia};
 use crate::testgen::{PIECES, Rng, damaged, program};
@@ -41,7 +39,7 @@ fn edits_are_made_and_everything_else_stays() {
     let name = swap(text, "f(", "count(");
     let fixed = once(text, vec![literal.clone(), name.clone()], SAFE);
     assert_eq!(fixed.text, "fn count(n: u64) {\n    let i = 0u64; // é\n    while i < n {}\n}\n");
-    assert_eq!((fixed.applied, fixed.left, fixed.rounds), (vec![literal, name], vec![], 1));
+    assert_eq!((fixed.applied, fixed.left, fixed.rounds), (vec![name, literal], vec![], 1));
 }
 
 #[test]
@@ -56,7 +54,7 @@ fn an_insertion_may_change_the_token_it_meets() {
 #[test]
 fn no_fix_is_no_round() {
     let fixed = once("fn f() {}", vec![], SAFE);
-    assert_eq!(fixed, Fixed { text: "fn f() {}".into(), applied: vec![], left: vec![], rounds: 0 });
+    assert_eq!(fixed, Fixed { text: "fn f() {}".into(), applied: vec![], at: vec![], left: vec![], rounds: 0 });
 }
 
 #[test]
@@ -297,32 +295,77 @@ fn a_fix_that_waits_for_ones_that_undo_each_other_is_left_too() {
     assert_eq!((fixed.text.as_str(), whys(&fixed)), ("fn f() { one; }", vec![Why::Circular; 3]));
 }
 
+/// The three ways an edit can throw away a comment's words and leave a comment there.
 #[test]
-fn a_file_is_written_only_if_it_changed_and_that_was_asked() {
-    // Unit tests get no CARGO_TARGET_TMPDIR at run time: this is where it is.
-    let dir = std::env::current_exe().unwrap().ancestors().nth(3).unwrap().join("tmp/fixes-write");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("a.rok");
-    fs::write(&path, "fn a() {}").unwrap();
-    let rename = |now: &str| if now.contains('a') { vec![swap(now, "a", "b")] } else { vec![] };
-    let (fixed, written) = fix_file(&path, SAFE, false, rename).unwrap();
-    assert_eq!((fixed.text.as_str(), written), ("fn b() {}", None));
-    assert_eq!(fs::read_to_string(&path).unwrap(), "fn a() {}");
-    let (_, written) = fix_file(&path, SAFE, true, rename).unwrap();
-    assert_eq!(written, Some(fs::canonicalize(&dir).unwrap()));
-    assert_eq!(fs::read_to_string(&path).unwrap(), "fn b() {}");
-    assert_eq!(fix_file(&path, SAFE, true, rename).unwrap().1, None);
-    // Someone else's edit, made while the fixes were being found, stays.
-    let raced = fix_file(&path, SAFE, true, |now| {
-        fs::write(&path, "fn mine() {}").unwrap();
-        if now.contains('b') { vec![swap(now, "b", "c")] } else { vec![] }
-    });
-    assert!(raced.is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), "fn mine() {}");
-    fs::write(&path, [0xFF]).unwrap();
-    assert_eq!(fix_file(&path, SAFE, true, rename).unwrap_err().kind(), io::ErrorKind::InvalidData);
-    fs::remove_dir_all(&dir).unwrap();
+fn an_edit_that_crosses_the_border_of_a_comment_loses_it() {
+    for (text, old, new) in [
+        ("fn f() { g(a /* important note */ + 0); }", " important note */ + 0", "*/"),
+        ("fn f() { g(0 + /* important note */ a); }", "0 + /* important note ", "/*"),
+        ("fn f() { a; // important note\n b; }", " important note\n b", "\n c"),
+    ] {
+        let cut = vec![swap(text, old, new)];
+        let kept = once(text, cut.clone(), SAFE);
+        assert_eq!((kept.text.as_str(), whys(&kept)), (text, vec![Why::LosesComment]));
+        assert_eq!(once(text, cut, ALL).text, text.replacen(old, new, 1), "asked for, it is made");
+        // Wholly inside, up to the border, it is a change to the comment.
+        assert_eq!(once(text, vec![swap(text, " important note", "")], SAFE).left, []);
+    }
+}
+
+#[test]
+fn fixes_refused_alone_are_applied_together_in_any_order_or_in_none() {
+    let text = "fn f() { a + b; c; }";
+    let [a, b, c] = [("a", "(a"), ("b", "b)"), ("c", ")")].map(|(old, new)| swap(text, old, new));
+    let all = [&a, &b, &c];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let fixed = once(text, order.map(|i| all[i].clone()).to_vec(), SAFE);
+        assert_eq!((fixed.text.as_str(), fixed.applied), ("fn f() { (a + b); c; }", vec![a.clone(), b.clone()]), "{order:?}");
+    }
+}
+
+/// Fixes for random tokens, no two of which touch, some of them bad: the order they are given in changes nothing.
+#[test]
+fn the_order_of_fixes_that_are_apart_says_nothing() {
+    let mut rng = Rng(2901);
+    let (mut applied, mut refused) = (0, 0);
+    for seed in 0..2_000 {
+        let text = program(seed, false);
+        let old = pieces(&text, &parse(&text).unwrap());
+        let mut fixes = Vec::new();
+        let mut free = 0;
+        for &(kind, start, end) in &old {
+            if kind == Kind::Ident && start > free && fixes.len() < 6 && rng.chance(10) {
+                fixes.push(safe(vec![edit(start, end, rng.pick(&["x", "yy", "z", "(x", "x)"]))]));
+                free = end;
+            }
+        }
+        let result = |fixes: Vec<Fix>| {
+            let mut out = once(&text, fixes, SAFE);
+            out.left.sort_by_key(|l| l.fix.edits[0].span.start);
+            out
+        };
+        let first = result(fixes.clone());
+        applied += first.applied.len();
+        refused += first.left.len();
+        for _ in 0..3 {
+            for i in (1..fixes.len()).rev() {
+                fixes.swap(i, rng.below(i + 1));
+            }
+            assert_eq!(result(fixes.clone()), first, "{text:?}");
+        }
+    }
+    assert!(applied > 1000 && refused > 200, "{applied} applied, {refused} refused");
+}
+
+/// Each round moves what those before it wrote.
+#[test]
+fn it_says_where_each_fix_is_in_the_new_text() {
+    let steps = [("one", "eleven"), ("a;", "abc;"), ("eleven", "x"), ("z", "zz")];
+    let suggest = |now: &str| steps.iter().filter(|(old, _)| now.contains(old)).map(|(old, new)| swap(now, old, new)).take(1).collect();
+    let fixed = fix("fn f() { a; one; b; }", SAFE, suggest).unwrap();
+    assert_eq!((fixed.text.as_str(), fixed.rounds), ("fn f() { abc; x; b; }", 3));
+    let at: Vec<_> = fixed.at.iter().map(|s| &fixed.text[s.start as usize..s.end as usize]).collect();
+    assert_eq!(at, ["x", "abc;", "x"]);
 }
 
 /// The tokens and comments of a text with where each is, whitespace left out.

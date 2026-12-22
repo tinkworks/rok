@@ -6,8 +6,9 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{Context, Diagnostic, Edit, Exit, Fix, Related, Source};
 use crate::artifact::{ArtifactId, Artifacts, Origin};
-use crate::check::{Code, Place, SigKind, Ty};
+use crate::check::{self, BinOp, Code, ExprId, ExprKind, Place, ScalarKind, SigKind, Suggestion, Ty, TypeKind};
 use crate::codegen::arm64::runtime::{self, Rt, Used};
+use crate::fixes::{self, Fixed, Why};
 use crate::link::{Image, Options};
 use crate::lower::Refused;
 use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, ShownFix, View, symbol_name};
@@ -30,6 +31,23 @@ pub struct Program {
     paths: Vec<PathBuf>,
     /// The names the database knows them by.
     names: HashSet<String>,
+    /// Once [`Program::fix`] has run, why it left what it did.
+    left: Option<Leaving>,
+}
+
+/// Why `rok fix` left suggestions.
+enum Leaving {
+    /// All of them.
+    All(String),
+    /// Those of each file, in its text of now. It has every one that is suggested there.
+    Some(HashMap<FileId, Vec<fixes::Left>>),
+}
+
+/// A file that fixes were made in, though not on disk.
+pub(super) struct Mended {
+    pub(super) file: FileId,
+    pub(super) before: String,
+    pub(super) fixed: Fixed,
 }
 
 /// Something that is wrong with the code.
@@ -75,6 +93,103 @@ impl Program {
         &self.paths
     }
 
+    pub(super) fn path(&self, file: FileId) -> &Path {
+        &self.paths[file.0 as usize]
+    }
+
+    /// Gives a file another text.
+    pub(super) fn set(&mut self, file: FileId, text: String) {
+        let name = self.db.sync().path(file).to_string();
+        self.db.set_source(&name, text).expect("it has this name already");
+    }
+
+    /// Makes the fixes that the errors suggest, in the program's own texts. Returns the files that changed.
+    pub(super) fn fix(&mut self, options: fixes::Options, context: &Context) -> Vec<Mended> {
+        let view = self.db.sync();
+        view.check();
+        // Names are missing.
+        if view.files().iter().any(|&f| tree(view, f).is_none()) {
+            return Vec::new();
+        }
+        // If a name could mean two things, so could what the errors say of its uses. Several programs in one folder each have a
+        // `main`: that gives no `u64` and no array, so it misleads no safe fix.
+        let twice = definitions(view).find(|&def| {
+            let found = view.type_check(def).is_ok_and(|c| c.diagnostics.iter().any(|d| d.code == Code::DefinedTwice));
+            found && view.def_key(def).name != "main"
+        });
+        if let Some(def) = twice {
+            let name = view.def_key(def).name;
+            self.left =
+                Some(Leaving::All(format!("`{name}` is defined more than once, so what it means isn't sure. Is this one program?")));
+            return Vec::new();
+        }
+        // Where the syntax is wrong, what is meant isn't known.
+        let wanted = |f: &FileId| !has_syntax_errors(view, *f) && !suggestions(view, *f, &HashSet::new()).is_empty();
+        let files: Vec<FileId> = view.files().iter().copied().filter(wanted).collect();
+        let (mut mended, mut left) = (Vec::new(), HashMap::new());
+        for file in files {
+            if context.cancelled() {
+                break;
+            }
+            // `None` if the fixes made the text too large for a tree.
+            let Some((before, mut fixed)) = self.fix_file(file, options) else { continue };
+            left.insert(file, std::mem::take(&mut fixed.left));
+            if !fixed.applied.is_empty() {
+                mended.push(Mended { file, before, fixed });
+            }
+        }
+        self.left = Some(Leaving::Some(left));
+        mended
+    }
+
+    /// One file's text as it was, and what the fixes made of it.
+    fn fix_file(&mut self, file: FileId, options: fixes::Options) -> Option<(String, Fixed)> {
+        let view = self.db.sync();
+        let before = text(view, file).to_string();
+        // What type checking says of each definition of the file. Borrow checking only begins when that is nothing, so what it finds
+        // then is no error that a fix brought.
+        let errors = |view: View<'_>| -> Vec<Vec<(Code, Option<Suggestion>)>> {
+            let of = |d: &check::Diagnostic| (d.code, d.suggestion().filter(|s| s.is_safe()));
+            let defs = view.items(file).defs.iter();
+            defs.map(|&def| view.type_check(def).map_or(Vec::new(), |c| c.diagnostics.iter().map(of).collect())).collect()
+        };
+        let had = errors(view);
+        let mut held = HashSet::new();
+        loop {
+            let fixed = fixes::fix(&before, options, |now| {
+                self.set(file, now.to_string());
+                suggestions(self.db.sync(), file, &held)
+            });
+            let Ok(fixed) = fixed else {
+                self.set(file, before);
+                return None;
+            };
+            self.set(file, fixed.text.clone());
+            if options.also_unsafe {
+                return Some((before, fixed));
+            }
+            let known = held.len();
+            // In any round: the error may only show once another fix is made.
+            let said_u64 = fixed.applied.iter().any(|f| f.code == Some(Code::Mismatch.as_str()));
+            for (i, (had, has)) in had.iter().zip(&errors(self.db.sync())).enumerate() {
+                let safe: Vec<Suggestion> = had.iter().filter_map(|e| e.1).filter(|&s| !held.contains(&(i, s))).collect();
+                // Each has to take one error away, and not to put another in its place.
+                if !safe.is_empty() && has.len() + safe.len() > had.len() {
+                    held.extend(safe.iter().map(|&s| (i, s)));
+                }
+                // That a number is a `u64` is sure only if all of the definition agrees: a later use may need the `i64`, or an
+                // error that is left be about it.
+                let disagrees = || has.iter().any(|e| matches!(e.0, Code::Mismatch | Code::BadOperand | Code::LiteralOutOfRange));
+                if said_u64 && (disagrees() || counts_down(self.db.sync(), file, i)) {
+                    held.insert((i, Suggestion::SayU64));
+                }
+            }
+            if held.len() == known {
+                return Some((before, fixed));
+            }
+        }
+    }
+
     /// The program as of now, to ask of.
     pub fn view(&mut self) -> View<'_> {
         self.db.sync()
@@ -93,7 +208,7 @@ impl Program {
             context.unkept(tree.map_or(0, |tree| tree.omitted()));
         }
         let faults = faults(view, whole && exit == Exit::Done);
-        exit.max(show(view, &self.paths, &faults, context))
+        exit.max(show(view, &self.paths, self.left.as_ref(), &faults, context))
     }
 
     /// Reports what is wrong when `rok run` runs it: the program stopped at a node of a function. The answer is false if
@@ -108,7 +223,7 @@ impl Program {
         };
         let Some((def, (file, span))) = def.and_then(|d| Some((d, place(d)?))) else { return false };
         let said = format!("the program stopped in `{}`: {}", view.def_key(def).name, stop.why);
-        show(view, &self.paths, &[Fault { file, span, what: What::Said(said) }], context);
+        show(view, &self.paths, None, &[Fault { file, span, what: What::Said(said) }], context);
         true
     }
 
@@ -116,7 +231,7 @@ impl Program {
     pub(super) fn link(&mut self, name: &str, context: &mut Context) -> Result<Image, Exit> {
         let view = self.db.sync();
         link(view, name).map_err(|e| match e {
-            NoProgram::Faults(faults) => show(view, &self.paths, &faults, context),
+            NoProgram::Faults(faults) => show(view, &self.paths, None, &faults, context),
             NoProgram::NoMain => {
                 // There is a file, or there would be no program.
                 let others = self.paths.len().saturating_sub(1);
@@ -220,8 +335,8 @@ fn refused(view: View<'_>, def: DefId) -> Option<Fault> {
 }
 
 /// Reports faults, as many of each file as there is room for.
-fn show(view: View<'_>, paths: &[PathBuf], faults: &[Fault], context: &mut Context) -> Exit {
-    let mut sources = Sources { view, paths, open: HashMap::new() };
+fn show(view: View<'_>, paths: &[PathBuf], left: Option<&Leaving>, faults: &[Fault], context: &mut Context) -> Exit {
+    let mut sources = Sources { view, paths, left, open: HashMap::new() };
     for of_file in faults.chunk_by(|a, b| a.file == b.file) {
         for fault in &of_file[..context.room(of_file.len())] {
             let diagnostic = match &fault.what {
@@ -231,8 +346,9 @@ fn show(view: View<'_>, paths: &[PathBuf], faults: &[Fault], context: &mut Conte
                 What::Checked(def, nth) | What::Borrowed(def, nth) => {
                     let types = matches!(fault.what, What::Checked(..));
                     let checked = if types { view.type_check(*def) } else { view.borrow_check(*def) };
-                    match checked.ok().and_then(|c| view.show(*def, c.diagnostics.get(*nth)?)) {
-                        Some(shown) => sources.shown(shown),
+                    let found = checked.ok().and_then(|c| c.diagnostics.get(*nth));
+                    match found.and_then(|d| Some((view.show(*def, d)?, is_safe(d)))) {
+                        Some((shown, safe)) => sources.shown(shown, safe),
                         None => sources.mistake(fault),
                     }
                 }
@@ -244,10 +360,60 @@ fn show(view: View<'_>, paths: &[PathBuf], faults: &[Fault], context: &mut Conte
     if faults.is_empty() { Exit::Done } else { Exit::Source }
 }
 
+/// Whether an error has a fix that can only be what was meant.
+fn is_safe(d: &check::Diagnostic) -> bool {
+    d.suggestion().is_some_and(Suggestion::is_safe)
+}
+
+/// Whether the `i`th definition of a file takes something from a `u64`, or asks whether one is below zero. That is no type error,
+/// but the number may have been meant to go below zero.
+fn counts_down(view: View<'_>, file: FileId, i: usize) -> bool {
+    let Some(&def) = view.items(file).defs.get(i) else { return false };
+    let Ok(checked) = view.type_check(def) else { return true };
+    let Some(body) = checked.body_with_errors() else { return false };
+    let is_u64 = |e: ExprId| matches!(body.types.kind(body.expr(e).ty), TypeKind::Scalar(s) if s.kind == ScalarKind::Unsigned);
+    let is_zero = |e: ExprId| matches!(body.expr(e).kind, ExprKind::Int { value: 0, .. });
+    body.exprs().iter().any(|e| match e.kind {
+        ExprKind::AssignOp { op: BinOp::Sub, to, .. } => is_u64(to),
+        ExprKind::Binary { op, left, right } => {
+            is_u64(left)
+                && match op {
+                    BinOp::Sub => true,
+                    BinOp::Lt | BinOp::Ge => is_zero(right),
+                    BinOp::Gt | BinOp::Le => is_zero(left),
+                    _ => false,
+                }
+        }
+        _ => false,
+    })
+}
+
+/// The fixes that the errors in a file suggest, by the errors' places. Those `held`, by the number of their definition in the
+/// file, aren't safe here.
+fn suggestions(view: View<'_>, file: FileId, held: &HashSet<(usize, Suggestion)>) -> Vec<fixes::Fix> {
+    let mut found = Vec::new();
+    for (i, &def) in view.items(file).defs.iter().enumerate() {
+        let (Ok(types), Ok(borrows)) = (view.type_check(def), view.borrow_check(def)) else { continue };
+        for d in types.diagnostics.iter().chain(&borrows.diagnostics).filter(|d| d.fix.is_some()) {
+            let Some(Shown { code, main, fix: Some(ShownFix { message, edits }), .. }) = view.show(def, d) else { continue };
+            // The engine knows this file's text alone.
+            if edits.iter().any(|e| e.file != file) {
+                continue;
+            }
+            let safe = is_safe(d) && !d.suggestion().is_some_and(|s| held.contains(&(i, s)));
+            let edits = edits.into_iter().map(|n| fixes::Edit { span: n.span, replacement: n.message }).collect();
+            found.push((main.span.start, fixes::Fix { code: Some(code.as_str()), message, safe, edits }));
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, fix)| fix).collect()
+}
+
 /// The files that diagnostics show a part of.
 struct Sources<'v> {
     view: View<'v>,
     paths: &'v [PathBuf],
+    left: Option<&'v Leaving>,
     open: HashMap<FileId, Source<'v>>,
 }
 
@@ -263,17 +429,46 @@ impl<'v> Sources<'v> {
         diagnostic
     }
 
-    fn shown(&mut self, shown: Shown) -> Diagnostic {
+    /// Why `rok fix` left this fix; `None` if it didn't run.
+    fn why(&self, file: FileId, fix: &ShownFix, safe: bool) -> Option<String> {
+        let left = match self.left? {
+            Leaving::All(why) => return Some(why.clone()),
+            Leaving::Some(left) => left.get(&file).map_or(&[][..], Vec::as_slice),
+        };
+        let alike = |l: &&fixes::Left| l.fix.message == fix.message;
+        let here = |l: &&fixes::Left| l.fix.edits.first().map(|e| e.span) == fix.edits.first().map(|e| e.span);
+        // Those that undid each other have their places in another round's text.
+        let why = left.iter().filter(alike).find(here).or_else(|| left.iter().find(alike)).map(|l| l.why);
+        Some(match why {
+            Some(Why::Unsafe) if safe => {
+                "the function would still have errors or count down from a `u64`, so another fix may be meant".into()
+            }
+            Some(why) => why.to_string(),
+            None if has_syntax_errors(self.view, file) => "the file has syntax errors".into(),
+            None => "the file was left as it is".into(),
+        })
+    }
+
+    fn shown(&mut self, shown: Shown, safe: bool) -> Diagnostic {
         let Shown { code, main, related, fix } = shown;
+        let not_applied = fix.as_ref().and_then(|fix| self.why(main.file, fix, safe));
         let mut diagnostic = self.of(main.file).error(main.span, main.message);
         diagnostic.code = Some(code.as_str());
         diagnostic.related = related.into_iter().map(|n| Related { place: self.of(n.file).place(n.span), message: n.message }).collect();
         diagnostic.fix = fix.map(|ShownFix { message, edits }| {
             let edit = |n: Note| Edit { place: self.of(n.file).place(n.span), replacement: n.message };
-            Fix { message, edits: edits.into_iter().map(edit).collect() }
+            Fix { message, edits: edits.into_iter().map(edit).collect(), not_applied }
         });
         diagnostic
     }
+}
+
+fn tree(view: View<'_>, file: FileId) -> Option<&syntax::Tree> {
+    view.parse_file(file)?.tree.as_deref()
+}
+
+fn has_syntax_errors(view: View<'_>, file: FileId) -> bool {
+    tree(view, file).is_none_or(|t| !t.diagnostics().is_empty())
 }
 
 fn text(view: View<'_>, file: FileId) -> &str {
@@ -381,6 +576,47 @@ mod tests {
             program.add(Path::new(OsStr::from_bytes(path)), text.into());
         }
         assert_eq!(functions(program.view()).count(), 3);
+    }
+
+    /// Every fix that the errors of tests/check/err and of the pages of docs/errors suggest, the unsafe ones too: each error that has one goes, and a
+    /// program that has no other error is right then.
+    #[test]
+    fn all_fixes_together_leave_no_error_that_has_one() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/check/err");
+        let (mut made, mut right) = (0, 0);
+        let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        // Those of several files are one here: no name is in two of them.
+        let mut corpus: Vec<_> = files.map(|p| (p.display().to_string(), std::fs::read_to_string(&p).unwrap())).collect();
+        corpus.sort();
+        let pages = crate::explain::all().filter_map(|e| Some((e.code.to_string(), String::from_utf8(e.wrong()?).ok()?)));
+        corpus.extend(pages);
+        for (name, wrong) in corpus {
+            let mut program = Program::new();
+            program.add(Path::new("a.rok"), wrong);
+            let view = program.view();
+            let before = faults(view, true);
+            let file = view.files()[0];
+            let only_these = before.iter().all(|f| match f.what {
+                What::Checked(def, n) => view.type_check(def).unwrap().diagnostics[n].fix.is_some(),
+                What::Borrowed(def, n) => view.borrow_check(def).unwrap().diagnostics[n].fix.is_some(),
+                _ => false,
+            });
+            let text = text(view, file).to_string();
+            let fixed = fixes::fix(&text, fixes::Options { also_unsafe: true }, |now| {
+                program.set(file, now.to_string());
+                suggestions(program.view(), file, &HashSet::new())
+            });
+            let fixed = fixed.unwrap();
+            assert_eq!(fixed.left, [], "{name}");
+            made += fixed.applied.len();
+            program.set(file, fixed.text);
+            if only_these && !before.is_empty() {
+                assert_eq!(faults(program.view(), true), [], "{name}");
+                right += 1;
+            }
+        }
+        println!("{made} fixes, {right} programs right");
+        assert!(made > 70 && right > 5, "{made} fixes, {right} programs right");
     }
 
     #[test]

@@ -11,7 +11,7 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
   error with its own exit code.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
-- No `unsafe`.
+- No `unsafe` outside `spike/`, whose workspaces neither the crate nor CI builds.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
