@@ -53,5 +53,6 @@ paths = [
     "tests/mir/**",
     "tests/program/**",
     "tests/quick.rs",
+    "tests/strip/**",
     "tests/trouble/**",
 ]

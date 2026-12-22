@@ -272,10 +272,10 @@ fn a_program_without_imports_has_the_bytes_it_had_before_there_were_libraries() 
         let main = rok(all, MAIN);
         all.push(plain(main, &framed(&[]))).unwrap();
     });
-    // Both as at 861f0dc, before #41. The second imports `_write` and `_exit`.
-    assert_eq!(sha256(nothing.unwrap().bytes()), "6c09f03effba151e616a5d4cbb3137d3c82d1f1d7793337db738d282a349d794");
+    // Both as before #41, but for the zeros after the names of the fixups (#157). The second imports `_write` and `_exit`.
+    assert_eq!(sha256(nothing.unwrap().bytes()), "27d3c83d66d79abce81bc40d396224f44f14a42e94f806a0d8487e445c2075e8");
     let large = crate::link(&Program::random(&mut Rng(77), 2000, 60));
-    assert_eq!(sha256(large.bytes()), "afa275584633a6dc92513143bf4ce12b8ebc5a2e316e95d31f84fd9c0670b03b");
+    assert_eq!(sha256(large.bytes()), "2aefe42fbd38bc460d3deda693afad83c931ed40f99ca939968bdfff4a632fb4");
 }
 
 #[test]

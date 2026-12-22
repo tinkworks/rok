@@ -26,8 +26,6 @@ pub(crate) enum Gap {
     /// It can't be done yet, by a compiler that is still being built, and what is missing.
     NotYet(&'static str),
     NotInstalled,
-    /// A defect that is known, so that a run fails only for a new one.
-    Known(&'static str),
     /// It was tried and went wrong: the whole run then exits with an error.
     Failed(String),
 }
@@ -218,15 +216,6 @@ fn failed(e: impl std::fmt::Display) -> Gap {
     Gap::Failed(e.to_string())
 }
 
-/// Apple's `strip` refuses most of rok's files: the linker's defect, not the benchmark's.
-pub(crate) fn strip_failure(language: Language, why: &str) -> Gap {
-    const REFUSED: &str = "symbol table out of place";
-    if matches!(language, Language::Rok) && why.contains(REFUSED) {
-        return Gap::Known("Apple's strip refuses the file, \"symbol table out of place\"");
-    }
-    failed(format!("strip: {why}"))
-}
-
 fn file_size(path: &Path) -> Result<f64, Gap> {
     let bytes = fs::metadata(path).map_err(failed)?.len();
     u32::try_from(bytes).map(f64::from).map_err(|_| failed("a file over 4 GiB"))
@@ -322,7 +311,7 @@ impl<'t> Job<'t> {
     fn stripped_size(&self) -> Result<f64, Gap> {
         let stripped = self.out.with_extension("stripped");
         let argv = ["strip", "-o", &stripped.display().to_string(), &self.out.display().to_string()].map(str::to_owned);
-        self.start(&argv).map_err(|e| strip_failure(self.tool.language, &e))?;
+        self.start(&argv).map_err(|e| failed(format!("strip: {e}")))?;
         file_size(&stripped)
     }
 
