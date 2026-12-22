@@ -12,11 +12,18 @@ names too: the parser doesn't tell them from a struct's name.
 The input is UTF-8 text (`&str`). Every byte of that text is in exactly one token or in the trivia
 (whitespace and comments) between two tokens. Trivia is not stored as tokens: it is the gap between one
 token's span and the next, so the tokens and their gaps give the text back. `Tokens::trivia_before`
-gives a token's gap and `trivia` splits it into whitespace and comments. A file that isn't UTF-8 never
-reaches the lexer: what happens to one is not decided yet.
+gives a token's gap and `trivia` splits it into whitespace and comments.
+
+A file that isn't UTF-8 never reaches the lexer: `decode` takes its bytes and gives the text, or one error,
+`R0001`, with the line, the column and the bytes that are no character. Every command reads files through it, and
+so does the language server.
+
+A byte-order mark (U+FEFF) at the start of a file is whitespace, since some editors on Windows write it, and `rok fmt`
+removes it (the owner's decision, 2026-12-21), so that there is still one way to write a file. It is no column in an error's
+place. Anywhere else it is a character that no token has.
 
 ```text
-whitespace    = (' ' | '\t' | '\n' | '\r')+
+whitespace    = (' ' | '\t' | '\n' | '\r')+             and U+FEFF as a file's first character
 line_comment  = '//' (any byte but '\n')*
 block_comment = '/*' (block_comment | any)* '*/'        nested, as in Rust; unclosed runs to the end
 ident         = (letter | '_') (letter | digit | '_')*    unless it is a keyword
@@ -31,7 +38,7 @@ punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / %
 ```
 
 Operators are read greedily: `a<<=b` is `a`, `<<=`, `b`. Any other character, a non-ASCII one
-included, is an error token of one character.
+included, is an error token of one character, but a run of `#` is one token.
 
 How the lexer is fast, in [bench](../bench/README.md): it first marks, 64 bytes at a time, which bytes
 can be in a word and which are whitespace, in a loop the compiler vectorizes; from those it makes a bit
@@ -57,7 +64,8 @@ Choices, close to Rust's, that the owner can still change:
 - So every name directly before a quote (`f"…"`, `r"…"`, `foo"…"`) is reserved, as in Rust's 2021 edition:
   one error, "reserved string prefix", over the name. The name and the string are one `Str` token, and the
   escapes in it are not judged. With a space or a comment between them they are a name and a string.
-  `r#"…"#`, with any number of `#`, is reserved in the same way, on one line. An unfinished string after a
+  `r#"…"#`, with any number of `#`, is reserved in the same way, on one line, and so is `#"…"#` with no name,
+  as in `return#"a"#`: the error is over the `#`s. An unfinished string after a
   name is only that, "unterminated string": in `print(abc");` it is the opening quote that is missing.
 - A keyword is no prefix, unlike in Rust: `return"a"` is `return "a"`, and `rok fmt` puts the space in. No
   keyword can become a prefix, so there is nothing to reserve.
@@ -76,7 +84,8 @@ for nothing.
 ```text
 file       = item*
 item       = fn | struct
-fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? block
+fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? contract block
+contract   = ('requires' cond)* ('ensures' cond)*       names anywhere else (contracts.md)
 param      = 'mut'? ident ':' type
 struct     = 'struct' ident '{' (field (',' field)* ','?)? '}'
 field      = ident ':' type
@@ -120,7 +129,8 @@ atom       = int | float | string | 'true' | 'false'
 if         = 'if' cond block ('else' (if | block))?
 while      = 'while' cond block
 loop       = 'loop' block
-cond       = expr, without a struct literal outside parentheses: `if x {` opens the body
+cond       = expr, without a struct literal outside parentheses: `if x {` opens the body;
+             in a contract it doesn't start with `{` either
 ```
 
 Left-associative operators chain in a loop, not by recursion, and so does `else if`: a long chain
@@ -129,8 +139,29 @@ past that the next token is an error, not a crash.
 
 ## Errors
 
+Every error has a code, `R0001` to `R0099`, that keeps its meaning for ever, a title for the code and a
+message. They are one table, `src/syntax/code.rs`, and the lexer and the parser can only report what is in it.
+The type checker's codes start at `R0101`.
+
+| Codes | About |
+|---|---|
+| `R0001`, `R0003` to `R0005` | the file, its characters and its comments |
+| `R0010` to `R0014` | strings |
+| `R0020` to `R0025` | an item, a name, a type, a statement, an expression or a list's element is expected |
+| `R0030` to `R0034` | punctuation that is missing |
+| `R0040`, `R0041` | a struct literal in a condition; code nested too deeply |
+| `R0050` to `R0052` | contracts |
+
 The parser never stops. At an error it records a diagnostic and goes on:
 
+- One token has at most one error of the parser, the first. What else is missing before the same token, as
+  each bracket still open where an item ends, is most likely the same mistake.
+- A character no token has gets the lexer's error and none of the parser's. Where a type, an expression or a
+  list's element is expected, it is passed over.
+- A list that something ends which can't be an element misses its bracket, not a `,`.
+- `if x == S { a: 1 } { … }`: a name, `{`, a name and `:` in a condition can only be a struct literal. It is
+  parsed as one, with an error that says to put parentheses around it. `S {}` and `S { a }` can't be told from
+  a body, and are read as one.
 - A missing token (`;`, `)`, a name) is reported and not invented: the tree has no node for it.
 - An unfinished string is an error over the whole token, and a bad escape one over the escape; both stay
   `Str` tokens, so the parser sees a literal.
@@ -144,9 +175,17 @@ The parser never stops. At an error it records a diagnostic and goes on:
 - A token that can't start what is expected goes into an `Error` node. Between items, everything up
   to the next `fn` or `struct` is one `Error` node.
 - A block that is still open at `fn`, `struct` or the end of the file ends there, with one error.
+- In a contract, tokens that belong to no clause go into one `Error` node, up to the body, a `->` or the next item.
+  A `requires` after an `ensures`, or a `->` after a clause, is one error and is parsed all the same.
 - Lists stop at a token that belongs to their parent: a parameter list at `{`, `}` or `;`.
 
 So every token is in the tree whatever the input, and printing the tree gives the text back.
+
+A tree keeps its first 10,000 diagnostics about code and its first 10,000 about comments, in the order of where they
+start, and `Tree::omitted` counts the rest, so that a wrong file can't leave millions in memory. They are apart so that
+a comment never hides an error in the code after it. While a file is parsed there are more. This limit is only about
+memory: how many are shown is for the commands ([cli.md](cli.md)), and is less. What they count as left out includes
+`omitted`.
 
 ## The tree
 
@@ -156,7 +195,7 @@ A parse gives a `Tree` of three flat arrays:
   spans, so the tree is lossless without storing it;
 - **nodes**: 16 bytes each, a kind, the range of tokens it covers and the index of the first node of
   its subtree, stored in **postorder**: children before their parent, the root (`File`) last;
-- **diagnostics**: a span and a message.
+- **diagnostics**: a code, a span and a message.
 
 A node's span is from its first token to its last, so trivia between nodes belongs to the parent.
 Children are found by walking back from the node: its last child is the node before it, and each
@@ -168,7 +207,7 @@ allocates each node and shares unchanged subtrees between versions of a file. It
 the tree itself is the thing kept across edits. Here the incremental queries of #4 are keyed by
 definitions, not nodes: an edit re-lexes and reparses the file (about 42 ns a line, measured in
 [bench](../bench/README.md)), each top-level item (`Tree::items`) is cut out by its span, and a
-query's input is the item's text or a hash of its tokens. Two parses of an unchanged item give
+query's input is the item's text or a hash of its tokens. (`Tree::update`, below, parses only the edited items.) Two parses of an unchanged item give
 the same subtree, its offsets shifted by the text before it, so the query layer can compare them and
 skip what didn't change, without the tree sharing memory. What that needs from the tree is cheap to build, compact and deterministic:
 
@@ -206,16 +245,34 @@ allows, and gives the same tree, spans and diagnostics for any number:
   tests. No rule may look past an item's keyword; `nth` asserts it. None may look back past
   one either: the piece doesn't have what is before it.
 
-**One item again.** The same rule would let an edit parse one item and keep the rest: parse the text from
-the edited item's keyword to the next item's as a piece, and if its end is clean, put its tokens and nodes
-in place of the old ones and shift those after it. This is not built. The arrays are flat, so the shift
-still touches everything after the edit, about what a join costs (0.4 ms for 100,000 lines), but only
-the item is lexed and parsed.
+## One item again
+
+`Tree::update` makes the tree of a text the tree of the text after an edit, and gives what a full parse gives
+(`src/syntax/edit.rs`). It lexes and parses only the items that the edit touches:
+
+- **What changed** is found by comparing the two texts from both ends, so a caller has no range to get wrong.
+- **From** the last item before the edit that begins a line, in both texts, and with the same keyword. What is
+  before it looks no further than that keyword, so it stays, with the errors at the keyword.
+- **To** the first such item behind the edit. What is from there on is the same text, and the lexer and the
+  parser start afresh there if they get there between two items: the text between the two places is parsed as
+  a piece, and the piece's two checks (no open comment, keyword not taken) say whether they do. If not, it is
+  parsed again as a bad cut is: up to the first item after the comment, then to the end of the text.
+- **The old tree** says what is an item, by its nodes. A keyword that the parser took as an error, 256 levels
+  deep, isn't one.
+- **In place**: the new tokens, nodes and diagnostics replace the old ones, and what is after them is shifted.
+  That is the part that grows with the file, but it is a loop over flat arrays. An edit that leaves the number of
+  tokens and nodes as it was shifts only the spans, and one that keeps the length nothing.
+- A tree that left errors out is parsed whole, since nobody knows where they were.
+
+What the grammar must keep for this is what the pieces need, above. How long it takes is in
+[bench](../bench/README.md). `Db::sync` uses it ([query.md](query.md)).
 
 ## Tests
 
 - `src/syntax/mod.rs` `tests`: precedence, associativity, struct literals in conditions, `else if`,
   recovery, spans, nesting of 100,000 levels and chains of 100,000 links.
+- `src/syntax/mod.rs` `contracts`: clauses, their words as names, each misplaced clause as one error, and the
+  examples of [contracts.md](contracts.md). The generated programs of `props` have contracts too.
 - `src/syntax/string.rs` `tests`: each rule and error of strings with its span, and every short literal,
   damaged ones included, against a second reading of the rules that shares no code.
 - `src/syntax/mod.rs` `props`, from fixed seeds with no dependency: generated programs in the subset
@@ -225,5 +282,8 @@ the item is lexed and parsed.
 - Pieces, `src/syntax/pieces.rs` `tests` and `props`: cuts forced at every byte of a text and at random ones, in
   comments and tokens too, give the tree of one piece, for up to 16 pieces of generated and damaged programs,
   random pieces and random bytes. `cargo test --release a_million -- --ignored` runs 1.2 million cases, 820,000 of them with pieces to join.
+- Edits, `src/syntax/edit.rs` `tests` and `props`: after each of several edits in a row, at random places and near
+  items' keywords, and at every byte of a short text, the tree is the one of a full parse, tokens, nodes and errors.
+  Typing a program and deleting it again checks every prefix. The same `a_million` command runs a million edits.
 - Work, counted in bytes read and not in time: `the_work_grows_with_the_text`, in the lexer and in the pieces,
-  on open comments, 100,000 open brackets, one huge item and the like.
+  on open comments, 100,000 open brackets, one huge item and the like, and `an_edit_reads_only_the_items_it_touches`.

@@ -67,6 +67,18 @@ struct Gen<'r> {
     calls: usize,
 }
 
+/// What `repeats` works on.
+struct Repeats {
+    /// Places: slices behind a reference, and arrays.
+    slices: Vec<String>,
+    len: &'static str,
+    indices: Vec<String>,
+    /// A number of type `ty` in each element.
+    field: String,
+    ty: &'static str,
+    sum: String,
+}
+
 fn is_int(ty: &str) -> bool {
     INTS.contains(&ty)
 }
@@ -352,9 +364,14 @@ impl Gen<'_> {
                 self.value(&format!("{how}_{op} {l}, {r}"))
             }
             5 => {
-                let (l, r, how) = (self.operand(ty, depth + 1), self.operand(ty, depth + 1), self.stops());
-                let op = ["div", "rem"][self.rng.below(2)];
-                let r = if self.chance(90) { self.value(&format!("or {r}, 1{ty}")) } else { r };
+                let (l, how, op) = (self.operand(ty, depth + 1), self.stops(), ["div", "rem"][self.rng.below(2)]);
+                let bits: usize = ty[1..].parse().unwrap();
+                let r = if self.chance(40) {
+                    format!("{}{ty}", 1u64 << self.rng.below(bits - 1))
+                } else {
+                    let r = self.operand(ty, depth + 1);
+                    if self.chance(90) { self.value(&format!("or {r}, 1{ty}")) } else { r }
+                };
                 self.value(&format!("{how}_{op} {l}, {r}"))
             }
             _ => {
@@ -485,7 +502,7 @@ impl Gen<'_> {
     }
 
     fn statement(&mut self, depth: usize) {
-        match self.rng.below(15) {
+        match self.rng.below(16) {
             0 | 1 => self.waiting(depth),
             2 if depth < 6 => self.branch(depth),
             3 if depth < 6 && self.loops.len() < 3 => self.count(depth),
@@ -525,7 +542,8 @@ impl Gen<'_> {
             }
             12 => self.again(),
             13 => self.deep(),
-            _ => self.grid(),
+            14 => self.grid(),
+            _ => self.repeats(depth),
         }
     }
 
@@ -571,6 +589,130 @@ impl Gen<'_> {
             // The slice itself, from as deep.
             let v = self.value(&format!("ref mut {all}.*"));
             self.set_new("&mut [i64]", &v);
+        }
+    }
+
+    /// The same elements by the same indices, again and again, while the indices, the slice, regions and calls change what is
+    /// still true of them.
+    fn repeats(&mut self, depth: usize) {
+        let (elem, array, field, ty) = [
+            ("Twelve", "[Twelve; 11]", 0, "i32"),
+            ("Nested", "[Nested; 9]", 0, "i64"),
+            ("Large", "[Large; 3]", 2, "u16"),
+            ("Three", "[Three; 3]", 2, "u8"),
+            ("Two", "[Two; 2]", 1, "u64"),
+        ][self.rng.below(5)];
+        let field = if elem == "Nested" { "0.0".into() } else { field.to_string() };
+        let slices: Vec<String> = (0..=self.rng.below(2))
+            .map(|_| {
+                let v = self.operand(elem, 1);
+                let of = self.local(array);
+                self.line(&format!("{of} = fill {v}"));
+                if self.chance(25) {
+                    return of;
+                }
+                let r = self.value(&format!("ref mut {of}"));
+                let v = self.value(&format!("coerce {r} to &mut [{elem}]"));
+                let slice = self.local(&format!("&mut [{elem}]"));
+                self.line(&format!("{slice} = {v}"));
+                slice + ".*"
+            })
+            .collect();
+        let len = array[1..array.len() - 1].split_once("; ").unwrap().1;
+        let indices: Vec<String> = (0..=self.rng.below(3))
+            .map(|_| {
+                let i = self.local("u64");
+                let to = self.rng.below(2);
+                self.line(&format!("{i} = {to}u64"));
+                i
+            })
+            .collect();
+        let sum = self.local(ty);
+        self.line(&format!("{sum} = 1{ty}"));
+        let left = 3 + self.rng.below(12);
+        let known = Repeats { slices, len, indices, field, ty, sum: sum.clone() };
+        self.repeated(&known, depth, left);
+        self.vars.push(Var { name: sum, ty, fixed: false });
+    }
+
+    /// The same in a region, whose locals end with it.
+    fn repeated_inside(&mut self, of: &Repeats, depth: usize, steps: usize) {
+        let (first, before) = (self.vars.len(), self.live.len());
+        self.repeated(of, depth + 1, steps);
+        for i in self.live.split_off(before).into_iter().rev() {
+            self.line(&format!("dead _{i}"));
+        }
+        self.vars.truncate(first);
+    }
+
+    fn repeated(&mut self, of: &Repeats, depth: usize, steps: usize) {
+        for _ in 0..steps {
+            let i = of.indices[self.rng.below(of.indices.len())].clone();
+            match self.rng.below(16) {
+                0 | 1 => {
+                    let v = self.value(&format!("xor {i}, 1u64"));
+                    self.line(&format!("{i} = {v}"));
+                }
+                2 => {
+                    let from = &of.indices[self.rng.below(of.indices.len())];
+                    if *from != i {
+                        self.line(&format!("{i} = {from}"));
+                    }
+                }
+                3 => {
+                    let [a, b] = [0, 1].map(|n| of.slices[n % of.slices.len()].strip_suffix(".*"));
+                    if let (Some(a), Some(b)) = (a, b)
+                        && a != b
+                    {
+                        self.line(&format!("{a} = {b}"));
+                    }
+                }
+                4 if depth < 6 => {
+                    let cond = self.value(&format!("eq {i}, 0u64"));
+                    self.line(&format!("if {cond} {{"));
+                    self.repeated_inside(of, depth, 3);
+                    if self.chance(50) {
+                        self.line("} else {");
+                        self.repeated_inside(of, depth, 3);
+                    }
+                    self.line("}");
+                }
+                5 if depth < 6 && self.loops.len() < 3 => {
+                    let label = self.labels;
+                    self.labels += 1;
+                    let counter = self.local("u64");
+                    self.line(&format!("{counter} = 0u64"));
+                    self.line(&format!("loop '{label} {{"));
+                    let more = self.value(&format!("lt {counter}, 2u64"));
+                    self.line(&format!("break '{label} unless {more}"));
+                    let next = self.value(&format!("wrapping_add {counter}, 1u64"));
+                    self.line(&format!("{counter} = {next}"));
+                    self.loops.push(label);
+                    self.repeated_inside(of, depth, 4);
+                    self.loops.pop();
+                    self.line("}");
+                }
+                6 if self.loops.is_empty() => self.call(depth),
+                7 => self.waiting(depth.max(6)),
+                n => {
+                    let slice = &of.slices[self.rng.below(of.slices.len())];
+                    let len = match slice.strip_suffix(".*") {
+                        Some(slice) => self.value(&format!("len {slice}")),
+                        None => format!("{}u64", of.len),
+                    };
+                    let at = self.value(&format!("bounds {i}, {len}"));
+                    let place = format!("{slice}[{at}].{}", of.field);
+                    let sum = &of.sum;
+                    if n < 12 {
+                        let v = self.value(&format!("load {place}"));
+                        let v = self.value(&format!("wrapping_mul {v}, 3{}", of.ty));
+                        let v = self.value(&format!("wrapping_add {sum}, {v}"));
+                        self.line(&format!("{sum} = {v}"));
+                    } else {
+                        self.line(&format!("{place} = {sum}"));
+                    }
+                }
+            }
         }
     }
 

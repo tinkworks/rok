@@ -36,12 +36,11 @@ pub(crate) fn check<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId, sig: &
         }
         SigKind::Fn { params, ret } => {
             entry(ast, params, *ret, &mut wrong);
-            if let Some(block) = ast.part(Kind::Block) {
+            if let Some((first, block)) = ast.body() {
                 let ret_node = ast.part(Kind::RetType);
-                let first = ret_node.or_else(|| ast.part(Kind::ParamList)).map_or(0, |n| n.0 + 1);
                 let mut c = Checker::new(ast, env, names, sig, *ret, ret_node, first, block);
                 c.locals.extend(params.iter().map(|p| Local { node: p.node, ty: p.ty, mutable: ast.is_mut(p.node) }));
-                c.reads.resize(params.len(), 0);
+                c.reads.extend(params.iter().map(|p| u32::from(ast.in_contract(ast.name(p.node)))));
                 for n in first..=block.0 {
                     c.node(NodeId(n))?;
                 }
