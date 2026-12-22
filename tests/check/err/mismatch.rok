@@ -1,0 +1,89 @@
+struct P {
+    x: i64,
+}
+
+fn takes(n: u64, p: P, r: &P) {}
+//       ------ the parameter is defined here
+//               ---- the parameter is defined here
+//                     ----- the parameter is defined here
+
+fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
+//                                           ------- expected because of this return type
+    let a: i64 = true;
+//         --- expected because of this type
+//               ^^^^ R0201 expected `i64`, found `bool`
+    let b: u64 = n;
+//         --- expected because of this type
+//               ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let mut c = 0;
+//          - `c` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
+//              + 0u64
+    c = u;
+//      ^ R0201 expected `i64`, found `u64`
+    c = &n;
+//  - it is assigned to this
+//      ^^ R0201 expected `u64`, found `&i64`
+    takes(n, r, p);
+//        ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+//           ^ R0201 expected `P`, found `&P`: put `*` before it to read the value
+//              ^ R0201 expected `&P`, found `P`: put `&` before it
+    takes(1, p, m);
+    if n { }
+//     ^ R0201 expected `bool`, found `i64`
+    while p {}
+//        ^ R0201 expected `bool`, found `P`
+    let d = if a == 1 { n } else { true };
+//                      - both blocks of an `if` must have one type
+//                                 ^^^^ R0201 expected `i64`, found `bool`
+    let e: &mut P = r;
+//         ------ expected because of this type
+//                  ^ R0201 expected `&mut P`, found `&P`
+    let g: [i64; 2] = [1, 2, 3];
+//         -------- expected because of this type
+//                    ^^^^^^^^^ R0201 expected `[i64; 2]`, found `[i64; 3]`
+    let h = [1, true, n];
+//           - every element has the type of this one
+//              ^^^^ R0201 expected an integer, found `bool`
+    let i: &[u64] = &[n];
+//         ------ expected because of this type
+//                  ^^^^ R0201 expected `&[u64]`, found `&[i64; 1]`
+    let j = n + u;
+//          - both sides must have one type
+//              ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let k = { n } == u;
+//          ----- both sides must have one type
+//                   ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let l: P = "text";
+//         - expected because of this type
+//             ^^^^^^ R0201 expected `P`, found a string literal
+    print(1);
+//       --- `print` takes a string literal
+//        ^ R0201 expected a string literal, found an integer
+    print_i64("text");
+//           -------- `print_i64` takes an `i64`
+//            ^^^^^^ R0201 expected `i64`, found a string literal
+    print_i64(u);
+//           --- `print_i64` takes an `i64`
+//            ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    if true { 1 }
+//            ^ R0201 expected `()`, found an integer
+//              - without an `else`, an `if` gives no value
+    if true { 1 } else { 2 }
+//            ^ R0201 expected `()`, found an integer
+//                         - without a `;` here, this has to be `()`
+    loop { n }
+//         ^ R0201 expected `()`, found `i64`
+//           - a loop's body gives no value
+    let o = loop {
+        if true { break 1; }
+//                ------- every `break` of a loop gives one type
+        if true { break; }
+//                ^^^^^ R0201 expected an integer, found `break` without a value
+        break false;
+//            ^^^^^ R0201 expected an integer, found `bool`
+    };
+    return n;
+//         ^ R0201 expected `bool`, found `i64`
+    { let x = 1; { if true { n } else { 2 } } }
+//                           ^ R0201 expected `bool`, found `i64`
+}

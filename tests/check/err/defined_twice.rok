@@ -1,0 +1,32 @@
+fn a() {}
+// - the first is here
+
+fn a() {
+// ^ R0103 a function named `a` is defined already
+    a();
+}
+
+struct S {
+//     - the first is here
+    x: bool,
+}
+
+fn print() {}
+// ^^^^^ R0103 `print` is built in: give this function another name
+
+struct u64 {}
+//     ^^^ R0103 `u64` is built in: give this struct another name
+
+struct i64 {
+//     ^^^ R0103 `i64` is built in: give this struct another name
+    x: bool,
+}
+
+//# b.rok
+fn S() {}
+
+struct S {}
+//     ^ R0103 a struct named `S` is defined already
+
+fn a(x: bool) {}
+// ^ R0103 a function named `a` is defined already
