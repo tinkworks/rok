@@ -1,0 +1,31 @@
+struct Grid {
+    cells: [[bool; 3]; 2],
+}
+
+// A function may be called `len`: the length of an array isn't found by its name alone.
+fn len(xs: &[i64]) -> i64 {
+    xs.len()
+}
+
+fn sum(xs: &[i64]) -> i64 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < xs.len() {
+        total += xs[i];
+        i += 1;
+    }
+    total
+}
+
+fn grid(g: &mut Grid, xs: [u64; 4]) -> bool {
+    g.cells[g.cells.len() - 1][g.cells[0].len() - 1] = true;
+    let ys: &mut [u64] = alloc_array(xs.len() * 2);
+    let last = ys[ys.len() - 1];
+    u64((&xs).len()) + last < 9 && [1, 2].len() == alloc_array(2).len()
+}
+
+fn main() {
+    let xs = [1, 2, 3];
+    print_i64(sum(&xs) + len(&xs));
+    let _ = grid(&mut Grid { cells: [[false; 3]; 2] }, [0; 4]);
+}
