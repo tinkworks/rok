@@ -8,7 +8,7 @@ use super::Error;
 use super::emit::{Emit, Home, Words};
 use super::shape::Shape;
 use crate::check::{Ty, TypeKind};
-use crate::mir::{ArgsId, LocalId, Operand, PlaceId, Step, Use};
+use crate::mir::{ArgsId, LocalId, Operand, PlaceId, Step, Use, is_value};
 
 /// Where a place is.
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +139,10 @@ impl Emit<'_, '_, '_> {
     pub(super) fn copy(&mut self, to: PlaceId, from: PlaceId) {
         // The source is found first: it is read before anything is written.
         let (source, ty) = self.place(from);
+        if is_value(&self.body.types, ty) {
+            // Only what was a type parameter is copied so. Either place may be a local in registers.
+            return self.fail(Error::Unsupported("a copy of a value from place to place"));
+        }
         let (target, _) = self.place(to);
         let (src, src_offset) = self.address(source);
         let (dst, dst_offset) = self.address(target);

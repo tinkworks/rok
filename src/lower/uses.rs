@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::{MAX_NESTING, Refused};
 use crate::borrow::Structs;
-use crate::check::{Body, ExprKind, Sig, SigKind, Ty, TypeKind, Types};
+use crate::check::{Body, ExprKind, Instance, Sig, SigKind, Ty, TypeKind, Types};
 use crate::mir::Defs;
 use crate::query::{Cycle, DefId};
 
@@ -111,7 +111,7 @@ impl<'a> Sigs<'a> {
                 continue;
             };
             let depth = match t.kind {
-                TypeKind::Struct(def) => {
+                TypeKind::Struct(Instance { def, .. }) => {
                     let i = self.add(def, get)?;
                     if self.all[i].depth == 0 {
                         // As many are open as are inside each other.
@@ -131,7 +131,7 @@ impl<'a> Sigs<'a> {
             };
             if depth > MAX_NESTING {
                 return Ok(Err(match (t.kind, table.of) {
-                    (TypeKind::Struct(def), _) => Deep::Struct(def),
+                    (TypeKind::Struct(Instance { def, .. }), _) => Deep::Struct(def),
                     (_, Some(i)) => Deep::Struct(self.all[i].def),
                     (_, None) => Deep::Of(table.depths.len()),
                 }));

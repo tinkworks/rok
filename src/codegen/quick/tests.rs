@@ -6,7 +6,9 @@ use super::*;
 use crate::artifact::Origin;
 use crate::codegen::arm64::runtime::{self, Rt};
 use crate::link::{DEFAULT_SPARE, Image, Options};
-use crate::mir::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Label, Limits, Overflow, Program, Proj, Run, Stop, Why, is_value, parse, run};
+use crate::mir::{
+    Arg, BinOp, Builder, CmpOp, Defs, Fit, Instance, Label, Limits, Overflow, Program, Proj, Run, Stop, Why, is_value, parse, run,
+};
 use crate::target::Target;
 use crate::testgen::Rng;
 
@@ -92,6 +94,43 @@ fn the_samples_of_the_mir_do_the_same_in_the_interpreter_and_the_emulator() {
     let shortest = wrong.iter().min_by_key(|w| w.len());
     assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), shortest.unwrap());
     assert!(ends[&true] > 1000 && ends[&false] > 200, "{ends:?}");
+}
+
+/// What is made by filling type parameters in has operations on values that the front end never makes. There is code that
+/// does the same, or it is refused by name.
+#[test]
+fn what_was_generic_does_the_same_or_is_refused() {
+    let (mut same, mut refused) = (0, 0);
+    for seed in 0..1200 {
+        let (generic, by_hand) = sample::generic(seed);
+        for (def, body) in generic.bodies.iter().filter(|(_, b)| b.type_params > 0) {
+            let alone = Program { names: generic.names.clone(), bodies: vec![(*def, body.clone())] };
+            let mut store = Artifacts::new(Target::AARCH64_MACOS);
+            let mut quick = Quick::new(&mut store).unwrap();
+            let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&alone.names[def.0 as usize], Origin::Rok);
+            let refused = Error::Unsupported("a function whose type parameters aren't filled in");
+            assert_eq!(quick.function(&mut store, symbols, *def, body), Err(refused));
+        }
+        // Without vectors, which are refused too.
+        let names = by_hand.names.iter().map(|n| n.replace(|c: char| !c.is_ascii_alphanumeric(), "_")).collect();
+        let text = Program { names, bodies: by_hand.bodies }.print();
+        if text.contains("i32x4") {
+            continue;
+        }
+        let p = parse(&text).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+        let Some(expected) = interpreted(&p) else { continue };
+        match built(&p, 0) {
+            Ok(image) => {
+                assert_eq!(emulator::execute(image.bytes(), Writes::ALL, |_, _| {}), expected, "seed {seed}\n{text}");
+                same += 1;
+            }
+            Err(e) => {
+                assert_eq!(e, Error::Unsupported("a copy of a value from place to place"), "seed {seed}\n{text}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(same > 100 && refused > 0, "{same} the same, {refused} refused");
 }
 
 /// An operation's own operands can't go to the frame, so it must never hold as many registers as there are: it gets by with six.

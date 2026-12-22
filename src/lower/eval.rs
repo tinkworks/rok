@@ -2,7 +2,7 @@
 //! values that are trees too. It shares no rule with lowering, but asks it which functions have MIR. Nothing it makes
 //! ever ends, so storage that ends too early is a difference.
 
-use crate::check::{BinOp, Body, Builtin, Expr, ExprId, ExprKind, List, Sig, SigKind, Ty, TypeKind, Types, UnOp};
+use crate::check::{BinOp, Body, Builtin, Expr, ExprId, ExprKind, Instance, List, Sig, SigKind, Ty, TypeKind, Types, UnOp};
 use crate::mir::{Code, Why};
 use crate::query::{DefId, View};
 use crate::syntax::NodeId;
@@ -371,7 +371,7 @@ fn size(view: View<'_>, types: &Types, ty: Ty) -> (u64, u64) {
             let (s, a) = size(view, types, elem);
             (s * len, a)
         }
-        TypeKind::Struct(def) => {
+        TypeKind::Struct(Instance { def, .. }) => {
             let (sig, tys) = fields(view, def);
             let (end, align) = tys.iter().fold((0u64, 1), |(at, align), &t| {
                 let (s, a) = size(view, &sig.types, t);
@@ -387,7 +387,7 @@ fn size(view: View<'_>, types: &Types, ty: Ty) -> (u64, u64) {
 pub(super) fn value(view: View<'_>, types: &Types, ty: Ty, scalar: &mut dyn FnMut(Ty) -> u64) -> V {
     match types.kind(ty) {
         TypeKind::Array { elem, len } => V::Parts((0..len).map(|_| value(view, types, elem, scalar)).collect()),
-        TypeKind::Struct(def) => {
+        TypeKind::Struct(Instance { def, .. }) => {
             let (sig, tys) = fields(view, def);
             V::Parts(tys.iter().map(|&t| value(view, &sig.types, t, scalar)).collect())
         }
@@ -404,7 +404,7 @@ fn zero(view: View<'_>, types: &Types, ty: Ty) -> V {
 pub(super) fn bytes(view: View<'_>, types: &Types, ty: Ty, v: &V, out: &mut Vec<u8>) {
     match (types.kind(ty), v) {
         (TypeKind::Array { elem, .. }, V::Parts(parts)) => parts.iter().for_each(|p| bytes(view, types, elem, p, out)),
-        (TypeKind::Struct(def), V::Parts(parts)) => {
+        (TypeKind::Struct(Instance { def, .. }), V::Parts(parts)) => {
             let ((sig, tys), start) = (fields(view, def), out.len());
             let pad = |out: &mut Vec<u8>, align: u64| {
                 let to = (out.len() - start).next_multiple_of(usize::try_from(align).unwrap());

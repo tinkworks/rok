@@ -603,6 +603,17 @@ and of 10,000 over one function:
 MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
 unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 2.1 to 2.3 ms.
 
+**Filling in type parameters** ([../docs/mir.md](../docs/mir.md#type-parameters)): `reverse<T0>`, 31 operations, for 1,000 structs of 32
+bytes, on one thread. 2026-12-22, 16:10 to 16:26 UTC, the same machine and command, 1-minute load 10 to 15, the medians of six runs:
+
+| An instance | Now | [docs/generics.md](../docs/generics.md) hopes for |
+|---|---|---|
+| Fill it in, its types being known | 0.42 µs | 0.1 µs |
+| Find it, name it and fill it in, of 1,000 | 2.5 to 2.6 µs | |
+| Its code by `quick` | 1.0 to 1.1 µs | 0.7 to 1.1 µs |
+
+So filling in takes four times what was hoped for, and finding the instances takes more than twice as long as making their code.
+
 ## Lowering
 
 `lower.rs` times lowering ([../docs/mir.md](../docs/mir.md)) of the 100k-line program: the `mir` query of all 10,526

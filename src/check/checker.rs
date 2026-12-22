@@ -11,7 +11,7 @@ use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Suggestion}
 use super::infer::{ALLOC, EMPTY, INT, Table, open};
 use super::resolve::{Res, Resolved, without_consequences};
 use super::signature::{Param, Reader, Sig, SigKind, signature};
-use super::types::{Space, Ty, TypeKind, index};
+use super::types::{Instance, Space, Ty, TypeKind, index};
 use super::unread::{Unread, assigned};
 use super::{Env, flaw, literal, names, structs};
 use crate::query::{Cycle, DefId};
@@ -1076,7 +1076,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let base = self.through(base);
         let (ty, ends) = (self.ty(base), self.ends(base));
         let Some(name) = self.ast.name(n).filter(|_| ty != Ty::ERROR) else { return Ok(self.error(n)) };
-        if let TypeKind::Struct(def) = self.table.kind(ty) {
+        if let TypeKind::Struct(Instance { def, .. }) = self.table.kind(ty) {
             let sig = self.signature(def)?;
             if let Some(i) = sig.fields().iter().position(|f| *f.name == *name) {
                 let ty = self.table.settled.import(&sig.types, sig.fields()[i].ty);
@@ -1156,7 +1156,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             let message = format!("`{}` needs {fields} {}", self.env.name(def), missing.join(", "));
             self.report(Diagnostic::new(Code::MissingField, Place::name(n), message).with(Some(def), Place::ITEM, "defined here"));
         }
-        let ty = self.table.intern(TypeKind::Struct(def));
+        let ty = self.table.intern(TypeKind::Struct(def.into()));
         let inits = List { start: index(start), len: index(self.inits.len() - start) };
         Ok(self.push(n, ty, ExprKind::Struct { inits }, ends))
     }
@@ -1283,7 +1283,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             };
             return Ok(Diagnostic::new(Code::NotCopyable, at, format!("{shown} can't be copied: {why}")));
         }
-        if let TypeKind::Struct(def) = kind
+        if let TypeKind::Struct(Instance { def, .. }) = kind
             && self.signature(def)?.fields().iter().any(|f| *f.name == *name)
         {
             let message = format!("`{name}` is a field of {shown}, not a function: leave out the `()` to read it");

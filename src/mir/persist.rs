@@ -9,7 +9,7 @@ use super::{
     ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, Instance, List, Local, LocalId, Op,
     Operand, Overflow, Place, PlaceId, Step, Struct, Use, index, seen::Seen, validate,
 };
-use crate::check::{Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types};
+use crate::check::{Args, Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types};
 use crate::query::DefId;
 use crate::syntax::NodeId;
 
@@ -107,7 +107,7 @@ fields! {
     Inst { op, node }
     Place { local, steps }
     Const { ty, bits }
-    Body { types, structs, callees, tys, params, ret, exits, locals, insts, places, steps, args, consts, strings }
+    Body { types, structs, callees, tys, type_params, params, ret, exits, locals, insts, places, steps, args, consts, strings }
 }
 
 /// An enum as the number of its variant here, then the variant's fields. A new variant goes last.
@@ -145,10 +145,11 @@ variants!(TypeKind {
     2 => Unit,
     3 => Scalar(scalar),
     4 => Str,
-    5 => Struct(def),
+    5 => Struct(of),
     6 => Array { elem, len },
     7 => Slice { elem },
     8 => Ref { space, mutable, to },
+    9 => Param(n),
 });
 variants!(Called { 0 => Fn(of), });
 variants!(Use { 0 => Value(v), 1 => Copy(l), 2 => Move(l), 3 => Const(c), });
@@ -228,6 +229,26 @@ impl Bytes for Ty {
     }
 }
 
+impl Bytes for Args {
+    fn put(&self, w: &mut Writer) {
+        self.number().put(w);
+    }
+
+    fn take(r: &mut Reader<'_>) -> Option<Self> {
+        u32::take(r).map(Args::from_number)
+    }
+}
+
+impl Bytes for Box<[Ty]> {
+    fn put(&self, w: &mut Writer) {
+        put_all(self, w);
+    }
+
+    fn take(r: &mut Reader<'_>) -> Option<Self> {
+        Vec::take(r).map(Into::into)
+    }
+}
+
 impl Bytes for Marks {
     fn put(&self, w: &mut Writer) {
         self.bits().put(w);
@@ -241,10 +262,12 @@ impl Bytes for Marks {
 impl Bytes for Types {
     fn put(&self, w: &mut Writer) {
         put_all(self.made(), w);
+        put_all(self.arg_lists(), w);
     }
 
     fn take(r: &mut Reader<'_>) -> Option<Self> {
-        Vec::take(r).map(Types::from_made)
+        let made = Vec::take(r)?;
+        Some(Types::from_made(made, Vec::take(r)?))
     }
 }
 

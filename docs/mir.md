@@ -59,7 +59,7 @@ order of whatever can be seen: calls, prints and stops.
 | `live _1: T`, `dead _1` | begins and ends a local's storage |
 | `_1 = x` | writes a whole local |
 | `%0 = load p`, `p = x` | reads a value from a place; writes to a part of a local or through a reference |
-| `p = copy q` | from place to place, for a type that is no value |
+| `p = copy q` | from place to place, for a type that is no value, or was a [type parameter](#type-parameters) |
 | `_1 = make(x, y)`, `_1 = fill x` | a struct or an array of its parts; an array of one element |
 | `%0 = ref p`, `ref mut p` | a reference to a place |
 | `%0 = coerce x to T` | `&mut T` as `&T`, or a reference to an array as one to a slice |
@@ -68,7 +68,7 @@ order of whatever can be seen: calls, prints and stops.
 | `checked_` or `wrapping_` `add` `sub` `mul` `div` `rem` `shl` `shr` `neg` | arithmetic that stops when the result doesn't fit, or keeps its low bits |
 | `and` `or` `xor` `not`, `eq` `ne` `lt` `le` `gt` `ge` | on bits and `bool`s; comparisons |
 | `checked_`, `wrapping_` or `clamping_convert x to T` | an integer as another type: stops, keeps the bits, or takes the nearest |
-| `call f(x)`, `_1 = call f(x)` | a call; the second form is for a result that is no value |
+| `call f(x)`, `_1 = call f(x)` | a call; the second form is for a result that is no value, or was a type parameter |
 | `print x`, `print_i64 x`, `alloc_array n to T` | the runtime's |
 | `discard %0` | uses up a value |
 | `if x {`, `} else {`, `loop '0 {`, `on_exit 1 {`, `on_exit 2, _3: T {`, `}` | regions |
@@ -100,17 +100,57 @@ in, and `Body::callees` the signature of everything it calls. A back end reads n
 depends on nothing else.
 
 **What is called, and a struct, is a definition with the types it is given** (`Instance`), so that two instances of one
-generic definition can be in one body. Nothing gives types yet, and `validate` refuses them. A callee is a `Called`, whose
-one case is a function by its instance; a function that is only known when the program runs will be another. The bytes
-have both already, a list of types for each instance and a tag for each callee, and the text form will write them as
-`f<i64>(…)` and `call %0(…)`. Ask for a struct by its type (`Body::struct_of`, `Body::fields`) and for a callee's
-definition by `Callee::def`, which may be `None`. **Still to come from the type checker:** `TypeKind::Struct` holds a
-definition alone, and has to name the instance before two of one struct can be told apart.
+generic definition can be in one body. The types are a list in the body's `Types`, which holds each list once, so two instances of one
+table are the same if they are equal. `TypeKind::Struct` holds one too. A callee is a `Called`, whose
+one case is a function by its instance; a function that is only known when the program runs will be another. The text form writes
+them as `f<i64>(…)`, and will write `call %0(…)`. Ask for a struct by its type (`Body::struct_of`, `Body::fields`) and for a callee's
+definition by `Callee::def`, which is `None` for one that is given types: its definition alone doesn't say what runs.
 
 Each table holds only what is used. The builder adds an entry when it is first asked for, so the same calls make the same
 bytes, and what it made comes back the same from the text form, but for marks on types, which the text doesn't show.
 Another order of the types, structs or callees, or a constant that is there twice, is another body that does the same. `validate`
 takes it: only the builder's order is always the same.
+
+### Type parameters
+
+`Body::type_params` says how many a function has. In its types, `T0` and `T1` are the first and the second (`TypeKind::Param`):
+
+```text
+fn swap<T0, T1>(_0: Pair<T0, T1>) -> Pair<T1, T0> {
+  live _1: Pair<T1, T0>
+  live _2: T1
+  _2 = copy _0.1
+  …
+```
+
+Nothing makes such MIR yet but tests and the text form: the type checker has no type parameters (#109, [generics.md](generics.md)).
+
+- **A `T0` is never a value,** only what a local, a field or an element holds, because it may turn out to be large. So it is copied with `copy`, a
+  part of `make`, and returned by `_1 = call f(…)`. Once `i64` is given for it, these are operations on a value, and they stay as they are.
+- **What is given can be stored:** no reference, slice, string or nothing.
+- **Nothing with a type parameter has a layout,** and none of it runs: the interpreter stops with `Wrong`, a back end and the export to Lean refuse it.
+
+**`fill(generic, key)`** makes the function that can run. A `Key` is a definition and the types it is given, with the structs in these, so it
+means the same whichever body it was read from. Only the tables change, and in the operations the numbers of types and callees. Two types or
+callees that are one with these types become one.
+
+**`Instances::of(code, roots, …)`** finds every instance that functions name, then those that these name, and makes each once, one after
+another on one thread. They are in the order of their names, so the order of the roots changes nothing. `Filled` gives them to the interpreter. A
+back end asks `Callee::def` and refuses a call of an instance for now: that has no symbol yet.
+
+What has no end, or would take too long, is an error (`Unfit`), and `Instances` says by which calls it came there. All limits but the last are
+*ours*, and generics.md has the reason for the first:
+
+| At most | |
+|---|---|
+| 32 deep, and 256 types named | of what a definition is given |
+| 65,536 instances, and 16,777,216 entries in the tables read and made | of a program (`Bounds`, which a caller may set) |
+| 256 type parameters | of a function or a struct |
+| 16,384 structs that are given types | that one body made by the builder names |
+| 256 deep | of any type, as lowering has it already |
+
+A struct that contains itself only through what it is given (`struct A<T0> {T0}`, `struct B {A<B>}`) is refused by the builder, which gives the
+reason in `Builder::fault` and as the error of `try_finish`.
 
 ### Exits, and functions that throw
 
@@ -187,10 +227,13 @@ that an index was checked, or that a reference outlives what it refers to: the i
 ## The text form
 
 `print` writes it and `parse` reads it, so that a back end can be tested without a front end. `tests/mir/` has hello
-world, `fib`, `sieve`, structs by value, and exits. A text holds structs, functions, and functions that are only
+world, `fib`, `sieve`, structs by value, exits, and type parameters. A text holds structs, functions, and functions that are only
 declared (`fn f(i64) -> i64;`), in any order.
 
 - A function's exits are how many there are (`exits 2`), or what each carries (`exits (_, i64)`), `_` for nothing.
+- `struct Pair<T0, T1> {T0, T1}` and `fn f<T0>(…)` have type parameters, which are always named so. `struct Pair<i64, u8> {i64, u8}` and
+  `fn f<i64>(i64);` say what one instance is. `print` writes structs that way, and functions that are only called, because a body has nothing else of
+  them. Where a text has both, an instance's own line counts.
 - Locals are numbered in the order they begin. Values and loops may have any name.
 - `@12` at the end of a line is its node. Without one it is node 0.
 - `//` starts a comment.
@@ -317,7 +360,9 @@ return and stop in the interpreter as they do there, at the same node:
 - Floats, comparisons of vectors, and access to one lane.
 - Code from another definition, when callees are inlined or fused: a node will need to say whose it is, best in a table beside
   the operations, so that `Inst` doesn't grow.
-- A type parameter as a type, and indirect calls, for generics by tables of functions.
+- For generics: bounds and what they give (`call Ordered.less for T0`), a type parameter that is a value because it is a number, `T0.Item`, closures and
+  indirect calls, and code for an instance and for `copy` and `call` of what turned out to be a value.
+- A value of a compile-time function (`src/comptime/value.rs`) of a struct that is given types.
 - Skipping an access out of bounds, for GPU kernels: the place has to say that its index may be out of bounds, because the
   link to its `bounds` is lost once the index is in a local, as in `a[i] += 1`. One body still serves every target.
 - Marks (`secret`) on what `eq`, `bounds` and `len` give: their types are fixed, so a mark on an operand is lost there.

@@ -26,7 +26,7 @@ pub use body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List
 pub use code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Suggestion, Unknown};
 pub use resolve::{Res, Resolved};
 pub use signature::{Field, Param, Sig, SigKind};
-pub use types::{Layout, Marks, Scalar, ScalarKind, Space, Target, Ty, TypeData, TypeKind, Types};
+pub use types::{Args, Instance, Layout, Marks, Scalar, ScalarKind, Space, Target, Ty, TypeData, TypeKind, Types};
 
 pub(crate) use ast::Ast;
 pub(crate) use checker::check;

@@ -1,6 +1,7 @@
 # rok: generics, traits, methods, closures and iterators
 
-A design, nothing of it built: generics and traits (#109), methods (#105), closures and iteration (#110), and iterators with `next()` (#121). Each rule is the
+A design: generics and traits (#109), methods (#105), closures and iteration (#110), and iterators with `next()` (#121). Of it, only type arguments in the MIR
+are built ([mir.md](mir.md#type-parameters)), step E1 [below](#building-it). Each rule is the
 **owner's**, **ours** (the owner can change it) or **open** (a question at the end). "Refused" can be allowed later.
 
 ## Measured
@@ -327,7 +328,7 @@ key. Its form is the block's header and its own tokens, so an edit in one runs o
 - A new impl reruns only what looked for that trait and type, also if it found none. **In a signature's hash:** the parameters by position, their bounds and
   `view`, not their names; `type Item`; which methods have a body, but not the body.
 
-**Checking.** A `T` is `TypeKind::Param(n)`, and a struct's kind gains type arguments (MIR's `Instance` waits for that). The checker stays one pass. New: a
+**Checking.** A `T` is `TypeKind::Param(n)`, and a struct's kind has type arguments. The types have both since E1, the checker doesn't use them yet. The checker stays one pass. New: a
 stack of open calls, so that a closure's parameters get their types before its body is walked. A call substitutes its types into a signature, so its cost is
 the size of the signature. **Borrow checking** looks at the generic body once: a `T` is moved, and a `view T` may refer to whatever the parameters do.
 Closures are walked where they stand, as loop bodies.

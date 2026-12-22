@@ -231,7 +231,10 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
                 put(Op::CallInto { callee, args, to: LocalId(0) });
             }
             Op::CallInto { callee, args, to } => {
-                put(Op::Call { callee, args });
+                // What was generic may give a value, which a region that is left needn't use.
+                if !is_value(&b.types, b.callees[callee.index()].ret) {
+                    put(Op::Call { callee, args });
+                }
                 put(Op::CallInto { callee, args: ArgsId(nowhere), to });
             }
             Op::OnExit { exit, end, to } => {
@@ -288,7 +291,7 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
     }
     for i in 0..b.structs.len() {
         add(&mut all, b, &(i, "another struct"), |b| b.structs[i].of.def = DefId(nowhere));
-        add(&mut all, b, &(i, "a struct given types"), |b| b.structs[i].of.args.start = 1);
+        add(&mut all, b, &(i, "a struct given types"), |b| b.structs[i].of.args = Args::from_number(nowhere));
         add(&mut all, b, &(i, "fields more"), |b| b.structs[i].fields.len += 1);
     }
     add(&mut all, b, &"no operations", |b| b.insts.clear());
@@ -309,7 +312,8 @@ fn broken(b: &Body) -> Vec<(String, Body)> {
 fn what_the_builder_makes_is_valid_and_any_one_change_to_it_is_refused() {
     let mut tried = 0;
     let files = FILES.iter().map(|(text, _)| parse(text).unwrap());
-    for p in (0..60).map(sample::program).chain(files) {
+    let generic = (0..60).map(sample::generic).flat_map(|(p, by_hand)| [p, by_hand]);
+    for p in (0..60).map(sample::program).chain(files).chain(generic) {
         for (_, body) in &p.bodies {
             assert_eq!(validate(body), Ok(()));
             assert_eq!(validate_calls(body, &|d| Code::body(&p, d)), Ok(()));
@@ -396,8 +400,8 @@ fn what_is_deep_or_long_is_no_trouble() {
     const N: u32 = 10_000;
     // Structs in each other, the outermost first, on a stack smaller than a worker's.
     let mut types = Types::default();
-    let outer = types.add_kind(TypeKind::Struct(DefId(0)));
-    let mut fields: Vec<Ty> = (1..N).map(|i| types.add_kind(TypeKind::Struct(DefId(i)))).collect();
+    let outer = types.add_kind(TypeKind::Struct(DefId(0).into()));
+    let mut fields: Vec<Ty> = (1..N).map(|i| types.add_kind(TypeKind::Struct(DefId(i).into()))).collect();
     fields.push(Ty::I64);
     let defs = Chain(fields, types.clone());
     let made = move || {

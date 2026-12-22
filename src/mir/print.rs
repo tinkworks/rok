@@ -1,6 +1,6 @@
 //! The text form of MIR, which `parse` reads. docs/mir.md shows it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::{ArgsId, Body, Called, Callee, Inst, InstId, Instance, List, Op, Operand, PlaceId, Step, Use};
@@ -9,31 +9,38 @@ use crate::query::DefId;
 use crate::syntax::NodeId;
 
 /// Functions as text, with the structs they use and the functions they call. `name` has to give each definition
-/// another name, and none that is a type's: `str`, `bool`, `i` or `u` and a number.
+/// another name, and none that is a type's: `str`, `bool`, `i`, `u` or `T` and a number.
+///
+/// A struct that is given types is written once for each list of them, and so is a function that is called with some and
+/// isn't among these: a body doesn't say what they are with others.
 ///
 /// Everything is in the order of the definitions' numbers, so what `parse` numbers again stays in order.
 pub fn print(bodies: &[(DefId, &Body)], name: &dyn Fn(DefId) -> String) -> String {
-    let mut items: BTreeMap<DefId, String> = BTreeMap::new();
+    let mut items: BTreeMap<(DefId, String), String> = BTreeMap::new();
     for &(def, body) in bodies {
-        items.insert(def, function(name(def), body, name));
+        items.insert((def, String::new()), function(name(def), body, name));
     }
+    let whole: BTreeSet<DefId> = bodies.iter().map(|b| b.0).collect();
     for &(_, body) in bodies {
         for s in &body.structs {
-            items.entry(s.of.def).or_insert_with(|| {
+            let own = instance(body, s.of, name);
+            items.entry((s.of.def, own)).or_insert_with_key(|(_, own)| {
                 let fields = list(body, body.ty_list(s.fields).unwrap_or_default(), name);
-                format!("struct {} {{{fields}}}\n", instance(body, s.of, name))
+                format!("struct {own} {{{fields}}}\n")
             });
         }
         for c in &body.callees {
             let Called::Fn(of) = c.of;
-            items.entry(of.def).or_insert_with(|| declaration(body, c, name));
+            if !whole.contains(&of.def) {
+                items.entry((of.def, called(body, c, name))).or_insert_with(|| declaration(body, c, name));
+            }
         }
     }
     items.into_values().collect::<Vec<_>>().join("\n")
 }
 
 fn list(body: &Body, tys: &[Ty], name: &dyn Fn(DefId) -> String) -> String {
-    tys.iter().map(|&t| type_name(body, t, name)).collect::<Vec<_>>().join(", ")
+    tys.iter().map(|&t| type_name(&body.types, t, name)).collect::<Vec<_>>().join(", ")
 }
 
 /// A function that is only called.
@@ -47,20 +54,19 @@ fn called(body: &Body, c: &Callee, name: &dyn Fn(DefId) -> String) -> String {
     instance(body, of, name)
 }
 
-/// A definition as it is used. `parse` reads no arguments yet.
+/// A definition as it is used.
 fn instance(body: &Body, of: Instance, name: &dyn Fn(DefId) -> String) -> String {
-    let args = body.ty_list(of.args).unwrap_or_default();
-    if args.is_empty() { name(of.def) } else { format!("{}<{}>", name(of.def), list(body, args, name)) }
+    instance_name(&body.types, of, name)
 }
 
 fn result(body: &Body, ret: Ty, exits: List, name: &dyn Fn(DefId) -> String) -> String {
     let mut out = String::new();
     if ret != Ty::UNIT {
-        out = format!(" -> {}", type_name(body, ret, name));
+        out = format!(" -> {}", type_name(&body.types, ret, name));
     }
     let exits = body.ty_list(exits).unwrap_or_default();
     if exits.iter().any(|&t| t != Ty::UNIT) {
-        let carried = |&t: &Ty| if t == Ty::UNIT { "_".into() } else { type_name(body, t, name) };
+        let carried = |&t: &Ty| if t == Ty::UNIT { "_".into() } else { type_name(&body.types, t, name) };
         out.push_str(&format!(" exits ({})", exits.iter().map(carried).collect::<Vec<_>>().join(", ")));
     } else if !exits.is_empty() {
         out.push_str(&format!(" exits {}", exits.len()));
@@ -69,8 +75,7 @@ fn result(body: &Body, ret: Ty, exits: List, name: &dyn Fn(DefId) -> String) -> 
 }
 
 /// A type as the text form writes it. Its marks aren't shown, since nothing sets one.
-pub(super) fn type_name(body: &Body, ty: Ty, name: &dyn Fn(DefId) -> String) -> String {
-    let types: &Types = &body.types;
+pub(super) fn type_name(types: &Types, ty: Ty, name: &dyn Fn(DefId) -> String) -> String {
     match types.kind(ty) {
         TypeKind::Error => "?".into(),
         TypeKind::Never => "!".into(),
@@ -84,11 +89,20 @@ pub(super) fn type_name(body: &Body, ty: Ty, name: &dyn Fn(DefId) -> String) -> 
                 ScalarKind::Unsigned => format!("u{}{lanes}", s.bits),
             }
         }
-        TypeKind::Struct(def) => name(def),
-        TypeKind::Array { elem, len } => format!("[{}; {len}]", type_name(body, elem, name)),
-        TypeKind::Slice { elem } => format!("[{}]", type_name(body, elem, name)),
-        TypeKind::Ref { mutable, to, .. } => format!("&{}{}", if mutable { "mut " } else { "" }, type_name(body, to, name)),
+        TypeKind::Struct(of) => instance_name(types, of, name),
+        TypeKind::Param(n) => format!("T{n}"),
+        TypeKind::Array { elem, len } => format!("[{}; {len}]", type_name(types, elem, name)),
+        TypeKind::Slice { elem } => format!("[{}]", type_name(types, elem, name)),
+        TypeKind::Ref { mutable, to, .. } => format!("&{}{}", if mutable { "mut " } else { "" }, type_name(types, to, name)),
     }
+}
+
+pub(super) fn instance_name(types: &Types, of: Instance, name: &dyn Fn(DefId) -> String) -> String {
+    let args = types.args(of.args);
+    if args.is_empty() {
+        return name(of.def);
+    }
+    format!("{}<{}>", name(of.def), args.iter().map(|&t| type_name(types, t, name)).collect::<Vec<_>>().join(", "))
 }
 
 fn function(own: String, body: &Body, name: &dyn Fn(DefId) -> String) -> String {
@@ -106,8 +120,10 @@ fn function(own: String, body: &Body, name: &dyn Fn(DefId) -> String) -> String 
         }
     }
     let params: Vec<_> = body.locals.iter().take(body.params as usize).enumerate().collect();
-    let params: Vec<_> = params.iter().map(|(i, l)| format!("_{i}: {}{}", type_name(body, l.ty, name), node(l.node))).collect();
-    p.out = format!("fn {own}({}){} {{\n", params.join(", "), result(body, body.ret, body.exits, name));
+    let params: Vec<_> = params.iter().map(|(i, l)| format!("_{i}: {}{}", type_name(&body.types, l.ty, name), node(l.node))).collect();
+    let given: Vec<_> = (0..body.type_params).map(|n| format!("T{n}")).collect();
+    let given = if given.is_empty() { String::new() } else { format!("<{}>", given.join(", ")) };
+    p.out = format!("fn {own}{given}({}){} {{\n", params.join(", "), result(body, body.ret, body.exits, name));
     for (i, &inst) in body.insts.iter().enumerate() {
         p.inst(InstId(super::index(i)), inst);
     }
@@ -132,7 +148,7 @@ struct Printer<'b> {
 
 impl Printer<'_> {
     fn ty(&self, ty: Ty) -> String {
-        type_name(self.body, ty, self.name)
+        type_name(&self.body.types, ty, self.name)
     }
 
     fn operand(&self, o: Operand) -> String {

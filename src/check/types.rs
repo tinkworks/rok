@@ -54,6 +54,32 @@ pub enum Space {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Marks(pub(super) u8);
 
+/// A definition as it is used: with the types it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Instance {
+    pub def: DefId,
+    pub args: Args,
+}
+
+impl From<DefId> for Instance {
+    fn from(def: DefId) -> Instance {
+        Instance { def, args: Args::NONE }
+    }
+}
+
+/// The types that a definition is given: a list of the [`Types`] it came with, which holds each list once. So two
+/// instances of one table are the same exactly if they are equal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Args(pub(super) u32);
+
+impl Args {
+    pub const NONE: Args = Args(0);
+
+    pub fn is_none(self) -> bool {
+        self == Args::NONE
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypeKind {
     Error,
@@ -62,7 +88,7 @@ pub enum TypeKind {
     Scalar(Scalar),
     /// A string literal.
     Str,
-    Struct(DefId),
+    Struct(Instance),
     Array {
         elem: Ty,
         len: u64,
@@ -76,6 +102,8 @@ pub enum TypeKind {
         mutable: bool,
         to: Ty,
     },
+    /// A type parameter of the definition that the table belongs to, by position.
+    Param(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,13 +138,20 @@ const FIXED: &[TypeData] = &[
 pub struct Types {
     /// Those after [`FIXED`].
     pub(super) more: Vec<TypeData>,
+    /// What [`Args`] are: the list `i` is that of `Args(i + 1)`.
+    /// None for no list, which is most tables: so these are no larger for it than a pointer.
+    pub(super) args: Option<Box<ArgLists>>,
 }
+
+/// Never empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ArgLists(pub(super) Vec<Box<[Ty]>>);
 
 impl TypeKind {
     /// Whether a value of this type can be a field or an element: it has a size, and holds no reference.
-    /// So can an error, which was reported.
+    /// So can an error, which was reported, and a type parameter, which is only given such a type.
     pub(super) fn storable(self) -> bool {
-        matches!(self, TypeKind::Error | TypeKind::Scalar(_) | TypeKind::Struct(_) | TypeKind::Array { .. })
+        matches!(self, TypeKind::Error | TypeKind::Scalar(_) | TypeKind::Struct(_) | TypeKind::Array { .. } | TypeKind::Param(_))
     }
 }
 
@@ -130,9 +165,19 @@ impl Types {
         self.get(ty).kind
     }
 
+    /// The types that `args` are; none for a list that isn't in the table.
+    pub fn args(&self, args: Args) -> &[Ty] {
+        (args.0 as usize).checked_sub(1).and_then(|i| self.arg_lists().get(i)).map_or(&[], |a| a)
+    }
+
     /// The type of this shape. One made of an error is that error, so none is reported twice.
     pub(super) fn intern(&mut self, kind: TypeKind) -> Ty {
         if let TypeKind::Array { elem: Ty::ERROR, .. } | TypeKind::Slice { elem: Ty::ERROR } | TypeKind::Ref { to: Ty::ERROR, .. } = kind {
+            return Ty::ERROR;
+        }
+        if let TypeKind::Struct(of) = kind
+            && self.args(of.args).contains(&Ty::ERROR)
+        {
             return Ty::ERROR;
         }
         let data = fixed(kind);
@@ -152,6 +197,10 @@ impl Types {
             TypeKind::Array { elem, len } => TypeKind::Array { elem: self.import(from, elem), len },
             TypeKind::Slice { elem } => TypeKind::Slice { elem: self.import(from, elem) },
             TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.import(from, to) },
+            TypeKind::Struct(of) if !of.args.is_none() => {
+                let args: Vec<Ty> = from.args(of.args).iter().map(|&ty| self.import(from, ty)).collect();
+                TypeKind::Struct(Instance { args: self.add_args(&args), ..of })
+            }
             kind => kind,
         };
         self.intern(kind)
@@ -169,7 +218,12 @@ impl Types {
                 ScalarKind::Unsigned => format!("u{}", s.bits),
             },
             TypeKind::Str => "a string literal".into(),
-            TypeKind::Struct(def) => name(def).into(),
+            TypeKind::Struct(of) if of.args.is_none() => name(of.def).into(),
+            TypeKind::Struct(of) => {
+                let args: Vec<String> = self.args(of.args).iter().map(|&ty| self.show(ty, name)).collect();
+                format!("{}<{}>", name(of.def), args.join(", "))
+            }
+            TypeKind::Param(n) => format!("T{n}"),
             TypeKind::Array { elem, len } => format!("[{}; {len}]", self.show(elem, name)),
             TypeKind::Slice { elem } => format!("[{}]", self.show(elem, name)),
             TypeKind::Ref { mutable, to, .. } => format!("&{}{}", if mutable { "mut " } else { "" }, self.show(to, name)),
@@ -215,12 +269,12 @@ pub struct Layout {
 impl Layout {
     const EMPTY: Layout = Layout { size: 0, align: 1 };
 
-    /// A type's layout on `target`; `def` gives a struct's, from [`Layout::fields`]. `None` for what has
-    /// no size, or one that doesn't fit in 64 bits.
-    pub fn of(types: &Types, ty: Ty, target: &Target, def: &mut dyn FnMut(DefId) -> Option<Layout>) -> Option<Layout> {
+    /// A type's layout on `target`; `of` gives a struct's, from [`Layout::fields`]. `None` for what has
+    /// no size, such as a type parameter, or one that doesn't fit in 64 bits.
+    pub fn of(types: &Types, ty: Ty, target: &Target, of: &mut dyn FnMut(Instance) -> Option<Layout>) -> Option<Layout> {
         let pointer = target.pointer_bytes;
         match types.kind(ty) {
-            TypeKind::Error | TypeKind::Slice { .. } => None,
+            TypeKind::Error | TypeKind::Slice { .. } | TypeKind::Param(_) => None,
             TypeKind::Never | TypeKind::Unit => Some(Layout::EMPTY),
             TypeKind::Scalar(s) => {
                 let lane = u64::from(s.bits).div_ceil(8).next_power_of_two();
@@ -228,9 +282,9 @@ impl Layout {
                 Some(Layout { size, align: size })
             }
             TypeKind::Str => Some(Layout { size: pointer.checked_mul(2)?, align: pointer }),
-            TypeKind::Struct(d) => def(d),
+            TypeKind::Struct(instance) => of(instance),
             TypeKind::Array { elem, len } => {
-                let elem = Layout::of(types, elem, target, def)?;
+                let elem = Layout::of(types, elem, target, of)?;
                 Some(Layout { size: elem.size.checked_mul(len)?, align: elem.align })
             }
             TypeKind::Ref { to, .. } => {

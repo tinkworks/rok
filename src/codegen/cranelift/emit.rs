@@ -25,7 +25,7 @@ use crate::artifact::{Artifacts, Origin, SymbolId};
 use crate::check::{Ty, TypeKind};
 use crate::codegen::arm64::runtime::Rt;
 use crate::codegen::quick::Symbols;
-use crate::mir::{ArgsId, Body, Builtin, CalleeId, InstId, Layouts, LocalId, Op, Operand, Use};
+use crate::mir::{ArgsId, Body, Builtin, CalleeId, InstId, Layouts, LocalId, Op, Operand, Use, is_value};
 use crate::query::DefId;
 
 /// A value, in its registers.
@@ -541,7 +541,11 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
 
     fn call(&mut self, id: InstId, callee: CalleeId, args: ArgsId, into: Option<LocalId>) {
         let Some(it) = self.body.callees.get(callee.index()).copied() else { return self.fail(Error::Unsupported("an unknown callee")) };
-        let Some(def) = it.def() else { return self.fail(Error::Unsupported("calls of a function known only when the program runs")) };
+        let Some(def) = it.def() else { return self.fail(Error::Unsupported("calls of a function that is given types")) };
+        if into.is_some() && is_value(&self.body.types, it.ret) {
+            // Only what was a type parameter is returned so.
+            return self.fail(Error::Unsupported("a call whose value goes to a local by itself"));
+        }
         let params = self.body.ty_list(it.params).unwrap_or_default();
         let exits = self.body.ty_list(it.exits).unwrap_or_default();
         let given = self.body.args(args, params.len()).unwrap_or_default();

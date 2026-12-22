@@ -8,7 +8,9 @@ use super::*;
 use crate::artifact::{Origin, RelocKind};
 use crate::mir::parse;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-use crate::mir::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Label, Limits, LocalId, Overflow, Program, Proj, Stop, Why, is_value, run};
+use crate::mir::{
+    Arg, BinOp, Builder, CmpOp, Defs, Fit, Instance, Label, Limits, LocalId, Overflow, Program, Proj, Stop, Why, is_value, run,
+};
 
 // The generator belongs to the MIR's own tests. What it takes from the module it is in, it finds here.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -118,6 +120,47 @@ fn what_it_has_no_code_for_is_refused() {
     assert!(store.is_empty());
     let other = Artifacts::new(crate::target::Target::AARCH64_MACOS);
     assert_eq!(Cranelift::new(&other).unwrap_err(), Error::Unsupported("this target"));
+}
+
+/// What is made by filling type parameters in has operations on values that the front end never makes, and calls name what
+/// is given. None of it has code yet, and none gets wrong code.
+#[test]
+fn what_is_or_was_generic_is_refused() {
+    let refused = |text: &str| {
+        let p = parse(text).unwrap();
+        let mut store = Artifacts::new(X86_64_LINUX);
+        let mut back = Cranelift::new(&store).unwrap();
+        let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
+        match back.function(&mut store, symbols, p.bodies[0].0, &p.bodies[0].1) {
+            Err(Error::Unsupported(what)) => what,
+            other => panic!("{other:?}\n{text}"),
+        }
+    };
+    assert_eq!(refused("fn f<T0>() {\n  return\n}\n"), "a function whose type parameters aren't filled in");
+    assert_eq!(refused("fn g<T0>();\nfn f() {\n  call g<i64>()\n  return\n}\n"), "calls of a function that is given types");
+    let into = "fn g() -> i64;\nfn f() {\n  live _0: i64\n  _0 = call g()\n  return\n}\n";
+    assert_eq!(refused(into), "a call whose value goes to a local by itself");
+    let copy = "fn f(_0: [i64; 2]) {\n  live _1: i64\n  _1 = copy _0.[0u64]\n  return\n}\n".replace("_0.[", "_0[");
+    assert_eq!(refused(&copy), "a copy of a value from place to place");
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn no_generated_function_with_type_parameters_gets_code() {
+    let mut refused = 0;
+    for seed in 0..200 {
+        let (p, _) = sample::generic(seed);
+        let mut store = Artifacts::new(X86_64_LINUX);
+        let mut back = Cranelift::new(&store).unwrap();
+        for (def, body) in p.bodies.iter().filter(|(_, b)| b.type_params > 0) {
+            let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
+            let made = back.function(&mut store, symbols, *def, body);
+            assert_eq!(made, Err(Error::Unsupported("a function whose type parameters aren't filled in")), "seed {seed}");
+            refused += 1;
+        }
+        assert!(store.is_empty());
+    }
+    assert!(refused >= 200, "{refused}");
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
