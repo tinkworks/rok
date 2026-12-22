@@ -69,6 +69,31 @@ struct Frame<'v> {
     given: Vec<bool>,
     /// Memory that ends with a block or a statement.
     ends: Vec<usize>,
+    /// Memory of values that the `let`s being run keep.
+    kept: Vec<usize>,
+    /// The values that these are.
+    long: Vec<ExprId>,
+}
+
+/// The values without a variable that a `let` keeps as long as its own: what the `&`s that its initializer comes
+/// down to refer to.
+fn kept(body: &Body, e: ExprId, out: &mut Vec<ExprId>) {
+    match body.expr(e).kind {
+        ExprKind::Block { value: Some(v), .. } => kept(body, v, out),
+        ExprKind::Coerce(of) => kept(body, of, out),
+        ExprKind::If { then, other: Some(other), .. } => {
+            kept(body, then, out);
+            kept(body, other, out);
+        }
+        ExprKind::Ref { mut to, .. } => loop {
+            to = match body.expr(to).kind {
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => base,
+                ExprKind::Deref(of) | ExprKind::Coerce(of) | ExprKind::Ref { to: of, .. } => of,
+                _ => return out.push(to),
+            }
+        },
+        _ => {}
+    }
 }
 
 pub(super) struct Machine<'v> {
@@ -212,7 +237,8 @@ impl<'v> Machine<'v> {
         let checked = self.view.type_check(def).unwrap();
         let body = checked.body().unwrap();
         let n = body.locals.len();
-        let mut f = Frame { body, locals: vec![Local::None; n], given: vec![false; n], ends: Vec::new() };
+        let mut f =
+            Frame { body, locals: vec![Local::None; n], given: vec![false; n], ends: Vec::new(), kept: Vec::new(), long: Vec::new() };
         for (i, a) in args.into_iter().enumerate() {
             f.given[i] = true;
             f.locals[i] = match a {
@@ -228,6 +254,8 @@ impl<'v> Machine<'v> {
             };
         }
         let out = self.eval(&mut f, body.root);
+        let kept = std::mem::take(&mut f.kept);
+        f.ends.extend(kept);
         self.end(&mut f, 0);
         match out {
             Err(Exit::Return(V::Ref(r))) | Ok(V::Ref(r)) if self.memory[r.memory].gone => Err(Exit::Broken(Broken::Gone)),
@@ -276,7 +304,7 @@ impl<'v> Machine<'v> {
             _ => {
                 let V::Cells(cells) = self.eval(f, e)? else { panic!("a reference is no place") };
                 let r = self.allocate(cells);
-                f.ends.push(r.memory);
+                if f.long.contains(&e) { &mut f.kept } else { &mut f.ends }.push(r.memory);
                 Ok((r, None))
             }
         }
@@ -318,7 +346,17 @@ impl<'v> Machine<'v> {
         for &s in f.body.list(stmts) {
             let n = f.ends.len();
             let is_let = if let ExprKind::Let { local, .. } = f.body.expr(s).kind { Some(local.0 as usize) } else { None };
-            self.eval(f, s)?;
+            let (long, before) = (f.long.len(), f.kept.len());
+            if let ExprKind::Let { init: Some(init), .. } = f.body.expr(s).kind {
+                kept(f.body, init, &mut f.long);
+            }
+            let ran = self.eval(f, s);
+            f.long.truncate(long);
+            let values = f.kept.split_off(before);
+            if let Err(out) = ran {
+                f.ends.extend(values);
+                return Err(out);
+            }
             // A `let`'s variable is the last that it makes, and stays.
             let kept = is_let.and_then(|l| if let Local::Memory(m) = f.locals[l] { Some(m) } else { None });
             if kept.is_some() {
@@ -326,6 +364,7 @@ impl<'v> Machine<'v> {
             }
             self.end(f, n);
             f.ends.extend(kept);
+            f.ends.extend(values);
         }
         Ok(())
     }

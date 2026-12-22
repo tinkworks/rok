@@ -62,7 +62,7 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `signature` | definition | `def_form`, the `name`s of types in it | the types its users see |
 | `resolve` | definition | `def_form`, its own `name` and those it uses | what each name means |
 | `type_check` | definition | `def_form`, `signature`, `resolve`, and the `signature` of what it uses | the typed body and what is wrong ([types.md](types.md)) |
-| `borrow_check` | definition | `type_check`, the `signature` of what it uses, and `def_form` to word an error | what is wrong with how it uses values and references ([borrow.md](borrow.md)) |
+| `borrow_check` | definition | `type_check`, the `signature` of the structs in it, and `def_form` to word an error | what is wrong with how it uses values and references ([borrow.md](borrow.md)) |
 | `codegen` | definition | `type_check` | placeholder |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers

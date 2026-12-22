@@ -72,9 +72,9 @@ fn a_type_that_owns_something_is_moved_and_one_of_numbers_is_copied() {
         ("let o = own(1); look(&o); eat(o);", &NONE),
         ("let o = own(1); eat(o); look(&o); eat(o);", &["R0304 o"]),
         // It is moved if anything in it is.
-        ("let b = Both { o: own(1), n: 1 }; let c = b; print_i64(b.n);", &["R0304 b.n"]),
-        ("let b = [own(1), own(2)]; let c = b; let d = b;", &["R0304 b"]),
-        ("let p = P { a: 1, b: 2, c: [3, 4] }; let q = p; let r = p; print_i64(p.a);", &NONE),
+        ("let b = Both { o: own(1), n: 1 }; let _c = b; print_i64(b.n);", &["R0304 b.n"]),
+        ("let b = [own(1), own(2)]; let _c = b; let _d = b;", &["R0304 b"]),
+        ("let p = P { a: 1, b: 2, c: [3, 4] }; let _q = p; let _r = p; print_i64(p.a);", &NONE),
         // On one way, and the next time round.
         ("let o = own(1); if c { eat(o); } eat(o);", &["R0304 o"]),
         ("let o = own(1); if c { eat(o); return; } eat(o);", &NONE),
@@ -82,16 +82,43 @@ fn a_type_that_owns_something_is_moved_and_one_of_numbers_is_copied() {
         ("let mut o = own(1); while c { eat(o); o = own(2); }", &NONE),
         ("let mut o = own(1); while c { eat(o); if c { continue; } o = own(2); }", &["R0304 o"]),
         // Given another, which only a `mut` can be.
-        ("let o = own(1); eat(o); o = own(2);", &["R0301 o"]),
+        ("let o = own(1); eat(o); o = own(2); look(&o);", &["R0301 o"]),
         // Out of a part, or from behind a reference.
         ("let b = Both { o: own(1), n: 1 }; eat(b.o);", &["R0305 b.o"]),
         ("let o = own(1); let r = &o; eat(*r);", &["R0305 *r"]),
         ("let os = [own(1), own(2)]; eat(os[0]);", &["R0305 os[0]"]),
-        ("let os = [own(1); 2];", &["R0305 own(1)"]),
+        ("let _os = [own(1); 2];", &["R0305 own(1)"]),
         ("eat(Both { o: own(1), n: 1 }.o);", &NONE),
         ("let o = own(1); let r = &o; eat(o); look(r);", &["R0306 o"]),
     ] {
         assert_eq!(body("c: bool", text), want, "{text}");
+    }
+}
+
+/// Rule 10 of docs/borrow.md, which lowering follows too.
+#[test]
+fn a_let_keeps_the_value_that_it_refers_to() {
+    for (text, want) in [
+        ("let r = &5; print_i64(*r);", &NONE[..]),
+        ("let r = &mut 5; *r += 1; print_i64(*r);", &NONE),
+        ("let r: &[i64] = &[1, 2]; print_i64(r[0] + r[1]);", &NONE),
+        ("let r = &P { a: 1, b: 2, c: [3, 4] }.c[1]; print_i64(*r);", &NONE),
+        ("let r = &*&5; print_i64(*r);", &NONE),
+        ("let r = { print_i64(1); &5 }; print_i64(*r);", &NONE),
+        ("let r = if c { &5 } else if d { &6 } else { &7 }; print_i64(*r);", &NONE),
+        ("while c { let r = &5; print_i64(*r); }", &NONE),
+        // For the rest of the block, and no longer.
+        ("let a = 1; let mut s = &a; { let r = &5; s = r; print_i64(*s); } print_i64(*s);", &["R0307 &5"]),
+        ("let a = 1; let mut s = &a; while c { print_i64(*s); let r = &5; s = r; }", &["R0307 &5"]),
+        ("let a = 1; let mut s = &a; loop { let r = &5; s = r; break; } print_i64(*s);", &["R0307 &5"]),
+        // Not in a call, nor where a `break` or an assignment gives it.
+        ("let r = part(&P { a: 1, b: 2, c: [3, 4] }); print_i64(*r);", &["R0307 &P { a: 1, b: 2, c: [3, 4] }"]),
+        ("let r = loop { break &5; }; print_i64(*r);", &["R0307 &5"]),
+        ("let r: &i64; r = &5; print_i64(*r);", &["R0307 &5"]),
+        ("let r = &*{ &5 }; print_i64(*r);", &["R0307 &5"]),
+        ("let r = { let x = 5; &x }; print_i64(*r);", &["R0307 &x"]),
+    ] {
+        assert_eq!(body("c: bool, d: bool", text), want, "{text}");
     }
 }
 
@@ -108,7 +135,10 @@ fn what_a_reference_was_made_from_is_known_on_every_way() {
         ),
         ("let mut n = x; let mut l = y; while c { l = &mut *n; if c { *n = 1; } *l = 2; n = l; }", &["R0306 *n"]),
         // An index that gives the variable another reference.
-        ("let mut a = [1]; let mut b = [2]; let mut r = &mut a; r[{ r = &mut b; 0 }] = 1;", &["R0306 r[{ r = &mut b; 0 }]"]),
+        (
+            "let mut a = [1]; let mut b = [2]; let mut r = &mut a; r[{ r = &mut b; 0 }] = 1; print_i64(r[0]);",
+            &["R0306 r[{ r = &mut b; 0 }]"],
+        ),
         // What a `break` leaves is gone.
         ("let a = 1; let mut r = &a; loop { let b = 1; r = &b; break; } print_i64(*r);", &["R0307 &b"]),
         ("let a = 1; let mut r = &a; loop { let b = 1; r = &b; if c { r = &a; break; } } print_i64(*r);", &NONE),

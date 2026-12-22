@@ -76,6 +76,14 @@ fn lends(xs: &mut [i64]) {
     xs[0] = 2;
 }
 
+// A `let` keeps the value that it refers to.
+fn values() {
+    let r = &5;
+    let xs = &mut [1, 2, 3];
+    xs[0] = *r;
+    print_i64(next(xs));
+}
+
 // On the way that goes on, `r` isn't needed.
 fn returned_on_one_way(p: &mut Pair) -> &mut i64 {
     let r = at(p, 0);

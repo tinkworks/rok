@@ -117,7 +117,12 @@ impl Words<'_, '_> {
         let kind = if mutable { "`&mut` reference" } else { "reference" };
         let (done, instead) = match lost.how {
             How::Scope => {
-                let name = if let Root::Local(l) = root { self.name(LocalId(l)) } else { "it" };
+                let Root::Local(l) = root else {
+                    let message = "this value ends with the block that its `let` is in, and the reference to it is needed after that: \
+                                   put it in a variable before the block";
+                    return self.outlived(made, at, message.into());
+                };
+                let name = self.name(LocalId(l));
                 let message = format!(
                     "`{name}` ends with its block, and this reference to it is needed after that: define `{name}` before the block"
                 );

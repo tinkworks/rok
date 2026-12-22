@@ -113,13 +113,23 @@ impl Gen<'_> {
     fn reference(&mut self, mutable: bool, to: bool, depth: usize) -> String {
         let m = if mutable { "&mut " } else { "&" };
         let same = |t| t == T::Ref(true, to) || !mutable && t == T::Ref(false, to);
-        match self.rng.below(if depth == 0 || self.narrow { 4 } else { 9 }) {
+        match self.rng.below(if depth == 0 || self.narrow { 5 } else { 9 }) {
             0 | 1 => {
                 if let Some(v) = self.var(same) {
                     return v;
                 }
             }
-            4 if self.rng.chance(30) => return format!("{m}{}", if to == P { "P { a: 1, b: 2, c: [3, 4] }" } else { "7" }),
+            4 if self.rng.chance(40) => {
+                let value = if to == P {
+                    "P { a: 1, b: 2, c: [3, 4] }"
+                } else {
+                    self.rng.pick(&["7", "own(7).h", "[7, 8][c0i]", "*&mut 7", "*&mut own(7).h"])
+                };
+                return self
+                    .rng
+                    .pick(&["VALUE", "{ VALUE }", "{ let x = 1; two(&mut 2, &mut (x + 1)); VALUE }"])
+                    .replace("VALUE", &format!("{m}{value}"));
+            }
             5 | 6 => {
                 let d = depth - 1;
                 return match (to, mutable) {
@@ -331,5 +341,19 @@ pub(super) fn written(seed: u64) -> String {
         g.put("}\n");
         text.push_str(&g.out);
     }
-    text
+    unused(&text)
+}
+
+/// The same with a `_` before each generated name, since not every variable is used.
+fn unused(text: &str) -> String {
+    let (common, text) = text.split_at(COMMON.len());
+    let mut out = common.to_string();
+    for word in text.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let mut letters = word.chars();
+        let first = letters.next();
+        let ours = matches!(first, Some('v' | 'x' | 'p' | 'q' | 'r' | 's' | 'c')) && letters.next().is_some_and(|c| c.is_ascii_digit());
+        out.push_str(if ours { "_" } else { "" });
+        out.push_str(word);
+    }
+    out
 }

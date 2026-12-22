@@ -202,16 +202,19 @@ help less and less; what they wait for has not been measured.
 - **Hello world**, from its text to a checked result: 2.4 µs.
 
 These are from before borrow checking ([../docs/borrow.md](../docs/borrow.md)), which the benchmark now includes. With it, 2026-12-22,
-00:19 to 00:21 UTC, on the same machine, 1-minute load 8.8 to 13, medians of three runs:
+01:44 to 01:46 UTC, on the same machine, 1-minute load 5.4 to 7.3, medians of three runs:
 
 | Threads | 1 | 2 | 4 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|
-| All, ms | 21.0 to 21.7 | 14.6 to 14.9 | 8.2 to 8.6 | 4.3 to 4.7 | 3.2 to 4.0 | 3.1 to 3.6 |
-| Borrow checking alone, ms | 7.3 to 7.5 | 3.9 to 4.0 | 2.2 to 2.4 | 1.4 to 1.8 | 1.2 to 1.5 | 1.3 to 1.8 |
+| All, ms | 23.4 to 24.2 | 15.4 to 16.8 | 8.9 to 9.2 | 5.1 to 6.9 | 3.6 to 5.2 | 3.2 to 4.1 |
+| Borrow checking alone, ms | 5.6 to 5.9 | 3.1 to 3.3 | 1.7 to 1.9 | 1.3 | 0.9 to 1.3 | 1.0 to 1.3 |
 
-- **Hello world** then takes 2.9 to 3.0 µs.
-- **Many references in one function**, all needed to its end: 100 take 36 to 41 µs, 1,000 1.7 ms and 4,000 29 ms, since each access
-  looks at all of them.
+- **Hello world** then takes 2.8 to 2.9 µs.
+- **Many references in one function**, all needed to its end: 100 take 33 to 34 µs, 1,000 1.6 to 1.7 ms and 4,000 27 to 29 ms,
+  since each access looks at all of them.
+
+Without borrow checking:
+
 - **Names nobody defines.** Only looking for such a name takes a lock. The worst case is a program that uses nothing
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.

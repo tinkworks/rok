@@ -37,11 +37,6 @@ pub(crate) trait Env<'a> {
 /// Whether using a value of this type leaves it where it was. A struct is copied if all its fields are: the
 /// one place that decides it (docs/borrow.md, rule 2).
 pub(crate) fn copied<'a>(types: &Types, ty: Ty, env: &mut impl Env<'a>) -> Result<bool, Cycle> {
-    all_structs(types, ty, env, &mut |env, def, _| !env.owns(def))
-}
-
-/// Whether `ok` holds for every struct whose value is in a value of this type.
-fn all_structs<'a, E: Env<'a>>(types: &Types, ty: Ty, env: &mut E, ok: &mut impl FnMut(&E, DefId, &Sig) -> bool) -> Result<bool, Cycle> {
     fn inside(types: &Types, mut ty: Ty) -> Option<DefId> {
         loop {
             match types.kind(ty) {
@@ -54,63 +49,16 @@ fn all_structs<'a, E: Env<'a>>(types: &Types, ty: Ty, env: &mut E, ok: &mut impl
     let mut found: Vec<DefId> = inside(types, ty).into_iter().collect();
     let mut i = 0;
     while let Some(&def) = found.get(i) {
-        let sig = env.signature(def)?;
-        if !ok(env, def, sig) {
+        if env.owns(def) {
             return Ok(false);
         }
+        let sig = env.signature(def)?;
         for inner in sig.fields().iter().filter_map(|f| inside(&sig.types, f.ty)) {
             if !found.contains(&inner) {
                 found.push(inner);
             }
         }
         i += 1;
-    }
-    Ok(true)
-}
-
-/// Whether a body is what type checking promises of one: every type settled, no error in it, every value with
-/// a size, and nothing broken used. The one place that refuses any other.
-fn is_whole<'a>(body: &Body, env: &mut impl Env<'a>) -> Result<bool, Cycle> {
-    let settled = |mut ty: Ty| loop {
-        match body.types.kind(ty) {
-            TypeKind::Error => return false,
-            TypeKind::Array { elem: x, .. } | TypeKind::Slice { elem: x } | TypeKind::Ref { to: x, .. } => ty = x,
-            _ => return true,
-        }
-    };
-    let slice = |ty| matches!(body.types.kind(ty), TypeKind::Slice { .. });
-    if body.locals.iter().any(|l| !settled(l.ty) || slice(l.ty)) {
-        return Ok(false);
-    }
-    let mut seen: Vec<DefId> = Vec::new();
-    let mut whole = |def: DefId| -> Result<bool, Cycle> {
-        if seen.contains(&def) {
-            return Ok(true);
-        }
-        seen.push(def);
-        Ok(!env.signature(def)?.broken)
-    };
-    let mut structs: Vec<Ty> = Vec::new();
-    for e in body.exprs() {
-        match e.kind {
-            ExprKind::Error => return Ok(false),
-            ExprKind::Call { def, .. } if !whole(def)? => return Ok(false),
-            _ => {}
-        }
-        if matches!(e.ty, Ty::I64 | Ty::U64 | Ty::BOOL | Ty::UNIT | Ty::NEVER) || structs.contains(&e.ty) {
-            continue;
-        }
-        if !settled(e.ty) || slice(e.ty) && !matches!(e.kind, ExprKind::Deref(_)) {
-            return Ok(false);
-        }
-        structs.push(e.ty);
-    }
-    structs.extend(body.locals.iter().map(|l| l.ty));
-    for ty in structs {
-        let ty = if let TypeKind::Ref { to, .. } = body.types.kind(ty) { to } else { ty };
-        if !all_structs(&body.types, ty, env, &mut |_, _, sig| !sig.broken)? {
-            return Ok(false);
-        }
     }
     Ok(true)
 }
@@ -124,9 +72,6 @@ pub(crate) fn check<'a>(checked: &Checked, env: &mut impl Env<'a>) -> Result<Che
         out.broken = checked.broken;
         return Ok(out);
     };
-    if !is_whole(body, env)? {
-        return Ok(out);
-    }
     let mut room = ROOM.take();
     room.clear(body.locals.len());
     let mut c = Checker { body, env, room, cycle: None };
@@ -256,6 +201,10 @@ struct Room {
     refs: Vec<Slot>,
     /// The values without a variable that something refers to.
     temps: Vec<ExprId>,
+    /// In the initializer being walked, the `&`s whose value lives as long as the `let`'s variable.
+    long: Vec<ExprId>,
+    /// Those of the `let`s so far, each with its variable's place in `scope`.
+    kept: Vec<(ExprId, usize)>,
     loops: Vec<Loop>,
     /// What each loop was found to change of its own start, for when a loop around it runs again.
     heads: Vec<(ExprId, Vec<(Slot, Cell)>)>,
@@ -287,6 +236,8 @@ impl Room {
         self.scope.clear();
         self.refs.clear();
         self.temps.clear();
+        self.long.clear();
+        self.kept.clear();
         self.loops.clear();
         self.heads.clear();
         self.chain.clear();
@@ -707,11 +658,19 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                 }
                 self.end_scope(scope, e);
                 self.room.scope.truncate(scope);
+                self.room.kept.retain(|k| k.1 < scope);
                 self.room.refs.truncate(refs);
             }
             ExprKind::Let { local, init } => {
                 if let Some(init) = init {
+                    let start = self.room.long.len();
+                    if self.is_ref(self.body.expr(init).ty) {
+                        self.live_long(init);
+                    }
                     self.eval(init, to);
+                    let place = self.room.scope.len();
+                    let Room { long, kept, .. } = &mut self.room;
+                    kept.extend(long.drain(start..).map(|e| (e, place)));
                 }
                 self.declare(local, init.is_some());
                 if init.is_some() && self.is_ref(self.body.locals[local.0 as usize].ty) {
@@ -740,6 +699,37 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         }
     }
 
+    /// Finds the `&`s in a `let`'s initializer whose value, if it is in no variable, lives as long as the `let`'s: the
+    /// `&` that the initializer is, or that a block or an `if` in its place ends with (docs/borrow.md, rule 10).
+    fn live_long(&mut self, mut e: ExprId) {
+        loop {
+            e = match self.kind(e) {
+                ExprKind::Ref { .. } => return self.behind_long(e),
+                ExprKind::Coerce(of) => of,
+                ExprKind::Block { value: Some(v), .. } => v,
+                ExprKind::If { then, other: Some(other), .. } => {
+                    self.live_long(then);
+                    other
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// The same for a `&` in the place that such a `&` refers to, as in `&*&5`.
+    fn behind_long(&mut self, mut e: ExprId) {
+        loop {
+            e = match self.kind(e) {
+                ExprKind::Ref { to, .. } => {
+                    self.room.long.push(e);
+                    to
+                }
+                ExprKind::Field { base: x, .. } | ExprKind::Index { base: x, .. } | ExprKind::Deref(x) | ExprKind::Coerce(x) => x,
+                _ => return,
+            }
+        }
+    }
+
     fn reference(&mut self, e: ExprId, mutable: bool, of: ExprId, to: Slot) {
         let spot = self.place(of, to);
         if let Spot::Of { local, .. } = spot {
@@ -749,7 +739,9 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             self.may_change(spot, of, e, true);
         }
         let targets = if let Spot::Value = spot {
-            self.room.temps.push(e);
+            if !self.room.long.contains(&e) {
+                self.room.temps.push(e);
+            }
             vec![Target { root: Root::Temp(e), path: PathId::default(), from: Slots::default(), made: Some(e), lost: None }]
         } else {
             self.access(spot, e, How::Borrowed { mutable })
@@ -862,6 +854,13 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
 
     /// The variables since `scope` are gone.
     fn end_scope(&mut self, scope: usize, at: ExprId) {
+        for i in (0..self.room.kept.len()).rev() {
+            let (value, place) = self.room.kept[i];
+            if place < scope {
+                break;
+            }
+            self.touch((Root::Temp(value), PathId::default()), None, Lost { at, how: How::Scope });
+        }
         for i in scope..self.room.scope.len() {
             let local = self.room.scope[i];
             if self.room.lent[local.0 as usize] {

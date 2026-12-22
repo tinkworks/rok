@@ -7,8 +7,10 @@ fn same(x: &i64) -> &i64 {
 }
 
 fn block() {
-    let mut r = &1;
-//              ^^ R0307 this value ends with its statement, and the reference to it is needed after that: put it in a variable first, `let v = …;`, and use `&v`
+    let y = 0;
+    let mut r = &y;
+    r = &1;
+//      ^^ R0307 this value ends with its statement, and the reference to it is needed after that: put it in a variable first, `let v = …;`, and use `&v`
     print_i64(*r);
 //            -- the reference is used here
     {

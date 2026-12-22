@@ -18,6 +18,7 @@ fn assigned(n: i64) {
     x += 3;
     n = x;
 //  ^ R0301 `n` isn't `mut`, so it can't be changed: write `mut n` where it is defined
+    print_i64(n);
 }
 
 fn parts() {
@@ -31,6 +32,7 @@ fn parts() {
 //      + mut q
     set(&mut q.x);
 //      ^^^^^^^^ R0301 `q` isn't `mut`, so it can't be borrowed as `&mut`: write `mut q` where it is defined
+    print_i64(p.x + p.y[0] + q.x + q.y[0]);
 }
 
 fn twice(c: bool) {
@@ -42,6 +44,7 @@ fn twice(c: bool) {
     }
     x = 2;
 //  ^ R0301 `x` isn't `mut`, so it can't be changed: write `mut x` where it is defined
+    print_i64(x);
 }
 
 fn shared(p: &P) {
@@ -58,4 +61,5 @@ fn after_return() {
 //      + mut x
     x = 2;
 //  ^ R0301 `x` isn't `mut`, so it can't be changed: write `mut x` where it is defined
+    print_i64(x);
 }

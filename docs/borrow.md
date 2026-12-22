@@ -69,14 +69,45 @@ without breaking a program, or **proposed**.
    *m = 2;
    ```
 
-10. **Nothing outlives what it refers to** (`R0307`). A variable ends with its block, and a value that isn't in a variable
-    with its statement. So `f(&5)` is right, and `let r = &5;` is wrong if `r` is used after. *Open.*
+10. **Nothing outlives what it refers to** (`R0307`). A variable ends with its block. A value that isn't in a variable ends
+    with its statement, unless a `let` keeps it: `let r = &5;`, `let r = &[1, 2];` and `&mut` of them work as in Rust
+    (*settled 2026-12-22*). [Which values a `let` keeps](#which-values-a-let-keeps) says it exactly.
 
 11. **A place is found before the value that goes in it is worked out**, as the order of evaluation asks. `xs[next(xs)] =
     next(xs)` is right. Giving `r` another reference in the middle of `r[…] = …` is wrong. *Refusal.*
 
 12. **Code that nothing reaches** can still break rule 3, which looks at no order, and none of the others.
     *Proposed.*
+
+### Which values a `let` keeps
+
+The checker and lowering follow this alike; `a_let_keeps_the_value_that_it_refers_to` has an example of each line.
+
+A `&` or `&mut` of a **place** refers to that place, and nothing has to be kept. Else what it refers to is a value, or a field or an
+element of one, and that whole value gets storage of its own. In the typed body the operand of a `Ref`, once every
+`Field` and `Index` is taken off, is then neither a `Local` nor a `Deref`.
+
+If a `let`'s variable is a reference, start at its initializer:
+
+1. A `Coerce`: go on with what is in it.
+2. A block with a value: go on with that value. An `if` with an `else`: go on with both, so `else if` too.
+3. A `Ref`: **its value is kept.** From its operand, take off every `Field`, `Index` (its base, not its index),
+   `Deref` and `Coerce`. If a `Ref` is there, as in `&*&5`, do this step for that one.
+4. Anything else ends it: a call and its arguments, a `loop` and its `break`s.
+
+**A kept value lives until the end of the block that the `let` is a statement of**, wherever in the initializer it was made, and
+whether the variable is still used or not. For lowering:
+
+- its storage (`live`) begins before the initializer, since a value made in one side of an `if` or in an inner block outlives that
+  region; it is given its value where the `&` runs, or not at all on the other side;
+- it ends (`dead`) after the `let`'s variable and before the variables that came earlier, and like them on every `break`,
+  `continue` and `return` out of the block. In a loop each round has a new one;
+- once values are dropped, a kept one is dropped there, if it was given.
+
+**Any other value** ends with the statement it is in, which for the value of a block is the end of that expression, and for the
+condition of an `if` or a `while` the end of the condition. So it isn't kept in `r = &5;`, in `let r: &i64; r = &5;` or in
+`let r = part(&p());`. Rust accepts the first two for constants, which it puts in the program's data; rok
+doesn't yet. *Refusal.*
 
 **One mistake is one error.** A missing `mut` is reported once for its variable; a change that several references object
 to, once. After an error the check goes on as if all were well. A function with a type error isn't borrow checked.
@@ -123,7 +154,7 @@ What a Rust programmer will notice:
 - `let y = get(&mut x);` with a `&` result leaves `x` readable. Rust keeps it borrowed as `&mut`.
 - A reference that is returned on one way isn't borrowed on the others: `let r = at(p, 0); if *r > 0 { return r; } p.a = 1;`
   is right. Rust refuses it until its new checker (Polonius) is done.
-- `let r = &[1, 2];` doesn't keep the array, and rule 9 borrows from more than elided lifetimes would.
+- `r = &5;` outside a `let` doesn't keep the value, and rule 9 borrows from more than elided lifetimes would.
 
 ## How it is checked
 
@@ -147,8 +178,8 @@ Changes are written down as they are made and taken back for the other side of a
 the function has. A loop is walked again only if its end changes what is known at its start; what was learned is
 kept for when an outer loop comes round, so nesting adds walks and doesn't multiply them.
 
-The check reads the typed body and the signatures of what the function uses, never another body. It refuses, in one place
-(`is_whole`) and without a word, a body that isn't what type checking promises: that is its bug and not the user's.
+The check reads the typed body and the fields of the structs in it, never another body. `Checked::body` gives it only bodies
+with every type settled and no error in them.
 
 **Cost** for the 100k-line program: [bench](../bench/README.md#check). The time of one access grows with the references in
 scope, so a function with thousands of them is quadratic.
@@ -164,9 +195,9 @@ would also catch a lowering that disagrees about order.
 `src/borrow/written.rs` writes random programs full of references. `cargo test --release --lib borrow -- --ignored
 --nocapture`, 2026-12-22, 1,000,000 programs, each function run 40 times with other inputs:
 
-- 804,048 functions were accepted, and none broke a rule in any run.
-- 748,832 were refused. 697,371 of them broke a rule in some run.
-- 51,461 broke none: of the 855,509 that did nothing wrong in 40 runs, 6.0% were refused. Most have one `R0306`.
+- 724,020 functions were accepted, and none broke a rule in any run.
+- 783,964 were refused. 737,275 of them broke a rule in some run.
+- 46,689 broke none: of the 770,709 that did nothing wrong in 40 runs, 6.1% were refused. Most have one `R0306`.
 
 The programs refused without breaking a rule are ones where the reason can't be seen by one walk: conditions that are never true
 together, a call that returns the other argument, and two indexes that differ. They are random, so this says
@@ -184,14 +215,12 @@ it says so.
 1. **`let r = &mut x;`**. design.md says that references are parameters. (a) Allow it in a variable until its last use, as built
    and recommended: `alloc_array` gives a `&mut` that has to be kept somewhere, and Rust programmers write it. (b) Only
    as a parameter: simpler to explain; breaks programs.
-2. **`let r = &[1, 2];`**, a value without a variable. (a) It ends with its statement. (b) Recommended: directly in a `let`,
-   it lives as long as the variable, as in Rust. Type checking and lowering have to agree.
-3. **Which argument a returned reference comes from.** (a) Any that it could, nothing to write. Recommended until real
+2. **Which argument a returned reference comes from.** (a) Any that it could, nothing to write. Recommended until real
    programs are refused for it. (b) A word on the parameter that says so. (c) The first one, as a convention.
-4. **A function that returns `alloc_array`'s result.** (a) Refused; recommended, since `Vec` will be returned as a
+3. **A function that returns `alloc_array`'s result.** (a) Refused; recommended, since `Vec` will be returned as a
    value. (b) Allowed: it is safe, for that memory is never given back, but it is a second rule to take back later.
-5. **`sort(items)` where `items` is a `&mut` already.** (a) Accepted. (b) An error that asks for `sort(&mut *items)`, or a shorter form, so
+4. **`sort(items)` where `items` is a `&mut` already.** (a) Accepted. (b) An error that asks for `sort(&mut *items)`, or a shorter form, so
    that every change shows at the call; breaks programs, so it is best decided early. Recommended: (a), as the `&mut` shows in the
    function's own signature.
-6. **`&mut xs[0]` and `&mut xs[1]`.** (a) Refused. (b) Two different literals are apart. Recommended: (a), and a `swap`
+5. **`&mut xs[0]` and `&mut xs[1]`.** (a) Refused. (b) Two different literals are apart. Recommended: (a), and a `swap`
    and a `split` in the library.

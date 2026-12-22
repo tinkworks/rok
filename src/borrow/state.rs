@@ -19,7 +19,8 @@ pub(super) enum Root {
     Param(Slot),
     /// What `alloc_array` gave, by its call. It is never given back.
     Heap(ExprId),
-    /// A value without a variable, by the expression that refers to it. It is gone after its statement.
+    /// A value without a variable, by the expression that refers to it. It is gone after its statement, or, if a
+    /// `let` keeps it, with that one's block.
     Temp(ExprId),
 }
 
@@ -149,7 +150,7 @@ pub(super) enum How {
         mutable: bool,
     },
     Moved,
-    /// Its variable's block ended.
+    /// The block of its variable ended, or of the `let` that kept it.
     Scope,
     /// The statement that it was made in ended.
     Statement,
