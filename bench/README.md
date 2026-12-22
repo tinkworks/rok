@@ -254,6 +254,11 @@ from a table of their kinds, and runs of text that are formatted already copied 
 Tried and dropped: the tokens and nodes as slices rather than through `kind(i)` and `span(i)`, no faster; one
 pass over all tokens that notes the lines without a loop for each, 1.14 ms instead of 0.95.
 
+## rok against rustc
+
+`cargo bench --bench compare` times rok and rustc on six programs: compile, rebuild after an edit, run,
+size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
+
 ## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled
