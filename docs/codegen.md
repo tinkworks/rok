@@ -151,6 +151,10 @@ caller's sp ->  +------------------------+
 - The body is written before the frame's size is known, so slots count up from the stack pointer, and the prologue goes in
   front of the body at the end. The body never moves the stack pointer.
 - `outgoing` comes before the first `slot`. A slot that was released is given again to one of the same size.
+- **`release` takes only a live slot of the function being written.** One of another function of the same assembler, one
+  that no function took, or one released already is `AsmError::Frame`, in every build of the compiler: given again, it
+  could overlap a slot that is live. Assemblers number their functions separately, so a slot of another assembler isn't
+  always noticed.
 - An argument that came on the stack is at `x29 + 16` and up.
 - **Large frames touch each page,** from the top down, with a loop from four pages on. link.md asks for that in a frame
   larger than a page. Here it starts 1 KiB earlier: a frame just under a page, untouched, and the callee's first push
@@ -172,8 +176,9 @@ array's memory in every build. `Asm` has one function for each:
 | `alloc_array` | no memory: a size over 64 bits, or one the system refuses |
 | `trap_if`, `trap` | whatever the emitter says, also with the program's own message |
 
-The path without a failure falls through. After the function's epilogue, each kind of failure has one call of the runtime,
-and each place that checks has two instructions, its place in the source and a branch to that call. Places on the same source
+The path without a failure falls through. After the function's epilogue, each kind of failure of each definition in the
+function, its own and those inlined into it, has one call of the runtime, in the order of their first places. Each place
+that checks has two instructions, its place in the source and a branch to that call. Places on the same source
 mark in a row share theirs. Such a program ends with
 
 ```text
@@ -202,6 +207,27 @@ the function's name; a longer name takes more, once. A shift by a constant is ch
 A chain hides the check, because the processor predicts the branch and goes on. Side by side a check costs up to about 0.15 ns,
 half a cycle, since a cycle has room for only so many branches.
 
+**With many definitions inlined into one function,** the code of its checks grows with their number, and so does the time it
+takes: from `SORT_SITES` (32) places on, `Asm` sorts them by kind and definition, where it used to search all places for each
+pair. Measured on 2026-12-22 on a Linux VM (Intel Xeon, 2.2 GHz, 4 CPUs, load about 1), with `cargo test --release --test
+codegen failed_checks_of_many -- --nocapture`, three runs each: a generated function with an addition in each of D
+definitions.
+
+| D | Bytes | Time before | Time after |
+|---|---|---|---|
+| 1,000 | 32,016 | 4.1 ms | 0.24 to 0.89 ms |
+| 16,000 | 512,016 | 315 ms | 3.7 to 8.1 ms |
+
+The bytes are the same before and after: 32 for each definition, as the test checks. 16 times the definitions took 77 times
+the time before, and 9 to 15 times after; the test only prints the times, as a busy machine would fail a bound.
+
+Below 32 places the search is kept: it is no slower there, and most functions have few. With each place of a definition of
+its own, the search's worst case, a function of 32 places took 4.1 µs either way, one of 16 took 2.5 µs searched and 2.6 µs
+sorted, and one of 64, 11.3 µs searched and 7.9 µs sorted (the same VM, the best of five runs of 2,000 functions). With
+the sort alone the machine layer was 16% slower than before in `cargo bench --bench codegen` on the same VM: the part
+without prologues and the store took 7.3 ms where it took 6.2 ms (medians). With the search below 32 it takes 6.3 to 6.8 ms
+where it took 5.9 to 6.0 ms, three runs each, about half of that for the slots' numbers that `release` checks.
+
 ## The runtime
 
 | Symbol | Given | Does |
@@ -221,6 +247,11 @@ half a cycle, since a cycle has room for only so many branches.
   the reader of a pipe has gone, as in `prog | head`, the system ends the program first, without a message, by
   signal 13 (`SIGPIPE`), as it does most C programs; only where that signal is ignored is it exit code 74. A write of
   only a part goes on with the rest. A write of nothing counts as a failure, since it could go on for ever.
+- **A write that gives -1 ends the program,** also when a signal stopped it before it wrote anything (`EINTR`), or the
+  output doesn't block and is full (`EAGAIN`). Which error it was is in `errno`, and only another function of the C
+  library, `___error`, reads that. Trying every error again isn't safe: on FAT and exFAT, macOS moves the file's position
+  on after a write that failed for a full disk, so a second one that works would leave a gap. A rok program has no
+  signal handler, so `EINTR` isn't expected today. Open: see [below](#not-yet).
 - **`alloc_array` never gives memory back** in milestone 1. Each array has pages of its own, at least 16 KiB, and costs a
   system call, so it is for few and large arrays.
 
@@ -236,6 +267,16 @@ half a cycle, since a cycle has room for only so many branches.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
 - `tests/codegen.rs` runs programs made with the assembler in `tests/emulator`, checks the frame at every instruction, and
   that no write to the stack skips a page. On a Mac the same programs run on the processor and must end the same.
+- **The emulator keeps a call to the convention** (`Call` in `tests/emulator/mod.rs`) in `execute`, which every test
+  that runs a whole linked program uses; the debugger's tests step threads of their own. At a
+  `bl` or `blr` it puts other numbers into x9 to x17, which are never arguments, and into x19 to x28. At the return those
+  must still be there, or it stops with the register's name, as the callee changed it without `save`; then the caller's
+  come back, and x2 to x7, x9 to x17 get other numbers, as they are never results. The flags are the caller's, with Z, C
+  and V inverted, whatever the callee did with them, so a condition kept across a call reads otherwise for some of the
+  numbers compared (`hi`, `ls`, `gt` and `le` read the same after two equal ones), and `mi` and `pl`, which read N alone,
+  always read the same. It doesn't know a callee's signature, so x0, x1 and x8, which may be results, keep what
+  the callee left there. A `ret` to the last call's address must leave the stack pointer as it was at the call, and
+  when the entry returns, no call may be left.
 - **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at
   most five such programs there, and leaves the others to the emulator. `ROK_CRASHES=500 cargo test --test quick --test codegen on_macos`
   runs more.
@@ -245,3 +286,11 @@ half a cycle, since a cycle has room for only so many branches.
 - Floating point and vectors, and so the pairs d8 to d15 in a frame.
 - In the machine layer, 8- and 16-bit checked arithmetic, and conversions between widths. `quick` has its own.
 - Tail calls, jump tables, and other targets.
+- **Writing again after `EINTR`, and waiting for output that doesn't block.** Both need `___error`, a function of the C
+  library that a program doesn't import yet ([design.md](design.md) allows `write`, `exit` and `mmap`); the capability
+  stubs of [capabilities.md](capabilities.md) plan it. Then `EINTR` alone can be written again. For `EAGAIN` the options,
+  for whoever decides: wait with `poll` for `POLLOUT` and write again (proposed; needs `_poll` too); sleep a little longer
+  each time (`_nanosleep`); clear `O_NONBLOCK` with `fcntl` (no: the flag belongs to the open file, which other
+  processes share); or end the program, as now. With `poll`: macOS's poll(2) says it doesn't support devices (it gives
+  `POLLNVAL` for `/dev/null`), so anything but `POLLOUT` must end the program, not loop; and waiting blocks a whole
+  thread, which lightweight tasks will have to replace.
