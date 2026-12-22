@@ -4,16 +4,15 @@ How a `kernel fn` is written, started, checked and debugged, and the layer under
 stand-in for tests (#42, #43, #46, #49). A design: nothing of it is built in rok. What it costs was measured with kernels written
 in Metal by hand, in `spike/gpu/`, which rok's crate and CI don't build.
 
-Rules are marked **owner** (decided, in [design.md](design.md)), **ours** (chosen here; can still change), **refusal** (an error
-now that can be allowed later without breaking a program) or **open** (a question at the end; the text follows our
-recommendation).
+Rules are marked **owner** (decided, in [design.md](design.md)), **ours** (chosen here; can still change) or **refusal** (an error
+now that can be allowed later without breaking a program). Nothing is open.
 
 ```rok
 kernel fn saxpy(at: i64, a: f32, x: &[f32], y: &mut f32) {      // one item: `y` is its own element
     *y += a * x[at];
 }
 
-fn add_scaled(x: &[f32], y: &mut [f32]) needs Gpu fails GpuError {
+fn add_scaled(x: &[f32], y: &mut [f32]) needs Gpu throws GpuError {
     let from = Gpu.buffer(x)?;                                  // copied to memory that the GPU can use
     let mut to = Gpu.buffer(y)?;
     saxpy.run(over: y.len(), 2.0, &from, &mut to);              // one item for each element
@@ -52,7 +51,7 @@ A release build takes the first way that is possible ([how](#how-positions-are-c
 - **A position that comes from data,** such as the columns of the sparse matrix, is checked at each step in every way. That cost
   nothing measurable there.
 - In way 3 a wrong position is replaced by the nearest right one, and the item reports the first check that failed when it ends.
-  **If a wrong read has to give 0 instead,** it is 1.82 for the multiply and 1.48 for the 8 by 8 matrices in 32 bits, and 4.72 and
+  Giving 0 for a wrong read instead, which isn't what we do, is 1.82 for the multiply and 1.48 for the 8 by 8 matrices in 32 bits, and 4.72 and
   1.93 in 64.
 - A ratio below 1 is how the code happened to be laid out, not a gain to count on. A dev build here has 64-bit positions, a branch
   at each access, and overflow checks on positions.
@@ -77,7 +76,7 @@ all. The head of `spike/gpu/main.swift` says how to build it.
    columns come from `/` and `%`; a pair of numbers can follow (*refusal*).
 3. **The others are numbers, `bool`s, `&[T]` and the item's own part of a result** (rule 4). `T` is a number, a vector or a struct
    of them, without a reference or memory of its own. *Ours, agreed for #43.* A struct of numbers as a parameter is a *refusal*.
-4. **An item writes only its own part** (*open 2*). The type says what that is, and `run` cuts the buffer accordingly:
+4. **An item writes only its own part** (*owner*). The type says what that is, and `run` cuts the buffer accordingly:
 
    | Parameter | Item `at` gets | `run` wants a buffer of |
    |---|---|---|
@@ -89,8 +88,8 @@ all. The head of `spike/gpu/main.swift` says how to build it.
    compiler refuses them), gives the same answer in any order, and one item can be run again by itself. A buffer of the wrong
    length stops the program at the `run`.
 5. **It gives back nothing.** `-> f32` is a *refusal*.
-6. **It lists nothing and can't fail:** no `needs` (*owner*), no `fails` (*refusal*). What it calls may fail if that is handled in
-   place.
+6. **It lists nothing and can't throw:** no `needs` (*owner*), no `throws` (*refusal*). What it calls may throw if that is handled
+   in place.
 7. **Neither it nor anything it calls may allocate or call itself** (*owner* for the first, *ours* for the second: Vulkan can't,
    and on Metal the depth is limited). `String`, `Vec`, `Box`, stored closures and calls through a trait's table are refused with
    it. Closures that are only passed down are fine.
@@ -118,9 +117,10 @@ kernel fn multiply(at: i64, n: i64, a: &[f32], b: &[f32], c: &mut f32) {
 ### Starting one
 
 11. **Each kernel has a second function, `run`,** whose signature follows from its own: the item's number becomes `over: i64`,
-    `&[T]` becomes `&Buffer<T>`, and a part becomes `&mut Buffer<T>`. It needs `Gpu`. No body is read to check a call. *Open 3.*
+    `&[T]` becomes `&Buffer<T>`, and a part becomes `&mut Buffer<T>`. It needs `Gpu`. No body is read to check a call. So
+    a kernel is given buffers, never the program's own slices, which could change before the GPU has read them. *Ours.*
     `over` is at most 4,294,967,295, since items are counted in 32 bits on a GPU; more stops the program. *Ours.*
-12. **`run` reads as if the kernel had finished when it returns** (*open 3*). In fact it writes the work down and goes on. `read`,
+12. **`run` reads as if the kernel had finished when it returns** (*owner*). In fact it writes the work down and goes on. `read`,
     `host`, `host_mut`, `write` and the end of the program wait: `write` and `host_mut` too, for the GPU may still be reading what
     they change. Kernels run in the order of the `run`s, on one queue for all tasks; the runtime may overlap two that share no
     buffer that either changes. **One thing shows:** if a kernel goes wrong in a release build, whatever the program printed or
@@ -151,18 +151,18 @@ A GPU can't stop a program. So the kernel makes a note, and the program stops wh
 
     | | Release build | Who |
     |---|---|---|
-    | A position out of bounds | noted; the program stops when it next waits (rule 12) | *open 1* |
+    | A position out of bounds | noted; the program stops when it next waits (rule 12), and names the line | owner |
     | Overflow | wraps | owner |
-    | Dividing by zero, or the smallest number by -1 | noted, and the program stops as above | *open 1*, second part |
+    | Dividing by zero | gives 0, and so does `%` | owner: not checked; 0 and the next row ours |
+    | The smallest number by -1 | gives the smallest number, as overflow wraps; `%` gives 0 | ours |
     | A shift by the width or more | the count's low bits | owner's rule for release builds |
-    | A float that doesn't fit an integer | noted, and the program stops as above | *open 1*, second part |
+    | A float that doesn't fit an integer | gives the nearest number that fits, and 0 for NaN | owner: not checked; the values ours |
 
-    For the last two Metal and Vulkan promise nothing, so a kernel has to put a number in place in any case. Noting it as well,
-    for 16 in a row, in µs (as it is, guarded, guarded and noted): dividing `i32` 176, 177, 177; `i64` 3,693, 3,700, 3,698; `f32`
+    For division and conversion Metal and Vulkan promise nothing, so a kernel puts these numbers in place itself ("guarded"). A
+    release build makes no note of it. For 16 in a row, in µs (as it is, guarded, guarded and noted): dividing `i32` 176, 177, 177; `i64` 3,693, 3,700, 3,698; `f32`
     to `i32` 167, 168, 167; `f32` to `i64` 167, 201, 212.
 18. **After a wrong position the item goes on with the nearest element of the same slice,** and nobody sees the result, because
-    the program stops. That is only acceptable if it does (*open 1*); if it should go on, a wrong read gives 0 and a wrong write
-    is skipped. A wrong write can only hit the item's own part. A slice that is empty, or shorter than what is read at once, is
+    the program stops. *Ours.* A wrong write can only hit the item's own part. A slice that is empty, or shorter than what is read at once, is
     bound to memory with spare elements, and every position in it counts as wrong. A loop that isn't a plain count also ends when
     the item has noted something, or it might never.
 19. **The report names the lowest item that went wrong, and the first check that failed in it,** not the first in time. So it is
@@ -187,8 +187,8 @@ A GPU can't stop a program. So the kernel makes a note, and the program stops wh
 21. **What differs:**
     - subnormal numbers, which Metal takes as zero. numbers.md asks the owner about them;
     - which NaN comes out, which numbers.md leaves open on every machine;
-    - where the CPU stops the program, a kernel's item goes on, and the program stops later (rule 17). If the owner chooses that
-      divisions and conversions aren't noted, a release build gives a number from a GPU where the CPU would have stopped.
+    - where the CPU stops the program, a kernel's item goes on, and the program stops later (rule 17). After a division by
+      zero or a conversion that doesn't fit, a release build doesn't stop at all: it gives a number where the CPU would have stopped.
 22. **`sum` and `dot` give the same bits,** in the groups that numbers.md defines: checked for `dot` of 4 million `f32`s, where an
     item adds one block of 2048 and the CPU adds the blocks: 148 to 297 µs in several runs.
 23. **A matrix multiply adds each element with fused operations in the order of `k`,** from zero, not in `dot`'s groups. *Ours,
@@ -294,26 +294,26 @@ until then the text of each kernel is compared with a stored one.
 | Signature | Whether it is a kernel joins the hash. `run`'s signature is worked out from it, so an edit in a kernel's body checks no caller again |
 | Type checking | Rules 2 to 6, 8 and 10, from the function alone |
 | A query of its own, `kernel_check` | Rule 7: walks the MIR of everything the kernel calls, and names the way there: `blur calls names, which calls Vec.push`. Asked for kernels only, so other programs pay nothing and `type_check` stays local |
-| Generics (#109) | A kernel is always specialized: a GPU has no tables of functions |
+| Generics (#109) | One copy for each shape of type, as everywhere: a GPU has no tables of functions |
 | Borrow checking | Nothing new. `&mut` parts are told apart by `run` |
-| MIR | **No new operation.** On a GPU `bounds i, n` gives the nearest right index and makes the note, and `checked_` operations give the wrapped number and make it. So mir.md's open point about skipping an access goes away. Floats are needed first (#40) |
+| MIR | **No new operation.** On a GPU `bounds i, n` gives the nearest right index and makes the note, and in a dev build `checked_` operations give rule 17's number and make one. So mir.md's open point about skipping an access goes away. Floats are needed first (#40) |
 | Layout | The CPU's own, so a buffer is copied as it is. Metal aligns vectors of three to 16 bytes: rok's vector types must too, or use Metal's packed ones |
 | Code generation | `src/codegen/metal/`: regions, locals and operations are written as they are. An early exit out of two loops is a flag, as for Vulkan |
 | Artifact | `ArtifactKind::Metal`. It holds the kernel **with all it calls**, so its key has the hash of each. `bindings` say which parameter is which slot; notes are one number for each check, and the source map gives its node. The form is in the key: dev, unchecked, checked with 32-bit steps, checked with 64-bit steps |
 | Debugger | A kernel's breakpoints, as above. Machine code for the CPU is made for every kernel in a dev build, and in a release build only if something calls it |
 | Language server | Which way each access is checked; the rules above as errors while typing |
 
-**Errors,** numbers to be agreed when they land; the capabilities design has `R0405` for `needs` on a kernel:
+**Errors,** in a range of their own, R08; the capabilities design has `R0505` for `needs` on a kernel:
 
 | Code | Says |
 |---|---|
-| R0601 | a kernel's first parameter is its item's number, an `i64` |
-| R0602 | this type can't be a kernel's parameter, and why |
-| R0603 | a kernel can't return a value, or fail |
-| R0604 | a kernel can't allocate, and the calls that lead there |
-| R0605 | a kernel can't call itself, and the calls that lead there |
-| R0606 | this isn't possible in a kernel: `debug`, a reference chosen by a condition |
-| R0607 | this GPU has no `f64`, and so on |
+| R0801 | a kernel's first parameter is its item's number, an `i64` |
+| R0802 | this type can't be a kernel's parameter, and why |
+| R0803 | a kernel can't return a value, or throw |
+| R0804 | a kernel can't allocate, and the calls that lead there |
+| R0805 | a kernel can't call itself, and the calls that lead there |
+| R0806 | this isn't possible in a kernel: `debug`, a reference chosen by a condition |
+| R0807 | this GPU has no `f64`, and so on |
 
 **What a program without kernels pays:** one bit in a signature. It holds no GPU code and doesn't import Metal. **Memory:** the
 notes, 4 bytes for each check in a kernel, for each `run` that the CPU hasn't looked at yet; what the pool keeps of dropped
@@ -356,45 +356,18 @@ Metal's 8 by 8 matrices would be a type for groups, and rok's own `multiply` the
 
 **What this assumes of others.** *#41:* calling Metal means calling `objc_msgSend` under a different signature for each method.
 *#57:* a thread of the system's can wake a task. *#47:* spirv.md's fault buffer becomes one number for each check, lowered to the
-smallest item; a wrong read gives the nearest element and not zero, if the owner chooses to stop; no `barrier()`; and "an access
+smallest item; a wrong read gives the nearest element and not zero; no `barrier()`; and "an access
 that may be out of bounds" isn't needed in the MIR. A device that allows 4 buffers in a kernel has 3 left beside the notes. *#46
 as filed* asks that using a buffer while the GPU has it is a compile error: with rule 12 it waits instead, and only a slice from
-`host()` gives the error. *design.md* still says that a wrong access is skipped, the first one is reported and a read gives zero:
-to be changed, or kept, when question 1 is answered.
+`host()` gives the error.
 
-## Questions for the owner
+## What the owner decided on 2026-12-22
 
-1. **A position out of bounds in a kernel of a release build.** You asked to measure first. A matrix multiply with `n` too large
-   by one reads past the end of `a`. Times are for the GPU, against no check, on one Mac.
-   - (a) *Checked, and the program stops and names the line* **(recommended).** 0 to 3% in the six kernels tried. **It is dearer
-     in a loop that can't be checked as a whole,** such as one with `if k > 0 { x[k - 1] }` inside: 0 to 5% in five of the kernels
-     and 52% in the plain matrix multiply. If numbers over two billion are involved as well, it takes 1.0 to 4.4 times as long.
-   - (b) *Checked, the first one is reported, and the program goes on: what you chose before.* A wrong read gives 0 and a wrong
-     write is skipped. The same 0 to 3%. In the dearer loops up to 82% (48% for the fast matrix multiply), and 1.0 to 4.7 times
-     with numbers over two billion. An app stays alive, with a wrong picture or a wrong number in it; on the CPU the same kernel
-     stops the program. A loop that waits for a value it will never read has to be ended too.
-   - (c) *Checked only before the start, which costs the GPU nothing.* No kernel is ever slower. Where the CPU can't tell in
-     advance, a wrong position silently reads or changes other data. That is so for positions that come from data, and for the
-     loops named in (a).
-   - (d) *Never checked.* At most 3% faster than (a) in these six kernels, more in the dearer loops. A wrong position reads or
-     overwrites whatever is there, the one place in rok where that could happen.
-
-   **The second part: dividing by zero, and a decimal that fits no integer.** You said not to check in release builds. But on the
-   CPU a release build stops at these two, and a GPU needs a number put in place anyway.
-   - (a) *Report them too, and stop* **(recommended).** The same rule as on the CPU. No measurable cost for division and for `f32`
-     to `i32`; 16 conversions to `i64` in a row took 212 µs, against 201 without the report.
-   - (b) *Don't report: 0 for a division by zero, the nearest number for a conversion.* As you said it. The same program can then
-     stop on the CPU and give a number on the GPU.
-2. **What an item may write.** (a) *Only its own part of the result* **(recommended):** `y: &mut f32` is its element. No two items
-   can clash, the answer is the same on every run, and a failed item can be replayed. A histogram, where many items add to one
-   place, needs a special type that comes later, and so do the fast matrix multiplies, whose items make a tile each. (b) *Anywhere
-   in a slice, as in Metal and CUDA.* Any kernel can be copied over as it is, and two items writing to one place is a bug that
-   shows only sometimes. (a) can be widened later; (b) can't be taken back.
-3. **Starting a kernel and waiting for it.** `saxpy.run(over: n, 2.0, &x, &mut y)`:
-   - (a) *It reads as finished; the CPU really waits only when you read a result* **(recommended),** as in PyTorch. Where the time
-     goes is less visible, so `rok top` shows it. If a kernel fails in a release build, the program stops at that later moment,
-     after what it printed or saved in between.
-   - (b) *You group kernels in a block, and the block waits at its end.* It is plain where the CPU waits, and touching a buffer
-     inside is an error. More to write, and the CPU idles unless you start a task.
-   - (c) *A buffer is handed over and comes back when the GPU is done,* as #46 was filed. The compiler sees everything. Each
-     kernel then returns its buffers, and code that uses one several times gets long.
+1. **A position out of bounds in a release build:** checked, and the program stops and names the line. The owner saw what it costs against no check: 0 to 3% in
+   the six kernels tried; 52% in the plain matrix multiply if its loop can't be checked as a whole, as with `if k > 0 { x[k - 1] }` inside, and 0 to 5% in the
+   other five; 1.0 to 4.4 times the time if numbers over two billion are involved as well. Not chosen: going on after a report, checking only before the start,
+   and never checking.
+2. **Dividing by zero, and a float that fits no integer:** not checked in a release build, "for maximum throughput". Our recommendation was to report them.
+3. **An item writes only its own part of the result.** Writing anywhere in a slice, as in Metal and CUDA, was not chosen.
+4. **Starting a kernel reads like a call,** and the program waits when it uses the result. Not chosen: a block that waits at its end, and buffers that are
+   handed over and come back.
