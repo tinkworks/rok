@@ -179,9 +179,16 @@ impl Parser<'_> {
     }
 
     /// A whole expression where a `match` may be written by habit. What is `match & x {` begins its arms and not a struct
-    /// literal: that is no use of a variable named `match`.
+    /// literal, unless a field and its `:` follow, as in `match - S { a: 1 }.a` with a variable named `match`.
     pub(super) fn whole_expr(&mut self) {
-        let habit = self.at(Kind::Ident) && matches!(self.nth(1), Kind::Amp | Kind::Minus | Kind::Star) && self.word() == Some(b"match");
+        let habit = self.at(Kind::Ident)
+            && matches!(self.nth(1), Kind::Amp | Kind::Minus | Kind::Star)
+            && self.word() == Some(b"match")
+            && !(self.nth(2) == Kind::Ident
+                && self.nth(3) == Kind::LBrace
+                && self.nth(4) == Kind::Ident
+                && self.nth(5) == Kind::Colon
+                && self.nth(6) != Kind::Colon);
         self.expr_bp(0, if habit { Structs::Forbidden } else { Structs::Allowed });
     }
 
@@ -382,8 +389,8 @@ impl Parser<'_> {
     /// then an error: no statement starts with a name and a `:`. `S {}` and `S { a }` can't be told from a body.
     #[inline(never)]
     fn bare_struct(&mut self) -> bool {
-        // Each looks one token past one that isn't the last, so never past the end of a piece.
-        let bare = self.nth(2) == Kind::Ident && self.nth(3) == Kind::Colon;
+        // Each looks one token past one that isn't the last, so never past the end of a piece. `::` is no field's `:`.
+        let bare = self.nth(2) == Kind::Ident && self.nth(3) == Kind::Colon && self.nth(4) != Kind::Colon;
         if bare {
             self.error(Problem::BareStructLiteral);
             self.bare = true;

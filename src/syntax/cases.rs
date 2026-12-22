@@ -198,6 +198,7 @@ fn a_form_written_as_in_another_language_is_one_error_that_says_so() {
         (body("g(when { a -> 1 });"), "}", "a `when` without a value needs an `else`"),
         (when("A 1\nB -> 2"), "1", "expected `->`"),
         (when("B -> 2\nA: 1"), ":", "expected `->`"),
+        (when("Payment::Cash -> 1\nB -> 2"), ":", "expected `->`"),
         (when("A\nB -> 2"), "B", "expected `->`"),
         (when("1..5 -> 1\nB -> 2"), "..", "expected `->`"),
         (when("A || B -> 1"), "||", "expected `->`"),
