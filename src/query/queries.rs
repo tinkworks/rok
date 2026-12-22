@@ -7,6 +7,7 @@ use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
 use super::store::{self, Codec, Persist};
 use super::text::Text;
+use crate::borrow;
 use crate::check::{self, Ast, Checked, Env, Resolved, Sig};
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
@@ -84,7 +85,7 @@ impl Form {
     }
 
     /// The tree and its words, for the checker, which names places by node.
-    fn ast(&self) -> Option<Ast<'_>> {
+    pub(crate) fn ast(&self) -> Option<Ast<'_>> {
         self.0.as_ref().map(|d| Ast::new(&d.tree, &d.text))
     }
 
@@ -322,6 +323,32 @@ impl Query for TypeCheck {
         let sig = cx.get::<Signature>(def)?;
         let names = cx.get::<Resolve>(def)?;
         check::check(ast, &mut Others(cx), def, sig, names)
+    }
+}
+
+/// The definition and the others, as borrow checking may read them.
+struct Borrows<'c, 'db>(&'c mut Cx<'db>, DefId);
+
+impl<'db> borrow::Env<'db> for Borrows<'_, 'db> {
+    fn signature(&mut self, def: DefId) -> Result<&'db Sig, Cycle> {
+        self.0.get::<Signature>(def)
+    }
+
+    fn ast(&mut self) -> Result<Option<Ast<'db>>, Cycle> {
+        Ok(self.0.get::<DefForm>(self.1)?.ast())
+    }
+}
+
+/// Checks how a function uses values and references: reads its typed body and the signatures of what is in it.
+pub(super) struct BorrowCheck;
+
+impl Query for BorrowCheck {
+    type Key = DefId;
+    const KIND: QueryKind = QueryKind::BorrowCheck;
+
+    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Checked, Cycle> {
+        let checked = cx.get::<TypeCheck>(def)?;
+        borrow::check(checked, &mut Borrows(cx, def))
     }
 }
 

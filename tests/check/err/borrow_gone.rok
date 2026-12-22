@@ -1,0 +1,46 @@
+struct P {
+    x: i64,
+}
+
+fn same(x: &i64) -> &i64 {
+    x
+}
+
+fn block() {
+    let mut r = &1;
+//              ^^ R0307 this value ends with its statement, and the reference to it is needed after that: put it in a variable first, `let v = …;`, and use `&v`
+    print_i64(*r);
+//            -- the reference is used here
+    {
+        let x = 1;
+        r = same(&x);
+//               ^^ R0307 `x` ends with its block, and this reference to it is needed after that: define `x` before the block
+    }
+    print_i64(*r);
+//            -- the reference is used here
+}
+
+fn local() -> &i64 {
+    let x = 1;
+    same(&x)
+//       ^^ R0308 `x` ends with the function, so no reference to it can be returned: return its value
+}
+
+fn parameter(p: P, q: &mut i64) -> &mut i64 {
+    let mut p = p;
+    if p.x == 0 {
+        return &mut p.x;
+//             ^^^^^^^^ R0308 `p` ends with the function, so no reference to it can be returned: return its value
+    }
+    q
+}
+
+fn value() -> &i64 {
+    &5
+//  ^^ R0308 this value ends with the function, so no reference to it can be returned: return the value
+}
+
+fn array(n: i64) -> &mut [i64] {
+    alloc_array(n)
+//  ^^^^^^^^^^^^^^ R0308 a function can only return a reference that comes from one of its parameters: make the array in the caller and pass it as a `&mut`
+}

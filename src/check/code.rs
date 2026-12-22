@@ -59,6 +59,15 @@ codes! {
     NotAssignable = "R0216", "only a variable, or a part of one, can be assigned to";
     OutsideLoop = "R0217", "`break` or `continue` outside a loop";
     BreakValue = "R0218", "only `loop` gives the value of a `break`";
+    // Ownership and borrows (docs/borrow.md).
+    NotMut = "R0301", "a variable that isn't `mut` is changed";
+    BehindShared = "R0302", "something is changed through a `&` reference";
+    NotGiven = "R0303", "a variable is used before it has a value";
+    UsedAfterMove = "R0304", "a value is used after it was moved";
+    CantMove = "R0305", "a value is moved out of a place that must keep one";
+    StillBorrowed = "R0306", "something is used while a reference to it is still needed";
+    Outlived = "R0307", "a reference is used after what it refers to is gone";
+    ReturnsOwn = "R0308", "a function returns a reference to something of its own";
 }
 
 /// Which tokens of a node are meant.
@@ -85,11 +94,11 @@ pub struct Place {
 impl Place {
     pub const ITEM: Place = Place { node: NodeId(0), part: Part::Item };
 
-    pub(super) fn whole(node: NodeId) -> Place {
+    pub(crate) fn whole(node: NodeId) -> Place {
         Place { node, part: Part::Whole }
     }
 
-    pub(super) fn name(node: NodeId) -> Place {
+    pub(crate) fn name(node: NodeId) -> Place {
         Place { node, part: Part::Name }
     }
 }
@@ -133,7 +142,7 @@ pub struct Unknown {
 }
 
 impl Diagnostic {
-    pub(super) fn new(code: Code, at: Place, message: String) -> Self {
+    pub(crate) fn new(code: Code, at: Place, message: String) -> Self {
         Diagnostic { code, at, message, related: Vec::new(), unknown: None, fix: None }
     }
 
@@ -142,7 +151,7 @@ impl Diagnostic {
         self
     }
 
-    pub(super) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
         self.related.push(Related { def, at, message: message.into() });
         self
     }

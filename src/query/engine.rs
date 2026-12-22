@@ -20,7 +20,7 @@ use super::db::{Db, DefId, Dep, FileId, Items, KeyName, Namespace, QueryKind, Re
 use super::hash::{ContentHash, StableHasher};
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{Codegen, DefForm, DefParse, Resolve, Signature, TypeCheck};
+use super::queries::{BorrowCheck, Codegen, DefForm, DefParse, Resolve, Signature, TypeCheck};
 use super::stats::Stats;
 use super::store::{self, Codec};
 use super::text::Text;
@@ -96,6 +96,7 @@ macro_rules! with_query {
             QueryKind::Signature => { type $Q = Signature; $e }
             QueryKind::Resolve => { type $Q = Resolve; $e }
             QueryKind::TypeCheck => { type $Q = TypeCheck; $e }
+            QueryKind::BorrowCheck => { type $Q = BorrowCheck; $e }
             QueryKind::Codegen => { type $Q = Codegen; $e }
             #[cfg(test)]
             QueryKind::Names => { type $Q = FileNames; $e }
@@ -135,6 +136,7 @@ memos! {
     signature: Signature -> crate::check::Sig,
     resolve: Resolve -> crate::check::Resolved,
     type_check: TypeCheck -> crate::check::Checked,
+    borrow_check: BorrowCheck -> crate::check::Checked,
     codegen: Codegen -> super::queries::Stage,
     #[cfg(test)]
     names: FileNames -> super::probe::NameList,

@@ -62,6 +62,7 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `signature` | definition | `def_form`, the `name`s of types in it | the types its users see |
 | `resolve` | definition | `def_form`, its own `name` and those it uses | what each name means |
 | `type_check` | definition | `def_form`, `signature`, `resolve`, and the `signature` of what it uses | the typed body and what is wrong ([types.md](types.md)) |
+| `borrow_check` | definition | `type_check`, the `signature` of what it uses, and `def_form` to word an error | what is wrong with how it uses values and references ([borrow.md](borrow.md)) |
 | `codegen` | definition | `type_check` | placeholder |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
@@ -84,7 +85,7 @@ counts, since `f(,)` is not `f()`, and `rok fmt` leaves such a file alone. If ro
 
 | Reads the form | Reads the exact text (`def_parse`) |
 |---|---|
-| `signature`, `resolve`, `type_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
+| `signature`, `resolve`, `type_check`, `borrow_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
 
 **A result made from the form holds no byte offset.** `Form` doesn't offer one: the query wouldn't run
 again when it moved. A diagnostic points at a `NodeId` of the definition's own tree. Formatting leaves the

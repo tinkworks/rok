@@ -19,7 +19,8 @@ fn literals(u: u64) -> i64 {
     let c = 1 < u && u > 0xff && 0b1010 != 0o17u64;
     let d: [u64; 3] = [1, 2, 3];
     let e = [1, u, 3];
-    let f: &[u64] = &[1 + 1, 2];
+    let two: [u64; 2] = [1 + 1, 2];
+    let f: &[u64] = &two;
     let g: [[u64; 2]; 2] = [[0; 2], [1, 2]];
     let h: u64 = loop {
         if c {

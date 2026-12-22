@@ -66,7 +66,7 @@ Each rule below is marked:
 A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may
 get another meaning.
 
-**Not checked here, but by the borrow checker, which comes next:** assigning to a variable that isn't `mut` or
+**Not checked here, but by the borrow checker ([borrow.md](borrow.md)):** assigning to a variable that isn't `mut` or
 borrowing it as `&mut`, using what was moved, reading a `let x: i64;` before it has a value, and returning a
 reference to a variable.
 

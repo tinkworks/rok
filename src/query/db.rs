@@ -17,7 +17,7 @@ use super::hash::{ContentHash, StableHasher};
 use super::names::Names;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, Stage, TypeCheck};
+use super::queries::{BorrowCheck, Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, Stage, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
@@ -66,6 +66,8 @@ pub enum QueryKind {
     Resolve,
     /// Its typed body and everything that is wrong with it.
     TypeCheck,
+    /// What is wrong with how it uses values and references.
+    BorrowCheck,
     /// Placeholder until code generation exists (#6).
     Codegen,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
@@ -87,6 +89,7 @@ impl QueryKind {
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::BorrowCheck,
         QueryKind::Codegen,
         #[cfg(test)]
         QueryKind::Names,
@@ -107,6 +110,7 @@ impl QueryKind {
             QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
+            QueryKind::BorrowCheck => "borrow_check",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
             QueryKind::Names => "names",
@@ -750,6 +754,12 @@ impl<'db> View<'db> {
         self.get::<TypeCheck>(def)
     }
 
+    /// What borrow checking says is wrong with it, without a body; nothing if type checking found something. A
+    /// function is compiled only if this isn't `broken`.
+    pub fn borrow_check(self, def: DefId) -> Result<&'db Checked, Cycle> {
+        self.get::<BorrowCheck>(def)
+    }
+
     pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
         self.get::<Codegen>(def)
     }
@@ -774,7 +784,7 @@ impl<'db> View<'db> {
         (row.file, Span { start: at(span.start), end: at(span.end) })
     }
 
-    /// One of [`View::type_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
+    /// One of [`View::type_check`]'s or [`View::borrow_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
     /// the definition is gone.
     pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
@@ -799,7 +809,7 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
-            let _ = cx.get::<TypeCheck>(def);
+            let _ = cx.get::<BorrowCheck>(def);
         });
         defs.len()
     }
