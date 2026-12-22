@@ -303,7 +303,7 @@ impl Body {
     }
 
     /// What an expression is made of, in the order it runs. A loop's `breaks` are parts of its body.
-    pub(super) fn parts(&self, kind: ExprKind, mut part: impl FnMut(ExprId)) {
+    pub(crate) fn parts(&self, kind: ExprKind, mut part: impl FnMut(ExprId)) {
         match kind {
             ExprKind::Error
             | ExprKind::Int { .. }
