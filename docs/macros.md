@@ -151,7 +151,7 @@ The parser may use nothing but the text: it runs on several threads, on pieces c
 
 What this asks of `src/syntax`: a rule for items inside a call. A block given to a macro may not hold `fn` or `struct`,
 or a cut could land there: the same check as for nested functions. A template that holds items has them in
-braces, inside a `macro` item, so **`macro` must be a third keyword to cut at, and a line in it that starts with `fn` a
+braces, inside a `macro` item, so **a line that starts with the word `macro` must be a third place to cut at, and a line in it that starts with `fn` a
 bad cut**. The piece before such a cut ends in an open `macro`, which its parser knows, as it does for an open comment.
 
 ### 3. Hygiene, with shadowing

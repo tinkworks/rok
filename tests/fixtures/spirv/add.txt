@@ -1,0 +1,63 @@
+OpCapability Shader
+OpCapability SignedZeroInfNanPreserve
+OpExtension "SPV_KHR_float_controls"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %14 "add" %18
+OpExecutionMode %14 LocalSize 64 1 1
+OpExecutionMode %14 SignedZeroInfNanPreserve 32
+OpDecorate %3 ArrayStride 4
+OpMemberDecorate %4 0 Offset 0
+OpDecorate %4 Block
+OpDecorate %6 DescriptorSet 0
+OpDecorate %6 Binding 0
+OpDecorate %6 NonWritable
+OpDecorate %7 DescriptorSet 0
+OpDecorate %7 Binding 1
+OpDecorate %7 NonWritable
+OpDecorate %8 DescriptorSet 0
+OpDecorate %8 Binding 2
+OpMemberDecorate %9 0 Offset 0
+OpDecorate %9 Block
+OpDecorate %18 BuiltIn GlobalInvocationId
+OpDecorate %34 NoContraction
+%1 = OpTypeFloat 32
+%2 = OpTypeInt 32 0
+%3 = OpTypeRuntimeArray %1
+%4 = OpTypeStruct %3
+%5 = OpTypePointer StorageBuffer %4
+%6 = OpVariable %5 StorageBuffer
+%7 = OpVariable %5 StorageBuffer
+%8 = OpVariable %5 StorageBuffer
+%9 = OpTypeStruct %2
+%10 = OpTypePointer PushConstant %9
+%11 = OpVariable %10 PushConstant
+%12 = OpTypeVoid
+%13 = OpTypeFunction %12
+%16 = OpTypeVector %2 3
+%17 = OpTypePointer Input %16
+%18 = OpVariable %17 Input
+%21 = OpConstant %2 0
+%22 = OpTypePointer PushConstant %2
+%25 = OpTypeBool
+%29 = OpTypePointer StorageBuffer %1
+%14 = OpFunction %12 None %13
+%15 = OpLabel
+%19 = OpLoad %16 %18
+%20 = OpCompositeExtract %2 %19 0
+%23 = OpAccessChain %22 %11 %21
+%24 = OpLoad %2 %23
+%26 = OpULessThan %25 %20 %24
+OpSelectionMerge %28 None
+OpBranchConditional %26 %27 %28
+%27 = OpLabel
+%30 = OpAccessChain %29 %6 %21 %20
+%31 = OpLoad %1 %30
+%32 = OpAccessChain %29 %7 %21 %20
+%33 = OpLoad %1 %32
+%34 = OpFAdd %1 %31 %33
+%35 = OpAccessChain %29 %8 %21 %20
+OpStore %35 %34
+OpBranch %28
+%28 = OpLabel
+OpReturn
+OpFunctionEnd

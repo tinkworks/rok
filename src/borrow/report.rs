@@ -3,7 +3,7 @@
 
 use super::state::{How, Lost, Root};
 use super::{COPIED_BYTES, Env, Found, Moves, moves};
-use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, LocalId, Place, TypeKind};
+use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, Local, LocalId, Part, Place, Suggestion, TypeKind};
 use crate::query::Cycle;
 
 struct Words<'r, 'a> {
@@ -129,7 +129,9 @@ impl Words<'_, '_> {
         let loops = if moved >= at { ", the last time round the loop" } else { "" };
         let mut d =
             Diagnostic::new(Code::UsedAfterMove, self.at(at), message).with(None, self.at(moved), format!("it is moved here{loops}"));
-        d.fix.clone_from(&why.copy);
+        if let Some(copy) = &why.copy {
+            d.suggest(Suggestion::Copy, copy.clone());
+        }
         d
     }
 
@@ -141,7 +143,9 @@ impl Words<'_, '_> {
             format!("this can't be moved out of the place it is in: {}. Lend it with `&`{copy}", why.reason)
         };
         let mut d = Diagnostic::new(Code::CantMove, self.at(at), message);
-        d.fix.clone_from(&why.copy);
+        if let Some(copy) = &why.copy {
+            d.suggest(Suggestion::Copy, copy.clone());
+        }
         d
     }
 
@@ -152,7 +156,13 @@ impl Words<'_, '_> {
                 let what = if borrowed { "borrowed as `&mut`" } else { "changed" };
                 let message = format!("`{name}` isn't `mut`, so it can't be {what}: write `mut {name}` where it is defined");
                 let mut d = Diagnostic::new(Code::NotMut, self.at(at), message).with(None, self.defined(local), "it is defined here");
-                d.fix = Some(Fix::one(format!("write `mut {name}`"), self.defined(local), format!("mut {name}")));
+                let message = format!("write `mut {name}`");
+                let Local { node, ty, .. } = self.body.locals[local.0 as usize];
+                if local.0 < self.body.params || matches!(self.body.types.kind(ty), TypeKind::Ref { mutable: true, .. }) {
+                    d.suggest(Suggestion::UnsureMut, Fix::one(message, Place { node, part: Part::Before }, "mut "));
+                } else {
+                    d.suggest(Suggestion::Mut, Fix::one(message, self.defined(local), format!("mut {name}")));
+                }
                 d
             }
             Found::BehindShared { local, at } => {

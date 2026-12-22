@@ -750,6 +750,31 @@ the tree, since only the faster way was kept:
 
 A second run took the same time either way: about 2 ms, and 17 ms for the larger file.
 
+## A project's files
+
+`project.rs` times what finding a project's files takes (#108, [../docs/modules.md](../docs/modules.md)): going up to the folder with
+`rok.toml`, reading that file, and listing `src/`. The project has 10,000 empty files in 1,000 folders, three levels deep.
+
+2026-12-22, 12:04 UTC, on an Apple M3 Max (16 cores), macOS, APFS, 1-minute load 14.5 to 15.5 (other builds running), rustc 1.100.1,
+`cargo bench --bench project`. 100 times, with everything in the system's memory:
+
+| | Minimum | Median | 90th percentile |
+|---|---|---|---|
+| All of it, on four threads | 9.3 ms | 11.9 ms | 13.7 ms |
+| Find the project | 28 µs | 30 µs | 32 µs |
+| Read `rok.toml` | 22 µs | 23 µs | 23 µs |
+| List the files | 8.9 ms | 11.6 ms | 13.5 ms |
+| Ask when each of the 1,000 folders changed, on one thread | 0.9 ms | 1.3 ms | 2.2 ms |
+
+Listing on one thread took 16.7 to 22.6 ms (medians of three rounds), on two 11.7 to 13.7, on four 10.4 to 12.2 and on eight 9.8 to 10.5.
+The number of threads was changed by hand for that; the benchmark has no switch for it.
+
+**The first time** took 35 to 119 ms, in five tries: the same project on a disk image that had just been detached and attached again, so that the system
+had nothing of it in memory (`cargo bench --bench project -- <folder on the image>`).
+
+So listing takes more than half of the 20 ms that an edit may take, in a project of this size. A cache of what each folder holds, asked for by
+the time the folder changed, would need the last row instead: about 10 ms less for each edit.
+
 ## What the rules cost
 
 `rules/cost.rs` times, in Rust, what some of the language's rules cost: a check on every addition, float sums in strict

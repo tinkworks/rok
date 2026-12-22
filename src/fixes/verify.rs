@@ -133,6 +133,21 @@ impl Source {
         self.text.get(span.start as usize..span.end as usize).filter(|_| is_comment(*kind))
     }
 
+    /// Whether an edit takes a part of a comment together with something outside it. What is left would be a comment with
+    /// other words, or none, and nobody could tell that from a change to the comment itself.
+    pub(super) fn cuts_into_comment(&self, edits: &[Edit]) -> bool {
+        let crosses = |e: &Edit| {
+            let first = self.items.partition_point(|(_, s)| s.end <= e.span.start);
+            let touched = self.items.iter().skip(first).take_while(|(_, s)| s.start < e.span.end);
+            touched.filter(|(kind, _)| is_comment(*kind)).any(|(_, s)| {
+                let inside = s.start <= e.span.start && e.span.end <= s.end;
+                let covers = e.span.start <= s.start && s.end <= e.span.end;
+                !inside && !covers
+            })
+        };
+        edits.iter().any(crosses)
+    }
+
     /// Whether edits cover a whole comment that is no comment of the new text put there. `apply` looks again, at what
     /// the replacements are where they stand; this only spares it a parse.
     pub(super) fn surely_loses_comment(&self, edits: &[Edit]) -> bool {
@@ -207,7 +222,7 @@ fn comments(text: &str) -> Vec<&str> {
     all.filter(|(kind, _)| *kind != Kind::Whitespace).filter_map(|(_, s)| text.get(s.start as usize..s.end as usize)).collect()
 }
 
-fn growth(e: &Edit) -> i64 {
+pub(super) fn growth(e: &Edit) -> i64 {
     let new = i64::try_from(e.replacement.len()).unwrap_or(i64::MAX);
     new.saturating_sub(i64::from(e.span.end.saturating_sub(e.span.start)))
 }

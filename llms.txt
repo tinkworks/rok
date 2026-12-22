@@ -56,7 +56,7 @@ fn main() {
 
 ### Definitions
 
-- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with.
+- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with, from 0 to 255: any other number stops the program with an error.
 - All files of a program share one set of names. There are no imports.
 - Every parameter, field and result has a type. A function that returns nothing has no `->`.
 - Between the signature and the `{`, `requires a > 0` and then `ensures result > a`, each with one condition, are a contract. Nothing checks it yet.
@@ -103,7 +103,7 @@ Inside a function a `let` can leave out the type. A plain number is then an `i64
 
 Calls, `[]` and `.` bind tighter than these.
 
-1. before a value: `!` `&` `*` `-` `&&`
+1. before a value: `!` `&` `*` `-`
 2. `%` `*` `/`
 3. `+` `-`
 4. `<<` `>>`
@@ -115,7 +115,7 @@ Calls, `[]` and `.` bind tighter than these.
 10. `||`
 11. `%=` `&=` `*=` `+=` `-=` `/=` `<<=` `=` `>>=` `^=` `|=`, grouped from the right
 
-Both sides have the same type. Arithmetic, shifts and `<` take integers; `==`, `!=`, `&`, `|`, `^` and `!` integers or `bool`s; `&&` and `||` `bool`s; `-x` an `i64`.
+Both sides have the same type, except of a shift. Arithmetic, shifts and `<` take integers; `==`, `!=`, `&`, `|`, `^` and `!` integers or `bool`s; `&&` and `||` `bool`s; `-x` an `i64`.
 
 ### Built-in functions
 
@@ -201,6 +201,16 @@ Both sides have the same type. Arithmetic, shifts and `<` take integers; `==`, `
 - R0308: a function returns a reference to something of its own
 - R0309: a function uses too many references at once to be checked
 - R0901: a mistake in the compiler, not in the program
+- R1101: `rok.toml` isn't written as rok reads it
+- R1102: `rok.toml` has no such key
+- R1103: a key or an entry is given twice
+- R1104: a value that its key can't have
+- R1105: `optimize` names no folder with code
+- R1106: a folder's name can't be written in a `use`
+- R1107: names differ only in upper and lower case
+- R1108: two programs have one name
+- R1109: a folder with code in `src/bin`
+- R1110: a project has no folder `src`
 
 ## Documentation
 

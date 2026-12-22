@@ -26,8 +26,14 @@ pub fn generate() -> Vec<Generated> {
 }
 
 /// The heading of the codes that start with this.
-const STAGES: &[(&str, &str)] =
-    &[("R00", "Syntax"), ("R01", "Names"), ("R02", "Types"), ("R03", "Values and references"), ("R09", "The compiler")];
+const STAGES: &[(&str, &str)] = &[
+    ("R00", "Syntax"),
+    ("R01", "Names"),
+    ("R02", "Types"),
+    ("R03", "Values and references"),
+    ("R09", "The compiler"),
+    ("R11", "Projects"),
+];
 
 fn stage(e: &Explanation) -> &'static str {
     STAGES.iter().find(|(start, _)| e.code.starts_with(start)).map_or("Other", |(_, name)| name)

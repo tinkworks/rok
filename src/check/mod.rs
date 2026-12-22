@@ -23,7 +23,7 @@ mod unread;
 use crate::query::{Cycle, DefId, Namespace};
 
 pub use body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List, Local, LocalId, Lossy, UnOp};
-pub use code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Unknown};
+pub use code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Suggestion, Unknown};
 pub use resolve::{Res, Resolved};
 pub use signature::{Field, Param, Sig, SigKind};
 pub use types::{Layout, Marks, Scalar, ScalarKind, Space, Target, Ty, TypeData, TypeKind, Types};
