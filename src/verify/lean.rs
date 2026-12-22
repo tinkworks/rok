@@ -52,18 +52,24 @@ const SOMETIMES: &str = "assert ensures given rec requires throws";
 const TAKEN: &str = "Array Bool DecidableEq Elems Flow Inhabited Int M Nat Repr Rok Stop Unit Vector Word alloc decide default \
     false i8 i16 i32 i64 len load pure report store true u8 u16 u32 u64 unreachable xor";
 
+/// Parts of names that Lean's own code looks for, and takes for a sign: they get a number wherever they are.
+const SIGNS: &str = "_hyg _root_ _unsafe_rec";
+
 /// What a print is refused with.
 const PRINTING: &str = "printing: the model has no output yet";
 
 /// What Lean makes of each structure, which a field can't be called.
-const STRUCTURE: &str = "below brecOn casesOn ctorIdx mk noConfusion noConfusionType rec recOn";
+const STRUCTURE: &str = "_sizeOf_1 _sizeOf_inst below brecOn casesOn ctorIdx mk noConfusion noConfusionType rec recOn";
+
+/// The classes that each structure gets an instance of.
+const DERIVED: [&str; 3] = ["Repr", "Inhabited", "DecidableEq"];
 
 /// Gives each name once: a second `x` is `x₁`. Without quotes, since `«x»` and `x` are the same name to Lean.
 struct Taken(HashSet<String>);
 
 impl Taken {
     fn of(words: &str) -> Taken {
-        Taken(words.split_whitespace().map(str::to_string).collect())
+        Taken(words.split_whitespace().chain(SIGNS.split_whitespace()).map(str::to_string).collect())
     }
 
     fn reserved() -> Taken {
@@ -141,6 +147,14 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
     }
 
     let mut taken = Taken::reserved();
+    // What `deriving` calls its instances: `instReprPoint`.
+    for &(d, _, _) in &structs {
+        let name = names.def(d);
+        let (first, rest) = name.split_at(name.chars().next().map_or(0, char::len_utf8));
+        for class in DERIVED {
+            taken.add(&format!("inst{class}{}{rest}", first.to_uppercase()));
+        }
+    }
     let mut global = HashMap::new();
     let mut defs: Vec<DefId> = bodies.iter().map(|&(d, _)| d).chain(structs.iter().map(|&(d, _, _)| d)).collect();
     defs.sort_unstable();
@@ -151,6 +165,12 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
     for &(d, body, i) in &structs {
         let count = body.ty_list(body.structs[i].fields).map_or(0, <[Ty]>::len);
         let mut own = Taken::of(STRUCTURE);
+        // In the types of the fields after it, a field's name would be the field.
+        for &t in body.ty_list(body.structs[i].fields).unwrap_or_default() {
+            // One that the model doesn't have is an error below.
+            let ty = type_text(body, t, &global).unwrap_or_default();
+            ty.split([' ', '(', ')']).for_each(|word| _ = own.add(word));
+        }
         let given = (0..count).map(|f| own.give(&names.field(d, index(f)).unwrap_or_else(|| format!("f{f}"))));
         fields.insert(d, given.collect());
     }
@@ -167,7 +187,7 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
             let ty = type_text(body, t, &global).map_err(|what| no(&what))?;
             out.push_str(&format!("  {} : {}\n", fields[&d][f], bare(ty)));
         }
-        out.push_str("  deriving Repr, Inhabited, DecidableEq\n");
+        out.push_str(&format!("  deriving {}\n", DERIVED.join(", ")));
     }
 
     let mut items = Vec::new();
@@ -1354,7 +1374,7 @@ impl<'a> Fun<'a> {
         self.flush(out, depth, None)?;
         Self::line(out, depth, &format!("match {result} with"));
         match value {
-            Some(v) => Self::line(out, depth, &format!("| .ret r => {v} := r")),
+            Some(v) => Self::line(out, depth, &format!("| .ret r' => {v} := r'")),
             None => Self::line(out, depth, "| .ret => pure ()"),
         }
         for _ in &exits {
@@ -1465,10 +1485,11 @@ impl<'a> Fun<'a> {
         }
         if returns {
             let leave = match ctx.loop_ {
-                None => "return r",
-                Some(_) => "return .ret r",
+                None => "return r'",
+                Some(_) => "return .ret r'",
             };
-            line(out, depth, &format!("| .ret r => {leave}"));
+            // With a `'`, which no name of a program has: Lean refuses one that hides a `let mut`.
+            line(out, depth, &format!("| .ret r' => {leave}"));
         }
         line(out, depth, "| _ => unreachable");
         Ok(own_break)
