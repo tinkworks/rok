@@ -4,7 +4,8 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
 
 ```bash
 cargo build --release
-target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on macOS on Apple silicon
+target/release/rok run tests/fixtures/hello.rok              # builds it and runs it, on macOS on Apple silicon
+target/release/rok run --release tests/fixtures/hello.rok    # an optimized build, on x86-64 Linux
 ```
 
 - [Design](docs/design.md), and its [inspiration and sources](docs/inspiration.md)

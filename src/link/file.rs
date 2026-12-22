@@ -102,7 +102,12 @@ fn is_at(_: &File, path: &Path) -> bool {
 /// Writes the image, linked or patched, to a new executable file and renames it to `path`. It doesn't wait for the
 /// disk: after a power failure the file may be damaged, and has to be built again.
 pub fn write(path: &Path, image: &Image) -> io::Result<()> {
+    write_bytes(path, &image.bytes)
+}
+
+/// `write` for any executable's bytes, such as an ELF file's, which isn't an `Image`.
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut draft = Draft::next_to(path)?;
-    draft.file.write_all(&image.bytes)?;
+    draft.file.write_all(bytes)?;
     draft.rename(path)
 }

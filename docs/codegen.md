@@ -230,6 +230,9 @@ where it took 5.9 to 6.0 ms, three runs each, about half of that for the slots' 
 
 ## The runtime
 
+This is arm64's, of dev builds. Release builds on x86-64 Linux have one of their own, with the same symbols, texts and ends,
+that calls Linux itself ([cranelift.md](cranelift.md#the-runtime)).
+
 | Symbol | Given | Does |
 |---|---|---|
 | `rok.rt.start` | | the entry: calls the program's `main`, returns 0, or the number that `main` returns, which stops the program if it isn't from 0 to 255. Made for each program, since it names `main` |

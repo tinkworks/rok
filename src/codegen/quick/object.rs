@@ -126,6 +126,7 @@ impl Object {
                 RelocKind::PageOffset => 2,
                 RelocKind::PointerPage => 3,
                 RelocKind::PointerPageOffset => 4,
+                RelocKind::PcRel32 => 5,
             });
             number(&mut out, addend.cast_unsigned());
             match refers {
@@ -179,6 +180,7 @@ impl Object {
                     2 => RelocKind::PageOffset,
                     3 => RelocKind::PointerPage,
                     4 => RelocKind::PointerPageOffset,
+                    5 => RelocKind::PcRel32,
                     _ => return None,
                 };
                 let addend = number(from)?.cast_signed();
