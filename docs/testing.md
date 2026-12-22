@@ -1,8 +1,7 @@
 # Property and model tests
 
-`rok test` will run tests that say what must hold for every value (#17). rok can't run programs yet, so
-`src/testing/` holds the part that doesn't need that: an engine that finds a failing case, shrinks it and saves
-it. The model for it is tear [O10] in [inspiration.md](inspiration.md): the ideas, not its code.
+`rok test` will run tests that say what must hold for every value (#17). It isn't built yet: `src/testing/` holds
+the part that needs no compiled program, an engine that finds a failing case, shrinks it and saves it. The model for it is tear [O10] in [inspiration.md](inspiration.md): the ideas, not its code.
 
 The owner decided on 2026-12-21:
 
