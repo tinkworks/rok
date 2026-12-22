@@ -49,9 +49,10 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
 
 | Suggestion | Made by `rok fix` | Why |
 |---|---|---|
-| `0u64` or `i: u64` for a number whose type nobody wrote (`R0201`) | yes, if no other type error is left in the function | Nobody wrote another type, and all uses agree |
+| `0u64` or `i: u64` for a number whose type nobody wrote (`R0201`) | yes, if no other type error is left in the function, and it neither subtracts from a `u64` nor asks whether one is below 0 | Nobody wrote another type, and all uses agree. A number that counts down may have been meant to go below 0 |
 | `()` after `.len` and `.copy` (`R0105`) | yes | An array has no fields |
-| `mut` (`R0301`) | yes | The change is written out, and `mut` alters nothing that the program does |
+| `mut` on a `let`, or on a parameter that is a reference (`R0301`) | yes | The change is written out, and `mut` alters nothing that the program does |
+| `mut` on another parameter (`R0301`) | no | The change is lost when the function returns: `&mut` may be what was meant |
 | `let _ = ` before a value that nothing uses (`R0220`) | no | The value may have been meant for something, as in `x == 1;` for `x = 1;` |
 | Take out a `;` that drops a block's value (`R0201`, `R0202`) | no | What should be returned may be missing instead |
 | Remove an unused variable with what is only for it, or name it `_x` (`R0223`) | no | What reads it may not be written yet |

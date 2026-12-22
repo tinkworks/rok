@@ -429,7 +429,41 @@ mod fixing {
         let file = d.join("a.rok");
         let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str(), read(&file).as_str()), (Some(3), "", text));
-        assert!(stderr.contains("(not applied: the function would still have errors, which may ask for another fix)"), "{stderr}");
+        assert!(
+            stderr.contains("(not applied: the function would still have errors or count down from a `u64`, so another fix may be meant)"),
+            "{stderr}"
+        );
+    }
+
+    /// No type error is left after `2u64`, and the program would stop with an overflow. After `mut x` the change is lost.
+    #[test]
+    fn what_would_hide_a_mistake_is_left() {
+        let at = "fn at(xs: &[i64], i: u64) -> i64 { xs[i] }\nfn show(n: u64) { print_i64(i64(n)); }\n";
+        let counts = [
+            "let xs = [1, 2, 3]; let mut i = 2; let mut t = 0; while i >= 0 { t += at(&xs, i); i -= 1; } print_i64(t);",
+            "let xs = [1, 2, 3]; let mut i = 2; let mut t = 0; while 0 <= i { t += at(&xs, i); i = i + 1; } print_i64(t);",
+            "let have = 3; let want = 5; show(have); show(want); if have - want < 0 { print(\"few\"); }",
+            "let have = 3; show(have); let missing = have - 5; print_i64(i64(missing));",
+        ];
+        let params = [
+            "struct A { n: i64 }\nfn add(a: A, n: i64) { a.n = a.n + n; }\nfn main() { let a = A { n: 1 }; add(a, 5); print_i64(a.n); }\n",
+            "fn swap(xs: [i64; 2]) { let x = xs[0]; xs[0] = xs[1]; xs[1] = x; }\nfn main() { swap([1, 2]); }\n",
+            "fn add(x: i64) { x = x + 1; }\nfn main() { add(1); }\n",
+            // And `.copy()`, which only costs time and memory.
+            "fn first(xs: [i64; 99]) { print_i64(xs[0]); }\nfn main() { let xs = [7; 99]; first(xs); first(xs); }\n",
+        ];
+        let counts = counts.map(|body| (format!("{at}fn main() {{ {body} }}\n"), "count down from a `u64`"));
+        let params = params.map(|text| (text.to_string(), "it may not be what you mean"));
+        for (n, (text, why)) in counts.into_iter().chain(params).enumerate() {
+            let d = dir(&format!("fix-hides-{n}"), &[("a.rok", &text)]);
+            let (code, stdout, stderr) = rok(&["fix", d.to_str().unwrap()]);
+            assert_eq!((code, stdout.as_str(), read(&d.join("a.rok"))), (Some(3), "", text), "{stderr}");
+            assert!(stderr.contains("(not applied: ") && stderr.contains(why), "{stderr}");
+        }
+        let text = "fn f(xs: &[i64], ys: &[i64]) -> i64 { xs = ys; xs[0] }\n";
+        let d = dir("fix-mut-reference", &[("a.rok", text)]);
+        assert_eq!(rok(&["fix", d.to_str().unwrap()]).0, Some(0));
+        assert_eq!(read(&d.join("a.rok")), text.replace("f(xs", "f(mut xs"));
     }
 
     #[test]
@@ -547,8 +581,11 @@ mod fixing {
             // What is left has its reason, and none is that the engine refused.
             for d in array(&found, "diagnostics").iter().filter_map(|d| d.get("fix")) {
                 assert!(
-                    ["it may not be what you mean", "the function would still have errors, which may ask for another fix"]
-                        .contains(&string(d, "not_applied")),
+                    [
+                        "it may not be what you mean",
+                        "the function would still have errors or count down from a `u64`, so another fix may be meant"
+                    ]
+                    .contains(&string(d, "not_applied")),
                     "{name}: {d}"
                 );
             }

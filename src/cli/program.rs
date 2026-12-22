@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{Context, Diagnostic, Edit, Exit, Fix, Related, Source};
 use crate::artifact::{ArtifactId, Artifacts, Origin};
-use crate::check::{self, Code, Place, SigKind, Suggestion, Ty};
+use crate::check::{self, BinOp, Code, ExprId, ExprKind, Place, ScalarKind, SigKind, Suggestion, Ty, TypeKind};
 use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::fixes::{self, Fixed, Why};
 use crate::link::{Image, Options};
@@ -177,7 +177,8 @@ impl Program {
                 }
                 // That a number is a `u64` is sure only if all of the definition agrees: a later use may need the `i64`, or an
                 // error that is left be about it.
-                if safe.contains(&Suggestion::SayU64) && has.iter().any(|e| matches!(e.0, Code::Mismatch | Code::BadOperand)) {
+                let disagrees = || has.iter().any(|e| matches!(e.0, Code::Mismatch | Code::BadOperand));
+                if safe.contains(&Suggestion::SayU64) && (disagrees() || counts_down(self.db.sync(), file, i)) {
                     held.insert((i, Suggestion::SayU64));
                 }
             }
@@ -362,6 +363,29 @@ fn is_safe(d: &check::Diagnostic) -> bool {
     d.suggestion().is_some_and(Suggestion::is_safe)
 }
 
+/// Whether the `i`th definition of a file takes something from a `u64`, or asks whether one is below zero. That is no type error,
+/// but the number may have been meant to go below zero.
+fn counts_down(view: View<'_>, file: FileId, i: usize) -> bool {
+    let Some(&def) = view.items(file).defs.get(i) else { return false };
+    let Ok(checked) = view.type_check(def) else { return true };
+    let Some(body) = checked.body_with_errors() else { return false };
+    let is_u64 = |e: ExprId| matches!(body.types.kind(body.expr(e).ty), TypeKind::Scalar(s) if s.kind == ScalarKind::Unsigned);
+    let is_zero = |e: ExprId| matches!(body.expr(e).kind, ExprKind::Int { value: 0, .. });
+    body.exprs().iter().any(|e| match e.kind {
+        ExprKind::AssignOp { op: BinOp::Sub, to, .. } => is_u64(to),
+        ExprKind::Binary { op, left, right } => {
+            is_u64(left)
+                && match op {
+                    BinOp::Sub => true,
+                    BinOp::Lt | BinOp::Ge => is_zero(right),
+                    BinOp::Gt | BinOp::Le => is_zero(left),
+                    _ => false,
+                }
+        }
+        _ => false,
+    })
+}
+
 /// The fixes that the errors in a file suggest, by the errors' places. Those `held`, by the number of their definition in the
 /// file, aren't safe here.
 fn suggestions(view: View<'_>, file: FileId, held: &HashSet<(usize, Suggestion)>) -> Vec<fixes::Fix> {
@@ -414,7 +438,9 @@ impl<'v> Sources<'v> {
         // Those that undid each other have their places in another round's text.
         let why = left.iter().filter(alike).find(here).or_else(|| left.iter().find(alike)).map(|l| l.why);
         Some(match why {
-            Some(Why::Unsafe) if safe => "the function would still have errors, which may ask for another fix".into(),
+            Some(Why::Unsafe) if safe => {
+                "the function would still have errors or count down from a `u64`, so another fix may be meant".into()
+            }
             Some(why) => why.to_string(),
             None if has_syntax_errors(self.view, file) => "the file has syntax errors".into(),
             None => "the file was left as it is".into(),

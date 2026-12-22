@@ -24,7 +24,9 @@ pub(super) fn unified(path: &str, old: &str, new: &str) -> String {
     if changed.is_empty() {
         return out;
     }
-    let _ = write!(out, "--- {path}\n+++ {path}\n");
+    // `patch` takes a name with a space in it only if a tab follows, which git writes too.
+    let end = if path.contains(' ') { "\t" } else { "" };
+    let _ = write!(out, "--- {path}{end}\n+++ {path}{end}\n");
     // The first line of each text that isn't before `done`.
     let (mut a, mut b, mut done) = (1, 1, 0);
     let count = |of: &[Line<'_>]| {
@@ -150,6 +152,7 @@ mod tests {
         assert_eq!(unified("a", "", "x\n"), "--- a\n+++ a\n@@ -0,0 +1,1 @@\n+x\n");
         assert_eq!(unified("a", "x\n", ""), "--- a\n+++ a\n@@ -1,1 +0,0 @@\n-x\n");
         assert_eq!(unified("a", "x\n", "x\n"), "");
+        assert!(unified("a b", "", "x\n").starts_with("--- a b\t\n+++ a b\t\n@@"));
     }
 
     /// The text that a diff makes of `old`, read by the rules of the format and checked against `old`.

@@ -171,8 +171,10 @@ pub enum Suggestion {
     SayU64,
     /// Write the `()` of `.len()` or `.copy()`.
     CallIt,
-    /// Write `mut` where a variable is defined.
+    /// Write `mut` where a variable is defined, or a parameter that is a reference.
     Mut,
+    /// Write `mut` before another parameter.
+    MutParameter,
     /// Write `let _ = ` before a value that nothing uses.
     Ignore,
     /// Take out the `;` that keeps a block from giving a value.
@@ -188,7 +190,8 @@ impl Suggestion {
     /// tells nobody of the mistake behind it.
     pub fn is_safe(self) -> bool {
         match self {
-            // - `SayU64`: nobody wrote a type, and this one is needed. `rok fix` looks whether the rest of the definition agrees.
+            // - `SayU64`: nobody wrote a type, and this one is needed. `rok fix` looks whether the rest of the definition agrees,
+            //   and whether it counts below zero.
             // - `CallIt`: arrays and slices have no fields, so it can mean nothing else.
             // - `Mut`: the change is written out, and `mut` alters nothing that the program does.
             Suggestion::SayU64 | Suggestion::CallIt | Suggestion::Mut => true,
@@ -196,7 +199,8 @@ impl Suggestion {
             // - `GiveValue`: the last call may return what nobody wanted, and the value to return may be what is missing.
             // - `Unused`: what reads the variable may not be written yet, or read another one by mistake.
             // - `Copy`: it takes time and memory, and a change to it doesn't reach the original. `&x` is often better.
-            Suggestion::Ignore | Suggestion::GiveValue | Suggestion::Unused | Suggestion::Copy => false,
+            // - `MutParameter`: the change is lost when the function returns, so `&mut` may be what was meant.
+            Suggestion::Ignore | Suggestion::GiveValue | Suggestion::Unused | Suggestion::Copy | Suggestion::MutParameter => false,
         }
     }
 }
@@ -227,6 +231,7 @@ impl Diagnostic {
             (Code::Mismatch | Code::NoValue, Part::End) => Suggestion::GiveValue,
             (Code::UnknownField, Part::Name) => Suggestion::CallIt,
             (Code::NotMut, Part::Whole | Part::Name) => Suggestion::Mut,
+            (Code::NotMut, Part::Before) => Suggestion::MutParameter,
             (Code::UnusedValue, Part::Before) => Suggestion::Ignore,
             (Code::UnusedVariable, _) => Suggestion::Unused,
             (Code::UsedAfterMove | Code::CantMove, Part::Whole) => Suggestion::Copy,

@@ -3,7 +3,7 @@
 
 use super::state::{How, Lost, Root};
 use super::{COPIED_BYTES, Env, Found, Moves, moves};
-use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, LocalId, Place, Suggestion, TypeKind};
+use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, Local, LocalId, Part, Place, Suggestion, TypeKind};
 use crate::query::Cycle;
 
 struct Words<'r, 'a> {
@@ -156,7 +156,13 @@ impl Words<'_, '_> {
                 let what = if borrowed { "borrowed as `&mut`" } else { "changed" };
                 let message = format!("`{name}` isn't `mut`, so it can't be {what}: write `mut {name}` where it is defined");
                 let mut d = Diagnostic::new(Code::NotMut, self.at(at), message).with(None, self.defined(local), "it is defined here");
-                d.suggest(Suggestion::Mut, Fix::one(format!("write `mut {name}`"), self.defined(local), format!("mut {name}")));
+                let message = format!("write `mut {name}`");
+                let Local { node, ty, .. } = self.body.locals[local.0 as usize];
+                if local.0 < self.body.params && !matches!(self.body.types.kind(ty), TypeKind::Ref { .. }) {
+                    d.suggest(Suggestion::MutParameter, Fix::one(message, Place { node, part: Part::Before }, "mut "));
+                } else {
+                    d.suggest(Suggestion::Mut, Fix::one(message, self.defined(local), format!("mut {name}")));
+                }
                 d
             }
             Found::BehindShared { local, at } => {
