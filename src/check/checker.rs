@@ -9,9 +9,9 @@ use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, L
 use super::code::{Code, Diagnostic, Fix, Part, Place};
 use super::infer::{ALLOC, EMPTY, INT, Table, open};
 use super::resolve::{Res, Resolved, without_consequences};
-use super::signature::{Reader, Sig, SigKind, signature};
+use super::signature::{Param, Reader, Sig, SigKind, signature};
 use super::types::{Space, Ty, TypeKind, index};
-use super::{Env, literal, names, structs};
+use super::{Env, flaw, literal, names, structs};
 use crate::query::{Cycle, DefId};
 use crate::syntax::{Kind, NodeId, unescape};
 
@@ -24,10 +24,16 @@ pub(crate) fn check<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId, sig: &
         signature(ast, env, &mut wrong);
     }
     let mut body = None;
+    // Whether what it uses is right, as far as it can see: if not, that is reported there and not here.
+    let mut sound = !sig.broken;
     match &sig.kind {
         SigKind::Gone => return Ok(Checked::gone()),
-        SigKind::Struct { .. } => structs::check(env, def, sig, &mut wrong)?,
+        SigKind::Struct { .. } => {
+            structs::check(env, def, sig, &mut wrong)?;
+            sound = sound && structs::sound(env, &sig.types)?;
+        }
         SigKind::Fn { params, ret } => {
+            entry(ast, params, *ret, &mut wrong);
             if let Some(block) = ast.part(Kind::Block) {
                 let ret_node = ast.part(Kind::RetType);
                 let first = ret_node.or_else(|| ast.part(Kind::ParamList)).map_or(0, |n| n.0 + 1);
@@ -36,7 +42,9 @@ pub(crate) fn check<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId, sig: &
                 for n in first..=block.0 {
                     c.node(NodeId(n))?;
                 }
-                body = Some(c.finish(block, index(params.len()), &mut wrong));
+                let (b, uses) = c.finish(block, index(params.len()), &mut wrong);
+                sound = sound && uses && structs::sound(env, &b.types)?;
+                body = Some(b);
             }
         }
     }
@@ -44,9 +52,28 @@ pub(crate) fn check<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId, sig: &
     if syntax {
         without_consequences(ast, &mut wrong);
     }
-    let broken = syntax || sig.broken || !wrong.is_empty();
+    let mut broken = syntax || !sound || !wrong.is_empty();
+    if !broken && let Some(d) = body.as_ref().and_then(|b| flaw::flaw(b, sig)) {
+        debug_assert!(false, "{} in {}", d.message, ast.text);
+        wrong.push(d);
+        broken = true;
+    }
     wrong.sort_by_key(|d| (ast.tokens(d.at), d.code));
     Ok(Checked { body, diagnostics: wrong, broken })
+}
+
+/// `main` is where a program starts: nobody gives it an argument, and its number is what the program exits with.
+fn entry(ast: Ast<'_>, params: &[Param], ret: Ty, wrong: &mut Vec<Diagnostic>) {
+    if ast.item().and_then(|i| ast.name(i)) != Some("main") {
+        return;
+    }
+    if let Some(p) = params.first() {
+        wrong.push(Diagnostic::new(Code::MainSignature, Place::whole(p.node), "`main` takes no parameters".into()));
+    }
+    if let Some(r) = ast.part(Kind::RetType).filter(|_| ![Ty::UNIT, Ty::I64, Ty::ERROR].contains(&ret)) {
+        let message = "`main` returns nothing, or an `i64` for the program to exit with".into();
+        wrong.push(Diagnostic::new(Code::MainSignature, Place::whole(r), message));
+    }
 }
 
 /// Why a type is wanted: a place, in another definition if it says so, and what to say of it.
@@ -255,6 +282,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
     fn describe(&mut self, ty: Ty) -> String {
         match ty {
             INT => return "an integer".into(),
+            Ty::NEVER => return "something that never gives a value".into(),
             Ty::STR => return "a string literal".into(),
             _ => {}
         }
@@ -285,13 +313,18 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                     let guess = self.guesses.iter().find(|g| g.0 == l)?;
                     found = Some(*guess);
                 }
-                ExprKind::Int { negative: false, .. } if !self.ast.token_text(self.ast.first_token(self.expr(e).node)).ends_with("64") => {}
+                ExprKind::Int { negative: false, .. } if self.plain(e) => {}
                 ExprKind::Binary { op: BinOp::Shl | BinOp::Shr, left, .. } => todo.push(left),
                 ExprKind::Binary { left, right, .. } => todo.extend([right, left]),
                 _ => return None,
             }
         }
         found
+    }
+
+    /// Whether a literal says nothing of its type.
+    fn plain(&self, e: ExprId) -> bool {
+        literal::parse(self.ast.token_text(self.ast.first_token(self.expr(e).node))).is_ok_and(|(_, ty)| ty.is_none())
     }
 
     /// Reports an `i64` that would be the `u64` it should be if its `let` said so, with the word that does.
@@ -517,7 +550,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 if last != Kind::Semi && child.is_some_and(block_like) {
                     self.coerce(e, Ty::UNIT, Some((None, Place { node: n, part: Part::End }, "without a `;` here, this has to be `()`")))
                 } else {
-                    self.default(e);
+                    if self.sized(e) {
+                        self.default(e);
+                    }
                     e
                 }
             }
@@ -668,6 +703,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 return self.push(n, Ty::UNIT, ExprKind::Error, ends);
             }
             self.operands(n, op, l, r);
+            // Nothing outside says what is assigned.
+            self.default(l);
+            self.default(r);
             return self.push(n, Ty::UNIT, ExprKind::AssignOp { op, to: l, value: r }, ends);
         }
         let ty = self.operands(n, op, l, r);
@@ -711,8 +749,26 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             self.abandon(value);
             return self.push(n, Ty::UNIT, ExprKind::Error, ends);
         }
+        if open(self.ty(to)) && !matches!(self.table.kind(self.ty(to)), TypeKind::Slice { .. }) {
+            // A part of a value that was just made: what is assigned says what it is, as an operator's other
+            // operand would.
+            let ty = self.default(value);
+            if ty == Ty::ERROR {
+                self.abandon(to);
+            }
+            if let Some(unknown) = self.table.fit(self.ty(to), ty) {
+                self.settle(to, unknown);
+            }
+            self.default(to);
+        }
         let want = self.ty(to);
-        let value = if matches!(self.table.kind(want), TypeKind::Slice { .. }) {
+        let value = if want == Ty::NEVER {
+            // Of `let x = return;`, so nothing gets here.
+            if self.sized(value) {
+                self.default(value);
+            }
+            value
+        } else if matches!(self.table.kind(want), TypeKind::Slice { .. }) {
             let message = "a slice can't be assigned as a whole: assign to its elements";
             self.report(Diagnostic::new(Code::TypeNotHere, Place::whole(self.expr(to).node), message.into()));
             self.abandon(value);
@@ -738,7 +794,10 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 {
                     // A negative literal, so that the least `i64` can be written.
                     self.exprs[of.index()] = Expr { node: n, ty, kind: ExprKind::Int { value, negative: true } };
-                    self.unusual.push(of);
+                    // One that is larger is there already.
+                    if i64::try_from(value).is_ok() {
+                        self.unusual.push(of);
+                    }
                     return of;
                 }
                 if ty == Ty::U64 {
@@ -748,17 +807,18 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 if !self.takes("-", of, false) {
                     return self.error(n);
                 }
-                self.push(n, ty, ExprKind::Unary { op: UnOp::Neg, of }, ends)
+                // Which may be settled only now.
+                self.push(n, self.ty(of), ExprKind::Unary { op: UnOp::Neg, of }, ends)
             }
             Kind::Bang => {
                 if !self.takes("!", of, true) {
                     return self.error(n);
                 }
-                self.push(n, ty, ExprKind::Unary { op: UnOp::Not, of }, ends)
+                self.push(n, self.ty(of), ExprKind::Unary { op: UnOp::Not, of }, ends)
             }
             _ => match self.table.kind(ty) {
                 TypeKind::Ref { to, .. } => self.push(n, to, ExprKind::Deref(of), ends),
-                _ if quiet(ty) => self.error(n),
+                _ if ty == Ty::ERROR => self.error(n),
                 _ => {
                     let message = format!("`*` takes a reference, found {}", self.describe(ty));
                     self.abandon(of);
@@ -773,12 +833,13 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let to = self.operand(n, self.ast.kids(n).get(0));
         let (ty, ends) = (self.ty(to), self.ends(to));
         let start = self.ast.first_token(n);
-        if quiet(ty) {
+        if ty == Ty::ERROR {
             return self.error(n);
         }
         let wrong = match self.table.kind(ty) {
             TypeKind::Ref { .. } => Some("a reference can't point to a reference: leave out the `&`"),
             _ if self.ast.token(start) == Kind::AmpAmp => Some("a reference can't point to a reference: write one `&`"),
+            TypeKind::Never => Some("this never gives a value that a reference could point to"),
             TypeKind::Unit | TypeKind::Str => Some("a reference points to a number, a `bool`, a struct, an array or a slice"),
             _ => None,
         };
@@ -809,7 +870,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let ty = self.ty(base);
         match self.table.kind(ty) {
             TypeKind::Array { elem, .. } | TypeKind::Slice { elem } => self.push(n, elem, ExprKind::Index { base, index }, ends),
-            _ if quiet(ty) => self.error(n),
+            _ if ty == Ty::ERROR => self.error(n),
             _ => {
                 let message = format!("only arrays and slices can be indexed, found {}", self.describe(ty));
                 self.abandon(base);
@@ -832,7 +893,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let base = self.operand(n, self.ast.kids(n).get(0));
         let base = self.through(base);
         let (ty, ends) = (self.ty(base), self.ends(base));
-        let Some(name) = self.ast.name(n).filter(|_| !quiet(ty)) else { return Ok(self.error(n)) };
+        let Some(name) = self.ast.name(n).filter(|_| ty != Ty::ERROR) else { return Ok(self.error(n)) };
         if let TypeKind::Struct(def) = self.table.kind(ty) {
             let sig = self.signature(def)?;
             if let Some(i) = sig.fields().iter().position(|f| *f.name == *name) {
@@ -930,7 +991,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             let e = self.operand(n, callee);
             ends |= self.ends(e);
             let ty = self.ty(e);
-            if !quiet(ty) {
+            if ty != Ty::ERROR {
                 let message = format!("only a function can be called, found {}", self.describe(ty));
                 self.abandon(e);
                 self.report(Diagnostic::new(Code::NotAFunction, Place::whole(self.expr(e).node), message));
@@ -1024,7 +1085,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
     /// Whether an element can have this type; an error if not.
     fn element(&mut self, e: ExprId) -> bool {
         let ty = self.ty(e);
-        if quiet(ty) || open(ty) && !matches!(self.table.kind(ty), TypeKind::Ref { .. }) || !open(ty) && self.table.settled.storable(ty) {
+        if quiet(ty) || self.table.kind(ty).storable() {
             return true;
         }
         let message = format!("an array can't hold {}: its elements are numbers, `bool`s, structs and arrays", self.describe(ty));
@@ -1064,10 +1125,17 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             }
             ty = joined;
             if let Some(unknown) = self.table.fit(was, ty).filter(|_| open(was)) {
-                (0..i).for_each(|j| self.settle(at(self, j), unknown));
+                // But for the one that was joined, which may have an unknown of its own by now.
+                for j in 0..i {
+                    let e = at(self, j);
+                    if self.ty(e) == was {
+                        self.settle(e, unknown);
+                    }
+                }
             }
         }
-        let ty = if ty == Ty::NEVER { Ty::ERROR } else { ty };
+        // None that gives a value says as little as none at all.
+        let ty = if ty == Ty::NEVER { EMPTY } else { ty };
         let ty = if ty == Ty::ERROR { ty } else { self.table.intern(TypeKind::Array { elem: ty, len: elems.len() as u64 }) };
         self.push(n, ty, ExprKind::Array { elems }, ends)
     }
@@ -1085,8 +1153,8 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             }
             len
         });
-        let elem = self.ty(value);
-        let (Some(len), true, false) = (len, ok, quiet(elem)) else {
+        let elem = if self.ty(value) == Ty::NEVER { EMPTY } else { self.ty(value) };
+        let (Some(len), true, false) = (len, ok, elem == Ty::ERROR) else {
             self.abandon(value);
             return self.push(n, Ty::ERROR, ExprKind::Error, ends);
         };
@@ -1174,9 +1242,12 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let cond = self.coerce(cond, Ty::BOOL, None);
         let then = self.operand(n, kids.get(1));
         let Some(other) = kids.get(2) else {
+            let ok = quiet(self.ty(then)) || self.ty(then) == Ty::UNIT;
             let then =
                 self.coerce(then, Ty::UNIT, Some((None, Place { node: n, part: Part::End }, "without an `else`, an `if` gives no value")));
-            return self.push(n, Ty::UNIT, ExprKind::If { cond, then, other: None }, self.ends(cond));
+            // One that gives a value is wrong for that, and not also for giving none.
+            let ty = if ok { Ty::UNIT } else { Ty::ERROR };
+            return self.push(n, ty, ExprKind::If { cond, then, other: None }, self.ends(cond));
         };
         let other = self.operand(n, Some(other));
         let ty = self.join(then, other).unwrap_or_else(|| {
@@ -1208,14 +1279,24 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         let cond = self.operand(n, kids.get(0));
         let cond = self.coerce(cond, Ty::BOOL, None);
         let body = self.loop_body(n, kids.get(1));
+        let start = kids.get(1).map_or(0, |b| self.ast.first_token(b));
+        let mut ends = self.ends(cond);
         for e in self.leaving(n) {
-            if let ExprKind::Break(Some(value)) = self.expr(e).kind {
+            let Expr { node, kind, .. } = self.expr(e);
+            if self.ast.first_token(node) < start {
+                // Which loop it would leave, this one or the one around it, isn't plain.
+                let what = if matches!(kind, ExprKind::Continue) { "continue" } else { "break" };
+                let message = format!("`{what}` in the condition of a `while`: use `loop`, with an `if` that leaves it");
+                self.report(Diagnostic::new(Code::OutsideLoop, Place::whole(node), message));
+                // Nor is anything after it wrong for want of a value.
+                ends = true;
+            } else if let ExprKind::Break(Some(value)) = self.expr(e).kind {
                 self.abandon(value);
                 let message = "a `while` gives no value, so its `break` can't have one: use `loop`".into();
                 self.report(Diagnostic::new(Code::BreakValue, Place::whole(self.expr(value).node), message));
             }
         }
-        self.push(n, Ty::UNIT, ExprKind::While { cond, body }, self.ends(cond))
+        self.push(n, Ty::UNIT, ExprKind::While { cond, body }, ends)
     }
 
     fn loop_expr(&mut self, n: NodeId) -> ExprId {
@@ -1250,7 +1331,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             };
             if let Some(unknown) = self.table.fit(ty, joined).filter(|_| open(ty)) {
                 for i in start..self.lists.len() {
-                    if let Some(v) = value_of(self, self.lists[i]) {
+                    if let Some(v) = value_of(self, self.lists[i]).filter(|&v| self.ty(v) == ty) {
                         self.settle(v, unknown);
                     }
                 }
@@ -1258,7 +1339,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             ty = joined;
         }
         let breaks = List { start: index(start), len: index(self.lists.len() - start) };
-        self.push(n, ty, ExprKind::Loop { body, breaks }, breaks.is_empty())
+        self.push(n, ty, ExprKind::Loop { body, breaks }, ty == Ty::NEVER)
     }
 
     /// What asks for the type that the function returns.
@@ -1283,7 +1364,8 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
 
     // The end.
 
-    fn finish(mut self, block: NodeId, params: u32, wrong: &mut Vec<Diagnostic>) -> Body {
+    /// The body, and whether the signatures it used are right.
+    fn finish(mut self, block: NodeId, params: u32, wrong: &mut Vec<Diagnostic>) -> (Body, bool) {
         let root = self.operand(block, Some(block));
         let no_value = matches!(self.expr(root).kind, ExprKind::Block { value: None, .. }) && self.ty(root) == Ty::UNIT;
         let root = if no_value && self.ret != Ty::UNIT && self.ret != Ty::ERROR {
@@ -1302,14 +1384,14 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         for i in 0..self.unusual.len() {
             self.in_range(self.unusual[i]);
         }
-        if !self.clean || !self.wrong.is_empty() {
+        let sound = !self.sigs.iter().any(|s| s.1.broken);
+        if !sound || !self.clean || !self.wrong.is_empty() {
             // Something that gave up may have left a type unsettled.
             for i in 0..self.exprs.len() {
                 let ty = self.exprs[i].ty;
                 self.exprs[i].ty = self.table.close(ty, Ty::ERROR);
             }
         }
-        debug_assert!(self.exprs.iter().all(|e| !open(e.ty)), "a type was never settled");
         // An array's length made no expression, nor should anything wrong in it say more than that.
         let lengths: Vec<_> = self.wrong.iter().filter(|d| d.code == Code::ArrayLength).map(|d| self.ast.tokens(d.at)).collect();
         if !lengths.is_empty() {
@@ -1328,7 +1410,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         let Checker { exprs, ends, lists, locals, slots, leaving, unusual, todo, guesses, .. } = self;
         ROOM.set(Room { exprs, ends, lists, locals, slots, leaving, unusual, todo, guesses });
-        body
+        (body, sound)
     }
 
     fn in_range(&mut self, e: ExprId) {

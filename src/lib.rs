@@ -3,6 +3,8 @@
 pub mod artifact;
 mod borrow;
 pub mod check;
+pub mod cli;
+pub mod codegen;
 pub mod files;
 pub mod fmt;
 pub mod link;

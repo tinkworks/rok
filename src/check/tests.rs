@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::*;
 use crate::query::{Db, QueryKind, View};
-use crate::testgen::{Mistake, Rng, damaged, program, typed};
+use crate::testgen::{Mistake, Rng, damaged, mixed, program, typed};
 
 fn db(files: &[impl AsRef<str>]) -> Db {
     let mut db = Db::new();
@@ -31,41 +31,6 @@ fn errors(view: View<'_>) -> Vec<(DefId, String)> {
     defs(view).flat_map(of).collect()
 }
 
-/// What an expression is made of, in the order it runs.
-fn parts(body: &Body, kind: ExprKind) -> Vec<ExprId> {
-    match kind {
-        ExprKind::Error
-        | ExprKind::Int { .. }
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Local(_)
-        | ExprKind::Continue
-        | ExprKind::Break(None)
-        | ExprKind::Return(None)
-        | ExprKind::Let { init: None, .. } => vec![],
-        ExprKind::Field { base: x, .. }
-        | ExprKind::Deref(x)
-        | ExprKind::Ref { to: x, .. }
-        | ExprKind::Coerce(x)
-        | ExprKind::Unary { of: x, .. }
-        | ExprKind::Repeat { value: x }
-        | ExprKind::Convert { of: x, .. }
-        | ExprKind::Let { init: Some(x), .. }
-        | ExprKind::Loop { body: x, .. }
-        | ExprKind::Break(Some(x))
-        | ExprKind::Return(Some(x)) => vec![x],
-        ExprKind::Index { base: a, index: b }
-        | ExprKind::Binary { left: a, right: b, .. }
-        | ExprKind::Assign { to: a, value: b }
-        | ExprKind::AssignOp { to: a, value: b, .. }
-        | ExprKind::While { cond: a, body: b } => vec![a, b],
-        ExprKind::Call { args, .. } | ExprKind::CallBuiltin { args, .. } | ExprKind::Array { elems: args } => body.list(args).to_vec(),
-        ExprKind::Struct { inits } => body.inits(inits).iter().map(|i| i.value).collect(),
-        ExprKind::Block { stmts, value } => body.list(stmts).iter().copied().chain(value).collect(),
-        ExprKind::If { cond, then, other } => [cond, then].into_iter().chain(other).collect(),
-    }
-}
-
 /// Reads a finished body with rules of its own: the types of an expression and its parts must agree, as the
 /// next stages take for granted. Shares nothing with the checker but the types.
 #[expect(clippy::too_many_lines, clippy::many_single_char_names, reason = "one rule for each kind of expression")]
@@ -79,10 +44,10 @@ fn verify(view: View<'_>, body: &Body) {
     let int = |ty: Ty| ty == Ty::I64 || ty == Ty::U64;
     let mut uses = vec![0; body.exprs().len()];
     for (i, e) in body.exprs().iter().enumerate() {
-        for p in parts(body, e.kind) {
+        body.parts(e.kind, |p| {
             assert!(p.index() < i, "a part comes before the whole");
             uses[p.index()] += 1;
-        }
+        });
         let ok = match e.kind {
             ExprKind::Error => false,
             ExprKind::Int { value, negative } => match e.ty {
@@ -113,7 +78,9 @@ fn verify(view: View<'_>, body: &Body) {
                 }
                 _ => false,
             },
-            ExprKind::Unary { op, of } => fits(of, e.ty) && (e.ty == Ty::I64 || (op == UnOp::Not && (e.ty == Ty::U64 || e.ty == Ty::BOOL))),
+            ExprKind::Unary { op, of } => {
+                fits(of, e.ty) && (e.ty == Ty::I64 || e.ty == Ty::NEVER || (op == UnOp::Not && (e.ty == Ty::U64 || e.ty == Ty::BOOL)))
+            }
             ExprKind::Binary { op, left, right } => {
                 let (l, r) = (ty(left), ty(right));
                 let same = l == r || l == Ty::NEVER || r == Ty::NEVER;
@@ -124,9 +91,9 @@ fn verify(view: View<'_>, body: &Body) {
                     _ => fits(left, e.ty) && fits(right, e.ty),
                 }
             }
-            ExprKind::Assign { to, value } => fits(value, ty(to)) && e.ty == Ty::UNIT,
+            ExprKind::Assign { to, value } => (fits(value, ty(to)) || ty(to) == Ty::NEVER) && e.ty == Ty::UNIT,
             ExprKind::AssignOp { op, to, value } => {
-                (fits(value, ty(to)) || matches!(op, BinOp::Shl | BinOp::Shr) && int(ty(value))) && e.ty == Ty::UNIT
+                (fits(value, ty(to)) || ty(to) == Ty::NEVER || matches!(op, BinOp::Shl | BinOp::Shr) && int(ty(value))) && e.ty == Ty::UNIT
             }
             ExprKind::Call { def, args } => {
                 let sig = view.signature(def).unwrap();
@@ -175,7 +142,7 @@ fn verify(view: View<'_>, body: &Body) {
             ExprKind::While { cond, body } => fits(cond, Ty::BOOL) && fits(body, Ty::UNIT) && e.ty == Ty::UNIT,
             ExprKind::Loop { body: inner, breaks } => {
                 fits(inner, Ty::UNIT)
-                    && breaks.is_empty() == (e.ty == Ty::NEVER)
+                    && (!breaks.is_empty() || e.ty == Ty::NEVER)
                     && body.list(breaks).iter().all(|&b| match body.expr(b).kind {
                         ExprKind::Break(None) => e.ty == Ty::UNIT,
                         ExprKind::Break(Some(v)) => fits(v, e.ty),
@@ -386,16 +353,12 @@ fn nonsense_never_panics_and_is_never_let_through() {
         let mut db = db(&texts);
         let view = db.sync();
         errors(view);
-        // What a wrong signature says of a type, its users needn't agree with.
-        let sound = defs(view).all(|d| !view.type_check(d).unwrap().broken);
         for def in defs(view) {
             let checked = view.type_check(def).unwrap();
             let syntax = view.def_syntax(def).unwrap().0.as_ref().unwrap().tree.diagnostics().len();
-            let is_fn = view.def_key(def).ns == Namespace::Value;
-            assert_eq!(checked.body().is_some(), is_fn && !checked.broken);
             assert!(syntax == 0 || checked.broken);
             kept += usize::from(syntax > 0 && !checked.diagnostics.is_empty());
-            if let Some(body) = checked.body().filter(|_| sound) {
+            if let Some(body) = checked.body() {
                 verify(view, body);
                 whole += 1;
             }
@@ -405,6 +368,117 @@ fn nonsense_never_panics_and_is_never_let_through() {
         }
     }
     assert!(kept > 50 && whole > 300, "{kept} definitions with both kinds of error, {whole} with none");
+}
+
+/// Every kind of expression in every place, whatever its type: what is let through holds together, and what isn't
+/// says why.
+#[test]
+fn expressions_put_together_blindly_are_right_or_reported() {
+    let mut whole = 0;
+    for seed in 0..40_000 {
+        let text = mixed(seed);
+        let mut db = db(&[&text]);
+        let view = db.sync();
+        let found = errors(view);
+        for def in defs(view) {
+            let checked = view.type_check(def).unwrap();
+            assert_eq!(view.def_syntax(def).unwrap().0.as_ref().unwrap().tree.diagnostics().len(), 0, "{text}");
+            assert_eq!(checked.broken, found.iter().any(|e| e.0 == def), "seed {seed}: {found:?} in {text}");
+            if view.def_key(def).name == "f"
+                && let Some(body) = checked.body()
+            {
+                verify(view, body);
+                whole += 1;
+            }
+        }
+    }
+    assert!(whole > 1500, "{whole} right");
+}
+
+/// A function that uses something wrong isn't compiled, and says nothing: the error is told where it is.
+#[test]
+fn what_uses_something_wrong_has_no_body() {
+    for (wrong, f) in [
+        ("fn g() -> Foo { 1 }", "fn f() { g(); }"),
+        ("fn g(x: Foo) {}", "fn f() { if true { g(1); } }"),
+        ("fn g() -> Foo { 1 }", "fn f() { let x = if true { g() } else { [1][0] }; }"),
+        ("fn g(x: i64 y: i64) {}", "fn f() { g(1, 2); }"),
+        ("struct A { a: A }", "fn f(a: A) {}"),
+        ("struct A { b: [B; 2] } struct B { a: A }", "fn f(b: &B) { let x = 1; }"),
+        ("struct A { a: A } struct B { a: A } struct C { b: [B; 1] }", "fn f(c: &[C]) {}"),
+        ("struct A { a: A } fn g(a: &A) {}", "fn f() { g(return); }"),
+        ("struct A { a: Foo } struct B { a: A }", "fn f(b: &B) {}"),
+        ("struct A { x: i64, x: i64 }", "fn f() { A { x: 1 }; }"),
+        ("struct A { x: i64 y: i64 }", "fn f(a: &A) -> i64 { a.x }"),
+    ] {
+        let mut db = db(&[f, wrong]);
+        let view = db.sync();
+        let checked = view.type_check(defs(view).next().unwrap()).unwrap();
+        assert_eq!((checked.diagnostics.len(), checked.broken, checked.body()), (0, true, None), "{f} with {wrong}");
+        let syntax = |d: DefId| !view.def_syntax(d).unwrap().0.as_ref().unwrap().tree.diagnostics().is_empty();
+        assert!(!errors(view).is_empty() || defs(view).any(syntax), "{wrong} says nothing");
+    }
+    // What is wrong inside a body is no concern of its callers, and neither is a struct found twice.
+    for (other, f) in [
+        ("fn g() -> i64 { true }", "fn f() { g(); }"),
+        ("fn g() -> i64 { 1 + }", "fn f() { g(); }"),
+        ("struct A { x: i64 } struct B { a: A, b: [A; 2] } struct C { b: B, a: A }", "fn f(c: C) -> i64 { c.b.a.x }"),
+    ] {
+        let mut db = db(&[f, other]);
+        let view = db.sync();
+        assert!(view.type_check(defs(view).next().unwrap()).unwrap().body().is_some(), "{f} with {other}");
+    }
+}
+
+fn last_of(body: &Body) -> usize {
+    body.exprs.len() - 1
+}
+
+type Break<'b> = &'b dyn Fn(&mut Body);
+
+/// The last look at a body finds what the checker should never leave in one.
+#[test]
+fn a_body_with_a_flaw_is_found() {
+    let mut db = db(&["fn f(s: &[i64]) -> i64 { let x = [1]; &*s; while true { break; } *&2 }"]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    let (sig, body) = (view.signature(def).unwrap(), view.type_check(def).unwrap().body().unwrap());
+    assert_eq!(flaw::flaw(body, sig), None);
+    let the = |is: &dyn Fn(ExprKind) -> bool| body.exprs.iter().position(|e| is(e.kind)).unwrap();
+    let broke = the(&|k| matches!(k, ExprKind::Break(_)));
+    let whiles = the(&|k| matches!(k, ExprKind::While { .. }));
+    let truth = the(&|k| matches!(k, ExprKind::Bool(_)));
+    let ExprKind::Block { stmts, .. } = body.exprs[last_of(body)].kind else { unreachable!() };
+    let last = last_of(body);
+    let slice = (7..100).map(Ty).find(|&t| matches!(body.types.kind(t), TypeKind::Slice { .. })).unwrap();
+    let deref = body.exprs.iter().position(|e| e.ty == slice).unwrap();
+    let make: &[(&str, Break<'_>)] = &[
+        ("never settled", &|b| b.exprs[last].ty = infer::INT),
+        ("never settled", &|b| b.locals[1].ty = infer::EMPTY),
+        ("never settled", &|b| b.types.more[0].kind = TypeKind::Slice { elem: infer::ALLOC }),
+        ("never reported", &|b| b.exprs[0].ty = Ty::ERROR),
+        ("never reported", &|b| b.exprs[0].kind = ExprKind::Error),
+        ("never reported", &|b| b.locals[0].ty = Ty::ERROR),
+        ("can't be stored", &|b| b.types.more.push(TypeData { kind: TypeKind::Array { elem: slice, len: 1 }, marks: Marks(0) })),
+        ("can't be stored", &|b| b.types.more.push(TypeData { kind: TypeKind::Slice { elem: Ty::NEVER }, marks: Marks(0) })),
+        ("no size", &|b| b.locals[1].ty = slice),
+        ("never given", &|b| b.exprs[last].ty = slice),
+        // The `&` around it is another expression.
+        ("no size", &|b| b.exprs[deref + 1].kind = ExprKind::Coerce(ExprId::new(deref))),
+        ("never given", &|b| b.exprs[last].kind = ExprKind::Block { stmts, value: None }),
+        ("never given", &|b| b.exprs[last] = Expr { ty: Ty::UNIT, kind: ExprKind::Block { stmts, value: None }, ..b.exprs[last] }),
+        ("never given", &|b| b.exprs[last] = Expr { ty: Ty::NEVER, kind: ExprKind::Block { stmts, value: None }, ..b.exprs[last] }),
+        ("never given", &|b| b.exprs[broke].kind = ExprKind::Return(None)),
+        // It would end only if nothing left it.
+        ("never given", &|b| (b.exprs[truth].kind, b.exprs[truth].ty, b.exprs[whiles].ty) = (ExprKind::Break(None), Ty::NEVER, Ty::NEVER)),
+        ("never given", &|b| b.locals[1].ty = Ty::NEVER),
+    ];
+    for (i, (want, make)) in make.iter().enumerate() {
+        let mut bad = body.clone();
+        make(&mut bad);
+        let d = flaw::flaw(&bad, sig).unwrap_or_else(|| panic!("{i} isn't found"));
+        assert!(d.code == Code::Internal && d.message.contains(want), "{i}: {}", d.message);
+    }
 }
 
 #[test]

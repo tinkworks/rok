@@ -57,8 +57,9 @@ codes! {
     ArrayLength = "R0214", "an array's length isn't an integer literal";
     MissingField = "R0215", "a struct literal leaves out a field";
     NotAssignable = "R0216", "only a variable, or a part of one, can be assigned to";
-    OutsideLoop = "R0217", "`break` or `continue` outside a loop";
+    OutsideLoop = "R0217", "`break` or `continue` outside a loop's body";
     BreakValue = "R0218", "only `loop` gives the value of a `break`";
+    MainSignature = "R0219", "`main` takes no parameters, and returns nothing or an `i64`";
     // Ownership and borrows (docs/borrow.md).
     NotMut = "R0301", "a variable that isn't `mut` is changed";
     BehindShared = "R0302", "something is changed through a `&` reference";
@@ -68,6 +69,8 @@ codes! {
     StillBorrowed = "R0306", "something is used while a reference to it is still needed";
     Outlived = "R0307", "a reference is used after what it refers to is gone";
     ReturnsOwn = "R0308", "a function returns a reference to something of its own";
+    // The compiler's own.
+    Internal = "R0901", "a mistake in the compiler, not in the program";
 }
 
 /// Which tokens of a node are meant.

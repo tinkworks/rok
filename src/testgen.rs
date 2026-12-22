@@ -3,7 +3,7 @@
 
 mod typed;
 
-pub(crate) use typed::{Mistake, typed};
+pub(crate) use typed::{Mistake, mixed, typed};
 
 /// `SplitMix64`: enough randomness for test input, and no dependency.
 pub(crate) struct Rng(pub(crate) u64);
