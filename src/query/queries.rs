@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::db::{Db, DefId, KeyName, Namespace, QueryKind};
+use super::db::{Db, DefId, Namespace, QueryKind};
 use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
 use super::store::{self, Codec, Persist};
@@ -189,15 +189,7 @@ type Encode<V> = fn(&V, &dyn Fn(DefId, &mut Vec<u8>)) -> Vec<u8>;
 
 /// The bytes of a result, the definitions in it by the names of their keys.
 fn bytes<V>(value: &V, db: &Db, encode: Encode<V>) -> Vec<u8> {
-    encode(value, &|def, out| store::put_key(out, KeyName::Def(db.def_key(def))))
-}
-
-/// Reads a definition's key, for one this database knows.
-fn known_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
-    let mut rest = store::Bytes(from);
-    let key = rest.key().filter(|k| matches!(k, KeyName::Def(_)))?;
-    *from = rest.0;
-    db.find_key(key).map(DefId)
+    encode(value, &|def, out| store::put_def(db, def, out))
 }
 
 /// A result that is compared as a value and hashed by its bytes.
@@ -222,7 +214,7 @@ macro_rules! by_bytes {
             }
 
             fn read(db: &Db, bytes: &[u8]) -> Option<Self> {
-                $decode(bytes, &|from| known_def(db, from))
+                $decode(bytes, &|from| store::take_def(db, from))
             }
         }
     };
