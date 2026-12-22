@@ -1,6 +1,6 @@
 # rok: values with cases
 
-One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can fail (#107). Nothing of it
+One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Nothing of it
 is built. They are one design because the compiler needs one thing for all of them: to know which case a value is in,
 branch on it, and use the parts of that case only there.
 
@@ -21,23 +21,22 @@ fn find(users: &[User], id: i64) -> &User? {         // a reference to a user, o
     none
 }
 
-fn load(path: &str) -> Config fails LoadError {      // a `Config`, or it fails with a `LoadError`
-    let text = read(path)?;                          // `read` fails with a `LoadError` too: passed on
-    if text.is_empty() { fail LoadError.BadLine(line: 1) }
+fn load(path: &str) -> Config throws LoadError {      // a `Config`, or it throws a `LoadError`
+    let text = read(path)?;                          // `read` throws a `LoadError` too: passed on
+    if text.is_empty() { throw LoadError.BadLine(line: 1) }
     parse(&text)?
 }
 ```
 
-Rules are marked as in [types.md](types.md): **owner** (decided 2026-12-21 or 22), **ours**, **refusal** (an error now, can be allowed
-later without breaking a program) or **open** (a question at the end; the text follows our recommendation). *(owner)* stands behind what design.md already has.
+Rules are marked as in [types.md](types.md): **owner** (decided 2026-12-21 or 22), **ours** or **refusal** (an error now, can be allowed
+later without breaking a program). *(owner)* stands behind what design.md already has.
 
 ## Rules
 
 ### Enums
 
-1. **Declaring.** `enum Name { … }`, cases separated by commas. A case may have parts, each with a name and a type (*owner*). Two cases
-   of one name, a case without a capital first letter, and an enum that contains itself without a `Box` or `Vec` between are errors. An enum
-   without cases is a *refusal*.
+1. **Declaring.** `enum Name { … }`, cases separated by commas. A case may have parts, each with a name and a type (*owner*). Two cases of one name, a case without a capital first letter, and an enum that contains itself without a `Box` or `Vec` between are errors. An enum without
+   cases is a *refusal*.
 2. **Making one** is written with the enum's name and the parts' names: `Payment.Cash`, `Payment.Card(number: 42, bank: home)`. *Owner.* The short name,
    `Cash`, works only in a pattern of a `when`, where the parts go by position. A part without its name is an error with a fix. *Ours.*
 3. **Copied or moved** as a struct is (owner): copied by itself if simple and at most 64 bytes. An enum counts as its largest case, and `T?` as `T`:
@@ -46,30 +45,39 @@ later without breaking a program) or **open** (a question at the end; the text f
 
 ### `when`
 
-5. **The form** is the owner's: `when x { pattern if condition -> value … }` or `when { condition -> value … }`. It is an expression, and its
-   arms' types join as those of an `if` do. **As a statement it has to cover every case too.** An arm ends at a line break, as design.md says.
+5. **The form** is the owner's: `when x { pattern if condition -> value … }` or `when { condition -> value … }`. It is an expression, and its arms' types join as those of an `if` do.
+   **As a statement it has to cover every case too.** An arm ends at a line break, as design.md says.
 6. **A pattern** is one of:
 
    | Pattern | Fits |
    |---|---|
    | `Cash`, `Card(a, _)`, `Card(_, Gold(level))` | a case, and its parts by position, each a name, `_` or a pattern |
    | `none`, `ok(user)` | a missing value; one that is there |
-   | `ok(c)`, `NotFound`, `LoadError(e)` | after a call that can fail: its result, one case of a failure, or the whole failure |
+   | `ok(c)`, `NotFound`, `LoadError(e)` | after a call that can throw: its result, one case of a failure, or the whole failure |
    | `7`, `-1`, `true` | that number or `bool`. A range follows when slices have settled how one is written |
-   | `Cash, Voucher(_)` | any of these. Each has to name the same variables, with the same types (*owner*). Inside a case the comma separates parts, so write two arms there |
+   | `Cash \| Voucher(_)`, `Paid(Cash \| Voucher)` | any of these (*owner*; inside a part, *ours*). Each has to name the same variables, with the same types. The first from the left that fits gives them |
 
    A name with a capital first letter is a case, any other is a new variable (*owner*). At the top of an arm a variable is an error: `else` is
    for the rest (design.md: a bare name there is a case). So a misspelt case can't become a variable that takes everything.
    Patterns for structs, strings and floats are a *refusal*: use a condition.
+   - **`|` is never in doubt.** Between the start of an arm and its `if` or `->` it separates patterns: `1 | 2 -> …` fits 1 and 2, not 3. After `if`, after `->` and in a `when` without a value it is the
+     operator on bits and `bool`s. So a condition is for all the patterns before it, and it runs once, with the names of the pattern that fitted, even if another fits too. *Ours.*
+   - **What an arm may begin with:** a name, `_`, `none`, `true`, `false`, a number or `(`; without a value, whatever may begin an expression. Not with `|`, `-`, `*`, `&` or another sign that is also an
+     operator between two values, for that goes on with the value of the arm above. So `(-1) -> …`, and no `|` before the first pattern, as Rust allows: that is an error with a fix. *Ours, from design.md's rule on line breaks.*
+   - **Long ones** `rok fmt` fills up to 100 characters, as a list of short values. A new line begins with `|`, one level deeper, as with other operators; `if` and its condition go on a line of their own if they don't fit:
+
+     ```rok
+     Plus | Minus | Star | Slash | Percent | Less | LessEqual | Greater | GreaterEqual | Equal
+         | NotEqual | And | Or -> 2
+     ```
 7. **A variable named after another part is an error**: `Card(bank, number)`. The two are swapped. *Ours.*
-8. **Covering.** What no arm takes is an error that names it, as deep as needed: `missing: Card(_, Gold(_))`. An arm with an `if`
-   covers nothing (owner). An arm that can never run is an error too, and so is an `else` with nothing left for it. *Ours: "unused is an
-   error", carried over.* So adding a case shows every place that has to change; an `else` hides that, and `rok fix` never adds one.
+8. **Covering.** What no arm takes is an error that names it, as deep as needed: `missing: Card(_, Gold(_))`. An arm with an `if` covers nothing (owner).
+   An arm that can never run is an error too, and so is an `else` with nothing left for it. *Ours: "unused is an error", carried over.* So adding a case shows every place that has to change; an `else` hides that, and `rok fix` never adds one.
 9. **Numbers** are covered by an `else`, unless the values listed are all there are, as for `bool` or a `u8` by ranges. `when { … }` needs an `else`
    unless its result is `()`: the compiler doesn't reason about conditions. *Ours.*
 10. **Order.** The value is worked out once, then the first arm from the top that fits runs. A condition runs only if its pattern fits.
     **Until an arm is chosen, the value counts as borrowed with `&`.** So a condition that changes it, moves it or lends it as `&mut` is `R0306`, also if the value would
-    be copied. Without that, `Card(_, _) if { p = Payment.Cash; false } -> 0` would let the next arm read a part that is gone. *Ours.*
+    be copied. Else `Card(_, _) if { p = Payment.Cash; false } -> 0` would let the next arm read a part that is gone. *Ours.*
 11. **What an arm's names are.** *Ours:*
     - `when payment { … }`: the parts themselves. One that is copied by itself is copied. If any arm names a part that has to be moved, `payment` is moved, in every arm.
     - `when &payment { … }`: small simple parts are copied, others are `&`. `payment` stays. The same if `payment` is a `&` already, such as a parameter.
@@ -78,38 +86,39 @@ later without breaking a program) or **open** (a question at the end; the text f
 
 ### Missing values
 
-12. **`T?` is `none` or a `T`.** `?` binds last: `&User?` is a reference that may be missing, `&(User?)` one to a value that may be. *Ours; the slicing and iterator
-    examples in docs/borrow.md (#123) read it so.* The type grammar gets parentheses.
-13. **A `T` is accepted where a `T?` is wanted**, since nothing is lost, also between the arms of an `if`: `if c { user } else { none }` is a `User?`.
-    `let x = none;` alone is an error that asks for a type. A `User` given to a generic's `x: T?` makes `T` a `User`. *Ours.*
+12. **`T?` is `none` or a `T`.** `?` binds last: `&User?` is a reference that may be missing, `&(User?)` one to a value that may be. *Ours; docs/borrow.md (#123) reads it so.* The type grammar gets parentheses.
+13. **A `T` is accepted where a `T?` is wanted**, since nothing is lost, also between the arms of an `if`: `if c { user } else { none }` is a `User?`. `let x = none;` alone is an error that asks for a type. A `User` given to a generic's `x: T?` makes `T` a `User`. *Ours.*
 14. **`x else y`** is what `x` holds, or `y`, which runs only then. `y` may leave: `let user = find(id) else return;` (owner). It binds less than every
     operator but `=`, and to the right: `a else b else c`. `else` followed by `->` always starts the last arm of a `when`.
 15. **`if let user = x { … } else { … }`** (owner), and `while let` (*ours*), name what is there for the block. After `let` comes only a name; for more, `when`.
     `if let u = &mut x.user` gives a `&mut` to the value inside, as in rule 11. *Joining it with `&&` is a refusal.*
 16. **Using a `T?` as a `T` is an error at the use**, with the three ways out as fixes. There is no smart cast: `if x == none { return }` is refused with a hint. #106
-    asks that the check holds after a `return` and is lost when the value may change. A new name does both: `user` is a plain `User`
-    for good, and changing `x` later doesn't touch it. *Ours, from the owner's choice of `if let` and `else`.*
-17. **`T??`** can come from generics, as in `map.get(key)` of a `Map<K, User?>`, and keeps its two levels, unlike in Kotlin: "no entry" isn't "an entry
-    without a user". `none` is then the outer one. *Ours.*
+    asks that the check holds after a `return` and is lost when the value may change. A new name does both: `user` is a plain `User` for good, and changing `x` later doesn't touch it. *Ours, from the owner's choice of `if let` and `else`.*
+17. **`T??`** can come from generics, as in `map.get(key)` of a `Map<K, User?>`, and keeps its two levels, unlike in Kotlin: "no entry" isn't "an entry without a user". `none` is then the outer one. *Ours.*
 
 ### Failures
 
-18. **`fails` lists enums**, separated by commas, after the result and `needs`: `-> Config needs Fs fails LoadError, NetError`. *Open (2).*
+The words are those of exceptions, but **a `throw` only returns from its own function**: each caller says `?` or handles it, so nothing jumps past one, nothing unwinds, and nothing is thrown that a first line doesn't list.
+
+18. **`throws` lists enums**, separated by commas, after the result and `needs`: `-> Config needs Fs throws LoadError, NetError`. *Owner.*
     A list is written out, never inferred. The same one twice is an error.
-19. **`fail x`** leaves the function with a failure. `x` has to be of a listed type, or it is an error whose fix adds it to the first line. *Open (1).* It has the
-    type `!`, so it fits anywhere: `let user = find(id) else fail LoadError.NotFound;`
-20. **A call that can fail is handled where it stands** (owner), in one of three ways; else it is an error:
+19. **`throw x`** leaves the function with a failure. `x` has to be of a listed type, or it is an error whose fix adds it to the first line. *Owner.* It has the
+    type `!`, so it fits anywhere: `let user = find(id) else throw LoadError.NotFound;`
+20. **A call that can throw is handled where it stands** (owner), in one of three ways; else it is an error:
     - `load(path)?` passes on whatever fails. Each type the callee lists has to be in this function's list. Nothing is converted.
     - `load(path) else default()` drops the failure. `y` as in rule 14.
     - `when load(path) { ok(c) -> c … }` covers `ok` and every case of every listed enum. If two have a case of one name, write
-      `LoadError.NotFound`. `LoadError(e)` takes a whole enum, to wrap it: `LoadError(e) -> fail AppError.Load(cause: e)`.
+      `LoadError.NotFound`. `LoadError(e)` takes a whole enum, to wrap it: `LoadError(e) -> throw AppError.Load(cause: e)`.
 21. **`?` stands right after a call and nowhere else.** On a type it is a type, on a call it passes a failure on; no place can hold both. On a value that may be missing it is
     an error that suggests `else return none`. *Refusal.*
-22. **A call that can fail and may find nothing**, `-> User? fails DbError`: `find(id)? else return` says both. `find(id) else …` is refused, as it doesn't say which
+22. **A call that can throw and may find nothing**, `-> User? throws DbError`: `find(id)? else return` says both. `find(id) else …` is refused, as it doesn't say which
     of the two it means. `when` takes `ok(none)`, `ok(ok(user))` and the failures.
-23. **In a closure that is only passed down, `?` and `fail` leave the function around it,** as `return` does (owner's rule for `return`):
-    `users.each(|u| save(u)?)` passes on `save`'s failure, and `each` needs no `fails`. A stored closure has a list of its own.
-24. **`fn main() fails LoadError`** is an error until the owner has said what then happens. *Open (3).* Until then `main` handles every failure itself.
+23. **In a closure that is only passed down, `?` and `throw` leave the function around it,** as `return` does (owner's rule for `return`):
+    `users.each(|u| save(u)?)` passes on `save`'s failure, and `each` needs no `throws`. A stored closure has a list of its own.
+24. **`main` may throw:** `fn main() needs Fs throws LoadError`. rok prints the failure and the program ends with exit code 1 (*owner*). What is printed is *ours*: one line to the error output,
+    written as the code that makes the failure, with text in quotes and escaped, and an enum in an enum the same way: `error: LoadError.BadLine(line: 3)`,
+    `error: IoError.NotFound(path: "notes.txt")`, `error: AppError.Load(cause: LoadError.NotFound)`. `main`'s values are dropped first, and what `main` printed is written. A `secret` part shows as `[hidden]`, and other private values follow the rule of `f"…"` (#65). The compiler writes the text for the enums that `main`
+    lists, and for no others. For a better message, `main` can handle the failure, print, and return a number.
 
 ### One into another
 
@@ -117,10 +126,10 @@ later without breaking a program) or **open** (a question at the end; the text f
 |---|---|---|
 | `T` | `T?` | nothing |
 | `T?` | `T` | `x else y`, `if let` |
-| `T?` | a failure | `x else fail LoadError.NotFound` |
-| a failing call | `T?` | `load(path) else none` |
-| a failing call | another failure | `when load(path) { ok(c) -> c  LoadError(e) -> fail AppError.Load(cause: e) }` |
-| a failing call | an enum of your own | `when load(path) { ok(c) -> Loaded.Yes(config: c)  LoadError(e) -> Loaded.No(why: e) }` |
+| `T?` | a failure | `x else throw LoadError.NotFound` |
+| a call that can throw | `T?` | `load(path) else none` |
+| a call that can throw | another failure | `when load(path) { ok(c) -> c  LoadError(e) -> throw AppError.Load(cause: e) }` |
+| a call that can throw | an enum of your own | `when load(path) { ok(c) -> Loaded.Yes(config: c)  LoadError(e) -> Loaded.No(why: e) }` |
 
 There is no `Result` type. A failure is a way out of a call and not a value, so it can't be stored or forgotten. A library can add such an enum once there are generics.
 
@@ -160,7 +169,7 @@ in the order written, as a struct's fields do, and **the tag goes in the first b
 **In registers** the calling convention stays as it is: up to 16 bytes in one or two, the bytes as they are in memory. So `&User?` is one register, `i64?` two, and an enum
 without parts one, widened as a number is.
 
-## Exits: what `fails` is
+## Exits: what `throws` is
 
 **In a signature** a list of types, in the order written. It joins the hash. So a new type in the list checks every caller again; a new *case* in a listed
 enum does too, through the enum's signature, but only the callers that name its cases or depend on its size make other code.
@@ -177,20 +186,19 @@ fn setup(_0: &str) -> i64 exits (LoadError, NetError) {
   …
 ```
 
-- `fail x` works out `x`, drops what the function holds, the last made first, then is `exit k, x`. `?` drops the same. Temporaries of a call that is half worked out,
+- `throw x` works out `x`, drops what the function holds, the last made first, then is `exit k, x`. `?` drops the same. Temporaries of a call that is half worked out,
   as `make()` in `f(make(), load()?)`, are locals, and so are dropped too.
 - `load(p) else y` is a `loop` that both ways leave by `break`: the call sets the result, the exit's region drops the failure and works out `y`.
 - An `ensures` holds when a function returns, not when it fails (for #18).
 
-**In registers** x2 is 0, or the exit's number; what the exit carries goes where a result would, in x0 and x1 or in memory. Today `quick` uses x8, which Cranelift can't return: it
-has x0 to x7. `quick` should see one more pair ahead: an `on_exit` whose region is only the same `exit` of the same value is `cbnz x2` straight to the epilogue, since everything is in place.
+**In registers** x2 is 0, or the exit's number; what the exit carries goes where a result would, in x0 and x1 or in memory. Today `quick` uses x8, which Cranelift can't return: it has x0 to x7. `quick` should see one more pair ahead: an `on_exit` whose region is only the same `exit` of the same value is `cbnz x2` straight to the epilogue, since everything is in place.
 
 **What it costs when nothing fails.** Two functions, each called once a round, the inner one with a test that never holds. Best of 15, twice, on an Apple
-M3 Max with rustc 1.100.1, 2026-12-21, load 10 to 12 (`bench/rules/fails.rs`; its first lines say how to run it):
+M3 Max with rustc 1.100.1, 2026-12-21, load 10 to 12 (`bench/rules/throws.rs`; its first lines say how to run it):
 
 | Way | A round |
 |---|---|
-| can't fail, no test (written by hand) | 1.37 ns |
+| can't throw, no test (written by hand) | 1.37 ns |
 | **the number in a register**, x8 when this was measured, or the carry flag in its place (by hand) | 1.37 to 1.38 ns |
 | Rust `-O`, `Result<u64, E>`, `E` an enum of two cases | 3.08 to 3.09 ns: rustc returns this one through memory |
 | Rust `-O`, `Result<[u64; 5], E>`; the 40 bytes by address and the number apart, as rok does it | 4.06 to 4.08 ns; 3.95 to 3.97 ns |
@@ -204,7 +212,8 @@ makes: #107's measurement against Rust has to be done again with its output. A f
 
 One walk over the arms answers three questions: what is missing, which arm never runs, and in what order to test. It looks at one part at a time, from the left: it
 sorts the arms by the case they name there, puts an arm that names none under each of them, and goes on inside each group; the cases nobody names are one
-group more. Numbers are cut into pieces at the ends of the patterns. An arm with a condition is marked as reached and doesn't end its group.
+group more. **Patterns joined by `|` count as an arm each, in their order, where they stand, at the top or in a part,** so one that can never fit is found too: `Cash | Cash`. In a group
+where an arm is there twice, only the first counts, also with a condition. Numbers are cut into pieces at the ends of the patterns. An arm with a condition is marked as reached and doesn't end its group.
 
 This is Maranget's usefulness check as a decision tree [C2]. The problem is NP-complete, which rustc's source says of its own check too [C3], and Swift's gives up on some large
 switches [C4]. So **the bound is a number of steps, not a time:** a step is one arm looked at in one group, and at 100,000 the `when` is an error of its own (`R0406`): "too many combinations:
@@ -275,12 +284,12 @@ A wrong guess of the processor costs more than a few comparisons, so halves, whi
 
 | Stage | What is new |
 |---|---|
-| Lexer | keywords `enum`, `when`, `none`, `fails`, `fail`; the token `?`. `ok` is an ordinary name, special only in a pattern |
+| Lexer | keywords `enum`, `when`, `none`, `throws`, `throw`; the token `?`. `ok` is an ordinary name, special only in a pattern |
 | Parser | the grammar below. `enum` starts an item, so it is a place to cut a file into pieces, as `fn` is |
 | Definition's hash | **a line break can end an arm, so the hash of the form has to count where each arm begins.** Without that, `A -> f` with `(b) -> …` on the next line and `A -> f(b) -> …` would have equal tokens |
-| `rok fmt` | one arm a line, no `;` or `,` after it, `->` with one space on each side and never lined up |
+| `rok fmt` | one arm a line (rule 6 for long ones), no `;` or `,` after it, `->` with one space on each side and never lined up |
 | `resolve` | the names of types. A case is looked up by the checker, in the type that it has, so `resolve` lists none and a new case resolves nothing again |
-| `signature` | an enum's: its cases in order, with the names and types of their parts. A function's: its `fails` |
+| `signature` | an enum's: its cases in order, with the names and types of their parts. A function's: its `throws` |
 | `type_check` | patterns become a tree with types, `when` has its groups, `T` into `T?` is a `Coerce`. `none` is a `T?` with `T` unknown: the one unknown that a type may have already |
 | `borrow_check` | rules 10 and 11. An arm is one side of a branch. In `when payment` that moves, `payment` holds nothing afterwards. A name for a part is a reference into the value, as `&p.x` is. A failure can't hold a reference, nor can an enum, until there are `view enum`s |
 | `mir` | reads the signatures of the enums in the types it uses, as of structs |
@@ -290,18 +299,19 @@ A wrong guess of the processor costs more than a few comparisons, so halves, whi
 
 ```text
 item     = fn | struct | enum
-fn       = 'fn' ident '(' … ')' ('->' type)? ('needs' …)? ('fails' type (',' type)*)? block
+fn       = 'fn' ident '(' … ')' ('->' type)? ('needs' …)? ('throws' type (',' type)*)? block
 enum     = 'enum' ident '{' (case (',' case)* ','?)? '}'
 case     = ident ('(' ident ':' type (',' ident ':' type)* ','? ')')?
 type     = type0 '?'*                    type0 is today's `type`, or '(' type ')'
 assign   = otherwise (assign_op assign)?
 otherwise = or ('else' otherwise)?       not when `->` follows the `else`
 postfix  = … | '?'
-atom     = … | when | 'none' | 'fail' expr
+atom     = … | when | 'none' | 'throw' expr
 cond     = expr | 'let' 'mut'? ident '=' expr
 when     = 'when' cond? '{' arm* '}'
-arm      = ((pattern (',' pattern)* ('if' expr)?) | expr | 'else') '->' expr
-pattern  = '_' | ident | (ident '.')* ident ('(' pattern (',' pattern)* ','? ')')? | '-'? int | 'true' | 'false' | 'none'
+arm      = (patterns ('if' expr)? | expr | 'else') '->' expr
+patterns = pattern ('|' pattern)*
+pattern  = '_' | ident | (ident '.')* ident ('(' patterns (',' patterns)* ','? ')')? | '(' patterns ')' | '-'? int | 'true' | 'false' | 'none'
 ```
 
 A type `&T?` is `(&T)?`: `type0` reads `&` and then another `type0`. The parser takes any expression as a pattern's
@@ -312,18 +322,18 @@ stand-in where it can't tell, and says what is wrong. A case's full name has at 
 | Code | When | Fix |
 |---|---|---|
 | `R0401` | a case is missing in a `when` | adds an arm for each, with `_` as its value: an error of its own that says which type goes there |
-| `R0402` | an arm never runs | removes it |
+| `R0402` | an arm, or one pattern of it, never runs | removes it |
 | `R0403` | an enum has no such case, or one is a variable at the top of an arm | the nearest name, or `else` |
 | `R0404` | a pattern has too many or too few parts, or two swapped names | `_` for the missing |
-| `R0405`, `R0406` | the patterns of one arm name different variables; too many combinations to check | |
+| `R0405`, `R0406` | the patterns joined by `\|` name different variables; too many combinations to check | |
 | `R0411` | a value that may be missing is used as if it were there | `else`, `if let` or `when` |
 | `R0412` | nothing says what `none` is a missing one of | a type for the `let` |
-| `R0421` | a call that can fail isn't handled | `?` if the failure is listed, else both changes together |
-| `R0422` | `?` or `fail` with what the first line doesn't list | adds it to the first line |
-| `R0413`, `R0423` | `else` or `if let` on what is never missing; `?` on what can't fail | removes it |
-| `R0424` | `else` on a call that can both fail and find nothing | `?` before the `else` |
+| `R0421` | a call that can throw isn't handled | `?` if the failure is listed, else both changes together |
+| `R0422` | `?` or `throw` with what the first line doesn't list | adds it to the first line |
+| `R0413`, `R0423` | `else` or `if let` on what is never missing; `?` on what can't throw | removes it |
+| `R0424` | `else` on a call that can both throw and find nothing | `?` before the `else` |
 
-Adding to a function's `fails` breaks its callers, so `rok fix` changes one function and shows the callers that follow; it doesn't go through the program.
+Adding to a function's `throws` breaks its callers, so `rok fix` changes one function and shows the callers that follow; it doesn't go through the program.
 
 ## What it costs to compile
 
@@ -335,11 +345,11 @@ Adding to a function's `fails` breaks its callers, so `rok fix` changes one func
 
 ## Compared, where it changed a choice
 
-- **Kotlin** joins values with a comma and covers all cases only if `when` gives a value; an arm with commas can't have a condition [C5]. We take the comma, and cover always, as the owner said. It loses a level of `T??` in generics, which is why rule 17 keeps it.
+- **Kotlin** joins values with a comma and covers all cases only if `when` gives a value; an arm with commas can't have a condition [C5]. We cover always, as the owner said, and join with `|`, as Rust does: it also works inside a part, where a comma separates. It loses a level of `T??` in generics, which is why rule 17 keeps it.
 - **Rust** also uses unused patterns; its tag is in front and it reorders fields to fill the gap. rok lays out fields as written, so it moves the tag instead. In Rust a misspelt case in a `match` becomes a variable, with a warning; rules 6 and 7 make it an error.
   `?` converts through `From`, which takes a search for an impl at each `?` and hides which failure becomes which.
-- **Swift** passes an error in a register of its own that the caller sets to 0 and a call keeps [C6], so a function that can't fail can stand in for one that can. It costs every caller the instruction and the register.
-  rok's callee sets the number, so such a function needs a small wrapper when it is passed as one that can fail; that is rare.
+- **Swift** passes an error in a register of its own that the caller sets to 0 and a call keeps [C6], so a function that can't throw can stand in for one that can. It costs every caller the instruction and the register.
+  rok's callee sets the number, so such a function needs a small wrapper when it is passed as one that can throw; that is rare.
 - **Zig** can infer a function's errors. Its manual lists the price: such a function is generic, and recursion doesn't work [C7]. In rok a signature never depends on a body, which keeps edits cheap. So the list is written.
 
 Sources, read 2026-12-21: [C1] [Swift's type layout](https://github.com/swiftlang/swift/blob/main/docs/ABI/TypeLayout.rst). [C2] Maranget, [Warnings for pattern matching](http://moscova.inria.fr/~maranget/papers/warn/index.html), as rustc cites it.
@@ -348,7 +358,7 @@ Sources, read 2026-12-21: [C1] [Swift's type layout](https://github.com/swiftlan
 
 ## What the neighbors have to agree with
 
-- **Generics (#109):** a type's shape holds its unused pattern (offset, width, first, how many). `fails` lists types and no type parameter at first; rule 23 is why `each` needs none. A trait's method and its impl list the same failures in the same order, since the exit's number is part of the call.
+- **Generics (#109):** a type's shape holds its unused pattern (offset, width, first, how many). `throws` lists types and no type parameter at first; rule 23 is why `each` needs none. A trait's method and its impl list the same failures in the same order, since the exit's number is part of the call.
 - **Memory (#111):** the address in a `Box`, `Vec` or `String` is never 0, also when empty. A drop comes before each `exit`. Nothing moves out from behind a reference: there `replace(&mut x.user, none)` takes the value. The move of a part and the rule at `dead` are its operations, with the row on `validate` above.
 - **Modules (#108):** a `pub` enum shows all its cases. A new case then breaks other projects' `when`s, which is the rule working; a mark for "more may come" can be added with packages.
 - **Error codes:** `R04` is this document's; the capabilities' move to `R05`.
@@ -362,38 +372,24 @@ checking and lowering, E MIR, F `quick`, J tools. These are the ones this docume
 | | Pull request | Files | Waits for |
 |---|---|---|---|
 | A1 | The words and `?`, with those of the other designs | `syntax/{kind,lexer,string}.rs` | #126, #94 |
-| A3, A4, A5 | `enum`; `fails`; `T?` and `(T)` | `syntax/parser/` and `fmt/`: `items.rs`; `first_line.rs`; `types.rs` | A1, and A2, which splits the parser |
-| A6 | `else`, `fail`, `?` after a call | `parser/exprs.rs`, `fmt/exprs.rs` | A2 |
+| A3, A4, A5 | `enum`; `throws`; `T?` and `(T)` | `syntax/parser/` and `fmt/`: `items.rs`; `first_line.rs`; `types.rs` | A1, and A2, which splits the parser |
+| A6 | `else`, `throw`, `?` after a call | `parser/exprs.rs`, `fmt/exprs.rs` | A2 |
 | A7 | `when`, patterns, `if let`; where arms begin, in the form's hash | `parser/patterns.rs`, `fmt/patterns.rs`, `query/text.rs` | A2 |
 | B1 | The walk that checks covering, with its bound and the test against every value | `check/cover.rs` | |
 | B5 | Enums in signatures, making one, `when` | `check/{signature,cases,when}.rs` | A7, B1, B4 (`needs`) |
-| B6 | `fails`, then `T?` | `check/{signature,fails,missing}.rs` | A6, B5 |
+| B6 | `throws`, then `T?` | `check/{signature,throws,missing}.rs` | A6, B5 |
 | E2 | Enum types, `T?`, `case`, `make`, `@`, `switch`; layouts, interpreter, generator | `mir/` | E1 (type arguments) |
 | F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
 | F2 | `case`, `make`, `switch` by comparisons, search and table | `quick/cases.rs`, `arm64/asm.rs` | E2 |
 | D3 | Borrow checking of arms and conditions, lowering of `when`. **Enums run** (#104) | `borrow/`, `lower/when.rs` | B5, E2, F2 |
-| D5 | `else`, `if let`, `fail`, `?`. **Missing values and failures run** (#106, #107) | `lower/{missing,fails}.rs`, `borrow/` | D4 (drops), B6, F1 |
+| D5 | `else`, `if let`, `throw`, `?`. **Missing values and failures run** (#106, #107) | `lower/{missing,throws}.rs`, `borrow/` | D4 (drops), B6, F1 |
 | J6 | Fixes, language server, debugger | `lsp/`, `debug/` | what each shows |
 
 E3, `drop` and the move of a part, brings the row on `validate`; until then no enum may own.
 
 Tests that matter most: a `when` in generated programs, run in the interpreter, in the emulator and by walking the typed body, as lowering is tested now; layouts against a second, slow way to find a free byte; no two cases of any generated type with the same bytes; a condition that changes its value is refused; and with #111 a model that counts drops on each way out.
 
-## Questions for the owner
+## The owner's answers
 
-Each shows in nearly every program, so it is hard to change later. We recommend the first option of each.
-
-1. **How does a function say that it fails?**
-   (a) `fail LoadError.NotFound`: matches `fails` in the first line, and stands out when reading. One more reserved word.
-   (b) `return LoadError.NotFound`: no new word, but a reader has to know the types to see that it is a failure.
-   (c) `throw LoadError.NotFound`: known from other languages, where it means jumping through functions, which rok doesn't do.
-2. **What stands after `fails`?**
-   (a) Names of enums: `fails LoadError, NetError`. The first line stays short, and a new kind of failure is added in one place. You have to declare the enum first.
-   (b) The cases themselves: `fails NotFound, Denied`. Nothing to declare, and it says exactly what can happen; but deep in a program the lists get long, and a new failure changes every first line above it.
-   (c) Both: most flexible, and two ways to write one thing.
-3. **What happens when `main` fails?** Nearly every tool wants `fn main() needs Fs fails LoadError`, so that `load(path)?` works there too.
-   (a) It may. The program prints the failure to the error output, `error: LoadError.BadLine(line: 3)`, and ends with the number 1. Short tools stay short, and a script sees that something went wrong. The text is for a programmer, not for a user of the tool, and `secret` and private parts show as hidden.
-   (b) It may not: `main` handles everything itself, as `load(path) else { print("can't read it"); return 1 }`. Every message is written on purpose; every small program has those lines.
-   (c) It may, and each failure can choose its own text and number. Good for finished tools; one more thing to declare, and it can be added to (a) later.
-
-The owner answered four more on 2026-12-22, each as we recommended: how a case is made (rule 2), that a capital first letter means a case (6), that parts have names (1), and the comma between cases that share an arm (6).
+Nothing is open. On 2026-12-22 the owner chose `throws` and `throw`, their own words, in place of the `fails` and `fail` that the older texts have, with names of enums after `throws` (rules 18, 19);
+that `main` may throw (24); `Payment.Cash` when making one (2); names for all parts (1); a capital first letter for a case, and `|` between patterns that share an arm (6).

@@ -1,4 +1,5 @@
-//! A prototype of the check that a `when` covers every case: one walk that finds the missing cases and the arms never reached.
+//! A prototype of the check that a `when` covers every case: one walk that finds the missing cases and the arms,
+//! and the alternatives `a | b` in them, never reached.
 //! A step is a row looked at. It is compared with trying every value, then timed. For docs/cases.md.
 //!
 //! rustc -O -o /tmp/cover bench/rules/cover.rs && /tmp/cover
@@ -13,24 +14,49 @@ enum P {
     Any,
     Case(usize, Vec<P>),
     Num(i64, i64),
+    /// `a | b`, each with a number of its own.
+    Or(Vec<(usize, P)>),
 }
 #[derive(Clone, Debug)]
 enum V {
     Case(usize, Vec<V>),
     Num(i64),
 }
+/// One way through an arm's patterns: the arm, its columns as a stack, the next column last, and the alternatives taken.
+type Row<'a> = (usize, Vec<&'a P>, Vec<usize>);
 struct Cx<'a> {
     tys: &'a [Ty],
     guard: &'a [bool],
     reached: Vec<bool>,
+    taken: Vec<bool>,
     missing: usize,
     steps: u64,
     limit: u64,
 }
 static ANY: P = P::Any;
 impl<'a> Cx<'a> {
-    // rows: (arm, columns as a stack, the next column last)
-    fn walk(&mut self, rows: Vec<(usize, Vec<&'a P>)>, mut tys: Vec<usize>) -> Result<(), ()> {
+    fn reach(&mut self, row: &Row<'a>) {
+        self.reached[row.0] = true;
+        for &alt in &row.2 {
+            self.taken[alt] = true;
+        }
+    }
+    /// A row for each alternative at the head of a row, in their order, where the row was.
+    fn split(&mut self, (arm, mut columns, taken): Row<'a>, out: &mut Vec<Row<'a>>) {
+        if let Some(P::Or(alts)) = columns.last() {
+            columns.pop();
+            for (id, p) in alts {
+                self.steps += 1;
+                let (mut c, mut t) = (columns.clone(), taken.clone());
+                c.push(p);
+                t.push(*id);
+                self.split((arm, c, t), out);
+            }
+        } else {
+            out.push((arm, columns, taken));
+        }
+    }
+    fn walk(&mut self, rows: Vec<Row<'a>>, mut tys: Vec<usize>) -> Result<(), ()> {
         let mut rows = rows;
         self.steps += rows.len() as u64 + 1;
         if self.steps > self.limit {
@@ -39,9 +65,14 @@ impl<'a> Cx<'a> {
         loop {
             // columns that no row looks at
             let Some(&t) = tys.last() else {
-                for (a, _) in &rows {
-                    self.reached[*a] = true;
-                    if !self.guard[*a] {
+                let mut last = None;
+                for row in &rows {
+                    // the first alternative that fits is the arm's: its condition doesn't run again for another
+                    if last.replace(row.0) == Some(row.0) {
+                        continue;
+                    }
+                    self.reach(row);
+                    if !self.guard[row.0] {
                         return Ok(());
                     }
                 }
@@ -54,7 +85,7 @@ impl<'a> Cx<'a> {
             }
             // the first arm takes everything: nothing after it is reached here
             if !self.guard[rows[0].0] && rows[0].1.iter().all(|p| matches!(p, P::Any)) {
-                self.reached[rows[0].0] = true;
+                self.reach(&rows[0]);
                 return Ok(());
             }
             if rows.iter().all(|r| matches!(r.1.last(), Some(P::Any))) {
@@ -64,23 +95,33 @@ impl<'a> Cx<'a> {
                 }
                 continue;
             }
+            if rows.iter().any(|r| matches!(r.1.last(), Some(P::Or(_)))) {
+                let mut out = vec![];
+                for row in rows {
+                    self.split(row, &mut out);
+                }
+                if self.steps > self.limit {
+                    return Err(());
+                }
+                rows = out;
+            }
             tys.pop();
             match &self.tys[t] {
                 Ty::Enum(cases) => {
-                    let mut by: Vec<Vec<(usize, Vec<&'a P>)>> = vec![vec![]; cases.len()];
+                    let mut by: Vec<Vec<Row<'a>>> = vec![vec![]; cases.len()];
                     let mut named = vec![false; cases.len()];
-                    for (_, c) in &rows {
+                    for (_, c, _) in &rows {
                         if let Some(P::Case(k, _)) = c.last() {
                             named[*k] = true
                         }
                     }
                     let mut rest = vec![];
-                    for (a, mut c) in rows {
+                    for (a, mut c, w) in rows {
                         match c.pop().unwrap() {
                             P::Case(k, ps) => {
                                 self.steps += 1;
                                 c.extend(ps.iter().rev());
-                                by[*k].push((a, c))
+                                by[*k].push((a, c, w))
                             }
                             _ => {
                                 for k in 0..cases.len() {
@@ -88,10 +129,10 @@ impl<'a> Cx<'a> {
                                         self.steps += 1;
                                         let mut d = c.clone();
                                         d.extend(std::iter::repeat(&ANY).take(cases[k].len()));
-                                        by[k].push((a, d))
+                                        by[k].push((a, d, w.clone()))
                                     }
                                 }
-                                rest.push((a, c))
+                                rest.push((a, c, w))
                             }
                         }
                     }
@@ -113,7 +154,7 @@ impl<'a> Cx<'a> {
                 }
                 &Ty::Num(lo, hi) => {
                     let mut cuts = vec![lo];
-                    for (_, c) in &rows {
+                    for (_, c, _) in &rows {
                         if let Some(&&P::Num(a, b)) = c.last() {
                             cuts.push(a);
                             if b < hi {
@@ -124,8 +165,8 @@ impl<'a> Cx<'a> {
                     cuts.sort_unstable();
                     cuts.dedup();
                     // rows are found per piece; literals only meet their own piece
-                    let mut by: Vec<Vec<(usize, Vec<&'a P>)>> = vec![vec![]; cuts.len()];
-                    for (a, mut c) in rows {
+                    let mut by: Vec<Vec<Row<'a>>> = vec![vec![]; cuts.len()];
+                    for (a, mut c, w) in rows {
                         let (l, h) = match c.pop().unwrap() {
                             &P::Num(l, h) => (l, h),
                             _ => (lo, hi),
@@ -133,7 +174,7 @@ impl<'a> Cx<'a> {
                         let mut i = cuts.partition_point(|x| *x < l);
                         while i < cuts.len() && cuts[i] <= h {
                             self.steps += 1;
-                            by[i].push((a, c.clone()));
+                            by[i].push((a, c.clone(), w.clone()));
                             i += 1
                         }
                         if self.steps > self.limit {
@@ -149,10 +190,11 @@ impl<'a> Cx<'a> {
         }
     }
 }
-fn check<'a>(tys: &'a [Ty], t: usize, arms: &'a [P], guard: &'a [bool], limit: u64) -> (Result<(), ()>, Vec<bool>, usize, u64) {
-    let mut c = Cx { tys, guard, reached: vec![false; arms.len()], missing: 0, steps: 0, limit };
-    let r = c.walk(arms.iter().enumerate().map(|(i, p)| (i, vec![p])).collect(), vec![t]);
-    (r, c.reached, c.missing, c.steps)
+type Checked = (Result<(), ()>, Vec<bool>, usize, u64, Vec<bool>);
+fn check<'a>(tys: &'a [Ty], t: usize, arms: &'a [P], guard: &'a [bool], alts: usize, limit: u64) -> Checked {
+    let mut c = Cx { tys, guard, reached: vec![false; arms.len()], taken: vec![false; alts], missing: 0, steps: 0, limit };
+    let r = c.walk(arms.iter().enumerate().map(|(i, p)| (i, vec![p], vec![])).collect(), vec![t]);
+    (r, c.reached, c.missing, c.steps, c.taken)
 }
 fn vals(tys: &[Ty], t: usize) -> Vec<V> {
     match &tys[t] {
@@ -185,7 +227,20 @@ fn hit(p: &P, v: &V) -> bool {
         (P::Any, _) => true,
         (P::Case(k, a), V::Case(j, b)) => k == j && a.iter().zip(b).all(|(p, v)| hit(p, v)),
         (&P::Num(a, b), &V::Num(x)) => a <= x && x <= b,
+        (P::Or(alts), v) => alts.iter().any(|(_, p)| hit(p, v)),
         _ => unreachable!(),
+    }
+}
+/// The alternatives that a value takes in a pattern that fits it: the first that fits, in each place.
+fn takes(p: &P, v: &V, taken: &mut Vec<usize>) {
+    match (p, v) {
+        (P::Case(_, a), V::Case(_, b)) => a.iter().zip(b).for_each(|(p, v)| takes(p, v, taken)),
+        (P::Or(alts), v) => {
+            let (id, p) = alts.iter().find(|(_, p)| hit(p, v)).unwrap();
+            taken.push(*id);
+            takes(p, v, taken);
+        }
+        _ => {}
     }
 }
 struct R(u64);
@@ -197,7 +252,15 @@ impl R {
         self.0 % n
     }
 }
-fn rp(tys: &[Ty], t: usize, r: &mut R) -> P {
+fn rp(tys: &[Ty], t: usize, r: &mut R, alts: &mut usize) -> P {
+    if r.n(6) == 0 {
+        let n = 2 + r.n(2);
+        let one = |_| {
+            *alts += 1;
+            (*alts - 1, rp(tys, t, r, alts))
+        };
+        return P::Or((0..n).map(one).collect());
+    }
     if r.n(3) == 0 {
         return P::Any;
     }
@@ -208,7 +271,7 @@ fn rp(tys: &[Ty], t: usize, r: &mut R) -> P {
         }
         Ty::Enum(c) => {
             let k = r.n(c.len() as u64) as usize;
-            P::Case(k, c[k].iter().map(|&t| rp(tys, t, r)).collect())
+            P::Case(k, c[k].iter().map(|&t| rp(tys, t, r, alts)).collect())
         }
     }
 }
@@ -217,7 +280,7 @@ fn time(n: &str, tys: &[Ty], t: usize, arms: &[P], guard: &[bool]) {
     let mut o = None;
     for _ in 0..50 {
         let s = Instant::now();
-        let x = check(tys, t, arms, guard, 1_000_000);
+        let x = check(tys, t, arms, guard, 1000, 1_000_000);
         b = b.min(s.elapsed().as_secs_f64());
         o = Some(x)
     }
@@ -240,19 +303,24 @@ fn main() {
         Ty::Enum(vec![vec![0, 2, 1]]),
     ];
     let mut r = R(0x9E3779B97F4A7C15);
-    let (mut miss, mut un) = (0, 0);
+    let (mut miss, mut un, mut idle) = (0, 0, 0);
     for i in 0..300_000 {
         let t = [2, 3, 4][i % 3];
         let n = 1 + r.n(7) as usize;
-        let arms: Vec<P> = (0..n).map(|_| rp(&tys, t, &mut r)).collect();
+        let mut alts = 0;
+        let arms: Vec<P> = (0..n).map(|_| rp(&tys, t, &mut r, &mut alts)).collect();
         let g: Vec<bool> = (0..n).map(|_| r.n(4) == 0).collect();
         let mut reach = vec![false; n];
+        let mut used = vec![false; alts];
         let mut m = false;
         for v in vals(&tys, t) {
             let mut done = false;
             for a in 0..n {
                 if hit(&arms[a], &v) {
                     reach[a] = true;
+                    let mut taken = vec![];
+                    takes(&arms[a], &v, &mut taken);
+                    taken.into_iter().for_each(|i| used[i] = true);
                     if !g[a] {
                         done = true;
                         break;
@@ -261,12 +329,15 @@ fn main() {
             }
             m |= !done
         }
-        let o = check(&tys, t, &arms, &g, 1 << 40);
-        assert!(o.0.is_ok() && o.1 == reach && (o.2 > 0) == m, "{arms:?} {g:?}");
+        let o = check(&tys, t, &arms, &g, alts, 1 << 40);
+        assert!(o.0.is_ok() && o.1 == reach && o.4 == used && (o.2 > 0) == m, "{arms:?} {g:?}");
         miss += m as u32;
         un += reach.iter().any(|x| !x) as u32;
+        idle += used.iter().any(|x| !x) as u32;
     }
-    println!("300000 random whens agree with trying every value: {miss} miss a case, {un} have an arm never reached");
+    println!(
+        "300000 random whens agree with trying every value: {miss} miss a case, {un} have an arm never reached, {idle} an alternative"
+    );
     for n in [10usize, 100, 1000] {
         let tys = vec![Ty::Enum(vec![vec![]; n])];
         let a: Vec<P> = (0..n).map(|k| P::Case(k, vec![])).collect();
@@ -296,6 +367,16 @@ fn main() {
         let mut a: Vec<P> = (0..1000).map(|k| P::Num(k * 3, k * 3)).collect();
         a.push(P::Any);
         time("1000 numbers and else", &tys, 0, &a, &vec![false; 1001]);
+    }
+    {
+        let tys = vec![Ty::Enum(vec![vec![]; 100])];
+        let arm = |a: usize| P::Or((0..10).map(|i| (a * 10 + i, P::Case(a * 10 + i, vec![]))).collect());
+        time("100 cases, 10 to an arm", &tys, 0, &(0..10).map(arm).collect::<Vec<_>>(), &[false; 10]);
+    }
+    for n in [8usize, 16] {
+        let tys = vec![Ty::Enum(vec![vec![], vec![]]), Ty::Enum(vec![vec![0; n]])];
+        let both = |i: usize| P::Or(vec![(2 * i, P::Case(0, vec![])), (2 * i + 1, P::Case(1, vec![]))]);
+        time(&format!("worst: `true | false` in {n} parts"), &tys, 1, &[P::Case(0, (0..n).map(both).collect())], &[false]);
     }
     for n in [8usize, 12, 16, 20] {
         let tys = vec![Ty::Enum(vec![vec![], vec![]]), Ty::Enum(vec![vec![0; 2 * n]])];

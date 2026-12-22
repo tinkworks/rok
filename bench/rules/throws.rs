@@ -1,6 +1,6 @@
-//! What a call that can fail costs when nothing fails, on arm64, in several conventions doing the same work. For docs/cases.md.
+//! What a call that can throw costs when nothing is thrown, on arm64, in several conventions doing the same work. For docs/cases.md.
 //!
-//! rustc -O -o /tmp/fails bench/rules/fails.rs && /tmp/fails
+//! rustc -O -o /tmp/throws bench/rules/throws.rs && /tmp/throws
 use std::{arch::global_asm, hint::black_box, time::Instant};
 global_asm!(
     r#"
@@ -140,7 +140,7 @@ fn main() {
     let b = black_box(u64::MAX);
     for _ in 0..2 {
         unsafe {
-            t!("asm: cannot fail, no test", |x| mid_plain(x, b));
+            t!("asm: cannot throw, no test", |x| mid_plain(x, b));
             t!("rust -O: tests, plain u64", |x| mid_c(x, b));
             t!("asm: exit number in x8", |x| mid_x8(x, b));
             t!("asm: carry flag", |x| mid_cf(x, b));
