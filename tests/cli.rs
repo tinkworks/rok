@@ -73,7 +73,7 @@ fn fmt_leaves_a_file_with_syntax_errors_alone() {
 
 #[test]
 fn fmt_leaves_a_file_with_a_reserved_string_prefix_alone() {
-    let text = "fn  f(){ g( f\"a {b}\" ) }";
+    let text = "fn  f(){ g( r\"a {b}\" ) }";
     let d = dir("fmt-prefix", &[("bad.rok", text)]);
     let (code, out, err) = rok(&["fmt", d.to_str().unwrap()]);
     assert_eq!((code, out.as_str()), (Some(3), ""));
@@ -935,6 +935,23 @@ fn main() {
                 }
             }
             assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
+    }
+
+    /// What isn't built yet is one error, and what it may define isn't called unknown.
+    #[test]
+    fn a_form_that_is_not_built_yet_is_the_only_error() {
+        let program = "enum  Color { Red }\nfn paint(c: Color) -> i64 { 1 }\nfn main() { paint(Color.Red); }\n";
+        for (name, text, at) in [("item", program, "1:1"), ("text", "fn  main() { let a = 1; print(f\"{a}\"); }\n", "1:31")] {
+            let d = dir(&format!("programs-not-built-{name}"), &[("a.rok", text)]);
+            let file = d.join("a.rok");
+            for command in ["check", "fmt", "build", "run"] {
+                let (code, out, stderr) = rok(&[command, file.to_str().unwrap()]);
+                assert_eq!((code, out.as_str()), (Some(3), ""), "{command}: {stderr}");
+                assert!(stderr.starts_with(&format!("{}:{at}: error[R0060]: not built yet", file.display())), "{command}: {stderr}");
+                assert_eq!(stderr.matches("error[").count(), 1, "{command}: {stderr}");
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
         }
     }
 

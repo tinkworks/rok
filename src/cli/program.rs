@@ -166,7 +166,9 @@ pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
         let errors = tree.iter().flat_map(|t| t.diagnostics());
         found.extend(errors.map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
     }
-    if whole {
+    // What isn't built yet may define names, so without it others would seem to be missing.
+    let built = !found.iter().any(|f| matches!(f.what, What::Syntax(e) if e.code == syntax::Code::NotBuilt));
+    if whole && built {
         view.check();
         for def in definitions(view) {
             let (Ok(checked), Ok(borrows)) = (view.type_check(def), view.borrow_check(def)) else {

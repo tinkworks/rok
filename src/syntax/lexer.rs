@@ -1,7 +1,8 @@
 //! Text to tokens. Trivia (whitespace and comments) is not a token: it is the gap between one token's
 //! end and the next one's start, so the tokens and their gaps give back every byte of the text.
 
-use super::code::Problem;
+use super::code::{Code, Problem};
+use super::string::Stop;
 use super::{Diagnostic, Kind, Span, TooLarge, string};
 
 /// The tokens of one text: a kind and a span per token.
@@ -87,8 +88,14 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
             // Comments, strings, floats, shifts and errors: rare, read byte by byte. Bytes inside them may
             // be marked as first bytes, so go on from the end.
             let known = errors.len();
-            let (kind, mut end) = scan(b, i, (w & 0xFF) as u8, &mut errors);
+            let format = starts_format(b, i, &kinds, &spans);
+            let (kind, mut end) = if format {
+                (Kind::FStr, format_string(b, &mut kinds, &mut spans, &mut errors))
+            } else {
+                scan(b, i, (w & 0xFF) as u8, &mut errors)
+            };
             match (spans.last_mut(), kinds.last_mut()) {
+                _ if format => {}
                 _ if kind.is_trivia() => {}
                 // A name touching the quote is a prefix, part of the string's token: every one is reserved.
                 (Some(name), Some(last))
@@ -106,7 +113,7 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
                     spans.push(Span { start, end: offset(end) });
                 }
             }
-            work(end.wrapping_sub(i));
+            work(if format { 0 } else { end.wrapping_sub(i) });
             block = end.wrapping_shr(6);
             bits = first.get(block).copied().unwrap_or(0) & u64::MAX.wrapping_shl(bit_u32(end & 63));
         } else {
@@ -146,6 +153,10 @@ pub(super) fn reference(text: &str) -> Tokens {
     let mut t = Tokens::default();
     let mut i = 0;
     while let Some(&c) = b.get(i) {
+        if starts_format(b, i, &t.kinds, &t.spans) {
+            i = format_string(b, &mut t.kinds, &mut t.spans, &mut t.errors);
+            continue;
+        }
         let known = t.errors.len();
         let (kind, mut end) = scan(b, i, c, &mut t.errors);
         // A string takes the name right before it as its prefix.
@@ -291,7 +302,9 @@ static PAIRS: [(Kind, u8); 65536] = {
             (b',', _) => (Kind::Comma, 1),
             (b';', _) => (Kind::Semi, 1),
             (b':', _) => (Kind::Colon, 1),
+            (b'.', b'.') => (Kind::DotDot, 2),
             (b'.', _) => (Kind::Dot, 1),
+            (b'?', _) => (Kind::Question, 1),
             (b'/', b'/' | b'*') | (b'<', b'<') | (b'>', b'>') => (Kind::ErrorToken, SPECIAL),
             (b'-', b'>') => (Kind::Arrow, 2),
             (b'&', b'&') => (Kind::AmpAmp, 2),
@@ -392,7 +405,10 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
         b',' => (Kind::Comma, one),
         b';' => (Kind::Semi, one),
         b':' => (Kind::Colon, one),
+        b'.' if next == b'.' => (Kind::DotDot, two),
         b'.' => (Kind::Dot, one),
+        b'?' => (Kind::Question, one),
+        b'\'' => (Kind::Char, string::character(b, i, errors)),
         b'-' if next == b'>' => (Kind::Arrow, two),
         b'&' if next == b'&' => (Kind::AmpAmp, two),
         b'|' if next == b'|' => (Kind::PipePipe, two),
@@ -411,6 +427,130 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             (Kind::ErrorToken, end)
         }
     }
+}
+
+/// Whether the quote at `i` is an f-string's: the token before it is an `f` that touches it.
+#[inline]
+fn starts_format(b: &[u8], i: usize, kinds: &[Kind], spans: &[Span]) -> bool {
+    at(b, i) == b'"'
+        && kinds.last() == Some(&Kind::Ident)
+        && spans.last().is_some_and(|s| s.end == offset(i) && s.end.wrapping_sub(s.start) == 1 && at(b, s.start as usize) == b'f')
+}
+
+/// How many braces may be open in an f-string: as deep as the parser goes.
+const MAX_BRACES: usize = 256;
+
+/// Puts the tokens of an f-string in place of its `f`, the last token so far, and returns where it ends: after
+/// its closing quote or, unfinished, at the end of its line. So whatever starts a line starts outside of one, and
+/// a file can still be cut there.
+///
+/// Its values are read as code, with strings, and f-strings again, inside. They hold no comment, which could
+/// hide the closing quote: one is an error token, up to the end of the line at most.
+#[inline(never)]
+fn format_string(b: &[u8], kinds: &mut Vec<Kind>, spans: &mut Vec<Span>, errors: &mut Vec<Diagnostic>) -> usize {
+    kinds.pop();
+    let start = spans.pop().map_or(0, |f| f.start as usize);
+    // For each open brace, whether a string's value is in it. The others are braces of the code in one.
+    let mut open: Vec<bool> = Vec::new();
+    // Where the next piece of text starts: at an `f`, or at the `}` before it.
+    let (mut from, mut first) = (start, true);
+    'text: loop {
+        let (mut i, stop) = string::text(b, from.saturating_add(if first { 2 } else { 1 }), true, errors);
+        kinds.push(match (first, stop) {
+            (true, Stop::Brace) => Kind::FStrStart,
+            (true, _) => Kind::FStr,
+            (false, Stop::Brace) => Kind::FStrMid,
+            (false, _) => Kind::FStrEnd,
+        });
+        spans.push(span(from, i));
+        work(i.saturating_sub(from));
+        match stop {
+            Stop::Line => break,
+            Stop::Quote if open.is_empty() => return i,
+            Stop::Quote => {}
+            Stop::Brace => open.push(true),
+        }
+        loop {
+            let known = errors.len();
+            let one = i.saturating_add(1);
+            let (kind, mut end) = match b.get(i) {
+                None | Some(b'\n' | b'\r') => break 'text,
+                Some(b' ' | b'\t') => {
+                    i = one;
+                    continue;
+                }
+                _ if open.len() > MAX_BRACES => {
+                    let end = same_line_end(b, i);
+                    string::comment_directions(b, i, end, errors);
+                    errors.push(Diagnostic::new(span(i, end), Problem::TooDeep));
+                    (Kind::ErrorToken, end)
+                }
+                Some(b'}') => {
+                    if open.pop() == Some(true) {
+                        (from, first) = (i, false);
+                        continue 'text;
+                    }
+                    (Kind::RBrace, one)
+                }
+                Some(b'{') => {
+                    open.push(false);
+                    (Kind::LBrace, one)
+                }
+                Some(b'/') if matches!(at(b, one), b'/' | b'*') => {
+                    let mut end = same_line_end(b, i);
+                    if at(b, one) == b'*' {
+                        end = block_comment(b.get(..end).unwrap_or_default(), one.saturating_add(1)).0;
+                    }
+                    string::comment_directions(b, i, end, errors);
+                    errors.push(Diagnostic::new(span(i, end), Problem::CommentInBraces));
+                    (Kind::ErrorToken, end)
+                }
+                Some(b'"') if starts_format(b, i, kinds, spans) => {
+                    kinds.pop();
+                    spans.pop();
+                    (from, first) = (i.saturating_sub(1), true);
+                    continue 'text;
+                }
+                Some(&c) => scan(b, i, c, errors),
+            };
+            work(end.saturating_sub(i));
+            match (spans.last_mut(), kinds.last_mut()) {
+                (Some(name), Some(last))
+                    if matches!(kind, Kind::Str | Kind::ErrorToken)
+                        && *last == Kind::Ident
+                        && name.end == offset(i)
+                        && let Some(after) = string::prefixed(b, *name, end, known, errors) =>
+                {
+                    end = after;
+                    name.end = offset(end);
+                    *last = Kind::Str;
+                }
+                _ => {
+                    kinds.push(kind);
+                    spans.push(span(i, end));
+                }
+            }
+            i = end;
+        }
+    }
+    // One error for all that ends with the line. A string in a value, whose quote was to end this one, has the
+    // same; a comment that took the rest of the line and too many braces have their own.
+    let end = spans.last().map_or(start, |s| s.end as usize);
+    if let Some(d) = errors.last().filter(|d| d.span.end == offset(end)) {
+        if d.code == Code::OpenString {
+            errors.pop();
+        } else if d.ends_format_string() {
+            return end;
+        }
+    }
+    errors.push(Diagnostic::new(span(start, end), Problem::OpenString));
+    end
+}
+
+/// The first line break of either kind from `i`, or the end.
+fn same_line_end(b: &[u8], i: usize) -> usize {
+    let rest = b.get(i..).unwrap_or_default();
+    i.saturating_add(rest.iter().position(|c| matches!(c, b'\n' | b'\r')).unwrap_or(rest.len()))
 }
 
 /// The first line break from `i`, or the end: 16 bytes at a time, which the compiler vectorizes, then one
@@ -467,7 +607,7 @@ const fn word(w: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-const KEYWORDS: [(&[u8], Kind); 13] = [
+const KEYWORDS: &[(&[u8], Kind)] = &[
     (b"break", Kind::BreakKw),
     (b"continue", Kind::ContinueKw),
     (b"else", Kind::ElseKw),
@@ -481,11 +621,32 @@ const KEYWORDS: [(&[u8], Kind); 13] = [
     (b"struct", Kind::StructKw),
     (b"true", Kind::TrueKw),
     (b"while", Kind::WhileKw),
+    // Reserved.
+    (b"const", Kind::ConstKw),
+    (b"dyn", Kind::DynKw),
+    (b"enum", Kind::EnumKw),
+    (b"extern", Kind::ExternKw),
+    (b"for", Kind::ForKw),
+    (b"impl", Kind::ImplKw),
+    (b"in", Kind::InKw),
+    (b"move", Kind::MoveKw),
+    (b"none", Kind::NoneKw),
+    (b"pub", Kind::PubKw),
+    (b"self", Kind::SelfKw),
+    (b"Self", Kind::SelfTypeKw),
+    (b"throw", Kind::ThrowKw),
+    (b"throws", Kind::ThrowsKw),
+    (b"trait", Kind::TraitKw),
+    (b"type", Kind::TypeKw),
+    (b"use", Kind::UseKw),
+    (b"when", Kind::WhenKw),
+    (b"where", Kind::WhereKw),
+    (b"with", Kind::WithKw),
 ];
 
 /// A multiplier under which the top six bits of the keywords' words differ: a perfect hash, checked
 /// when the table is built.
-const KEYWORD_HASH: u64 = 0xC2CE_6F44_7ED4_D57B;
+const KEYWORD_HASH: u64 = 0x44E2_A17B_080A_C737;
 
 const fn keyword_slot(w: u64) -> usize {
     (w.wrapping_mul(KEYWORD_HASH) >> 58) as usize
@@ -699,9 +860,24 @@ mod tests {
             "\u{202E}",
             "// \u{202E}\n",
             "\"\u{202E}\" ",
+            "f\"{",
+            "f\"{f\"a{",
+            "f\"{x}\" ",
+            "f\"{ /* c */ }",
+            "f\"{ /*\n",
+            "f\"{\"a",
+            "{",
+            "}}",
+            "'",
+            "'a",
+            "'\\",
+            "'\\' ",
+            "''",
+            "'a' ",
+            "' \n",
         ];
         for unit in units {
-            for head in ["", "a ", "1", "/* ", "// "] {
+            for head in ["", "a ", "1", "/* ", "// ", "f\"", "f\"{"] {
                 let text = format!("{head}{}", unit.repeat(65_536 / unit.len()));
                 WORK.set(0);
                 lex(&text).unwrap();

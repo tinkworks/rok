@@ -80,8 +80,8 @@ impl Tree {
         self.nodes.partition_point(|n| n.end as usize <= t)
     }
 
-    /// Whether the keyword that is token `t` starts an item. All do, but for one that the parser took as an
-    /// error, as deep as it goes: that is an `Error` node of its own, finished at once.
+    /// Whether the keyword that is token `t` starts an item. All do, but for one in an `Error` node: taken as an
+    /// error as deep as the parser goes, or part of a form that isn't built yet, as after `pub` or in an `impl`.
     fn starts_item(&self, t: usize) -> bool {
         self.nodes.get(self.nodes_up_to(t)).is_some_and(|n| n.kind != Kind::Error || n.start as usize > t)
     }
@@ -263,6 +263,18 @@ mod tests {
                 same(&deep(depth + 1), &text);
                 same(&text, &text.replace('x', "y + 1"));
                 same(&text, &text.replace("struct S", "fn e() {}\nstruct S"));
+            }
+        }
+    }
+
+    /// Behind the braces of an f-string the lexer isn't between two items, so an `fn` in them starts none.
+    #[test]
+    fn a_keyword_in_the_braces_of_a_string_starts_no_item() {
+        for before in ["struct ", "x ", "fn a() { ", "fn a() -> ", "fn a(", "pub ", "enum A { b ", "const A: ", "when ", "|x "] {
+            for rest in ["fn \"\nfn c() {}", "fn b() {}\"\nfn c() {}", "struct B}\"\nfn c() {}"] {
+                let (text, new) = (format!("{before}f\"a{{{rest}"), format!("{before}/\n{rest}"));
+                same(&text, &new);
+                same(&new, &text);
             }
         }
     }

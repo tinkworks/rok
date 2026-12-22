@@ -28,7 +28,7 @@ fn empty() -> u64 {
 //  ^^^^^^ R0201 expected `u64`, found `return` without a value
 }
 
-fn none() {
+fn void() {
 // ---- this function returns nothing
     1
 //  ^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
