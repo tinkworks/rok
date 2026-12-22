@@ -7,6 +7,7 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
 - [Names and types](docs/types.md)
 - [The `rok` commands, `--json` and `rok mcp`](docs/cli.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
+- [What a program may touch: capabilities, files and time](docs/capabilities.md)
 - [The query core](docs/query.md)
 - [The arm64 machine layer](docs/codegen.md)
 - [The linker](docs/link.md)
