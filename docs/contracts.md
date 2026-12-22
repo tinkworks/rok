@@ -4,9 +4,10 @@ A contract says what a function needs from its callers (`requires`) and what it 
 `rok test` checks contracts on every generated input, a normal build drops them, and `rok verify` (#19)
 will export them to Lean ([design.md](design.md), requirement 8).
 
-**Built:** the syntax (#18). **Not built:** everything a contract means. That needs types (#5) and the
-property tests (#17), so no command checks a contract yet. What the owner has decided, and what is still open:
-[Decided](#decided) and [Open](#open-for-the-owner).
+**Built:** the syntax (#18). A function with a contract is resolved, type-checked and lowered to MIR as if the contract
+weren't there, and no command says anything about what is in one: `requires amuont > 0` is accepted everywhere.
+**Not built:** checking the conditions (next), evaluating them (#17) and exporting them (#19). What is
+decided, and by whom: [Decided](#decided).
 
 ```rok
 fn clamp(x: i64, low: i64, high: i64) -> i64
@@ -48,7 +49,8 @@ cond     = expr, without a struct literal outside parentheses, and not starting 
 - **A `{` opens the body,** as after an `if`: a struct literal or a block in a condition needs parentheses.
 - **`requires` and `ensures` stay usable as names.** They are clause words only where a clause can start: after
   the parameters, the return type or another clause. No name can follow any of these, so nothing is ambiguous
-  and no program changes its meaning. `fn requires(ensures: i64) requires ensures > 0 {}` is valid.
+  and no program changes its meaning. `fn requires(ensures: i64) requires ensures > 0 {}` is valid. The two are to be
+  reserved with others before milestone 1 ends ([design.md](design.md)); the parser doesn't need it.
 - **In the tree** each clause is a `Requires` or `Ensures` node of the `Fn`, between the signature and the
   `Block`. The word is an `Ident` token, so the lexer knows nothing about contracts.
 - **Pieces** ([syntax.md](syntax.md), "In pieces") are unaffected: no clause contains `fn` or `struct`, and one
@@ -80,7 +82,8 @@ where no name can follow. `needs A, B fails E` ends its list at the first name w
 that list can't have a trailing comma. One thing for the design of function types: in `-> fn(i64) -> i64 fails E`
 the `fails` could belong to either function. Contracts don't have this problem, since a type has none.
 
-`?` isn't allowed in a condition: a contract has nowhere to pass an error on to.
+`?` isn't allowed in a condition: a contract has nowhere to pass a failure on to. A call that can fail has to be
+handled in place, as in `parse(text) else 0`.
 
 ## Meaning
 
@@ -139,22 +142,26 @@ values in it: `old(xs[i])` works.
   `old(e)` is `e` over the arguments, and `*xs` outside `old` is the returned value. An `ensures` is exported as "the
   condition gives `ok true`", with `&&`, `||` and `if` computing only the side they take, as when it runs.
 
-A parameter passed by value is kept in the same way if an `ensures` names it and the body changes or moves it. A struct
-made only of simple data is copied anyway (the owner's choice); one that owns memory, such as a list, is moved, and
-needs a full copy in the test build. A type that can't be copied, such as a lock, is an error there. That part
-is to be confirmed when owned heap types exist.
+A parameter passed by value is kept in the same way if an `ensures` names it and the body changes or moves it. Structs and
+arrays of simple data up to 64 bytes copy by themselves anyway (the owner's choice, [types.md](types.md)). A larger one is
+moved, and so is one that owns memory, such as a list: the test build then makes a full copy at entry, as
+`old` does. A type that can't be copied, such as a lock, is an error there. The part about owned memory is to be
+confirmed when owned heap types exist.
+
+A parameter that only a condition reads counts as used: taking it out would break the contract. *Built.*
 
 **What a condition may do.** It is a `bool` expression that changes nothing: no assignment to anything outside it,
 no `&mut`, and no `return`, `break` or `continue` that leaves it. It may call only pure functions.
 
-**A pure function** has a signature with no `needs`, no `&mut` parameter and no `fails`. That is enough,
+**A pure function** has a signature with no `needs` and no `&mut` parameter. That is enough,
 because capabilities are passed as parameters: a function can't use one, or call a function that does,
 unless its own signature says so. (A function type that needs one has to say so too.) So the check
 reads the callee's signature and never its body: an edit in a body can't make a contract ill-typed or impure. It can
 change what the contract says ([The hash](#the-hash-and-what-an-edit-costs)). A pure function may still have `mut`
 locals, stop or run for ever.
 Until capabilities exist, the built-in `print`, `print_i64` and `alloc_array` have to be listed as impure by
-name, and whatever calls them found by reading bodies. So #5 should allow only operators, `len` and `old` at first.
+name, and whatever calls them found by reading bodies. So the first version of the check should allow only operators,
+`len`, `copy` and `old`.
 
 **Contracts are off inside a condition,** as in Eiffel. Otherwise `ensures result == f(x)` on `f` itself would
 never end. What that misses, a condition that calls a function outside its `requires`, is for `rok verify` to find.
@@ -176,8 +183,10 @@ report shows values by the logging rules.
 
 ### Stops
 
-Overflow, an index out of bounds and other panics stop the program, in a condition as in a body. What `rok test` and
-`rok verify` make of that is open; this is the recommendation.
+An index out of bounds, a division by zero and other panics stop the program in every build. Overflow stops it in dev
+builds, in the interpreter and always under `rok test`; in a release build it wraps. Conditions run only under `rok test`,
+so there overflow stops them, as it stops the bodies. `rok verify` uses that rule too: a function proved never to
+overflow does the same in a release build.
 
 | What stops | `rok test` | `rok verify` |
 |---|---|---|
@@ -217,15 +226,16 @@ proof. If they come, `while cond invariant cond {` has room for the same reason 
 | Command | Contracts |
 |---|---|
 | `rok build`, `rok run`, dev and release | parsed, then dropped: no check, no code |
+| `rok check` | type-checked, so a mistake is an error. Today it finds syntax errors only, in contracts as elsewhere |
 | `rok test` | type-checked and checked at run time, in every function the test reaches |
 | `rok lsp` | type-checked, so a mistake shows in the editor |
 | `rok verify` | type-checked and exported; never evaluated |
 
-**A mistake in a contract.** A syntax error fails every build. A type error, or a name that doesn't exist, is an error in the
-editor, `rok test` and `rok verify`, as one in a test is, while `rok build` still builds: it accepts
-`fn f(a: i64) requires a = 1 {}` and `requires amuont > 0`. That is this project's choice, not one the owner was asked about.
-Checking contracts in `rok build` too would find a renamed field sooner, but every contract would make builds
-slower, and #18 asks for a normal build whose time and output don't change.
+**A mistake in a contract.** A syntax error fails every build. A type error, or a name that doesn't exist, will be an
+error in the editor, `rok check`, `rok test` and `rok verify`, as one in a test is, while `rok build` still builds: it
+accepts `fn f(a: i64) requires a = 1 {}` and `requires amuont > 0`. That is this project's choice, not one the owner
+was asked about. Checking contracts in `rok build` too would find a renamed field sooner, but every contract would
+make builds slower, and #18 asks for a normal build whose time and output don't change.
 
 **What "doesn't change" covers.** Adding, editing or removing a contract in a normal build leaves these as they were:
 
@@ -238,14 +248,15 @@ It doesn't cover:
   the body's offsets move, as they do after a comment. The table is an artifact apart from the code, and is made again. An
   executable that contains it differs in that part. For the code to stay the same, a stop must find its line in the table,
   not in a number compiled into the function.
-- **The edited definition's own checks.** It is parsed, and its type check runs again and gives an equal result, so nothing
-  after it runs. That holds only if #5 and the MIR number the body's nodes from the body's first node: a clause moves the
-  `NodeId` of every node after it.
+- **The edited definition's own stages.** It is parsed, resolved and type-checked again. Its typed body and MIR name
+  nodes of the tree, for error positions and line tables, and a clause moves the `NodeId` of every node after it. So
+  an added clause changes both, and what reads them runs again and makes the same code. Numbering
+  the body's nodes from its first one would stop it at the type check. That isn't done yet.
+- **An unused parameter.** One that only a condition reads is used, so taking that contract away makes it an error, as
+  taking away any last use does.
 - **Parsing the clauses.** A program without contracts parses no slower than before: 4.39 to 4.40 ms against 4.48 to
   4.59 ms, the median of lex and parse in three alternating runs of `cargo bench --bench parse` (100,000 lines;
   2026-12-21, Apple M3 Max, 1-minute load 11 to 13), so the difference is noise.
-
-Today's placeholder stages don't keep this yet: `resolve` hashes the whole definition, clauses included.
 
 Code with checks is another artifact than code without, so for a function that has a contract, "checked" must be part of
 the artifact's name in the cache. A function without one has the same code in both, but for what is inlined into it.
@@ -255,17 +266,13 @@ the artifact's name in the cache. A function without one has the same code in bo
 The issue puts the contract in the hash of the definition's signature. That is right for whoever relies on it:
 `rok verify` proves a caller from its callees' contracts. A normal build doesn't rely on it.
 
-**Today** (`src/query/queries.rs`) the signature is every token before the body, so clauses are in it with no
-change there. Once a caller's type check reads its callees' signatures, an edit to a contract would type-check
-every caller again. Their results come out the same, so nothing after that runs, but the work
-grows with the number of callers, in a build that then drops the contract.
-
-**Recommended,** for #5, when signatures become types: two queries, and a hash over both.
+So there are two parts, and a hash over both for whoever needs it. The first is built: the `signature` query
+(`src/check/signature.rs`) holds types only, so a contract changes no signature and a caller isn't checked again.
 
 | Part | Holds | Read by |
 |---|---|---|
-| `signature` | parameters, return type, `needs`, `fails` | every caller's type check |
-| `contract` | the `requires` and `ensures` clauses | the function's own checks in `rok test`, `rok verify` for it and its callers, `rok lsp` |
+| `signature` | the types of the parameters and the result; later `needs` and `fails` | every caller's type check |
+| `contract`, not built | the `requires` and `ensures` clauses, checked | the function's own checks in `rok test`, `rok verify` for it and its callers, `rok check`, `rok lsp` |
 
 The definition's published signature hash covers both parts, as the issue asks.
 
@@ -274,24 +281,35 @@ The definition's published signature hash covers both parts, as the issue asks.
 may name a proof or a test result alone. Whatever proves or runs a contract also reads **the bodies of the functions
 its conditions call, and of those they call, and so on**, and the types they use:
 
-- `rok verify`, for a function's proof: its body, its own contract and the contracts of the functions it calls, each with
-  the bodies its conditions reach; and the body of a called function that has no contract, since the proof has nothing
-  else to go by.
 - `rok test`, for a result it reuses: all the code the test can reach, conditions included.
+- `rok verify`, for a function's proof: its own body and contract; the contract of each function it calls; and for one that
+  has no contract, that function's body in turn, as if it were part of this one: the contracts of what *it* calls, the
+  bodies of those without one, and so on. Each contract comes with the bodies its conditions reach.
 
-One query, `contract_meaning`, gives a hash over the clauses and that set of bodies. It walks the calls and
-collects the set, instead of asking itself for each callee, so a recursive `is_sorted` is no cycle. A
-proof is named by `contract_meaning`, never by `contract`. A normal build asks for neither.
+```text
+fn f(a: i64) -> i64 ensures result > 0 { h(a) }
+fn h(a: i64) -> i64 { g(a) }                       // no contract: f's proof reads this body
+fn g(a: i64) -> i64 ensures result > 0 { … }       // and this contract, though f never calls g
+```
 
-Editing a contract then costs:
+Two queries give these as hashes. `contract_meaning` covers a function's clauses and the bodies its conditions reach.
+`proof_inputs` covers the function's body, its own `contract_meaning`, the bodies of the functions without a contract that it
+reaches through others without one, and the `contract_meaning` of every function with one that any of these
+bodies calls. **A proof is named by `proof_inputs`,** never by the clauses or the signature alone. Both walk the calls
+and collect a set, instead of asking themselves for each callee, so recursion is no cycle. A normal build asks for
+neither.
 
-- **A normal build:** the edited definition is parsed and checked again, as after any edit in it, and its code comes
-  out the same. No caller is touched.
+A *dependent* below is a function whose `proof_inputs` has that contract: a caller, directly or through functions without
+a contract. Editing a contract costs:
+
+- **A normal build:** the edited definition runs again, as after any edit in it, and its code comes out the same. No
+  caller is touched.
 - **`rok test`:** that function is compiled again, not its callers, and the tests that reach it run again.
-- **`rok verify`:** that function and its direct callers are proved again.
+- **`rok verify`:** that function and its dependents are proved again. Giving a function its first contract, or
+  taking its last one away, does the same: its dependents then read a contract in place of a body, or the reverse.
 
 And editing the body of a function that conditions call, such as `is_sorted`: a normal build compiles that function
-alone, and `rok verify` proves again every function whose contract reaches it, and their direct callers.
+alone, and `rok verify` proves again every function whose contract reaches it, and their dependents.
 
 ## Layout, for `rok fmt`
 
@@ -307,7 +325,7 @@ block inside a condition can leave a line that is too long. It has to learn the 
 
 ## Alternatives
 
-| Question | Chosen or recommended | Others, and why not |
+| Question | Chosen | Others, and why not |
 |---|---|---|
 | Where the clauses go | after the signature | Attributes above it (`#[requires(…)]`, as Kani and Rust's own experiment): apart from the types they talk about, and rok has no attributes. Calls at the start of the body (.NET's Code Contracts): hides a promise to callers in the part callers don't read. |
 | Several conditions | one a clause, repeated | A comma list (Verus): shorter, but there are then two ways to write it, and a clause is no longer one line in a diff. `&&` still works; a failure then names the whole condition. |
@@ -320,19 +338,18 @@ block inside a condition can leave a line that is too long. It has to learn the 
 
 The owner, 2026-12-21:
 
-- Clauses go under the first line, one condition each, `requires` before `ensures`.
+- Clauses go under the first line, one condition a line.
 - `result` for the value returned and `old(x)` for the value at entry.
 
-This project, without asking the owner: a contract that doesn't type-check is an error in the editor, `rok test` and
-`rok verify`, and `rok build` still builds.
+This project, without asking the owner, who can change any of it:
 
-## Open, for the owner
-
-1. **A stop in the body after every `requires` was true fails `rok test`,** and `rok verify` must prove that there is none.
-   Recommended: yes. Otherwise a function that always stops keeps every promise.
-2. **A `requires` that stops on a generated input,** such as an overflow in `a + b > 0`: reported, or the input
-   thrown away? Recommended: reported.
-3. **Contracts are off inside a condition,** as in Eiffel. Recommended: yes.
-4. **A by-value parameter in an `ensures`** means the value the caller passed. Recommended: yes.
-5. **An edited contract doesn't check callers again in a normal build:** two queries, one published hash.
-   Recommended: yes.
+1. `requires` before `ensures`, and a clause for each condition.
+2. A contract that doesn't type-check is an error in the editor, `rok check`, `rok test` and `rok verify`, and
+   `rok build` still builds.
+3. A stop in the body after every `requires` was true fails `rok test`, and `rok verify` must prove that there is none.
+   Otherwise a function that always stops keeps every promise.
+4. A `requires` that stops on a generated input, such as an overflow in `a + b > 0`, is reported, and the input is not
+   thrown away.
+5. Contracts are off inside a condition, as in Eiffel.
+6. A by-value parameter in an `ensures` means the value the caller passed.
+7. An edited contract doesn't check callers again in a normal build.
