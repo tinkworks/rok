@@ -14,6 +14,7 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Values and references](docs/borrow.md)
 - [The `rok` commands, `--json` and `rok mcp`](docs/cli.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
+- [What a program may touch: capabilities, files and time](docs/capabilities.md)
 - [The language server](docs/lsp.md)
 - [The query core](docs/query.md)
 - [The shared cache](docs/cache.md)
