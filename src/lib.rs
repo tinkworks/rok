@@ -20,3 +20,4 @@ pub mod target;
 #[cfg(test)]
 mod testgen;
 pub mod testing;
+pub mod verify;
