@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::ast::{Ast, NO_NAME, is_type};
 use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List, Local, LocalId, Lossy, UnOp};
-use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related};
+use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Suggestion};
 use super::infer::{ALLOC, EMPTY, INT, Table, open};
 use super::resolve::{Res, Resolved, without_consequences};
 use super::signature::{Param, Reader, Sig, SigKind, signature};
@@ -482,7 +482,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         let why = format!("`{name}` is an `i64` because nothing here says otherwise: write `{with}` to make it a `u64`");
         let mut d = Diagnostic::new(Code::Mismatch, Place::whole(at), message).with(None, Place::name(node), why);
-        d.fix = Some(Fix::one(format!("write `{with}`"), place, with));
+        d.suggest(Suggestion::SayU64, Fix::one(format!("write `{with}`"), place, with));
         self.report(d);
         // From here on it is what it should be, so that this is said once.
         self.locals[local.0 as usize].ty = Ty::U64;
@@ -736,7 +736,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         let message = format!("{what} is never used: write `let _ = …` if that is meant");
         let mut d = Diagnostic::new(Code::UnusedValue, Place::whole(node), message);
-        d.fix = Some(Fix::one("write `let _ = ` before it", Place { node, part: Part::Before }, "let _ = "));
+        d.suggest(Suggestion::Ignore, Fix::one("write `let _ = ` before it", Place { node, part: Part::Before }, "let _ = "));
         self.report(d);
     }
 
@@ -1095,7 +1095,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 let write = format!("write `{name}()`");
                 d.message.push_str(": ");
                 d.message.push_str(&write);
-                d.fix = Some(Fix::one(write, Place::name(n), format!("{name}()")));
+                d.suggest(Suggestion::CallIt, Fix::one(write, Place::name(n), format!("{name}()")));
             }
             self.abandon(base);
             self.report(d);
@@ -1707,7 +1707,8 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         }
         if all && !found.is_empty() {
             let edits = found.iter().map(|&at| Edit { at, with: String::new() }).collect();
-            d.fix = Some(Fix { message: if found.len() == 1 { "remove the `;`" } else { "remove each `;`" }.into(), edits });
+            let message = if found.len() == 1 { "remove the `;`" } else { "remove each `;`" }.into();
+            d.suggest(Suggestion::GiveValue, Fix { message, edits });
         }
         !found.is_empty()
     }
