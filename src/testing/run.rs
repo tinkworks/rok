@@ -7,14 +7,15 @@ use std::time::Duration;
 use super::saved::{Entry as SavedFailure, Saved};
 use super::shrink::Shrinker;
 use super::tape::{Entry, Source};
-use super::{Failure, Outcome, Test, Undrawable};
+use super::{Failure, Outcome, Test, Undrawable, hash};
 
 /// Below this many passed cases, skips are counted as if there were this many: a few at the start mean little.
 const FIRST: u32 = 10;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Gives the cases: the same seed, the same cases.
+    /// Gives the cases, with the property's name: the same seed, the same cases. An ordinary run has 0 and the
+    /// nightly search another one each time.
     pub seed: u64,
     /// How many cases must pass.
     pub cases: u32,
@@ -27,7 +28,7 @@ pub struct Config {
     pub shrink_time: Duration,
 }
 
-/// Proposals: users see them, so the owner decides (docs/testing.md). The seed is the caller's to choose.
+/// The same seed in each run is the owner's choice; the amounts are proposals (docs/testing.md).
 impl Default for Config {
     fn default() -> Self {
         Self { seed: 0, cases: 1_000, time: Duration::from_secs(5), skips: 10, shrink_runs: 10_000, shrink_time: Duration::from_secs(5) }
@@ -112,6 +113,7 @@ pub fn check(test: &mut dyn Test, saved: &Saved, config: &Config, clock: &dyn Fn
     }
 
     let mut undrawable = None;
+    let seed = config.seed ^ hash(&saved.property);
     let mut case = 0;
     while report.passed < config.cases {
         if clock().saturating_sub(start) >= config.time {
@@ -119,7 +121,7 @@ pub fn check(test: &mut dyn Test, saved: &Saved, config: &Config, clock: &dyn Fn
             break;
         }
         // The first case is the simplest there is: a bug it finds needs no shrinking.
-        let mut source = if case == 0 { Source::replay(&[]) } else { Source::random(config.seed, case) };
+        let mut source = if case == 0 { Source::replay(&[]) } else { Source::random(seed, case) };
         match test.run(&mut source) {
             Ok(Outcome::Pass) => report.passed += 1,
             Ok(Outcome::Skip) => report.skipped += 1,
@@ -241,7 +243,9 @@ mod tests {
     use std::cell::Cell;
 
     use super::super::Property;
-    use super::super::shape::{Bits, Param, Shape, Value};
+    use super::super::model::{Machine, Model};
+    use super::super::shape::{Bits, Param, Shape, Value, Variant};
+    use super::super::tape::LIMIT;
     use super::*;
 
     fn fail(message: &str) -> Outcome {
@@ -363,7 +367,7 @@ mod tests {
         let bug = |x| if x > 1_000 { fail("big") } else { Outcome::Pass };
         let mut saved = Saved::new("p");
         let report = check(&mut property(Shape::I64, bug), &saved, &Config::default(), &still);
-        saved.add(report.new_failure().unwrap(), report.seed);
+        saved.add(report.new_failure().unwrap());
         assert_eq!(saved.entries[0].case, "x = 1001");
 
         // Still there: the first thing that runs is the saved case, and no new one does.
@@ -402,5 +406,95 @@ mod tests {
         let report = check(&mut property(byte, bug), &saved, &Config::default(), &still);
         assert_eq!((report.saved.clone(), report.passed), (vec![Replay::Stale], 0));
         assert_eq!(report.new_failure().map(|f| f.case.as_str()), Some("x = 101"));
+    }
+    /// Fails at its `last` operation, whatever the values are.
+    struct FailsAt {
+        last: usize,
+        steps: usize,
+        failed: bool,
+    }
+
+    impl Machine for FailsAt {
+        fn start(&mut self) {
+            self.steps = 0;
+        }
+
+        fn step(&mut self, _: usize, _: &[Value]) -> Outcome {
+            self.steps += 1;
+            if self.steps < self.last {
+                return Outcome::Pass;
+            }
+            self.failed = true;
+            fail("the last")
+        }
+    }
+
+    #[test]
+    fn a_model_that_fails_as_the_tape_gets_full_has_failed() {
+        // Without shrinking, so that the case that is shown and saved is as large as it was found.
+        let config = Config { cases: 100, shrink_runs: 0, ..Config::default() };
+        for last in [1, 2, 3, 8] {
+            // An operation takes 5 entries and 2 for each `bool`.
+            let most = (LIMIT / last - 5) / 2;
+            let mut results = Vec::new();
+            for len in most - 4..=most + 1 {
+                let bools = Shape::Array { item: Box::new(Shape::Bool), len: len as u64 };
+                let machine = FailsAt { last, steps: 0, failed: false };
+                let mut test = Model { operations: vec![Variant::new("send", vec![bools])], machine };
+                let mut saved = Saved::new("p");
+                let report = check(&mut test, &saved, &config, &still);
+                assert_eq!(matches!(report.verdict, Verdict::Failed(_)), test.machine.failed, "{last} of {len}: {}", report.passed);
+                results.push(test.machine.failed);
+                let Some(found) = report.new_failure() else { continue };
+                assert_eq!(found.case.matches("send(").count(), last, "{last} of {len}");
+                saved.add(found);
+                let saved = Saved::from_text("p", &saved.to_text()).unwrap();
+                assert_eq!(check(&mut test, &saved, &config, &still).saved, [Replay::Fails], "{last} of {len}");
+            }
+            assert!(results.contains(&true) && results.contains(&false), "{last}: the limit isn't among these");
+        }
+    }
+
+    #[test]
+    fn shrinking_a_large_case_ends_with_its_time_also_when_nothing_is_left_to_try() {
+        let ticks = Cell::new(0);
+        let clock = || {
+            ticks.set(ticks.get() + 1);
+            Duration::from_millis(ticks.get())
+        };
+        let params = vec![Param::new("x", Shape::Array { item: Box::new(Shape::I64), len: 500 })];
+        let first = |v: &[Value]| if let [Value::Many(items)] = v { items[0].clone() } else { panic!("{v:?}") };
+        let body = |v: &[Value]| if first(v) == Value::Int(0) { Outcome::Pass } else { fail("not 0") };
+        let config = Config { shrink_time: Duration::from_secs(3), ..Config::default() };
+        let report = check(&mut Property { params: params.clone(), body }, &Saved::new("p"), &config, &clock);
+        let Verdict::Failed(found) = &report.verdict else { panic!("{report}") };
+        // Most of the time went to numbers that are 0 already, for which nothing runs.
+        assert!(!found.shrunk && found.shrink_runs < 1_000 && found.case.ends_with(", 0, 0]"), "{report}");
+        assert!((3_000..3_100).contains(&ticks.get()), "{}", ticks.get());
+
+        // The simplest case fails: there is nothing to shrink.
+        let mut test = Property { params, body: |_: &[Value]| fail("always") };
+        let report = check(&mut test, &Saved::new("p"), &config, &still);
+        assert!(matches!(&report.verdict, Verdict::Failed(found) if found.shrunk && found.shrink_runs == 0), "{report}");
+    }
+
+    #[test]
+    fn every_run_has_the_same_cases_and_another_seed_or_property_others() {
+        let cases = |name: &str, seed: u64| {
+            let mut cases = Vec::new();
+            let mut test = property(Shape::I64, |x| {
+                cases.push(x);
+                Outcome::Pass
+            });
+            check(&mut test, &Saved::new(name), &Config { seed, ..Config::default() }, &still);
+            drop(test);
+            cases
+        };
+        let usual = cases("a::p", Config::default().seed);
+        assert_eq!(cases("a::p", 0), usual);
+        assert_ne!(cases("a::p", 1), usual);
+        assert_ne!(cases("a::q", 0), usual);
+        // Pinned: a change here changes the cases of every property of every user.
+        assert_eq!(hash("a::p"), 0x1905_AD82_DCFB_1448);
     }
 }

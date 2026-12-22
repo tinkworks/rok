@@ -24,14 +24,18 @@ impl<M: Machine> Test for Model<M> {
     fn run(&mut self, source: &mut Source<'_>) -> Result<Outcome, Undrawable> {
         self.machine.start();
         let mut outcome = Outcome::Skip;
-        source.list(|s| {
+        let drawn = source.list(|s| {
             let (operation, args) = draw_variant(&self.operations, s)?;
             match self.machine.step(operation, &args) {
                 Outcome::Skip => {}
                 step => outcome = step,
             }
             Ok(!matches!(outcome, Outcome::Fail(_)))
-        })?;
+        });
+        // A step that failed counts, whatever became of the tape after it.
+        if !matches!(outcome, Outcome::Fail(_)) {
+            drawn?;
+        }
         Ok(outcome)
     }
 

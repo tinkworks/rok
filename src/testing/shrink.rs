@@ -37,6 +37,9 @@ impl Shrinker<'_> {
     /// but not until they are stuck: those can lower two numbers in turn by a little for ever, where a slow step lowers
     /// both at once.
     pub(super) fn shrink(&mut self) -> Result<(), Spent> {
+        if choices(&self.best).all(|(_, v)| v == 0) {
+            return Ok(());
+        }
         loop {
             let before = self.best.clone();
             self.empty_groups()?;
@@ -60,14 +63,20 @@ impl Shrinker<'_> {
         }
     }
 
+    /// Every loop asks, also where it finds nothing to try: that takes long too on a large tape.
+    fn in_time(&self) -> Result<(), Spent> {
+        if (self.clock)() >= self.deadline { Err(Spent) } else { Ok(()) }
+    }
+
     /// Runs `tape` and keeps it if it is simpler and fails at the same place.
     fn attempt(&mut self, tape: &[Entry]) -> Result<bool, Spent> {
+        self.in_time()?;
         let mut hasher = DefaultHasher::new();
         tape.hash(&mut hasher);
         if !self.tried.insert(hasher.finish()) {
             return Ok(false);
         }
-        if self.runs >= self.max_runs || (self.clock)() >= self.deadline {
+        if self.runs >= self.max_runs {
             return Err(Spent);
         }
         self.runs += 1;
@@ -86,6 +95,7 @@ impl Shrinker<'_> {
     fn empty_groups(&mut self) -> Result<(), Spent> {
         let mut at = 0;
         while at < self.best.len() {
+            self.in_time()?;
             if matches!(self.best[at], Entry::Value | Entry::Item) {
                 let inside = at + 1..group_end(&self.best, at) - 1;
                 if choices(&self.best[inside.clone()]).any(|(_, v)| v > 0) {
@@ -101,6 +111,7 @@ impl Shrinker<'_> {
     fn delete_items(&mut self) -> Result<(), Spent> {
         let mut at = 0;
         while at < self.best.len() {
+            self.in_time()?;
             let mut chunk = items(&self.best, at).len();
             while chunk > 0 {
                 let mut from = 0;
@@ -179,6 +190,7 @@ impl Shrinker<'_> {
     fn exchange_near(&mut self) -> Result<(), Spent> {
         let mut nth = 0;
         loop {
+            self.in_time()?;
             let pair: Vec<(usize, u64)> = amounts(&self.best).skip(nth).take(2).collect();
             let [(a, high), (b, low)] = pair[..] else { return Ok(()) };
             if high > low
@@ -202,6 +214,7 @@ impl Shrinker<'_> {
             let values: Vec<u64> = numbers(tape).map(|(_, v)| v).collect();
             lower.iter().map(|nth| values.get(*nth).copied().unwrap_or(0)).min().unwrap_or(0)
         };
+        self.in_time()?;
         let mut by = lowest(&self.best);
         while by > 0 {
             // Twice, for what halving rounds off. More often could be one step for each multiple of `by`.
@@ -241,6 +254,7 @@ impl Shrinker<'_> {
     fn sort_items(&mut self) -> Result<(), Spent> {
         let mut at = 0;
         while at < self.best.len() {
+            self.in_time()?;
             let mut nth = 1;
             while let Some([a, b]) = items(&self.best, at).get(nth - 1..=nth) {
                 let (first, second) = (&self.best[a.clone()], &self.best[b.clone()]);
@@ -257,6 +271,7 @@ impl Shrinker<'_> {
     fn join_lists(&mut self) -> Result<(), Spent> {
         let mut at = 0;
         while at < self.best.len() {
+            self.in_time()?;
             let mut nth = 1;
             while let Some([a, b]) = items(&self.best, at).get(nth - 1..=nth) {
                 // An item is `[1 (…)]`: its value opens two entries after its start.

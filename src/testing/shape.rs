@@ -203,6 +203,20 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_any_depth_can_have_items() {
+        fn deepest(value: &Value) -> usize {
+            if let Value::Many(items) = value { 1 + items.iter().map(deepest).max().unwrap_or(0) } else { 0 }
+        }
+        for depth in [2, 5, 8] {
+            let shape = (0..depth).fold(Shape::Bool, |item, _| Shape::Slice(Box::new(item)));
+            // An item in the innermost list, and not only the lists.
+            let full =
+                drawn(&shape, 1_000).iter().filter(|v| shape.show(v).contains('e')).inspect(|v| assert_eq!(deepest(v), depth)).count();
+            assert!(full >= 20, "{full} at depth {depth}");
+        }
+    }
+
+    #[test]
     fn values_print_as_rok_writes_them() {
         let point = Shape::Struct {
             name: "P".into(),

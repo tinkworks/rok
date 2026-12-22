@@ -1,31 +1,45 @@
 //! The failures saved for one property: a text file that people read and `rok test` replays first.
 //!
 //! An entry has the case as text beside the choices it came from. The choices are what is replayed, and the text
-//! says whether they still give the same case after the property's types changed.
+//! says whether they still give the same case after the property's types changed. A hash of both tells that from an
+//! entry that was damaged.
+//!
+//! The file is in Git, so it is the same whoever finds a failure and when: entries are sorted, nothing in one
+//! depends on the run, and comments stay.
 
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::cell::RefCell;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::Failure;
 use super::run::Found;
 use super::tape;
+use super::{Failure, hash};
 
 const FIRST_LINE: &str = "rok saved failures 1";
+
+/// The folder beside the project file that has all saved failures.
+pub const DIR: &str = "rok-failures";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
     /// The property's full name, such as `bank::transfer_keeps_total`.
     pub property: String,
+    /// Sorted by their case, unless someone moved them.
     pub entries: Vec<Entry>,
+    /// Comments up to the property's name, and those after the last failure.
+    top: Vec<String>,
+    bottom: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub case: String,
     pub failure: Failure,
-    pub seed: u64,
     pub tape: Vec<tape::Entry>,
+    /// The comments above it, each with its `#`.
+    comments: Vec<String>,
 }
 
 /// Why a file can't be used, and the line. Its failures weren't replayed then, so this must not pass as a success.
@@ -35,33 +49,61 @@ pub struct Unreadable {
     pub why: &'static str,
 }
 
+impl Entry {
+    /// Of what is replayed. The failure's text may be edited: it is only for people.
+    fn hash(&self) -> String {
+        format!("{:016x}", hash(&format!("{}\n{}", escape(&self.case), tape::to_text(&self.tape))))
+    }
+}
+
 impl Saved {
     pub fn new(property: &str) -> Self {
-        Self { property: property.to_owned(), entries: Vec::new() }
+        Self { property: property.to_owned(), entries: Vec::new(), top: Vec::new(), bottom: Vec::new() }
     }
 
-    /// Adds a failure, unless the same case is there.
-    pub fn add(&mut self, found: &Found, seed: u64) {
-        if self.entries.iter().any(|e| e.case == found.case && tape::to_text(&e.tape) == tape::to_text(&found.tape)) {
+    /// Where the failures of `property` are, in the project in the folder `project`. With `.txt`, because a property
+    /// `bank::o` would else have a file `bank.o`, which many projects tell Git to ignore.
+    pub fn path(project: &Path, property: &str) -> PathBuf {
+        project.join(DIR).join(file_stem(property) + ".txt")
+    }
+
+    /// Adds a failure at its place in the order, unless the same case is there.
+    pub fn add(&mut self, found: &Found) {
+        let key = |case: &str, tape: &[tape::Entry]| (case.to_owned(), tape::to_text(tape));
+        let new = key(&found.case, &found.tape);
+        if self.entries.iter().any(|e| key(&e.case, &e.tape) == new) {
             return;
         }
-        self.entries.push(Entry { case: found.case.clone(), failure: found.failure.clone(), seed, tape: found.tape.clone() });
+        let at = self.entries.iter().position(|e| key(&e.case, &e.tape) > new).unwrap_or(self.entries.len());
+        let (case, failure, tape) = (found.case.clone(), found.failure.clone(), found.tape.clone());
+        self.entries.insert(at, Entry { case, failure, tape, comments: Vec::new() });
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = format!("{FIRST_LINE}\nproperty {}\n", escape(&self.property));
+        let comments = |lines: &[String]| lines.iter().fold(String::new(), |out, line| out + line + "\n");
+        let mut out = format!("{FIRST_LINE}\n{}property {}\n", comments(&self.top), escape(&self.property));
         for entry in &self.entries {
             let Failure { place, message } = &entry.failure;
             let (case, place, message) = (escape(&entry.case), escape(place), escape(message));
-            let (seed, tape) = (entry.seed, tape::to_text(&entry.tape));
-            out += &format!("\ncase {case}\nfailed {message}\nat {place}\nseed {seed}\nchoices {tape}\n");
+            let (above, tape, hash) = (comments(&entry.comments), tape::to_text(&entry.tape), entry.hash());
+            out += &format!("\n{above}case {case}\nfailed {message}\nat {place}\nchoices {tape}\nhash {hash}\n");
+        }
+        if !self.bottom.is_empty() {
+            out += &format!("\n{}", comments(&self.bottom));
         }
         out
     }
 
-    /// Reads what `to_text` wrote for `property`. Blank lines and those that start with `#` don't count.
+    /// Reads what `to_text` wrote for `property`. Blank lines don't count, and lines that start with `#` are comments.
     pub fn from_text(property: &str, text: &str) -> Result<Self, Unreadable> {
-        let mut lines = text.lines().enumerate().map(|(i, l)| (i + 1, l.trim_end())).filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+        // Those since the last failure.
+        let comments = RefCell::new(Vec::new());
+        let mut lines = text.lines().enumerate().map(|(i, l)| (i + 1, l.trim_end())).filter(|(_, l)| {
+            if l.starts_with('#') {
+                comments.borrow_mut().push((*l).to_owned());
+            }
+            !l.is_empty() && !l.starts_with('#')
+        });
         let end = text.lines().count();
         if lines.next().is_none_or(|(_, l)| l != FIRST_LINE) {
             return Err(Unreadable { line: 1, why: "not a file of saved failures that this version of rok reads" });
@@ -76,16 +118,21 @@ impl Saved {
             return Err(Unreadable { line, why: "the failures of another property" });
         }
         let mut saved = Self::new(property);
+        saved.top = comments.take();
         while let Some(first) = lines.next() {
             let (_, case) = field(Some(first), "case")?;
             let (_, message) = field(lines.next(), "failed")?;
             let (_, place) = field(lines.next(), "at")?;
-            let (line, seed) = field(lines.next(), "seed")?;
-            let seed = seed.parse().map_err(|_| Unreadable { line, why: "not a seed" })?;
             let (line, choices) = field(lines.next(), "choices")?;
             let tape = tape::from_text(&choices).ok_or(Unreadable { line, why: "not a list of choices" })?;
-            saved.entries.push(Entry { case, failure: Failure { place, message }, seed, tape });
+            let (line, hash) = field(lines.next(), "hash")?;
+            let entry = Entry { case, failure: Failure { place, message }, tape, comments: comments.take() };
+            if hash != entry.hash() {
+                return Err(Unreadable { line, why: "the case or its choices were changed after they were saved" });
+            }
+            saved.entries.push(entry);
         }
+        saved.bottom = comments.take();
         Ok(saved)
     }
 
@@ -99,17 +146,36 @@ impl Saved {
         }
     }
 
-    /// Writes the file whole: a run that is killed leaves the old one. Of two runs at once, the last one wins.
+    /// Writes the file whole: a run that is killed leaves the old one. Of two runs of one property at once, the last
+    /// one wins; the next run finds the other's failure again, as it has the same cases.
     pub fn store(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        let written = fs::write(&temporary, self.to_text()).and_then(|()| fs::rename(&temporary, path));
+        let (temporary, mut file) = create_temporary(path)?;
+        let written = file.write_all(self.to_text().as_bytes());
+        drop(file);
+        let written = written.and_then(|()| fs::rename(&temporary, path));
         if written.is_err() {
             let _ = fs::remove_file(&temporary);
         }
         written
+    }
+}
+
+/// A new file beside `path` that no other writer has: not another thread, nor another process, also one with the
+/// same number in another container.
+fn create_temporary(path: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{nth}.tmp", std::process::id()));
+        let temporary = PathBuf::from(name);
+        match File::create_new(&temporary) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            created => return created.map(|file| (temporary, file)),
+        }
     }
 }
 
@@ -175,15 +241,15 @@ mod tests {
         let entry = |case: &str, message: &str, choices: &str| Entry {
             case: case.into(),
             failure: Failure { place: "bank.rok:12".into(), message: message.into() },
-            seed: 7,
             tape: tape::from_text(choices).unwrap(),
+            comments: Vec::new(),
         };
         Saved {
-            property: "bank::keeps_total".into(),
             entries: vec![
                 entry("from = Account { balance: 0 }, amount = 1", "assertion failed: total == before", "((0 0)) (1)"),
                 entry("", " two\nlines \\n\r\u{85}# ", ""),
             ],
+            ..Saved::new("bank::keeps_total")
         }
     }
 
@@ -193,12 +259,50 @@ mod tests {
         let text = saved.to_text();
         assert!(text.starts_with(
             "rok saved failures 1\nproperty bank::keeps_total\n\ncase from = Account { balance: 0 }, amount = 1\n\
-             failed assertion failed: total == before\nat bank.rok:12\nseed 7\nchoices ((0 0)) (1)\n"
+             failed assertion failed: total == before\nat bank.rok:12\nchoices ((0 0)) (1)\nhash 2135f037af1e8e6f\n"
         ));
         assert_eq!(Saved::from_text(&saved.property, &text), Ok(saved.clone()));
         // As an editor or Git on Windows may leave it.
-        let edited = format!("# why\n{}\n", text.replace('\n', "\r\n"));
+        let edited = format!("{}\n", text.replace('\n', "\r\n"));
         assert_eq!(Saved::from_text(&saved.property, &edited), Ok(saved));
+    }
+
+    fn found(case: &str, choices: &str) -> Found {
+        let failure = Failure { place: "p.rok:1".into(), message: "wrong".into() };
+        let tape = tape::from_text(choices).unwrap();
+        Found { case: case.into(), failure, tape, saved: None, shrink_runs: 0, shrunk: true }
+    }
+
+    #[test]
+    fn the_order_of_finding_failures_leaves_no_trace() {
+        let all = [found("a = 1", "(1)"), found("a = 2", "(2)"), found("a = 3", "(3)")];
+        let text = |order: [usize; 5]| {
+            let mut saved = Saved::new("p");
+            for nth in order {
+                saved.add(&all[nth]);
+            }
+            saved.to_text()
+        };
+        assert_eq!(text([0, 1, 2, 0, 1]), text([2, 1, 0, 0, 2]));
+        assert_eq!(text([0, 1, 2, 0, 1]).matches("case").count(), 3);
+    }
+
+    #[test]
+    fn adding_a_failure_changes_nothing_else_in_the_file() {
+        let mut saved = Saved::new("p");
+        saved.add(&found("a = 1", "(1)"));
+        saved.add(&found("a = 3", "(3)"));
+        let text = saved.to_text();
+        let text = text.replacen("property", "# From the old bank.\nproperty", 1).replacen("case a = 3", "# See #12.\ncase a = 3", 1);
+        let text = text.replacen("failed wrong", "failed in a way we explain here", 1) + "\n# The end.\n";
+        let mut saved = Saved::from_text("p", &text).unwrap();
+        assert_eq!(saved.to_text(), text);
+        saved.add(&found("a = 2", "(2)"));
+        let new = "case a = 2\nfailed wrong\nat p.rok:1\nchoices (2)\nhash ";
+        let with = saved.to_text();
+        let (before, after) = with.split_once(new).unwrap();
+        // The rest of the hash's line, and the blank one.
+        assert_eq!(format!("{before}{}", &after[18..]), text);
     }
 
     #[test]
@@ -209,19 +313,22 @@ mod tests {
             ("failures 1", "failures 2", 1),
             ("bank::", "shop::", 2),
             ("case from", "cases from", 4),
-            ("seed 7", "seed -7", 7),
-            ("(1)", "(1", 8),
+            ("(1)", "(1", 7),
+            // Still choices, but not the ones that were saved.
+            ("(1)", "(2)", 8),
+            ("choices ((0 0)) (1)", "choices ((0 0))", 8),
+            ("amount = 1", "amount = 2", 8),
+            ("hash ", "hash 0", 8),
             ("\nat bank.rok:12", "", 6),
             ("failed assertion", "failed \\q", 5),
         ] {
             assert_eq!(read(&text.replacen(from, to, 1)), Err(line), "{from}");
         }
         assert_eq!(read(""), Err(1));
-        // Cut anywhere, it is an error or has whole cases. The choices of the last can be cut short: the text of its
-        // case says so when it is replayed.
+        // Cut anywhere, it is an error or has whole failures.
         for cut in (0..text.len()).filter(|i| text.is_char_boundary(*i)) {
             if let Ok(saved) = read(&text[..cut]) {
-                assert!(saved.entries.iter().zip(&sample().entries).all(|(a, b)| a.case == b.case && a.failure == b.failure), "{cut}");
+                assert!(sample().entries.starts_with(&saved.entries), "{cut}");
             }
         }
     }
@@ -236,5 +343,6 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "{stems:?}");
         assert_eq!(file_stem("bank::keeps_total"), "bank.keeps_total");
         assert_eq!(file_stem("bank::keepsTotal"), "bank.keeps=t=otal");
+        assert_eq!(Saved::path(Path::new("shop"), "bank::o"), Path::new("shop").join("rok-failures").join("bank.o.txt"));
     }
 }

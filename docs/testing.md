@@ -4,7 +4,15 @@
 `src/testing/` holds the part that doesn't need that: an engine that finds a failing case, shrinks it and saves
 it. The model for it is tear [O10] in [inspiration.md](inspiration.md): the ideas, not its code.
 
-**Open** marks what the owner decides. Everything under Syntax is open.
+The owner decided on 2026-12-21:
+
+- **`property` is a keyword of its own:** `property name(…) requires …`. That `model` works the same way is our
+  reading.
+- **Saved failures stay in the project for good:** a readable file in `rok-failures/`, committed, kept until
+  someone deletes it.
+- **Each run has the same inputs, and a nightly search has others.**
+
+**Open** marks what is still to decide.
 
 ## The engine
 
@@ -20,7 +28,8 @@ are the two kinds. The body of a `Property` is a Rust closure for now; later it 
 - **Edge cases** are in how a choice is picked, not in what it means: small numbers, the lowest and highest,
   those around a power of two, and numbers the case already has, for bugs that need two equal ones. The first
   case is the simplest there is. Lists grow with the case's number, to 64 items at most.
-- **Limits.** A tape has at most 16,384 entries, so a type such as `[i64; 1000000]` is reported as too large.
+- **Limits.** A tape has at most 16,384 choices and starts of groups, so a type such as `[i64; 1000000]` is reported
+  as too large. Ending a group or a list is always possible: a case that fails as the tape gets full has failed.
 
 ### Shrinking
 
@@ -30,7 +39,7 @@ equal numbers together, change two near ones with the same sum or difference, so
 exchange two numbers, delete two items, and delete an item while lowering a number by one.
 
 - **It ends.** Every accepted step is simpler, and no tape runs twice. It also stops at a number of runs and at a
-  time; the report then says that a simpler case may exist.
+  time; the report then says that a simpler case may exist. A single run of the test isn't cut short.
 - **It is stable.** The same seed gives the same result, unless the time limit stops it.
 - **It stays at one bug.** A step counts only if the case fails at the same place: a file and line, without values.
 
@@ -39,30 +48,38 @@ with 1,000 seeds each and up to 1,000 cases a seed. On an Apple M3 Max on 2026-1
 `cargo test --release planted_table -- --ignored --nocapture`:
 
 - **The 21 bugs the steps were chosen with,** 17 properties and 4 models: 20 were found with every seed and one with
-  992 of 1,000. Each one found was shrunk to the simplest case. That took 10 to 458 runs of the test at the median,
-  and 971 at most. This says that the steps work, not how they do on other bugs.
+  988 of 1,000. Each one found was shrunk to the simplest case. That took 10 to 472 runs of the test at the median,
+  and 968 at most. This says that the steps work, not how they do on other bugs.
 - **9 bugs written afterwards,** for which no step was added or changed. They showed that quick steps could keep
   slow ones from running for ever; that was fixed, and this is the result with the fix:
 
 | Planted bug | Found, of 1,000 | Shrunk to the simplest | Runs to shrink: median | most |
 |---|---|---|---|---|
-| not its own reverse | 1000 | 1000 | 18 | 83 |
-| five different in lists | 1000 | 1000 | 315 | 530 |
-| two small sums that wrap | 1000 | 513 | 218 | 4097 |
-| two that point at each other | 1000 | 170 | 174 | 636 |
+| not its own reverse | 1000 | 1000 | 19 | 88 |
+| five different in lists | 1000 | 1000 | 313 | 537 |
+| two small sums that wrap | 1000 | 510 | 212 | 958 |
+| two that point at each other | 1000 | 154 | 180 | 636 |
 | close but not equal | 1000 | 1000 | 65 | 325 |
-| a product above a limit | 1000 | 706 | 107 | 198 |
-| a missing value before one | 1000 | 1000 | 18 | 38 |
-| a transfer to itself | 1000 | 731 | 165 | 377 |
-| a cache that forgets a use | 1000 | 1000 | 259 | 402 |
+| a product above a limit | 1000 | 732 | 102 | 198 |
+| a missing value before one | 1000 | 1000 | 18 | 35 |
+| a transfer to itself | 1000 | 733 | 169 | 412 |
+| a cache that forgets a use | 1000 | 1000 | 254 | 415 |
 
-Where it misses, no single step leads on. The result is still small: `[0, 0, 3, 2]` for `[1, 0]`, `a = 11, b = 91` for
-`a = 1, b = 1001`, and `deposit(1, 1); transfer(1, 1, 1)` for the same with account 0.
+Where it misses, no single step leads on. In these the result is still small: `[0, 0, 3, 2]` for `[1, 0]`,
+`a = 16, b = 63` for `a = 1, b = 1001`, and `deposit(1, 1); transfer(1, 1, 1)` for the same with account 0. A number
+that must leave a certain remainder can stay large: steps go by powers of two and multiples of 2 to 8, so
+`a > 100 && a % 37 == 5` rarely ends at 116.
 
 ### A run
 
 Saved failures run first. If one still fails, that is the result. Otherwise new cases run until one fails, enough
-passed, or the time is up. The report always has the seed; the same seed gives the same cases.
+passed, or the time is up.
+
+**The inputs** come from the property's name and a seed. An ordinary run has seed 0, so its cases depend only on the
+source: an unrelated change can't turn CI red, and mek can reuse the result. Only the time limit can end two runs at
+different cases. The nightly search runs the same tests with another seed each night, such as the date, and saves what
+it finds in the same files, so that ordinary runs have it from then on. The report always has the seed, which repeats
+that night's cases. `rok test` needs a flag for it, and CI a scheduled job, once there is a `rok test`.
 
 A run that tested nothing is never a pass. These have their own results:
 
@@ -105,7 +122,7 @@ it removes items of any list. A failing case reads `push(0); push(1); get(1)`.
 
 ### Saved failures
 
-One text file for each property:
+One text file for each property, `rok-failures/` beside the project file and in it `shop.total_is_small.txt`:
 
 ```text
 rok saved failures 1
@@ -114,40 +131,36 @@ property shop::total_is_small
 case prices = [1001]
 failed the total is 1001
 at shop.rok:3
-seed 0
 choices ([1 (1001 0)] [0])
+hash 3ea939534009ff0d
 ```
 
 `choices` is what runs again, and `case` is the check on it. If the types changed so that the choices give another
 case, the entry is **stale**: the case it gives now still runs, and a failure of it is a new failure, but a pass
 isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` here, keeps the entry valid.
 
-A failure that passes now stays in the file and keeps running. A file that can't be read is an error, because its
-failures didn't run. File names are different for any two properties, also where `A` and `a` are the same name.
-
-**Open: where the files are.**
-
-1. **`rok-failures/` beside the project file, in Git** (recommended). A colleague and CI replay what one person
-   found, and a fixed bug stays tested. It adds files to commits.
-2. In the build folder, ignored by Git. Nothing to commit, but each worktree and CI starts without them.
-3. In the shared cache. All worktrees of one machine have them, but the cache is swept, and CI has none.
-
-**Open: whether a fixed failure is removed.** Recommended: it stays until someone deletes it, as a regression test.
+- **Nothing is removed.** A failure that passes now stays and keeps running, as a regression test. To remove one, delete
+  its lines or the file.
+- **A damaged file is an error,** because its failures didn't run. `hash` covers `case` and `choices`, so an entry
+  that was cut short or edited isn't taken for one whose types changed. `failed` and `at` may be edited.
+- **It is stable.** Failures are sorted by case, and nothing in one depends on the run or the seed, so the file is the
+  same in whatever order they are found. Adding one changes no other line, and comments (`#`) stay.
+- **It merges.** Git merges two failures added at different places by itself. At one place it reports a conflict,
+  where keeping both sides is right. `rok-failures/* merge=union` in `.gitattributes` does that by itself.
+- **Several writers:** each writes its own temporary file and renames it, so a file is always whole. Of two runs of one
+  property at once, the last one's file stays, and the next run finds the other's failure again.
+- **File names** are different for any two properties, also where `A` and `a` are the same name. They end in `.txt`,
+  because many projects tell Git to ignore names such as `bank.o`. A property that is renamed leaves its file
+  behind; `rok test` must report a file that belongs to no property.
 
 **Open: the defaults.** `Config` has proposals: 1,000 cases, 5 s a property, 10 skips for each pass, and 10,000 runs
 or 5 s to shrink.
 
-**Open: the seed.** Recommended: made from the property's name, so that a run depends only on the source and mek
-can reuse its result, with `--seed random` for a search. A new seed each time finds more over the weeks, but an
-unrelated change can then turn CI red.
-
 ## Syntax
 
-Two alternatives, on paper only. In both, a parameter's type says how its values are made, `requires` filters
-them, and a test fails if its value is `false` or a check in it fails. Nothing in a test is compiled outside
-`rok test`. Both need calls to functions that rok doesn't have yet, such as `len`.
-
-### A: `property` and `model` are items (recommended)
+On paper only: it needs the parser, and calls to functions that rok doesn't have yet, such as `len`. A parameter's
+type says how its values are made, `requires` filters them, and a test fails if its value is `false` or a check in it
+fails. Nothing in a test is compiled outside `rok test`.
 
 ```rust
 property division_and_rest(a: i64, b: i64)
@@ -176,51 +189,19 @@ model queue_is_a_list {
 The fields are made anew for each case. `check` runs after every operation, and an `op` without a value only has to
 get through.
 
-- **For:** it reads as what it is, and there is one way to write it. `requires` is the clause of #18, in the same
-  place. The compiler knows a test from its first word, so a build skips it without looking inside.
-- **Against:** new syntax for the parser, `rok fmt` and editors.
-- **`property`, `model`, `op` and `check` stay ordinary names elsewhere.** They mean this only where an item, or a
-  part of a model, starts. Only `fn` and `struct` can stand there today, so no program changes its meaning; `model` in
-  particular is too common a name to take.
+- `requires` is the clause of #18, in the same place. The compiler knows a test from its first word, so a build skips
+  it without looking inside.
+- **`property`, `model`, `op` and `check` stay ordinary names elsewhere** (our reading). They are keywords only where
+  an item, or a part of a model, starts. Only `fn` and `struct` can stand there today, so no program changes its
+  meaning; `model` in particular is too common a name to take.
 - The parser cuts a file into pieces at lines that start with `fn` or `struct` ([syntax.md](syntax.md)). A model
   has `op` and not `fn` inside, so no cut falls in one.
 
-### B: marked functions
-
-```rust
-#[property]
-fn division_and_rest(a: i64, b: i64) -> bool
-    requires b != 0 && !(b == -1 && a < -9223372036854775807)
-{
-    a / b * b + a % b == a
-}
-
-#[model]
-struct QueueIsAList { real: Queue, reference: List }
-
-#[start(QueueIsAList)]
-fn start() -> QueueIsAList { QueueIsAList { real: queue_new(), reference: list_new() } }
-
-#[op(QueueIsAList)]
-fn push(m: &mut QueueIsAList, x: i64) -> bool requires m.reference.len < 4 {
-    queue_push(&mut m.real, x);
-    list_push(&mut m.reference, x);
-    true
-}
-```
-
-- **For:** familiar from Rust and tear. A test is a function, so tools that know functions know tests, and one test
-  can call another.
-- **Against:** rok has no attributes, so this adds a general feature for one use. A model is spread over functions
-  that only a name ties together, and a misspelled one is an operation that silently never runs.
-
-**Recommendation: A.** The owner asked for tests the compiler understands and for one way to write things, and a model
-is much shorter in A. If attributes come for another reason, B's `property` is still not needed.
-
 ## Next
 
-1. The parser and `rok fmt` for the chosen syntax, and the checker's types turned into shapes.
-2. `rok test` itself: the compiled property as the body, in a child process, and `--seed` and `--json`.
+1. The parser and `rok fmt` for this syntax, and the checker's types turned into shapes.
+2. `rok test` itself: the compiled property as the body, in a child process, `--json`, and the seed for the
+   nightly search.
 3. `requires` and `ensures` of functions as checks (#18).
 4. Literals of the property and of what it calls as edge cases: `x == 123456` is out of reach for random numbers.
 5. A fake clock through capabilities, and tasks run in many orders, once rok has them.

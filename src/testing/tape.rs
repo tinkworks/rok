@@ -8,11 +8,15 @@ use std::fmt::Write as _;
 
 use super::Undrawable;
 
-/// The most entries on one tape. It bounds the memory and the time of a case.
+/// The most entries on one tape, without the [`Entry::Close`]s: a group that was opened can always be closed. It
+/// bounds the memory and the time of a case.
 pub const LIMIT: usize = 16_384;
 
 /// The most items in one list.
 pub const LONGEST: u64 = 64;
+
+/// What the end of a list takes, `[0]`. A list has room for it from its start, so ending one never fails.
+const END: usize = 2;
 
 /// How deep values may nest, so that a chain of types can't overflow the stack.
 const DEEPEST: usize = 200;
@@ -77,6 +81,7 @@ pub fn to_text(tape: &[Entry]) -> String {
 pub fn from_text(text: &str) -> Option<Vec<Entry>> {
     let mut tape = Vec::new();
     let mut opened = Vec::new();
+    let mut closed = 0;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let mut taken = c.len_utf8();
@@ -95,13 +100,14 @@ pub fn from_text(text: &str) -> Option<Vec<Entry>> {
                     return None;
                 }
                 tape.push(Entry::Close);
+                closed += 1;
             }
             _ => {
                 taken = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
                 tape.push(Entry::Choice(rest[..taken].parse().ok()?));
             }
         }
-        if tape.len() > LIMIT {
+        if tape.len() - closed > LIMIT {
             return None;
         }
         rest = &rest[taken..];
@@ -162,6 +168,8 @@ enum Input<'a> {
 pub struct Source<'a> {
     input: Input<'a>,
     record: Vec<Entry>,
+    /// How much of [`LIMIT`] is taken.
+    used: usize,
     depth: usize,
     lists: u32,
 }
@@ -179,7 +187,7 @@ impl<'a> Source<'a> {
     }
 
     fn new(input: Input<'a>) -> Self {
-        Self { input, record: Vec::new(), depth: 0, lists: 0 }
+        Self { input, record: Vec::new(), used: 0, depth: 0, lists: 0 }
     }
 
     /// The choices given so far, each within its maximum.
@@ -188,10 +196,18 @@ impl<'a> Source<'a> {
     }
 
     fn push(&mut self, entry: Entry) -> Result<(), Undrawable> {
-        if self.record.len() >= LIMIT {
-            return Err(Undrawable::TooLarge);
+        if entry != Entry::Close {
+            self.take(1)?;
         }
         self.record.push(entry);
+        Ok(())
+    }
+
+    fn take(&mut self, entries: usize) -> Result<(), Undrawable> {
+        if LIMIT - self.used < entries {
+            return Err(Undrawable::TooLarge);
+        }
+        self.used += entries;
         Ok(())
     }
 
@@ -242,9 +258,9 @@ impl<'a> Source<'a> {
     /// Draws items until `item` returns false or the list ends: at most [`LONGEST`].
     pub fn list(&mut self, mut item: impl FnMut(&mut Self) -> Result<bool, Undrawable>) -> Result<(), Undrawable> {
         let target = match &mut self.input {
-            // A list in a list is shorter, or a case would have thousands of items.
+            // A list in a list is shorter, or a case would have thousands of items. But it can always have one.
             Input::Random { rng, size, .. } => {
-                let most = *size >> self.lists.saturating_mul(2).min(63);
+                let most = (*size >> self.lists.saturating_mul(2).min(63)).max(1.min(*size));
                 let most = if rng.up_to(1) == 0 { most.min(4) } else { most };
                 rng.up_to(most)
             }
@@ -252,10 +268,16 @@ impl<'a> Source<'a> {
         };
         self.lists += 1;
         self.value(|s| {
+            s.take(END)?;
             for i in 0..=LONGEST {
+                s.used -= END;
                 let go_on = s.group(Entry::Item, |s| {
                     let more = s.choose(Entry::Choice, u64::from(i < LONGEST), |_, _| u64::from(i < target))?;
-                    if more == 1 { item(s) } else { Ok(false) }
+                    if more == 0 {
+                        return Ok(false);
+                    }
+                    s.take(END)?;
+                    item(s)
                 })?;
                 if !go_on {
                     break;

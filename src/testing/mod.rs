@@ -44,6 +44,11 @@ pub enum Undrawable {
     NoValue,
 }
 
+/// FNV-1a: the same on every machine and in every version, which seeds and saved failures need.
+fn hash(text: &str) -> u64 {
+    text.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3))
+}
+
 /// Something to test, driven by choices.
 pub trait Test {
     /// Draws a case from `source` and runs it. The same choices must give the same case and the same outcome.
