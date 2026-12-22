@@ -3,7 +3,7 @@
 MIR is the form of a function between the type checker (#5) and whatever runs it: a back end (#6), or the
 interpreter that runs plugins and compile-time functions (#16, #31). `src/mir/` holds the data, a builder, a
 validator, a text form, the interpreter and the stored bytes. `src/lower/` makes it from the typed
-body. Borrow checking is the next step of #5.
+body. Borrow checking ([borrow.md](borrow.md)) runs before lowering.
 
 ```text
 fn fib(_0: i64) -> i64 {

@@ -86,7 +86,7 @@ later without breaking a program). *(owner)* stands behind what design.md alread
 
 ### Missing values
 
-12. **`T?` is `none` or a `T`.** `?` binds last: `&User?` is a reference that may be missing, `&(User?)` one to a value that may be. *Ours; docs/borrow.md (#123) reads it so.* The type grammar gets parentheses.
+12. **`T?` is `none` or a `T`.** `?` binds last: `&User?` is a reference that may be missing, `&(User?)` one to a value that may be. *Ours; [borrow.md](borrow.md) reads it so.* The type grammar gets parentheses.
 13. **A `T` is accepted where a `T?` is wanted**, since nothing is lost, also between the arms of an `if`: `if c { user } else { none }` is a `User?`. `let x = none;` alone is an error that asks for a type. A `User` given to a generic's `x: T?` makes `T` a `User`. *Ours.*
 14. **`x else y`** is what `x` holds, or `y`, which runs only then. `y` may leave: `let user = find(id) else return;` (owner). It binds less than every
     operator but `=`, and to the right: `a else b else c`. `else` followed by `->` always starts the last arm of a `when`.
@@ -380,7 +380,7 @@ checking and lowering, E MIR, F `quick`, J tools. These are the ones this docume
 | E2 | Enum types, `T?`, `case`, `make`, `@`, `switch`; layouts, interpreter, generator | `mir/` | E1 (type arguments) |
 | F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
 | F2 | `case`, `make`, `switch` by comparisons, search and table | `quick/cases.rs`, `arm64/asm.rs` | E2 |
-| D3 | Borrow checking of arms and conditions, lowering of `when`. **Enums run** (#104) | `borrow/`, `lower/when.rs` | #123, B5, E2, F2 |
+| D3 | Borrow checking of arms and conditions, lowering of `when`. **Enums run** (#104) | `borrow/`, `lower/when.rs` | B5, E2, F2 |
 | D5 | `else`, `if let`, `throw`, `?`. **Missing values and failures run** (#106, #107) | `lower/{missing,throws}.rs`, `borrow/` | D4 (drops), B6, F1 |
 | J6 | Fixes, language server, debugger | `lsp/`, `debug/` | what each shows |
 
