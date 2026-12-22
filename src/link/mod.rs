@@ -1,10 +1,13 @@
 //! rok's own linker (#7): artifacts in, a signed executable out, without the system linker, and one
-//! function patched into an existing executable. `macho` is the only writer so far; `aarch64` fills in
-//! addresses and knows no file format. See docs/link.md.
+//! function patched into an existing executable. `macho` writes arm64 macOS and `elf` x86-64 and arm64
+//! Linux; `aarch64` fills in addresses and knows no file format. See docs/link.md.
 
 mod aarch64;
 mod bytes;
+pub mod elf;
+mod entitlements;
 mod file;
+mod libraries;
 mod macho;
 mod patch;
 mod sign;
@@ -16,7 +19,9 @@ use std::time::Duration;
 use crate::artifact::{ArtifactId, Artifacts, SymbolId};
 use crate::target::Target;
 
+pub use entitlements::{BadEntitlement, Entitlement, Entitlements};
 pub use file::write;
+pub use libraries::{Import, ImportKind, Libraries, Library, LibraryError};
 pub use patch::{Patch, PatchError, Relink};
 
 /// Room for functions that outgrow their place, unless a caller asks for another size.
@@ -33,6 +38,15 @@ pub struct Options<'a> {
     pub spare: u32,
     /// How many threads hash the pages. The output doesn't depend on it.
     pub threads: usize,
+}
+
+/// What a program takes from the system besides libSystem's functions, and what it asks to be allowed.
+#[derive(Clone, Debug, Default)]
+pub struct System {
+    /// What the libraries of its imports have. A symbol of libSystem that isn't listed is taken for a function; one of
+    /// another library has to be listed.
+    pub libraries: Libraries,
+    pub entitlements: Entitlements,
 }
 
 /// How long each part of a link took.
@@ -66,7 +80,18 @@ impl Image {
     /// holds what, on other artifacts and names, or on the order things were made in. So a caller gives the
     /// definitions' order, whatever order they were compiled in. A constant that comes up again is left out.
     pub fn link(stores: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Result<(Self, Times), LinkError> {
-        let (bytes, mut times) = macho::build(stores, ids, options)?;
+        Self::link_with(stores, ids, options, &System::default())
+    }
+
+    /// `link`, for a program that imports data or from other libraries, or has entitlements. The bytes depend on
+    /// what it uses of `system`'s libraries, not on what else those list.
+    pub fn link_with(
+        stores: &[&Artifacts],
+        ids: &[ArtifactId],
+        options: &Options<'_>,
+        system: &System,
+    ) -> Result<(Self, Times), LinkError> {
+        let (bytes, mut times) = macho::build(stores, ids, options, system)?;
         let start = std::time::Instant::now();
         let target = stores.first().ok_or(LinkError::NoArtifact)?.target();
         let image = Self::parse(target, bytes).map_err(LinkError::Broken)?;
@@ -88,7 +113,8 @@ impl Image {
 
     /// Replaces the functions and data named by the artifacts in `ids`, all of them or none, and signs the pages that
     /// changed. An error changes nothing. After `PatchError::Relink`, link everything instead; an edit that adds
-    /// a function always needs that today. `write` puts the result on disk.
+    /// a function always needs that today, and so does another entitlement, library or oldest system for an import that
+    /// is in the file: a patch doesn't see those. `write` puts the result on disk.
     pub fn patch(&mut self, stores: &[&Artifacts], ids: &[ArtifactId]) -> Result<Patch, PatchError> {
         patch::patch(self, stores, ids)
     }
@@ -134,6 +160,10 @@ pub enum LinkError {
         offset: u32,
         why: &'static str,
     },
+    /// The table doesn't have this import of this library.
+    NotListed(String),
+    /// More system libraries than the format can number: 240.
+    TooManyLibraries,
     /// More than the format's 32-bit offsets hold.
     TooLarge,
     /// The file just written doesn't read back: a bug in the linker.
@@ -151,6 +181,8 @@ impl fmt::Display for LinkError {
             Self::Duplicate(name) => write!(f, "`{name}` is defined twice"),
             Self::Alignment(name) => write!(f, "`{name}` asks for more alignment than a page"),
             Self::Relocation { of, offset, why } => write!(f, "relocation at byte {offset} of `{of}`: {why}"),
+            Self::NotListed(name) => write!(f, "`{name}` is not in the table of libraries"),
+            Self::TooManyLibraries => f.write_str("the program uses more than 240 system libraries"),
             Self::TooLarge => f.write_str("the executable is too large"),
             Self::Broken(why) => write!(f, "the linker wrote a file it can't read: {why}"),
         }
