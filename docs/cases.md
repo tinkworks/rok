@@ -1,7 +1,7 @@
 # rok: values with cases
 
-One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Nothing of it
-is built. They are one design because the compiler needs one thing for all of them: to know which case a value is in,
+One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Of it only the
+check that a `when` covers every case is built, and nothing calls it yet. They are one design because the compiler needs one thing for all of them: to know which case a value is in,
 branch on it, and use the parts of that case only there.
 
 ```rok
@@ -219,7 +219,7 @@ switches [C4]. So **the bound is a number of steps, not a time:** a step is one 
 split it into smaller ones". An `else` wouldn't help. It is the same on every machine, and it bounds the code that is made too, since the code follows the groups.
 
 The check is `src/check/cover.rs`; its times are in [bench/README.md](../bench/README.md#covering-a-when). Before it, a prototype, `bench/rules/cover.rs`, which counted
-fewer steps and did write out `|`, agreed with trying every value on 300,000 random `when`s, on what is missing and on which arms, and
+steps in another way and did write out `|`, agreed with trying every value on 300,000 random `when`s, on what is missing and on which arms, and
 patterns joined by `|`, never run. Best of 50, same machine, 2026-12-22 06:06 UTC, load 2 to 3:
 
 | `when` | Steps | Time |
@@ -234,7 +234,7 @@ patterns joined by `|`, never run. Best of 50, same machine, 2026-12-22 06:06 UT
 | made to be hard: `true \| false` in each of 16 parts | 524,285 | 26 ms |
 
 The compiler's check also gives reasons and the order to test in. It takes longer on ordinary `when`s, 281 to 287 µs for 1,000 cases, and about 3 ms to reach the limit of 100,000 steps. The last row
-is small there. Patterns with a variable on each side of `|`, in about 20 parts, still reach the limit.
+is small there. Where each side of `|` has a variable, each such part doubles the steps: 11 parts take 59,452, and 12 reach the limit.
 
 A `when` reads the signatures of the enums in it, never a body. So one definition is still checked by itself.
 

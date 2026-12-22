@@ -20,7 +20,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// Only looked up, never gone through, so no result depends on an order.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<IndexHasher>>;
 
-/// A fast hash of indices, which are all that the keys here are made of.
+/// A fast hash of indices. `known` also hashes numbers from the source; ones chosen to collide only make a
+/// `when` slower, and the limit on steps bounds that.
 #[derive(Default)]
 struct IndexHasher(u64);
 
@@ -187,7 +188,8 @@ pub(super) struct Example {
     /// As a pattern is written, `_` standing for anything.
     pub(super) text: String,
     /// Whether the text as an arm would take exactly this. If not, a number in it is one of several that are
-    /// missing, or long parts are left out as `…`.
+    /// missing, or long parts are left out as `…`. A negative number alone is `-1`, which an arm has to write
+    /// as `(-1)`.
     pub(super) exact: bool,
 }
 
