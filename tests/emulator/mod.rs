@@ -14,6 +14,33 @@ const HEAP_SIZE: u64 = 16 << 20;
 /// macOS keeps one page unmapped below a stack, of this size.
 const GUARD: u64 = 0x4000;
 
+/// Where the system's variables are, and what each holds.
+const VARIABLE: u64 = 0x60_0000_0000;
+const TRUE: u64 = 0x7e57;
+
+const CORE_FOUNDATION: &str = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+const METAL: &str = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal";
+
+/// The library that has a symbol. Of libSystem, any name but those that say they are missing.
+fn library_of(name: &str) -> Option<&'static str> {
+    match name {
+        "_CFBooleanGetValue" | "_kCFBooleanTrue" => Some(CORE_FOUNDATION),
+        "_MTLCreateSystemDefaultDevice" => Some(METAL),
+        name if name.contains("missing") => None,
+        _ => Some("/usr/lib/libSystem.B.dylib"),
+    }
+}
+
+/// What the system puts in the pointer of import number `i`, a symbol of the library at `path`.
+fn bind(name: &str, path: &str, weak: bool, i: usize) -> u64 {
+    match library_of(name) {
+        Some(library) if library == path && name.starts_with("_k") => VARIABLE,
+        Some(library) if library == path => SYSTEM + 4 * i as u64,
+        _ if weak => 0,
+        _ => panic!("{path} has no {name}"),
+    }
+}
+
 fn u32_at(b: &[u8], at: u64) -> u32 {
     let at = usize::try_from(at).unwrap();
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
@@ -68,7 +95,7 @@ struct Loaded {
 }
 
 fn load(b: &[u8]) -> Loaded {
-    let (mut segments, mut entry, mut fixups) = (Vec::new(), None, None);
+    let (mut segments, mut libraries, mut entry, mut fixups) = (Vec::new(), Vec::new(), None, None);
     let mut at = 32;
     for _ in 0..u32_at(b, 16) {
         match u32_at(b, at) {
@@ -76,6 +103,7 @@ fn load(b: &[u8]) -> Loaded {
                 let start = u64_at(b, at + 24);
                 segments.push((start, start + u64_at(b, at + 32), u64_at(b, at + 40), u32_at(b, at + 60)));
             }
+            0xc | 0x8000_0018 => libraries.push(text(b, at + u64::from(u32_at(b, at + 8)))),
             0x8000_0028 => entry = Some(BASE + u64_at(b, at + 8)),
             0x8000_0034 => fixups = Some(u64::from(u32_at(b, at + 8))),
             _ => {}
@@ -107,10 +135,12 @@ fn load(b: &[u8]) -> Loaded {
                 let value = u64_at(b, pointer);
                 assert_eq!(value >> 63, 1, "every pointer is a bind");
                 let import = u32_at(b, imports + 4 * (value & 0xff_ffff));
-                assert_eq!(import & 0xff, 1, "from the first library");
+                let library = &libraries[(import & 0xff) as usize - 1];
+                let name = text(b, names + u64::from(import >> 9));
+                let address = bind(&name, library, import & 0x100 != 0, bound.len());
                 let at = usize::try_from(pointer).unwrap();
-                file[at..at + 8].copy_from_slice(&(SYSTEM + 4 * bound.len() as u64).to_le_bytes());
-                bound.push(text(b, names + u64::from(import >> 9)));
+                file[at..at + 8].copy_from_slice(&address.to_le_bytes());
+                bound.push(name);
                 match (value >> 51) & 0xfff {
                     0 => break,
                     // A chain ends with its page: the system starts the next page's chain itself.
@@ -192,6 +222,9 @@ fn sum(bits: u32, a: u64, b: u64, subtract: bool) -> (u64, [bool; 4]) {
 impl Machine {
     /// The bytes at an address in a segment with this protection, on the stack or in the heap.
     fn memory(&self, at: u64, need: u32) -> &[u8] {
+        if at == VARIABLE && need == 1 {
+            return const { &TRUE.to_le_bytes() };
+        }
         for (start, bytes) in [(STACK, &self.stack), (HEAP, &self.heap)] {
             if (start..start + bytes.len() as u64).contains(&at) {
                 return &bytes[usize::try_from(at - start).unwrap()..];
@@ -568,6 +601,8 @@ pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Mac
                     }
                 }
                 "_exit" => return Ended { output, errors, how: exit(cpu.x[0]) },
+                "_CFBooleanGetValue" => u64::from(cpu.x[0] == TRUE),
+                "_MTLCreateSystemDefaultDevice" => 1 << 40,
                 name => panic!("a call of {name}"),
             };
             // A call may lose all of these.

@@ -1,0 +1,42 @@
+struct P {
+    x: i64,
+}
+
+fn compute(x: i64) -> i64 {
+    x
+}
+
+fn nothing() {}
+
+fn never() -> bool {
+    loop {}
+}
+
+fn main() {
+    // `_` is no name: it may come again, and what it is given is still computed.
+    let _ = compute(1);
+    let _ = compute(2);
+    let _: u64 = 3;
+    let _: &[bool] = &[];
+    let _ = P { x: 1 };
+    let _ = nothing();
+    // One underscore more, and it is a name.
+    let __ = 4;
+    let _x = __;
+    print_i64(_x);
+    // What gives no value can't lose one.
+    nothing();
+    {
+        nothing()
+    }
+    if _x == 4 { nothing() } else { print("no") }
+    if _x == 5 {
+        compute(return);
+        return;
+    } else {
+        return;
+    };
+    loop {
+        break;
+    };
+}
