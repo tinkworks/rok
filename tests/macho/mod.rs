@@ -130,7 +130,8 @@ pub(crate) fn tables(b: &[u8]) -> Tables {
 
 /// The parts of `__LINKEDIT`, the file's last segment, each start where the one before ends, in the order that Apple's `strip` asks for:
 /// the fixups, the symbols, the indirect symbols, the names and, on the next multiple of 16, the signature, which ends the file.
-pub(crate) fn check_last_segment(b: &[u8]) {
+/// Gives the place of the names.
+pub(crate) fn check_last_segment(b: &[u8]) -> u64 {
     let (symtab, dysymtab) = (command(b, 2), command(b, 0xb));
     let word = |at| u64::from(u32_at(b, at));
     let range = |id| (word(command(b, id) + 8), word(command(b, id) + 12));
@@ -151,6 +152,7 @@ pub(crate) fn check_last_segment(b: &[u8]) {
     assert_eq!(end, b.len() as u64);
     // The symbols' and the fixups' fields are of 8 and 4 bytes.
     assert!(word(symtab + 8).is_multiple_of(8) && word(dysymtab + 56).is_multiple_of(4));
+    word(symtab + 16)
 }
 
 /// The symbol table and the indirect one say the same of each import as the fixups.

@@ -1167,6 +1167,37 @@ fn main() {
         assert_ne!(linked(&[a, ("b.rok", "fn b() { print(\"c\"); }")]), bytes);
     }
 
+    /// Neither the functions' order nor that of their texts, which are in the file in the order they are first used, comes from
+    /// the files.
+    #[test]
+    fn moving_a_definition_changes_no_byte_of_the_program() {
+        let items = [
+            "struct Pair { a: i64, b: i64 }",
+            "fn main() -> i64 { print(\"main\"); zero(); _write(Pair { a: 1, b: 2 }) + last(3) }",
+            "fn zero() { print(\"shared\"); print(\"zero\"); }",
+            "fn _write(p: Pair) -> i64 { print(\"write\"); p.a + middle(p.b) }",
+            "fn last(n: i64) -> i64 { print(\"last\"); print(\"shared\"); n }",
+            "fn middle(n: i64) -> i64 { print(\"middle\"); n * 10 }",
+        ];
+        // The numbers of the items in each file.
+        let program = |files: &[(&str, &[usize])]| {
+            let texts = files.iter().map(|(path, of)| (*path, of.iter().map(|&i| items[i]).collect::<Vec<_>>().join("\n")));
+            let texts: Vec<_> = texts.collect();
+            linked(&texts.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>())
+        };
+        let bytes = program(&[("a.rok", &[0, 1, 2, 3, 4, 5])]);
+        assert_eq!(execute(&bytes, Writes::ALL, |_, _| ()), ended("main\nshared\nzero\nwrite\nmiddle\nlast\nshared\n", "", How::Exit(24)));
+        for files in [
+            &[("a.rok", &[5, 4, 3, 2, 1, 0][..])][..],
+            &[("renamed/z.rok", &[0, 1, 2, 3, 4, 5])],
+            &[("a.rok", &[0, 1, 2, 3, 4]), ("b.rok", &[5])],
+            &[("a.rok", &[5]), ("b.rok", &[0, 1, 2, 3, 4])],
+            &[("a.rok", &[4]), ("b/c.rok", &[2, 0]), ("d.rok", &[]), ("e.rok", &[3, 1, 5])],
+        ] {
+            assert!(program(files) == bytes, "{files:?}");
+        }
+    }
+
     #[test]
     fn what_cannot_be_built_is_said_at_its_place() {
         let of = |text: &str| {

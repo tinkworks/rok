@@ -165,9 +165,11 @@ runs the query itself.
 
 **Checked by:**
 
-- `model_random_edits_give_what_a_cold_build_gives_on_any_number_of_threads`: random edits that break and repair the
+- `model_random_edits_give_what_a_cold_build_gives_1` to `_4`: random edits that break and repair the
   syntax, with files added and removed, on 1, 2 and 8 threads that all ask for everything at once, and with a store
   that other workspaces filled. Every result, name and dependency list equals a cold build's on one thread.
+- `model_moves_of_names_that_repeat_give_what_a_cold_build_gives_1` to `_4`: the same for definitions that move between files,
+  where names repeat. Both models are cut into four tests by their seeds, so that each stays far from the limit of 30 s (#138).
 - `src/query/model.rs`: every order of the steps of claiming, waiting and waking, for up to three threads and four
   queries, in a model of the protocol: each query runs once, nobody is left asleep, and the results are
   the same. Any one query may also panic at any point. The checker
