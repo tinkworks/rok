@@ -183,6 +183,8 @@ pub enum Suggestion {
     Unused,
     /// Copy a value instead of moving it.
     Copy,
+    /// Work an argument out on a line before the call.
+    WorkOutFirst,
 }
 
 impl Suggestion {
@@ -200,7 +202,13 @@ impl Suggestion {
             // - `Unused`: what reads the variable may not be written yet, or read another one by mistake.
             // - `Copy`: it takes time and memory, and a change to it doesn't reach the original. `&x` is often better.
             // - `UnsureMut`: the change may be lost. `&mut` in the parameter's type, or `*x = …`, may be what was meant.
-            Suggestion::Ignore | Suggestion::GiveValue | Suggestion::Unused | Suggestion::Copy | Suggestion::UnsureMut => false,
+            // - `WorkOutFirst`: it makes up a name, and two of them in one function would make up the same one.
+            Suggestion::Ignore
+            | Suggestion::GiveValue
+            | Suggestion::Unused
+            | Suggestion::Copy
+            | Suggestion::UnsureMut
+            | Suggestion::WorkOutFirst => false,
         }
     }
 }
@@ -235,6 +243,7 @@ impl Diagnostic {
             (Code::UnusedValue, Part::Before) => Suggestion::Ignore,
             (Code::UnusedVariable, _) => Suggestion::Unused,
             (Code::UsedAfterMove | Code::CantMove, Part::Whole) => Suggestion::Copy,
+            (Code::StillBorrowed, Part::Before) => Suggestion::WorkOutFirst,
             _ => return None,
         })
     }

@@ -15,7 +15,7 @@ use compare::machine::{Machine, commit, load, parse_load};
 use compare::process::{ENVIRONMENT, GUARD, Runner, answer, output, peak_memory};
 use compare::programs::{Program, Version, all, generated};
 use compare::report::{Context, markdown, perf_report, quote, samples_json};
-use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median, order, strip_failure};
+use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median, order};
 
 /// An empty folder for one test.
 fn scratch(name: &str) -> PathBuf {
@@ -251,14 +251,6 @@ fn the_guard_works_in_every_shell_that_may_be_sh() {
         assert_eq!(hung.wait().unwrap().signal(), Some(9), "{shell}");
         assert!(guard.wait().unwrap().success() && !work.exists(), "{shell}");
     }
-}
-
-#[test]
-fn only_the_known_refusal_of_strip_is_no_failure() {
-    let refused = "exit status 1: strip: fatal error: file not in an order that can be processed (symbol table out of place): <work>/out";
-    assert!(matches!(strip_failure(Language::Rok, refused), Gap::Known(_)));
-    assert!(matches!(strip_failure(Language::Rust, refused), Gap::Failed(_)));
-    assert!(matches!(strip_failure(Language::Rok, "exit status 1: strip: no such file"), Gap::Failed(_)));
 }
 
 #[test]

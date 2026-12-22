@@ -19,6 +19,12 @@ fn whole(p: &mut P) -> &mut P { p }
 fn eat(o: Big) -> i64 { o.h }
 fn look(o: &Big) -> i64 { o.h }
 fn big(h: i64) -> Big { Big { h: h, rest: [0; 8] } }
+fn bump(x: &mut i64, v: i64) -> i64 { *x += v; if *x > 9 { *x = 0; } *x }
+fn after(v: i64, x: &mut i64, w: i64) -> i64 { *x = w; v }
+fn pair(x: &mut i64, v: i64, y: &mut i64, w: i64) -> i64 { *x = v; *y += w; if *y > 9 { *y = 1; } *x }
+fn keep(x: &mut i64, y: &i64, v: i64) -> i64 { *x = v; *y }
+fn fill(xs: &mut [i64], n: i64, v: i64) -> i64 { if n < xs.len() { xs[1] = v; } xs[0] + n }
+fn all(p: &mut P, q: P, v: i64) -> i64 { p.a = v; p.c[1] = q.c[0]; q.a + q.b }
 ";
 
 /// A function to run after [`written`]'s, for what can't be given a reference from outside.
@@ -99,10 +105,21 @@ impl Gen<'_> {
         "x0".into()
     }
 
+    /// What is in a `loop` that gives a value: no `break` in it may give none.
+    fn in_a_loop(&mut self, write: impl FnOnce(&mut Self) -> String) -> String {
+        let loops = std::mem::take(&mut self.loops);
+        let out = write(self);
+        self.loops = loops;
+        out
+    }
+
     fn int(&mut self, depth: usize) -> String {
+        if depth > 0 && self.rng.chance(if self.narrow { 25 } else { 12 }) {
+            return self.call(depth - 1);
+        }
         match self.rng.below(if depth == 0 || self.narrow { 4 } else { 9 }) {
             0 => match self.var(|t| t == T::P || matches!(t, T::Ref(_, P))) {
-                Some(v) if self.rng.chance(20) => format!("{v}.c.len()"),
+                Some(v) if self.rng.chance(50) => format!("{v}.c.len()"),
                 _ => self.rng.pick(&["0", "1", "2"]).into(),
             },
             1..=3 => self.int_place(false),
@@ -119,6 +136,75 @@ impl Gen<'_> {
                 format!("{{ {place} = {}; {} }}", self.int(0), self.int(depth - 1))
             }
             _ => format!("if {} {{ {} }} else {{ {} }}", self.condition(), self.int(depth - 1), self.int(depth - 1)),
+        }
+    }
+
+    /// A call with a `&mut` and other arguments, which often use what that refers to.
+    fn call(&mut self, depth: usize) -> String {
+        if !self.narrow && self.rng.chance(30) {
+            let all = |t| t == T::P || matches!(t, T::Ref(true, P));
+            let Some(v) = self.var(all) else { return "4".into() };
+            let whole = if self.vars.iter().any(|x| x.name == v && x.ty == T::P) { format!("&mut {v}") } else { v.clone() };
+            let of = format!("{v}.{}", self.rng.pick(&["a", "b", "c[0]", "c[1]"]));
+            return match self.rng.below(4) {
+                0 => {
+                    let copy = if whole == v { format!("*{v}") } else { v.clone() };
+                    format!("all({whole}, {copy}, {})", self.used(&of, depth))
+                }
+                1 => format!("all({whole}, {v}.copy(), {})", self.used(&of, depth)),
+                2 => format!("fill(&mut {v}.c, {v}.c.len(), {})", self.used(&of, depth)),
+                _ => format!("fill(&mut {v}.c, {}, {v}.c.len())", self.used(&of, depth)),
+            };
+        }
+        let deep = if self.rng.chance(70) { 0 } else { depth };
+        let x = self.reference(true, INT, deep);
+        let of = x.strip_prefix("&mut ").map_or_else(|| format!("*{x}"), String::from);
+        // A call's result and a value have no name to use again.
+        let of = if of.contains(['(', '{', ' ']) || of.starts_with(|c: char| c.is_ascii_digit()) { self.int_place(true) } else { of };
+        match self.rng.below(5) {
+            0 | 1 => format!("bump({x}, {})", self.used(&of, depth)),
+            2 => {
+                let (v, w) = (self.used(&of, depth), self.used(&of, depth));
+                format!("after({v}, {x}, {w})")
+            }
+            3 => {
+                let y = self.reference(true, INT, 0);
+                format!("pair({x}, {}, {y}, {})", self.used(&of, depth), self.used(&of, depth))
+            }
+            _ => {
+                let y = self.reference(false, INT, 0);
+                format!("keep({x}, {y}, {})", self.used(&of, depth))
+            }
+        }
+    }
+
+    /// An integer from this place, often one that changes it, or from anywhere.
+    fn used(&mut self, of: &str, depth: usize) -> String {
+        match self.rng.below(24) {
+            0..=8 => of.into(),
+            9 => format!("({of} + 1)"),
+            10 => format!("get(&{of})"),
+            11 => format!("{{ let y = &{of}; *y }}"),
+            12 => format!("if {} {{ {of} }} else {{ {} }}", self.condition(), self.int(0)),
+            13 => format!("{{ {of} = {}; {} }}", self.int(0), self.int(0)),
+            14 => format!("bump(&mut {of}, {})", self.int(0)),
+            15 => self.in_a_loop(|g| format!("loop {{ if {} {{ break {of}; }} break {}; }}", g.condition(), g.int(0))),
+            // A reference that is given another, or outlives the argument.
+            16 => {
+                let mutable = self.rng.chance(60);
+                let Some(r) = self.var(|t| t == T::Ref(mutable, INT)) else { return of.into() };
+                let to = if mutable || self.rng.chance(50) { self.reference(mutable, INT, 0) } else { format!("&{of}") };
+                let value = if self.rng.chance(50) { of.into() } else { self.int(0) };
+                if self.rng.chance(40) {
+                    let c = self.condition();
+                    return format!("{{ if {c} {{ {r} = {to}; }} {value} }}");
+                }
+                format!("{{ {r} = {to}; {value} }}")
+            }
+            17 if self.loops > 0 => {
+                format!("if {} {{ {} }} else {{ {of} }}", self.condition(), self.rng.pick(&["break", "continue"]))
+            }
+            _ => self.int(depth),
         }
     }
 
@@ -165,10 +251,13 @@ impl Gen<'_> {
                 let d = depth - 1;
                 // Both sides `&mut` where a `&` is asked for: the whole is weakened.
                 let sides = mutable || self.rng.chance(40);
-                let (a, b) = (self.exact(sides, to, d), self.exact(sides, to, d));
                 if self.rng.chance(30) {
-                    return format!("loop {{ if {} {{ break {a}; }} break {b}; }}", self.condition());
+                    return self.in_a_loop(|g| {
+                        let (a, b) = (g.exact(sides, to, d), g.exact(sides, to, d));
+                        format!("loop {{ if {} {{ break {a}; }} break {b}; }}", g.condition())
+                    });
                 }
+                let (a, b) = (self.exact(sides, to, d), self.exact(sides, to, d));
                 return format!("if {} {{ {a} }} else {{ {b} }}", self.condition());
             }
             _ => {}
@@ -252,12 +341,17 @@ impl Gen<'_> {
         self.out.push_str(text);
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm for each kind of statement")]
     fn stmt(&mut self, depth: usize) {
         let which = if self.narrow {
             // Up to the seventh nothing nests.
-            [0, 0, 4, 4, 6, 6, 6, 11, 13, 15, 15, 16][self.rng.below(if depth == 0 { 7 } else { 12 })]
+            [0, 0, 4, 4, 6, 6, 6, 17, 17, 11, 13, 15, 15, 16][self.rng.below(if depth == 0 { 9 } else { 14 })]
         } else {
-            self.rng.below(if depth == 0 { 11 } else { 17 })
+            match self.rng.below(if depth == 0 { 12 } else { 18 }) {
+                11 => 17,
+                n if n > 11 => n - 1,
+                n => n,
+            }
         };
         match which {
             0..=3 => {
@@ -334,6 +428,37 @@ impl Gen<'_> {
             15 if self.returns.is_some() => {
                 let (c, v) = (self.condition(), self.returned());
                 self.put(&format!("if {c} {{ return {v}; }}\n"));
+            }
+            // Something is borrowed before a call whose arguments give its variable another reference, copy the whole or read a length.
+            17 if self.rng.chance(40) => {
+                let (s, to, value) = (self.name(), self.int_place(true), self.int(0));
+                let (borrowed, call) = match self.var(|t| t == T::Ref(true, INT)) {
+                    Some(r) if self.narrow || self.rng.chance(50) => {
+                        let other = self.reference(true, INT, 0);
+                        let given = if self.rng.chance(50) {
+                            format!("if {} {{ {r} = {other}; }}", self.condition())
+                        } else {
+                            format!("{r} = {other};")
+                        };
+                        (format!("&*{r}"), format!("bump({r}, {{ {given} {value} }})"))
+                    }
+                    _ => {
+                        let Some(v) = self.var(|t| t == T::P || t == T::Ref(true, P)) else { return };
+                        let part = self.rng.pick(&[".c[0]", ".c[1]", ".a"]);
+                        let call = self.rng.pick(&[
+                            "V.c.len()",
+                            "part(&V.copy()).copy()",
+                            "fill(&mut V.c, V.c.len(), 1)",
+                            "bump(&mut V.c[1], V.c.len())",
+                        ]);
+                        (format!("&mut {v}{part}"), call.replace('V', &v))
+                    }
+                };
+                self.put(&format!("let {s} = {borrowed};\n{to} = {call};\n{to} = *{s};\n"));
+            }
+            17 => {
+                let (to, call) = (self.int_place(true), self.call(2));
+                self.put(&format!("{to} = {call};\n"));
             }
             // Two references trade places, or are given each other's by a condition.
             16 if self.rng.chance(60) => {

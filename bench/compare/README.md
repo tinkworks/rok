@@ -15,16 +15,14 @@ After `--`, `--program 10k` and `--tool rok` take only the names that contain th
 `--limit` change the method, and `--rok <path>` times another rok than the one cargo built.
 
 **What rok can't do yet, its rows say.** A warm cache: no command uses the cache ([docs/cache.md](../../docs/cache.md)), so an edit
-costs a whole build. A release build: `rok build` has no `--release`. Both rows fill themselves once rok can. Its size
-stripped: Apple's `strip` refuses all its files but `sieve`'s ("symbol table out of place"). Those rows say "known defect", and that
-one refusal doesn't make the run fail; any other failure of `strip` does.
+costs a whole build. A release build: `rok build` has no `--release`. Both rows fill themselves once rok can.
 Where rok has no back end (exit code 5, [docs/cli.md](../../docs/cli.md)), all its rows say so.
 
 Ctrl-C stops the compiler or program that is running and removes the work folder.
 
 | Exit code | Means |
 |---|---|
-| 0 | Every number was taken, or its row says "not yet", "not installed" or "known defect" |
+| 0 | Every number was taken, or its row says "not yet" or "not installed" |
 | 1 | Something failed, hung or printed a wrong answer: its rows say what, the others stand |
 | 2 | The command line is wrong |
 | 4 | No answer: no such program or compiler, no rustc, or a file that can't be written |

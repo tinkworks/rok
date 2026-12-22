@@ -29,8 +29,9 @@ pub const DEFAULT_SPARE: u32 = 128 << 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
-    /// The function the program starts in: C's `main`, with its arguments. Returning exits. Any store's id of it
-    /// does.
+    /// The function the program starts in, by any store's id of it. On macOS it is C's `main`: it gets the arguments,
+    /// and returning ends the program. In an ELF file it is where Linux jumps, with the arguments on the stack:
+    /// it has no caller, so it must not return.
     pub entry: SymbolId,
     /// The name in the code signature, such as the program's. No path: it goes into the output.
     pub identifier: &'a str,
