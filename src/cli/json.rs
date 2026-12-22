@@ -366,7 +366,7 @@ impl Parser<'_> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testgen::Rng;
 
@@ -427,7 +427,7 @@ pub(super) mod tests {
     const TEXT: &[&str] = &["", "a", "é", "😀", "\"", "\\", "\n", "\0", "\u{7f}", "\u{2028}", "../", "fmt"];
 
     /// A random value, with the names and values in `words` among its strings.
-    pub(in crate::cli) fn random(rng: &mut Rng, words: &[&str], depth: usize) -> Json {
+    pub(crate) fn random(rng: &mut Rng, words: &[&str], depth: usize) -> Json {
         let text = |rng: &mut Rng| {
             if rng.chance(60) && !words.is_empty() {
                 return rng.pick(words).to_string();
