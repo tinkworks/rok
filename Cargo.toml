@@ -19,6 +19,11 @@ path = "bench/link.rs"
 harness = false
 
 [[bench]]
+name = "lower"
+path = "bench/lower.rs"
+harness = false
+
+[[bench]]
 name = "mir"
 path = "bench/mir.rs"
 harness = false

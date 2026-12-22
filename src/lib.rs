@@ -5,6 +5,7 @@ pub mod check;
 pub mod files;
 pub mod fmt;
 pub mod link;
+pub mod lower;
 pub mod mir;
 pub mod query;
 pub mod syntax;
