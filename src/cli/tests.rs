@@ -211,6 +211,25 @@ fn the_errors_of_an_answer_are_limited() {
     assert_eq!(context.room(5000), 5000);
 }
 
+/// What the last line promises is what `--all-errors` does.
+#[test]
+fn what_is_left_out_says_whether_it_can_be_shown() {
+    let caller = Caller::default();
+    for (all, errors, unkept, omitted, line) in [
+        (false, 100, 0, 0, None),
+        (false, 150, 0, 50, Some("rok check: 50 more not shown: `--all-errors` shows every one")),
+        (false, 10_000, 2345, 12_245, Some("rok check: 12245 more not shown: `--all-errors` shows 9900 of them")),
+        (true, 10_000, 2345, 2345, Some("rok check: 2345 more not shown: rok keeps only the first 10000 syntax errors of a file")),
+        (true, 10_000, 0, 0, None),
+    ] {
+        let mut context = Context::new("check", true, &caller);
+        context.all = all;
+        context.room(errors);
+        context.unkept(unkept);
+        assert_eq!((context.omitted, context.more().as_deref()), (omitted, line), "{errors} and {unkept}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "declares no argument `nope`")]

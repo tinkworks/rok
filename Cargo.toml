@@ -29,6 +29,11 @@ path = "bench/codegen.rs"
 harness = false
 
 [[bench]]
+name = "cranelift"
+path = "bench/cranelift.rs"
+harness = false
+
+[[bench]]
 name = "debug"
 path = "bench/debug.rs"
 harness = false
@@ -77,6 +82,9 @@ harness = false
 # Names and compares query results (docs/query.md). `pure`: Rust only, so no C compiler is needed.
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
+# Release builds (docs/cranelift.md): optimized machine code from MIR, x86-64 for now.
+cranelift-codegen = { version = "0.139", default-features = false, features = ["core", "x86"] }
+cranelift-frontend = { version = "0.139", default-features = false, features = ["core"] }
 # Page hashes in the code signature that arm64 macOS asks of every executable (docs/link.md).
 sha2 = { version = "0.11", default-features = false }
 
@@ -85,6 +93,11 @@ sha2 = { version = "0.11", default-features = false }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+
+[dev-dependencies]
+# tests/cranelift.rs writes what the Cranelift back end makes as an ELF object, for the system's `cc` to link, until rok's
+# linker writes ELF.
+object = { version = "0.41", default-features = false, features = ["elf", "write_core"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -119,6 +132,16 @@ opt-level = 3
 
 # Every linked test program is hashed page by page.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# Tests compile thousands of functions with Cranelift, which is ten times slower unoptimised.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
 opt-level = 3
 
 [profile.ci]

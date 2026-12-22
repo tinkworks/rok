@@ -136,7 +136,7 @@ impl<'a> Ast<'a> {
         (t < end && matches!(self.token(t), Kind::Ident | Kind::Int)).then_some(t)
     }
 
-    pub(super) fn name(self, node: NodeId) -> Option<&'a str> {
+    pub(crate) fn name(self, node: NodeId) -> Option<&'a str> {
         self.name_token(node).map(|t| self.token_text(t))
     }
 
@@ -168,6 +168,11 @@ impl<'a> Ast<'a> {
             }
         };
         one.map_or(whole, |t| (t, t + 1))
+    }
+
+    /// A place as it is written.
+    pub(crate) fn source(self, place: Place) -> &'a str {
+        self.text_at(self.span(place))
     }
 
     /// Where a place is in the definition's text.

@@ -77,7 +77,7 @@ fn fmt_leaves_a_file_with_a_reserved_string_prefix_alone() {
     let d = dir("fmt-prefix", &[("bad.rok", text)]);
     let (code, out, err) = rok(&["fmt", d.to_str().unwrap()]);
     assert_eq!((code, out.as_str()), (Some(3), ""));
-    assert!(err.contains("bad.rok:1:13: reserved string prefix\n"), "{err}");
+    assert!(err.contains("bad.rok:1:13: error[R0011]: reserved string prefix\n"), "{err}");
     assert_eq!(std::fs::read_to_string(d.join("bad.rok")).unwrap(), text);
 }
 
@@ -471,7 +471,7 @@ mod table {
         let file = d.join("bad.rok");
         let (code, stdout, stderr) = rok(&["check", d.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str()), (Some(3), ""));
-        assert!(stderr.starts_with(&format!("{}:2:10: error: ", file.display())), "{stderr}");
+        assert!(stderr.starts_with(&format!("{}:2:10: error[R0003]: ", file.display())), "{stderr}");
         assert!(stderr.contains("\n2 | fn f() { é; }\n  |          ^\n"), "{stderr}");
         let json = parse(rok(&["check", "--json", file.to_str().unwrap()]).1.trim_end()).unwrap();
         let place = at(&json, "diagnostics.0.place");
@@ -498,6 +498,61 @@ mod table {
             let last = format!("rok {command}: {} more not shown: `--all-errors` shows every one", total - 200);
             assert_eq!(stderr.lines().last(), Some(last.as_str()));
             assert!(!rok(&[command, "--all-errors", folder]).2.contains("not shown"));
+        }
+    }
+
+    /// Past 10,000 in a file they are only counted, and every command that reads it says how many.
+    #[test]
+    fn errors_that_are_not_kept_are_counted() {
+        let text = (0..12_345).fold(String::new(), |all, i| all + &format!("fn f{i}() {{ let = 1; }}\n"));
+        let d = dir("table-unkept", &[("a.rok", &text)]);
+        let file = d.join("a.rok");
+        let file = file.to_str().unwrap();
+        for command in [&["check"][..], &["fmt", "--check"], &["fmt"], &["build"], &["run"]] {
+            for (flags, shown) in [(&["--all-errors"][..], 10_000), (&[], 100)] {
+                let args = |json: &[&'static str]| [command, flags, json].concat();
+                let run = |json| rok(&args(json).into_iter().chain([file]).collect::<Vec<_>>());
+                let json = parse(run(&["--json"]).1.trim_end()).unwrap();
+                assert_eq!(at(&json, "diagnostics").as_array().unwrap().len(), shown, "{command:?}");
+                assert_eq!(at(&json, "omitted").to_string(), (12_345 - shown).to_string(), "{command:?}");
+                let (code, _, stderr) = run(&[]);
+                let how = if shown == 100 {
+                    "`--all-errors` shows 9900 of them"
+                } else {
+                    "rok keeps only the first 10000 syntax errors of a file"
+                };
+                let last = format!("rok {}: {} more not shown: {how}", command[0], 12_345 - shown);
+                assert_eq!((code, stderr.lines().last()), (Some(3), Some(last.as_str())), "{command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf_8_has_one_error_with_its_place() {
+        let d = dir("table-utf-8", &[]);
+        let file = d.join("a.rok");
+        std::fs::write(&file, b"fn f() {}\n// \xc3\xa9\xe9 x\n").unwrap();
+        let name = file.to_str().unwrap();
+        for command in ["check", "fmt", "build", "run"] {
+            let line = format!("{name}:2:5: error[R0001]: not UTF-8 text\n");
+            assert_eq!(rok(&[command, name]), (Some(4), String::new(), line), "{command}");
+            let json = parse(rok(&[command, "--json", name]).1.trim_end()).unwrap();
+            assert_eq!(at(&json, "diagnostics").as_array().unwrap().len(), 1);
+            assert_eq!(at(&json, "diagnostics.0.code").as_str(), Some("R0001"));
+            assert_eq!(at(&json, "diagnostics.0.place.start").to_string(), r#"{"offset":15,"line":2,"column":5}"#);
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_shows_its_code() {
+        let d = dir("table-code", &[("a.rok", "fn f() { let = 1; }\n")]);
+        let file = d.join("a.rok");
+        let name = file.to_str().unwrap();
+        for command in ["check", "fmt", "build", "run"] {
+            let stderr = rok(&[command, name]).2;
+            assert!(stderr.starts_with(&format!("{name}:1:14: error[R0021]: expected a name\n")), "{stderr}");
+            let json = parse(rok(&[command, "--json", name]).1.trim_end()).unwrap();
+            assert_eq!(at(&json, "diagnostics.0.code").as_str(), Some("R0021"), "{command}");
         }
     }
 
@@ -835,8 +890,8 @@ fn main() {
         for (text, says) in [
             ("fn main() { f(1); }", "a.rok:1:13: error[R0101]: unknown function `f`"),
             ("fn main() -> bool { true }", "error[R0219]: "),
-            ("fn main() { let x: i64; print_i64(x); }", "a.rok:1:35: error: this variable may have no value yet\n"),
-            ("fn f(x: &i64) { *x = 1; }", "error: this is behind a `&`"),
+            ("fn main() { let x: i64; print_i64(x); }", "a.rok:1:35: error[R0303]: `x` has no value yet"),
+            ("fn f(x: &i64) { *x = 1; }", "error[R0302]: this is behind a `&`"),
             ("fn f() {}\nfn f() {}", "a.rok:2:4: error[R0103]: "),
             ("fn g(x: u64) {}\nfn f() { let a = 1; g(a); }", "\nfix: write `1u64`\n"),
         ] {
@@ -847,6 +902,40 @@ fn main() {
         let mut program = Program::new();
         program.add(Path::new("a.rok"), "fn f() {}".into());
         assert!(matches!(link(program.view(), "a"), Err(NoProgram::NoMain)));
+    }
+
+    /// Wrong uses of values and references. Nothing is lowered, built or run.
+    #[test]
+    fn what_borrow_checking_refuses_stops_every_command() {
+        for (name, text, says) in [
+            (
+                "mut",
+                "fn main() { let x = 1; x = 2; print_i64(x); }",
+                &["a.rok:1:24: error[R0301]: `x` isn't `mut`", "\nfix: write `mut x`\n"][..],
+            ),
+            (
+                "moved",
+                "struct Big { a: [i64; 9] }\nfn eat(b: Big) { print_i64(b.a[0]); }\nfn main() { let b = Big { a: [1; 9] }; eat(b); eat(b); }",
+                &["a.rok:3:52: error[R0304]: `b` was moved", "it is moved here", "\nfix: write `b.copy()`\n"],
+            ),
+            (
+                "twice",
+                "fn f(a: &mut i64, b: &mut i64) { *a = *b; }\nfn main() { let mut x = 1; f(&mut x, &mut x); }",
+                &["a.rok:2:38: error[R0306]: `x` is borrowed as `&mut`", "the reference is made here"],
+            ),
+        ] {
+            let d = dir(&format!("programs-borrows-{name}"), &[("a.rok", text)]);
+            for command in ["check", "build", "run"] {
+                let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
+                assert_eq!(stderr.matches("error[").count(), 1, "{stderr}");
+                for part in says {
+                    assert!(stderr.contains(part), "{command} {name}, {part}: {stderr}");
+                }
+            }
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
     }
 
     /// A text-direction character makes code look other than it is. In a comment it is no part of any definition, so only the
@@ -860,7 +949,7 @@ fn main() {
                 let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
                 let stderr = String::from_utf8(out.stderr).unwrap();
                 assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
-                assert!(stderr.starts_with("a.rok:") && stderr.contains(": error: "), "{stderr}");
+                assert!(stderr.starts_with("a.rok:") && stderr.contains(": error[R0004]: "), "{stderr}");
             }
             assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
         }
@@ -1230,18 +1319,17 @@ fn main() {
             ignore = "needs macOS on Apple silicon: it runs the linked file"
         )]
         fn a_number_that_is_no_exit_code_stops_the_program_on_macos() {
-            let text = |n: &str| format!("fn main() -> i64 {{\n    print(\"a\");\n    {n}\n}}\n");
-            for n in ["256", "-1", "9223372036854775807"] {
-                let d = Folder::new("mac-number", &[("n.rok", &text(n))]);
-                let (code, stdout, stderr) = said(&d.rok(&["run", "n.rok"]));
-                assert_eq!((code, stdout.as_str()), (TRAPPED, "a\n"), "{n}");
-                let says = "n.rok:1:4: error: the program stopped in `main`: `main` returned a number that is no exit code (0 to 255)\n";
-                assert!(stderr.starts_with(says), "{stderr}");
-                let alone = d.command(d.built("n")).output().unwrap();
-                assert_eq!((alone.status.signal(), alone.stdout.as_slice()), (Some(5), &b"a\n"[..]));
-                let stderr = String::from_utf8(alone.stderr).unwrap();
-                assert!(stderr.starts_with("panic: `main` returned a number that is no exit code (0 to 255) at node "), "{stderr}");
-            }
+            // One number: each stop is a crash report, and the emulator runs the others.
+            let text = "fn main() -> i64 {\n    print(\"a\");\n    256\n}\n";
+            let d = Folder::new("mac-number", &[("n.rok", text)]);
+            let (code, stdout, stderr) = said(&d.rok(&["run", "n.rok"]));
+            assert_eq!((code, stdout.as_str()), (TRAPPED, "a\n"));
+            let says = "n.rok:1:4: error: the program stopped in `main`: `main` returned a number that is no exit code (0 to 255)\n";
+            assert!(stderr.starts_with(says), "{stderr}");
+            let alone = d.command(d.built("n")).output().unwrap();
+            assert_eq!((alone.status.signal(), alone.stdout.as_slice()), (Some(5), &b"a\n"[..]));
+            let stderr = String::from_utf8(alone.stderr).unwrap();
+            assert!(stderr.starts_with("panic: `main` returned a number that is no exit code (0 to 255) at node "), "{stderr}");
         }
 
         #[test]

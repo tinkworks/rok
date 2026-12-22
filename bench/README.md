@@ -147,6 +147,23 @@ under 1% at the median.
 Tried and dropped: joining on every thread instead of the caller's, which took 0.24 to 0.29 ms instead of 0.43 to
 0.50 for arrays of this size, but needs memory filled with zeros first, and so nodes and spans stored as bare numbers.
 
+### After an edit
+
+`Tree::update` makes the tree of a text the tree of the edited text ([../docs/syntax.md](../docs/syntax.md), "One item
+again"), which the benchmark compares with a full parse. The edit is in one function of the same program: the 2nd
+item, the 5,001st or the 10,001st of about 10,500. 2026-12-22, 00:27 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS,
+1-minute load 5.6 to 5.8, rustc 1.100.1, `cargo bench --bench parse`, three runs, medians of 200 updates:
+
+| Edit | Near the start | In the middle | Near the end |
+|---|---|---|---|
+| A digit for another | 49 to 53 µs | 47 to 51 µs | 43 to 50 µs |
+| A digit more: every span after it moves | 145 to 158 µs | 98 to 111 µs | 50 to 59 µs |
+| Two tokens more: tokens and nodes move too | 618 to 678 µs | 344 to 383 µs | 73 to 81 µs |
+
+A full parse took 4.40 to 4.43 ms in the same runs. What is left when nothing moves is mostly comparing the two
+texts, 2.2 MB each, to find the edit. An edit that opens a block comment and doesn't close it still parses the rest
+of the file.
+
 ## Debug
 
 `debug.rs` measures what the debugger's controller (#14, [../docs/debug.md](../docs/debug.md)) adds to a step, without the
@@ -270,20 +287,23 @@ a check of every one of the 10,526 definitions, on 1, 4 and 16 threads: its pars
 asserts first that an edit parses one definition again, then takes 200 edits after 10 to warm up, and 30 cold
 checks after 3.
 
-2026-12-21, 23:29 to 23:32 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.9 to 10.6 (other
-builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs:
+2026-12-22, 02:48 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 9.5 to 11.2 (other
+builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs, in turn
+with the version before, which parsed the whole file again after an edit:
 
 | | 1 thread | 4 threads | 16 threads |
 |---|---|---|---|
-| Edit and check | 5.74 to 6.30 ms | 5.57 to 6.17 ms | 5.81 to 6.17 ms |
-| Of it the check | 0.78 to 0.86 ms | 0.73 to 0.94 ms | 0.71 to 0.90 ms |
-| Cold check: set the text, then every query | 26.7 to 28.1 ms | 15.1 to 15.4 ms | 11.2 to 12.4 ms |
+| Edit and check, before | 6.00 to 6.22 ms | 6.07 to 6.54 ms | 6.22 to 6.57 ms |
+| Edit and check | 1.27 to 1.59 ms | 1.21 to 1.54 ms | 1.18 to 1.57 ms |
+| Of it the check | 0.68 to 0.69 ms | 0.68 to 0.70 ms | 0.66 to 0.69 ms |
+| Cold check: set the text, then every query | 30.5 to 32.2 ms | 17.3 to 18.9 ms | 12.1 to 15.0 ms |
 
-**The 20 ms goal for an edit is met** for the stages that exist, on one thread. Parsing the file takes most of an
-edit (4.2 to 4.4 ms); the one definition's own queries, type check included, take a few microseconds, and the
-rest of the check finds that nothing else changed. An edit starts no thread, so more of them don't help it or cost it.
+**The 20 ms goal for an edit is met** for these stages, on one thread. Bringing the file's tree up to date takes
+0.11 ms of an edit, from 4.4 ms for a full parse; cutting it into items takes 0.56 to 0.70 ms, and the check, which finds that
+nothing else changed, about as much. Both grow with the number of definitions. An edit starts no thread, so more of them
+don't help it or cost it.
 
-With placeholders in place of names and types, and an idler machine (load 4.3 to 6.2, the same day), an edit took
+With placeholders in place of names and types, a full parse after an edit and an idler machine (2026-12-21, load 4.3 to 6.2), an edit took
 5.13 to 5.34 ms and a cold check on one thread 22.4 to 22.6 ms.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
@@ -305,6 +325,25 @@ Medians of three runs, and the fastest run:
 help less and less; what they wait for has not been measured.
 
 - **Hello world**, from its text to a checked result: 2.4 µs.
+
+These are from before borrow checking ([../docs/borrow.md](../docs/borrow.md)), which the benchmark now includes. With it, 2026-12-22,
+03:30 to 03:32 UTC, on the same machine, 1-minute load 13 to 15 (other builds running), medians of two runs:
+
+| Threads | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| All, ms | 23.4 to 24.6 | 17.0 to 18.0 | 8.8 to 9.2 | 5.0 to 5.1 | 4.0 to 4.2 | 3.7 to 4.1 |
+| Borrow checking alone, ms | 6.6 to 6.7 | 3.8 to 4.2 | 2.1 to 2.3 | 1.3 | 1.2 | 1.1 to 1.2 |
+
+- **Hello world** then takes 3.1 µs.
+- **Two more references in each function**, each made, read once and passed to a call: borrow checking alone takes 11.7 to 12.5 ms on
+  one thread, and 7.8 to 8.2 ms with numbers in their place.
+- **Many references in one function**, all needed to its end: 100 take 31 µs, 1,000 1.0 ms and 4,000 16 ms, since each access
+  looks at all of them. 30,000 that come one after the other take 5.5 ms.
+- **References passed round in a loop**, each to the next, are the worst found: 100 take 7.5 ms and 300 154 ms. 600 are refused
+  (`R0309`) after 0.57 s; before there was a limit they took two minutes.
+
+Without borrow checking:
+
 - **Names nobody defines.** Only looking for such a name takes a lock. The worst case is a program that uses nothing
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
@@ -392,29 +431,62 @@ plain divisions at 2.85.
 ### The quick back end
 
 `quick.rs` times `quick` (#6), from MIR to artifacts: the 9,211 functions of the 100k-line program, 248,697 operations, which become
-2,300,780 bytes of code, 1,825,808 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
+2,374,468 bytes of code, 1,899,496 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
 empty at the start of each of 200 runs; starting the threads is in the time.
 
-2026-12-22, 02:17 to 02:18 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.6 to 7.6 (other builds running),
-rustc 1.100.1, `cargo bench --bench quick` (the release profile), three runs:
+2026-12-22, 05:14 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 16 to 17 (other builds on every core, so more threads
+than four show little), rustc 1.100.1, `cargo bench --bench quick` (the release profile), one run:
 
 | Threads | 1 | 2 | 4 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|
-| Median, ms | 7.2 to 7.5 | 3.9 to 4.0 | 2.1 to 2.3 | 1.3 | 1.2 to 1.3 | 1.1 to 1.2 |
-| Fastest, ms | 7.0 to 7.2 | 3.8 to 3.9 | 2.0 | 1.1 | 1.0 to 1.2 | 1.0 to 1.1 |
+| Median, ms | 6.9 | 3.8 | 2.7 | 2.1 | 1.9 | 3.9 |
+| Fastest, ms | 6.6 | 3.4 | 1.9 | 1.7 | 1.3 | 1.4 |
 
-**The goal of 3 ms for 100k lines is met on four threads, and not on one.** The machine layer alone would take more than a third of the time on one,
-at the speed above. One function alone takes 2.1 to 2.3 µs, with a new store.
+**The goal of 3 ms for 100k lines is met on four threads, and not on one.** One function alone takes 2.0 to 2.2 µs, with a new store.
 
-Then it links and runs programs, the best of ten runs. `fib` and `sieve` are those of `tests/mir` with larger numbers, and the same functions
-in Rust. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only with `-C overflow-checks=on`; rok's release builds won't:
+Then it links and runs programs, the best and the median of ten runs. They are those of `tests/mir` with larger numbers, and the same functions
+in Rust: `bodies` is structs in an array, `collatz` divisions by 2. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only
+with `-C overflow-checks=on`; rok's release builds won't. The same run:
 
 | | quick | `rustc -O0` | `rustc -O3`, with checks | `rustc -O3` |
 |---|---|---|---|---|
-| `fib(35)` | 38 to 39 ms | 58 to 59 ms | 32 to 33 ms | 26 to 27 ms |
-| `sieve(50000000)` | 174 to 184 ms | 554 to 573 ms | 157 to 171 ms | 157 to 166 ms |
+| `fib(35)` | 41 to 44 ms | 63 to 68 ms | 34 to 37 ms | 28 to 30 ms |
+| `sieve(50000000)` | 196 to 222 ms | 612 to 632 ms | 173 to 190 ms | 183 to 200 ms |
+| `bodies`, 200,000 turns | 34 to 35 ms | 156 to 157 ms | 28 ms | 13 to 14 ms |
+| `collatz(1000000)` | 230 to 232 ms | 467 to 475 ms | 182 ms | 116 to 117 ms |
+
+**Checks and addresses that aren't done twice, and no `sdiv` by a power of two (docs/codegen.md), against c8239d6 before them.** Both in one
+program that took them in turn, 300 times to compile and 25 times to run, the same day at 05:10 UTC, 1-minute load 12 to 16, medians:
+
+| | Before | After |
+|---|---|---|
+| Compile the 100k-line program, one thread | 7.66 ms | 6.85 ms |
+| The same, four threads | 2.73 ms | 2.49 ms |
+| Its code, without failed checks | 1,825,808 bytes | 1,899,496 bytes |
+| `fib(35)` | 39.7 ms, 136 bytes | 39.4 ms, 132 bytes |
+| `sieve(50000000)` | 205 ms, 228 bytes | 203 ms, 228 bytes |
+| `bodies` | 55.4 ms, 1,484 bytes | 34.5 ms, 1,092 bytes |
+| `collatz(1000000)` | 372 ms, 148 bytes | 230 ms, 156 bytes |
+
+The 100k-line program's code grew because it divides by 2 and 4 in every function: a remainder takes four instructions instead of three.
 
 Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
+
+### Release builds through Cranelift
+
+`cranelift.rs` links `fib` and `sieve` of `tests/mir`, with the numbers above, through the Cranelift back end (#115,
+[../docs/cranelift.md](../docs/cranelift.md)), with the system's `cc` and a runtime in C, and times them beside the same
+functions in Rust at `-O3`: the fastest and the median of ten runs, after one. It needs x86-64 Linux, rustc and `cc`; elsewhere it says so and exits with 2.
+
+2026-12-22, 04:17 to 04:20 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
+load 0.8 to 1.0, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
+
+| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+|---|---|---|---|
+| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
+| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+
+docs/cranelift.md says why `fib` is slower, and what Cranelift costs the build of rok.
 
 ## Levenshtein
 
@@ -450,20 +522,20 @@ unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 s
 ## Lowering
 
 `lower.rs` times lowering ([../docs/mir.md](../docs/mir.md)) of the 100k-line program: the `mir` query of all 10,526
-definitions, type checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
-took 2.8 ms on one thread in the same minutes, so finding out what to build, and the queries, take 5 ms.
+definitions, type and borrow checking being done. It makes the 248,697 operations that `mir.rs` makes by hand. Building those alone
+took 2.8 ms on one thread in an earlier run, so finding out what to build, and the queries, take about 5.5 ms.
 
-2026-12-22, 01:50 to 01:53 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 5 to 6 (other builds
+2026-12-22, 02:57 to 02:59 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 7.7 to 8 (other builds
 running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), three runs of 60 each:
 
 | Threads | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| Median, ms | 7.7 to 7.9 | 6.3 to 6.4 | 3.7 to 3.9 | 1.9 to 2.1 | 1.4 to 1.6 |
-| Fastest, ms | 7.4 | 4.6 | 3.3 | 1.8 | 1.3 |
+| Median, ms | 8.3 to 8.4 | 6.3 to 6.7 | 3.5 to 3.9 | 2.1 to 2.2 | 1.7 to 1.8 |
+| Fastest, ms | 7.9 | 5.0 | 3.4 | 1.9 | 1.6 |
 
-- **Hello world**, inside one process: 2.8 to 2.9 µs from its text to its MIR, and 3.1 to 3.3 µs to its output in
+- **Hello world**, inside one process: 3.0 to 3.1 µs from its text to its MIR, and 3.4 to 3.5 µs to its output in
   the interpreter (medians of 1000).
-- **An edit in one body** of that program, up to all its MIR, on one thread: 6.7 to 7.0 ms. That parses the file, which is
+- **An edit in one body** of that program, up to all its MIR, on one thread: 7.0 to 7.4 ms. That parses the file, which is
   the whole program, and checks every memo.
 
 ## Build
@@ -492,6 +564,16 @@ don't have:
 | `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms | 81.2 ms, 1.58 ms |
 
 The program has 33,554 bytes, and rustc's 471,736 to 472,264.
+
+**These are from before `rok build` checked borrows.** With it and without it (`3d1419c`), one after the other, 2026-12-22, 05:22 to 05:23 UTC,
+beside more builds than above (1-minute load 14.9 to 15.7), medians of the same numbers of runs (4 to warm up for the 100k lines), three times:
+
+| Command | Without | With |
+|---|---|---|
+| `rok build hello.rok`, with no `build/` yet | 5.65 to 6.00 ms | 5.53 to 6.11 ms: no difference to see |
+| `rok build` of the 100k-line program with a `main` | 35.4 to 37.2 ms | 37.9 to 39.5 ms: 2.1 to 2.5 ms more |
+
+Compare the columns, not these with the table above: the machine was busier. On a quiet one it is still to measure.
 
 ```bash
 cd "$(mktemp -d)" && cp ~/rok/tests/fixtures/hello.rok . # rok is ~/rok/target/release/rok
@@ -604,3 +686,6 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 | Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
 | Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
 | Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |
+
+`rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
+case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).

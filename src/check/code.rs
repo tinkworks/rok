@@ -66,6 +66,16 @@ codes! {
     UnknownMethod = "R0222", "the type has no such method";
     UnusedVariable = "R0223", "nothing reads a variable or a parameter";
     NotCopyable = "R0224", "`.copy()` of something that can't be copied";
+    // Ownership and borrows (docs/borrow.md).
+    NotMut = "R0301", "a variable that isn't `mut` is changed";
+    BehindShared = "R0302", "something is changed through a `&` reference";
+    NotGiven = "R0303", "a variable is used before it has a value";
+    UsedAfterMove = "R0304", "a value is used after it was moved";
+    CantMove = "R0305", "a value is moved out of a place that must keep one";
+    StillBorrowed = "R0306", "something is used while a reference to it is still needed";
+    Outlived = "R0307", "a reference is used after what it refers to is gone";
+    ReturnsOwn = "R0308", "a function returns a reference to something of its own";
+    TooManyBorrows = "R0309", "a function uses too many references at once to be checked";
     // The compiler's own.
     Internal = "R0901", "a mistake in the compiler, not in the program";
 }
@@ -98,11 +108,11 @@ pub struct Place {
 impl Place {
     pub const ITEM: Place = Place { node: NodeId(0), part: Part::Item };
 
-    pub(super) fn whole(node: NodeId) -> Place {
+    pub(crate) fn whole(node: NodeId) -> Place {
         Place { node, part: Part::Whole }
     }
 
-    pub(super) fn name(node: NodeId) -> Place {
+    pub(crate) fn name(node: NodeId) -> Place {
         Place { node, part: Part::Name }
     }
 }
@@ -155,13 +165,13 @@ pub struct Unknown {
 }
 
 impl Fix {
-    pub(super) fn one(message: impl Into<String>, at: Place, with: impl Into<String>) -> Fix {
+    pub(crate) fn one(message: impl Into<String>, at: Place, with: impl Into<String>) -> Fix {
         Fix { message: message.into(), edits: vec![Edit { at, with: with.into() }] }
     }
 }
 
 impl Diagnostic {
-    pub(super) fn new(code: Code, at: Place, message: String) -> Self {
+    pub(crate) fn new(code: Code, at: Place, message: String) -> Self {
         Diagnostic { code, at, message, related: Vec::new(), unknown: None, fix: None }
     }
 
@@ -170,7 +180,7 @@ impl Diagnostic {
         self
     }
 
-    pub(super) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
         self.related.push(Related { def, at, message: message.into() });
         self
     }

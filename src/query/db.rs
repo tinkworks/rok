@@ -21,7 +21,7 @@ use super::names::Names;
 use super::probe::{FileNames, Uses};
 #[cfg(test)]
 use super::queries::Stage;
-use super::queries::{DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
+use super::queries::{BorrowCheck, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
@@ -72,6 +72,8 @@ pub enum QueryKind {
     Resolve,
     /// Its typed body and everything that is wrong with it.
     TypeCheck,
+    /// What is wrong with how it uses values and references.
+    BorrowCheck,
     /// Its MIR, if nothing is wrong with it.
     Mir,
     /// Its machine code, if it has MIR.
@@ -95,6 +97,7 @@ impl QueryKind {
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::BorrowCheck,
         QueryKind::Mir,
         QueryKind::Codegen,
         #[cfg(test)]
@@ -116,6 +119,7 @@ impl QueryKind {
             QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
+            QueryKind::BorrowCheck => "borrow_check",
             QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
@@ -439,7 +443,15 @@ impl Db {
         }
     }
 
+    /// The files' trees for their texts of now. One that had a tree gets that one brought up to date, which reads
+    /// only the items that changed; a copy of it, if someone else still holds it.
     fn parse(&mut self, files: &[FileId]) -> Vec<Option<Parsed>> {
+        let before = files.iter().map(|f| {
+            let parsed = self.files[f.0 as usize].parsed.as_mut()?;
+            Some(Parsed { text: parsed.text.clone(), tree: Some(parsed.tree.take()?) })
+        });
+        // Each is taken once, by the thread that gets its index.
+        let before: Vec<Mutex<Option<Parsed>>> = before.map(Mutex::new).collect();
         let parsed: Vec<OnceLock<Parsed>> = files.iter().map(|_| OnceLock::new()).collect();
         let timed = AtomicU64::new(0);
         threads::each(
@@ -451,7 +463,10 @@ impl Db {
             |(), i| {
                 let Some(text) = &self.files[files[i].0 as usize].text else { return false };
                 let start = Instant::now();
-                let tree = parse(text).ok().map(Arc::new);
+                let tree = match lock(&before[i]).take() {
+                    Some(Parsed { text: old, tree: Some(mut tree) }) => Arc::make_mut(&mut tree).update(&old, text).ok().map(|()| tree),
+                    _ => parse(text).ok().map(Arc::new),
+                };
                 let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 timed.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
                 // Each index is given out once.
@@ -769,6 +784,12 @@ impl<'db> View<'db> {
         self.get::<TypeCheck>(def)
     }
 
+    /// What borrow checking says is wrong with it, without a body; nothing if type checking found something. A
+    /// function is compiled only if this isn't `broken`.
+    pub fn borrow_check(self, def: DefId) -> Result<&'db Checked, Cycle> {
+        self.get::<BorrowCheck>(def)
+    }
+
     /// Its MIR, or why it has none (docs/mir.md).
     pub fn mir(self, def: DefId) -> Result<&'db Lowered, Cycle> {
         self.get::<Mir>(def)
@@ -804,7 +825,7 @@ impl<'db> View<'db> {
         (row.file, Span { start: at(span.start), end: at(span.end) })
     }
 
-    /// One of [`View::type_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
+    /// One of [`View::type_check`]'s or [`View::borrow_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
     /// the definition is gone.
     pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
@@ -832,7 +853,7 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
-            let _ = cx.get::<TypeCheck>(def);
+            let _ = cx.get::<BorrowCheck>(def);
         });
         defs.len()
     }

@@ -41,7 +41,21 @@ It refuses vectors, and integers of other sizes than 8, 16, 32 and 64 bits, with
 - **Nothing in a loop that this back end writes itself,** for a large copy or a `fill`, may make room for a register: `reserve` does it before.
 
 One operation ahead, it sees that a comparison is only branched on (`cmp`, `b.cond`), and that a result is only set to a local, returned, or
-passed to the call that comes next. Then it is made where it goes.
+passed to the call that comes next. Then it is made where it goes. And if the next operation is arithmetic on what a call returned, it reads that from x0.
+
+### What isn't done twice
+
+`Known` in `words.rs`. In `all[i].by.x = all[i].by.x + 1`, the second check and the second address cost nothing:
+
+- **A check that passed** (`checked`, up to eight): this local's register is below that length. **An element's address**
+  (`elements`, the last two), made from a base, an index and a size, stays in its register of x9 to x15.
+- Only what locals in registers hold counts, since nothing else changes them unseen: `detach`, which comes before each change, forgets what
+  is made from that register.
+- **At the start of a loop, at an `else` and at the end of a region all is forgotten,** because the code there is reached in more than one way.
+  Inside an `if`, what was known before it stays known.
+- A call loses the addresses, and an address makes room before any value does. So remembering one never sends a value to the frame.
+
+A division by a power of two, signed or not, takes one to four instructions instead of `sdiv`.
 
 ### Calls
 
@@ -212,7 +226,7 @@ half a cycle, since a cycle has room for only so many branches.
 ## Tests
 
 - `tests/quick.rs` runs MIR three ways that have to end the same, stops with their message and place included: in the interpreter, in the
-  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and 300 on the Mac.
+  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and of the first 400 most on the Mac.
   `tests/trouble` makes them: more values and locals than registers, values that wait across calls and regions, up to 14
   arguments, structs of 0 to 328 bytes, and exits. It makes a program that fails small. `src/codegen/quick/tests.rs` does it in the emulator with the 3,000
   of the MIR's own generator.
@@ -221,6 +235,9 @@ half a cycle, since a cycle has room for only so many branches.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
 - `tests/codegen.rs` runs programs made with the assembler in `tests/emulator`, checks the frame at every instruction, and
   that no write to the stack skips a page. On a Mac the same programs run on the processor and must end the same.
+- **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at
+  most five such programs there, and leaves the others to the emulator. `ROK_CRASHES=500 cargo test --test quick --test codegen on_macos`
+  runs more.
 
 ## Not yet
 

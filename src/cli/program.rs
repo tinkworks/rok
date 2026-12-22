@@ -6,12 +6,12 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{Context, Diagnostic, Edit, Exit, Fix, Related, Source};
 use crate::artifact::{ArtifactId, Artifacts, Origin};
-use crate::check::{Place, SigKind, Ty};
+use crate::check::{Code, Place, SigKind, Ty};
 use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::link::{Image, Options};
 use crate::lower::Refused;
 use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, ShownFix, View, symbol_name};
-use crate::syntax::{NodeId, Span, TooLarge};
+use crate::syntax::{self, NodeId, Span, TooLarge};
 
 /// Room for a patch to put larger functions in. `rok build` always links everything, so it would only make each program
 /// 128 KiB larger.
@@ -43,8 +43,14 @@ pub struct Fault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum What {
     Said(String),
-    /// Number `nth` of a definition's type check, whose message takes a search of all names: it is made when it is shown.
+    Syntax(syntax::Diagnostic),
+    /// A mistake in the compiler, not in the program.
+    Mistake,
+    /// Number `nth` of what type checking says of a definition, whose message takes a search of all names: it is made when it is
+    /// shown.
     Checked(DefId, usize),
+    /// The same of borrow checking.
+    Borrowed(DefId, usize),
 }
 
 impl Program {
@@ -83,6 +89,8 @@ impl Program {
             if view.parse_file(file).is_some_and(|p| p.tree.is_none()) {
                 exit = context.failed(&self.paths[file.0 as usize], &TooLarge);
             }
+            let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
+            context.unkept(tree.map_or(0, |tree| tree.omitted()));
         }
         let faults = faults(view, whole && exit == Exit::Done);
         exit.max(show(view, &self.paths, &faults, context))
@@ -150,27 +158,30 @@ fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
 }
 
 /// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
-/// [`Program::report`]. A syntax error in a comment is only here, not in what the queries say of a definition.
+/// [`Program::report`]. Of a file's syntax errors, those its tree keeps. A syntax error in a comment is only here, not in what the queries say of a definition.
 pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
     let mut found = Vec::new();
     for &file in view.files() {
         let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
         let errors = tree.iter().flat_map(|t| t.diagnostics());
-        found.extend(errors.map(|e| Fault { file, span: e.span, what: What::Said(e.message.into()) }));
+        found.extend(errors.map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
     }
     if whole {
         view.check();
         for def in definitions(view) {
-            let Ok(checked) = view.type_check(def) else {
-                found.extend(said(at_name(view, def), MISTAKE));
+            let (Ok(checked), Ok(borrows)) = (view.type_check(def), view.borrow_check(def)) else {
+                found.extend(mistake(at_name(view, def)));
                 continue;
             };
-            for (nth, d) in checked.diagnostics.iter().enumerate() {
+            // Borrow checking says nothing of a definition in which type checking found something.
+            let types = checked.diagnostics.iter().enumerate().map(|(nth, d)| (d, What::Checked(def, nth)));
+            let borrows = borrows.diagnostics.iter().enumerate().map(|(nth, d)| (d, What::Borrowed(def, nth)));
+            for (d, what) in types.chain(borrows) {
                 let place = view.place_span(def, d.at);
-                found.extend(place.map(|(file, span)| Fault { file, span, what: What::Checked(def, nth) }));
+                found.extend(place.map(|(file, span)| Fault { file, span, what }));
             }
         }
-        // Borrow checking comes here, `View::borrow_check`: after the types are right, and before anything is lowered.
+        // Only what is right is lowered.
         if found.is_empty() {
             view.lower();
             found.extend(functions(view).filter_map(|def| refused(view, def)));
@@ -185,22 +196,26 @@ fn said(place: Option<(FileId, Span)>, message: impl Into<String>) -> Option<Fau
     Some(Fault { file, span, what: What::Said(message.into()) })
 }
 
-/// Why a function in a program without an error has no MIR. Most of it is for borrow checking to say, once it is there.
+/// The compiler is wrong here, not the program: `R0901`.
+fn mistake(place: Option<(FileId, Span)>) -> Option<Fault> {
+    let (file, span) = place?;
+    Some(Fault { file, span, what: What::Mistake })
+}
+
+/// Why a function in a program without an error has no MIR.
 fn refused(view: View<'_>, def: DefId) -> Option<Fault> {
     let why = match view.mir(def) {
         Ok(lowered) => lowered.0.as_ref().err()?,
-        Err(_) => return said(at_name(view, def), MISTAKE),
+        Err(_) => return mistake(at_name(view, def)),
     };
     match *why {
-        Refused::Unset(node) => said(view.node_span(def, node), "this variable may have no value yet"),
-        Refused::Shared(node) => said(view.node_span(def, node), "this is behind a `&`, so it can't be changed: that takes a `&mut`"),
-        Refused::Outlives(node) => said(view.node_span(def, node), "this reference may be kept longer than what it refers to"),
+        Refused::Mistake(node) => mistake(view.node_span(def, node)),
         Refused::TooDeep(def) => said(at_name(view, def), format!("this has a type more than {} deep", crate::lower::MAX_NESTING)),
         Refused::TooDeepHere(node) => {
             said(view.node_span(def, node), format!("the type of this is more than {} deep", crate::lower::MAX_NESTING))
         }
         Refused::TooLarge => said(at_name(view, def), "this function is too large to compile"),
-        Refused::NoBody => said(at_name(view, def), MISTAKE),
+        Refused::NoBody => mistake(at_name(view, def)),
     }
 }
 
@@ -211,11 +226,14 @@ fn show(view: View<'_>, paths: &[PathBuf], faults: &[Fault], context: &mut Conte
         for fault in &of_file[..context.room(of_file.len())] {
             let diagnostic = match &fault.what {
                 What::Said(message) => sources.of(fault.file).error(fault.span, message),
-                What::Checked(def, nth) => {
-                    let checked = view.type_check(*def).ok().and_then(|c| view.show(*def, c.diagnostics.get(*nth)?));
-                    match checked {
+                What::Syntax(error) => sources.of(fault.file).syntax(error),
+                What::Mistake => sources.mistake(fault),
+                What::Checked(def, nth) | What::Borrowed(def, nth) => {
+                    let types = matches!(fault.what, What::Checked(..));
+                    let checked = if types { view.type_check(*def) } else { view.borrow_check(*def) };
+                    match checked.ok().and_then(|c| view.show(*def, c.diagnostics.get(*nth)?)) {
                         Some(shown) => sources.shown(shown),
-                        None => sources.of(fault.file).error(fault.span, MISTAKE),
+                        None => sources.mistake(fault),
                     }
                 }
             };
@@ -237,6 +255,12 @@ impl<'v> Sources<'v> {
     fn of(&mut self, file: FileId) -> &mut Source<'v> {
         let (view, paths) = (self.view, self.paths);
         self.open.entry(file).or_insert_with(|| Source::new(&paths[file.0 as usize], text(view, file)))
+    }
+
+    fn mistake(&mut self, fault: &Fault) -> Diagnostic {
+        let mut diagnostic = self.of(fault.file).error(fault.span, MISTAKE);
+        diagnostic.code = Some(Code::Internal.as_str());
+        diagnostic
     }
 
     fn shown(&mut self, shown: Shown) -> Diagnostic {
@@ -277,7 +301,7 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
         match view.codegen(def).map(|made| &made.0) {
             Ok(Ok(object)) => objects.push(object),
             Ok(Err(NoCode::BackEnd(e))) => faults.extend(said(at_name(view, def), e.to_string())),
-            Ok(Err(NoCode::NoMir)) | Err(_) => faults.extend(said(at_name(view, def), MISTAKE)),
+            Ok(Err(NoCode::NoMir)) | Err(_) => faults.extend(mistake(at_name(view, def))),
         }
     }
     if !faults.is_empty() {

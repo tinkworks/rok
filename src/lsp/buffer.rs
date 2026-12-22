@@ -64,9 +64,9 @@ pub(super) struct Edit<'a> {
     pub(super) new: Cow<'a, str>,
 }
 
-/// What formatting may change: space, and a comma or a semicolon that a comment was in front of.
+/// What formatting may change: space, a byte-order mark, and a comma or a semicolon that a comment was in front of.
 fn is_loose(c: char) -> bool {
-    c.is_whitespace() || c == ',' || c == ';'
+    c.is_whitespace() || matches!(c, ',' | ';' | '\u{FEFF}')
 }
 
 /// The edits that make `new`, the formatted text, of `old`: in order, none overlapping. They touch only what

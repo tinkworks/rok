@@ -449,8 +449,8 @@ mod tests {
     fn a_build_is_recorded_apart_from_the_one_before_it() {
         let [cold, edit] = builds();
         let query = |r: &BuildRecord, kind| r.queries.iter().find(|(k, _)| *k == kind).unwrap().1;
-        assert_eq!((query(&cold, QueryKind::TypeCheck).executed, query(&cold, QueryKind::TypeCheck).reused()), (2, 0));
-        assert_eq!((query(&edit, QueryKind::TypeCheck).executed, query(&edit, QueryKind::TypeCheck).reused()), (1, 1));
+        assert_eq!((query(&cold, QueryKind::BorrowCheck).executed, query(&cold, QueryKind::BorrowCheck).reused()), (2, 0));
+        assert_eq!((query(&edit, QueryKind::BorrowCheck).executed, query(&edit, QueryKind::BorrowCheck).reused()), (1, 1));
         assert_eq!(edit.counts, [("definitions", 2)]);
         for r in [&cold, &edit] {
             assert_eq!(r.phases.iter().map(|p| p.phase).collect::<Vec<_>>(), [Phase::Read, Phase::Parse, Phase::Check]);

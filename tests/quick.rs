@@ -5,12 +5,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[expect(dead_code, reason = "tests/codegen.rs uses the rest")]
+mod crashes;
 #[expect(dead_code, reason = "the linker's tests use the rest")]
 mod emulator;
 #[expect(dead_code, reason = "written for the linker's tests, which use the rest")]
 mod program;
 mod trouble;
 
+use crashes::Crashes;
 use emulator::{Ended, How, Writes};
 use program::Rng;
 use rok::artifact::{ArtifactId, ArtifactKind, Artifacts, Origin};
@@ -477,6 +480,77 @@ fn a_function_so_long_that_it_is_written_twice_does_the_same() {
     }
 }
 
+/// Each on its own, since a stop ends the program: numbers at the ends of their types, the right one in the instruction.
+#[test]
+fn arithmetic_with_a_constant_does_the_same_at_the_ends_of_every_type() {
+    for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
+        let bits: u32 = ty[1..].parse().unwrap();
+        let ends: Vec<i128> = if ty.starts_with('i') {
+            let most = (1i128 << (bits - 1)) - 1;
+            vec![-most - 1, -most, -65, -64, -3, -1, 0, 1, 7, 64, 100, most - 1, most]
+        } else {
+            let most = (1i128 << bits) - 1;
+            vec![0, 1, 2, 7, 64, 100, most / 2, most / 2 + 1, most - 1, most]
+        };
+        // Every power of two too, for a division.
+        let powers = (0..bits).map(|k| 1i128 << k).filter(|p| p <= ends.last().unwrap());
+        let right: Vec<i128> = ends.iter().copied().chain(powers).collect();
+        for op in ["checked_add", "checked_sub", "checked_div", "checked_rem", "wrapping_div", "wrapping_rem"] {
+            for (n, &y) in right.iter().enumerate() {
+                if n >= ends.len() && !op.ends_with("div") && !op.ends_with("rem") {
+                    continue;
+                }
+                // Those that go on in one program, each that stops in one of its own.
+                let one = |x: i128| {
+                    let (name, wide) = (x.to_string().replace('-', "m"), if ty == "i64" { "a" } else { "b" });
+                    let convert = if ty == "i64" { String::new() } else { format!("%b{name} = wrapping_convert %a{name} to i64\n") };
+                    format!("%a{name} = call f({x}{ty})\n{convert}print_i64 %{wide}{name}\n")
+                };
+                let text = |calls: &str| {
+                    format!("fn f(_0: {ty}) -> {ty} {{\n%0 = {op} _0, {y}{ty}\nreturn %0\n}}\nfn main() {{\n{calls}return\n}}\n")
+                };
+                let mut goes_on = String::new();
+                for &x in &ends {
+                    let p = parse(&text(&one(x))).unwrap();
+                    let expected = interpreted(&p).unwrap();
+                    if expected.how == How::Exit(0) {
+                        goes_on +=
+                            &one(x).replace("%1", &format!("%b{x}").replace('-', "m")).replace("%0", &format!("%a{x}").replace('-', "m"));
+                    } else {
+                        assert_eq!(emulated(&built(&p)), expected, "{op} {x}, {y} of {ty}");
+                    }
+                }
+                let p = parse(&text(&goes_on)).unwrap();
+                assert_eq!(emulated(&built(&p)), interpreted(&p).unwrap(), "{op} by {y} of {ty}");
+            }
+        }
+    }
+}
+
+/// The bytes of the only function that isn't `main`, up to its return.
+fn path_of(text: &str) -> u32 {
+    let (store, _) = compiled(&parse(text).unwrap()).unwrap();
+    store.iter().next().unwrap().epilogues[0].end
+}
+
+/// Another use of the same element costs its load and what is done with it. After its index changes, it costs all of it again.
+#[test]
+fn an_element_is_checked_and_found_once() {
+    let text = |uses: usize, between: &str| {
+        let one = |n: usize| {
+            format!("%l{n} = len _0\n%i{n} = bounds _1, %l{n}\n%x{n} = load _0.*[%i{n}].1\n%s{n} = wrapping_add _2, %x{n}\n_2 = %s{n}\n")
+        };
+        let uses: Vec<String> = (0..uses).map(one).collect();
+        format!(
+            "struct S {{i64, i64, i64}}\nfn f(_0: &[S], _1: u64) -> i64 {{\nlive _2: i64\n_2 = 0i64\n{}return _2\n}}\n",
+            uses.join(between)
+        )
+    };
+    assert_eq!(path_of(&text(3, "")), path_of(&text(2, "")) + 4 * 2);
+    // The `xor`, the comparison and its branch, and two for the address.
+    assert_eq!(path_of(&text(2, "%n = xor _1, 1u64\n_1 = %n\n")), path_of(&text(2, "")) + 4 * 5);
+}
+
 /// `fib` as docs/mir.md shows it.
 #[test]
 fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
@@ -490,7 +564,7 @@ fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
     assert!(a.calls_itself() && !a.calls_indirectly && a.kind == ArtifactKind::Code);
     let p = a.prologue.unwrap();
     let path = a.epilogues[0].end - p.end;
-    assert!((p.saved, a.frame_size) == (1, 48) && path <= 4 * 21, "{} instructions, {p:?}", path / 4);
+    assert!((p.saved, a.frame_size) == (1, 48) && path <= 4 * 20, "{} instructions, {p:?}", path / 4);
 
     let two = parse("fn g();\nfn f(_0: &[i64]) -> u64 {\ncall g()\n%0 = len _0\nreturn %0\n}\n").unwrap();
     let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&two.names[def.0 as usize], Origin::Rok);
@@ -550,7 +624,13 @@ fn every_file_does_the_same_on_macos() {
 #[cfg(unix)]
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
 fn programs_that_aim_at_trouble_do_the_same_on_macos() {
-    for (seed, text, p, expected) in troubles(0..300) {
-        assert_eq!(native(&format!("trouble{seed}"), &built(&p)), expected, "seed {seed}\n{text}");
+    let mut crashes = Crashes::new();
+    let mut ran = 0;
+    for (seed, text, p, expected) in troubles(0..400) {
+        if crashes.allow(&expected) {
+            assert_eq!(native(&format!("trouble{seed}"), &built(&p)), expected, "seed {seed}\n{text}");
+            ran += 1;
+        }
     }
+    assert!(ran > 150, "{ran}");
 }
