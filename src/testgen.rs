@@ -112,7 +112,7 @@ impl Gen {
     }
 
     fn name(&mut self) {
-        let n = self.rng.pick(&["a", "b", "x", "foo", "n_1", "_t", "fnord", "S", "letter", "i64"]);
+        let n = self.rng.pick(&["a", "b", "x", "foo", "n_1", "_t", "fnord", "S", "letter", "i64", "requires", "ensures"]);
         if self.wide {
             let long = self.rng.pick(&["_with_a_name_long_enough", "_and_longer_still_for_the_width_of_a_line", ""]);
             self.out.push_str(n);
@@ -157,7 +157,35 @@ impl Gen {
             self.tok("->");
             self.ty(2);
         }
+        if self.rng.chance(30) {
+            for word in ["requires", "ensures"] {
+                for _ in 0..self.rng.below(3) {
+                    self.tok(word);
+                    self.condition();
+                }
+            }
+        }
         self.block(3);
+    }
+
+    /// The condition of a clause. A `{` would open the body and a `break` or `return` take the next clause's
+    /// word as its value, so what may start or end with one goes in parentheses. So does a prefix operator: the
+    /// formatter's test of line widths would take the clause's word for an operand before it.
+    fn condition(&mut self) {
+        let (at, strings) = (self.out.len(), self.strings.len());
+        self.expr(2, false);
+        if self.wide && self.out[at..].contains('{') {
+            // The formatter doesn't lay clauses out yet (docs/contracts.md): it keeps a block in one, but in a
+            // line that can be too long.
+            self.out.truncate(at);
+            self.strings.truncate(strings);
+            self.name();
+        }
+        let text = &self.out[at..];
+        if text.starts_with(['{', '-', '*', '&']) || text.contains("break") || text.contains("return") {
+            self.out.insert_str(at, "( ");
+            self.tok(")");
+        }
     }
 
     /// Up to `max` elements, comma-separated, with an optional trailing comma.
@@ -422,5 +450,6 @@ pub(crate) const PIECES: &[&str] = &[
     "fn", "struct", "let", "mut", "if", "else", "while", "loop", "break", "continue", "return", "true", "false", "x", "S", "0", "0x",
     "1.5", "1.", "(", ")", "{", "}", "[", "]", ",", ";", ":", ".", "->", "=", "==", "!", "<", ">", "<<=", "+", "-", "*", "/", "%", "&",
     "&&", "|", "||", "^", "/*", "*/", "//", "\n", " ", "\t", "\r", "é", "€", "😀", "\"", "'", "#", "@", "\\", "\0", "~", "?", "$", "`",
-    "\"a\"", "\\\"", "\\n", "\\x", "\\u{", "\\u{41}", "f\"", "r\"a\"", "r#\"a\"#", "if\"a\"", "\u{202E}", "\u{2066}",
+    "\"a\"", "\\\"", "\\n", "\\x", "\\u{", "\\u{41}", "f\"", "r\"a\"", "r#\"a\"#", "if\"a\"", "\u{202E}", "\u{2066}", "requires",
+    "ensures",
 ];
