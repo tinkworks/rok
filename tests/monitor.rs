@@ -123,6 +123,7 @@ fn a_reader_never_sees_half_of_two_snapshots() {
     let mut publisher = Publisher::open(&folder).unwrap();
     publisher.publish(&numbered(0)).unwrap();
     let done = AtomicBool::new(false);
+    let (writes, begun) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             // Without a pause: far more often than any process will.
@@ -131,8 +132,13 @@ fn a_reader_never_sees_half_of_two_snapshots() {
                     return;
                 }
                 publisher.publish(&numbered(n)).unwrap();
+                if n == 1 {
+                    writes.send(()).unwrap();
+                }
             }
         });
+        // On a busy machine all the reading could be over before the writer's thread had a turn.
+        begun.recv().unwrap();
         let mut last = 0;
         for _ in 0..2000 {
             match read(&folder, std::process::id()) {

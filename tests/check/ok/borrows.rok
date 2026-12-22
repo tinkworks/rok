@@ -30,7 +30,11 @@ fn at(p: &mut Pair, i: i64) -> &mut i64 {
 }
 
 fn larger(x: &i64, y: &i64) -> &i64 {
-    if *x > *y { x } else { y }
+    if *x > *y {
+        x
+    } else {
+        y
+    }
 }
 
 // Each way gives it a value once.
@@ -131,7 +135,11 @@ fn round_and_round() {
 }
 
 fn least(a: i64, b: i64) -> i64 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 // How many letters to change to make one word of another, with two rows of the table that trade places.
