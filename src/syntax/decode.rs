@@ -6,7 +6,7 @@ use super::code::Problem;
 use super::{BYTE_ORDER_MARK, Diagnostic, Span};
 
 /// A file isn't UTF-8 text: its one error, and the place for whoever shows it, who has no text to find it in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotUtf8 {
     /// Over the first bytes that are no character. An offset past 4 GiB is given as the last one there is.
     pub diagnostic: Diagnostic,
@@ -14,6 +14,8 @@ pub struct NotUtf8 {
     pub line: usize,
     /// From 1, in characters.
     pub column: usize,
+    /// The text before it.
+    pub before: String,
 }
 
 impl fmt::Display for NotUtf8 {
@@ -33,13 +35,16 @@ pub fn decode(bytes: Vec<u8>) -> Result<String, NotUtf8> {
         let start = error.valid_up_to();
         // No length: the file ends inside a character.
         let end = error.error_len().map_or(e.as_bytes().len(), |len| start.saturating_add(len));
-        let good = String::from_utf8_lossy(e.as_bytes().get(..start).unwrap_or_default());
-        let last = good.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&good).rsplit('\n').next().unwrap_or_default();
+        let mut before = e.into_bytes();
+        before.truncate(start);
+        let before = String::from_utf8(before).unwrap_or_default();
+        let last = before.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&before).rsplit('\n').next().unwrap_or_default();
         let offset = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
         NotUtf8 {
             diagnostic: Diagnostic::new(Span { start: offset(start), end: offset(end) }, Problem::NotUtf8),
-            line: good.matches('\n').count().saturating_add(1),
+            line: before.matches('\n').count().saturating_add(1),
             column: last.chars().count().saturating_add(1),
+            before,
         }
     })
 }
@@ -74,6 +79,7 @@ mod tests {
             let error = decode(bytes.to_vec()).unwrap_err();
             assert_eq!(error.diagnostic.span, Span { start, end }, "{bytes:?}");
             assert_eq!((error.line, error.column), (line, column), "{bytes:?}");
+            assert_eq!(Some(error.before.as_bytes()), bytes.get(..start as usize), "{bytes:?}");
             assert_eq!((error.diagnostic.code, error.to_string().as_str()), (Code::NotUtf8, "not UTF-8 text"));
         }
     }

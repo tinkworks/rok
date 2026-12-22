@@ -42,6 +42,8 @@ A slow one, when there is any, should run beside the edits' thread with a `View`
   of the text. An edit whose ends are swapped is turned round.
 - **Half a character:** a client whose strings are UTF-16 can cut an emoji in two or send half of one. U+FFFD stands
   for the half, which is as wide, so every later position stays right.
+- **A byte-order mark** in a file on disk is counted in no position, since editors take it away when they open the file.
+  In an open document it counts if the client sent it. Formatting removes it there.
 
 ## Files
 
@@ -52,12 +54,14 @@ A slow one, when there is any, should run beside the edits' thread with a `View`
 - **Changes on disk** are those the client reports. The server asks it to watch `**/*.rok`, if it can. Of a client
   that can't, the server sees no change outside the editor.
 - **A document outside every folder**, or not saved yet, is a program of its own while it is open.
-- **A file that can't be read** or isn't UTF-8 has that as its one problem, at its start.
+- **A file that can't be read** has that as its one problem, at its start; one that isn't UTF-8, at the first bytes that
+  are no character, as `rok check` says it.
 
 ## Diagnostics
 
-They come from the same call that the compiler's do, and a test compares them with what the binary prints, byte
-for byte, in both encodings. An open document gets a message after every change, also when nothing is wrong, with
+They come from the same call that the compiler's do, and a test compares them with what `rok check --json` says: codes,
+places and messages, in both encodings. The code is in `code`. Of a file with more than 10,000 syntax errors, the last
+diagnostic says how many more there are. An open document gets a message after every change, also when nothing is wrong, with
 its version if the client takes one. Other files get one only when they have problems or no longer do.
 
 ## Formatting
