@@ -151,6 +151,9 @@ caller's sp ->  +------------------------+
 - The body is written before the frame's size is known, so slots count up from the stack pointer, and the prologue goes in
   front of the body at the end. The body never moves the stack pointer.
 - `outgoing` comes before the first `slot`. A slot that was released is given again to one of the same size.
+- **`release` takes only a live slot of the function being written.** One of another function, one that no function
+  took, or one released already is `AsmError::Frame`, in every build of the compiler: given again, it could overlap a
+  slot that is live.
 - An argument that came on the stack is at `x29 + 16` and up.
 - **Large frames touch each page,** from the top down, with a loop from four pages on. link.md asks for that in a frame
   larger than a page. Here it starts 1 KiB earlier: a frame just under a page, untouched, and the callee's first push
@@ -172,8 +175,9 @@ array's memory in every build. `Asm` has one function for each:
 | `alloc_array` | no memory: a size over 64 bits, or one the system refuses |
 | `trap_if`, `trap` | whatever the emitter says, also with the program's own message |
 
-The path without a failure falls through. After the function's epilogue, each kind of failure has one call of the runtime,
-and each place that checks has two instructions, its place in the source and a branch to that call. Places on the same source
+The path without a failure falls through. After the function's epilogue, each kind of failure of each definition in the
+function, its own and those inlined into it, has one call of the runtime, in the order of their first places. Each place
+that checks has two instructions, its place in the source and a branch to that call. Places on the same source
 mark in a row share theirs. Such a program ends with
 
 ```text
@@ -202,6 +206,19 @@ the function's name; a longer name takes more, once. A shift by a constant is ch
 A chain hides the check, because the processor predicts the branch and goes on. Side by side a check costs up to about 0.15 ns,
 half a cycle, since a cycle has room for only so many branches.
 
+**With many definitions inlined into one function,** the code of its checks grows with their number, and so does the time it
+takes: `Asm` sorts the places by kind and definition, where it used to search all places for each pair. Measured on
+2026-12-22 on a Linux VM (Intel Xeon, 2.2 GHz, 4 CPUs, load about 1), with `cargo test --release --test codegen
+failed_checks_of_many -- --nocapture`, three runs each: a generated function with an addition in each of D definitions.
+
+| D | Bytes | Time before | Time after |
+|---|---|---|---|
+| 1,000 | 32,016 | 4.1 ms | 0.52 to 0.93 ms |
+| 16,000 | 512,016 | 315 ms | 6.7 to 8.8 ms |
+
+The bytes are the same before and after: 32 for each definition. The test checks that 16 times the definitions take 16 times
+the bytes and less than 64 times the time; before, they took 77 times.
+
 ## The runtime
 
 | Symbol | Given | Does |
@@ -220,6 +237,13 @@ half a cycle, since a cycle has room for only so many branches.
   the reader of a pipe has gone, as in `prog | head`, the system ends the program first, without a message, by
   signal 13 (`SIGPIPE`), as it does most C programs; only where that signal is ignored is it exit code 74. A write of
   only a part goes on with the rest. A write of nothing counts as a failure, since it could go on for ever.
+- **A write that gives -1 is tried again,** up to `runtime::RETRIES` (3) times in a row, so a signal that stops one before it
+  wrote anything (`EINTR`) doesn't end the program. Which error it was is in `errno`, and only another function of the C
+  library, `___error`, reads that: so every error is tried again, and one that lasts ends the program after three more
+  system calls. A write stopped after a part gives that part, and goes on as above.
+- **Output that doesn't block** (`O_NONBLOCK` on a pipe or terminal) gives -1 with `EAGAIN` when it is full. After the three
+  tries, which don't wait, the program ends with exit code 74. Open: waiting needs `___error` and a function that waits;
+  see [below](#not-yet).
 - **`alloc_array` never gives memory back** in milestone 1. Each array has pages of its own, at least 16 KiB, and costs a
   system call, so it is for few and large arrays.
 
@@ -235,6 +259,12 @@ half a cycle, since a cycle has room for only so many branches.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
 - `tests/codegen.rs` runs programs made with the assembler in `tests/emulator`, checks the frame at every instruction, and
   that no write to the stack skips a page. On a Mac the same programs run on the processor and must end the same.
+- **The emulator keeps a call to the convention** (`Call` in `tests/emulator/mod.rs`) in `execute`, which every test
+  that runs a whole linked program uses; the debugger's tests step threads of their own. At a
+  `bl` or `blr` it puts other numbers into x9 to x17, which are never arguments, and into x19 to x28. At the return those
+  must still be there, or it stops with the register's name, as the callee changed it without `save`; then the caller's
+  come back, and x2 to x7, x9 to x17 and the flags get other numbers, as they are never results. It doesn't know a
+  callee's signature, so x0, x1 and x8, which may be results, keep what the callee left there.
 - **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at
   most five such programs there, and leaves the others to the emulator. `ROK_CRASHES=500 cargo test --test quick --test codegen on_macos`
   runs more.
@@ -244,3 +274,9 @@ half a cycle, since a cycle has room for only so many branches.
 - Floating point and vectors, and so the pairs d8 to d15 in a frame.
 - In the machine layer, 8- and 16-bit checked arithmetic, and conversions between widths. `quick` has its own.
 - Tail calls, jump tables, and other targets.
+- **Waiting for output that doesn't block, and knowing `EINTR` for sure.** Both need functions of the C library that a
+  program doesn't import yet ([design.md](design.md) allows `write`, `exit` and `mmap`). The options, for whoever
+  decides: wait with `poll` for `POLLOUT` and write again (the usual answer; needs `_poll` and `___error`); sleep a little
+  longer each time (`_nanosleep`, and `___error`); clear `O_NONBLOCK` with `fcntl` (no: the flag belongs to the open
+  file, which other processes share); or end the program, as now. Recommended: `poll`, when the capability stubs of
+  [capabilities.md](capabilities.md) bring `___error`.

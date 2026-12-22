@@ -762,10 +762,15 @@ fn printing_goes_on_after_a_part_and_stops_the_program_when_it_fails() {
         for most in [1, 2, 7] {
             assert_eq!(run(Writes { most, ..Writes::ALL }), expected);
         }
-        // An error, and a write of nothing, which would go on for ever.
-        for then in [-1, 0] {
+        // A write that a signal stops before it writes anything gives -1, and is asked again: so is each part of one.
+        let retries = usize::try_from(runtime::RETRIES).unwrap();
+        for interrupted in 1..=retries {
+            assert_eq!(run(Writes { most: 2, interrupted, ..Writes::ALL }), expected);
+        }
+        // An error, which lasts, and a write of nothing, which would go on for ever.
+        for (then, interrupted) in [(-1, 0), (0, 0), (0, retries), (-1, retries + 1)] {
             for works in [0, 1, 2, 5] {
-                let ended = run(Writes { most: 3, works, then });
+                let ended = run(Writes { most: 3, works, then, interrupted });
                 assert_eq!(ended.how, How::Exit(WRITE_FAILED.into()));
                 assert_eq!(ended.errors, b"error: the program's output can't be written\n");
                 assert_eq!(ended.output, expected.output[..ended.output.len()]);
@@ -810,6 +815,125 @@ fn failed_checks_of_a_kind_share_one_call_and_the_source_map_says_where_each_is(
     assert_eq!(sources, [&body[..], &sites].concat());
     assert_eq!((f.bytes.len(), f.frame_size, f.epilogues.len()), (104, 16, 1));
     assert_eq!((f.epilogues[0].start, f.epilogues[0].end), (52, 56));
+}
+
+/// The emulator's calls keep what the convention says they keep, and no more: arguments in x0 to x8, results in x0,
+/// x1 and x8, and x19 to x28, which a callee has to save to change.
+#[test]
+fn a_call_in_the_emulator_loses_what_the_convention_lets_it_and_must_keep_the_rest() {
+    let nothing = |a: &mut Asm, _: &mut Artifacts| a.ret();
+    let keeps = |r: Reg| {
+        move |a: &mut Asm, store: &mut Artifacts| {
+            if r == X19 {
+                a.save(r);
+            }
+            a.constant(r, 5);
+            call(a, store, "nothing");
+            a.put(mov(W64, X0, r));
+            print(a);
+            a.ret();
+        }
+    };
+    for r in [X2, X3, X7, X9, X15, X16, X17, X19] {
+        let main = keeps(r);
+        let ended = emulator::execute(build(&[("main", &main), ("nothing", &nothing)]).image.bytes(), Writes::ALL, |_, _| {});
+        assert_eq!(ended.output == b"5\n", r == X19, "x{}: {ended:?}", r.number());
+    }
+    // Nine arguments in, three results out.
+    let sum = |a: &mut Asm, _: &mut Artifacts| {
+        for r in [X1, X2, X3, X4, X5, X6, X7, X8] {
+            a.put(add(W64, X0, X0, r));
+        }
+        a.constant(X1, 7);
+        a.constant(X8, 3);
+        a.ret();
+    };
+    let main = |a: &mut Asm, store: &mut Artifacts| {
+        for (i, r) in [X0, X1, X2, X3, X4, X5, X6, X7, X8].into_iter().enumerate() {
+            a.constant(r, 1 << i);
+        }
+        call(a, store, "sum");
+        for r in [X1, X8] {
+            a.put(add(W64, X0, X0, r));
+        }
+        print(a);
+        a.ret();
+    };
+    assert_eq!(run(&build(&[("main", &main), ("sum", &sum)])), ok("521\n"));
+    // A callee that changes x19 without saving it.
+    let spoils = |a: &mut Asm, _: &mut Artifacts| {
+        a.constant(X19, 5);
+        a.ret();
+    };
+    let main = |a: &mut Asm, store: &mut Artifacts| {
+        call(a, store, "spoils");
+        a.ret();
+    };
+    let built = build(&[("main", &main), ("spoils", &spoils)]);
+    let stopped = std::panic::catch_unwind(|| emulator::execute(built.image.bytes(), Writes::ALL, |_, _| {}));
+    let message = *stopped.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("x19 changed in the call of "), "{message}");
+}
+
+/// Places of two definitions inlined into one function, of two kinds, mixed: each kind of each definition has its call,
+/// in the order of its first place, and the others go back to it.
+#[test]
+fn failed_checks_of_inlined_definitions_have_a_call_for_each_kind_and_definition_in_the_order_they_came() {
+    let (store, id) = one(|a, store| {
+        let (f, g) = (rok(store, "f"), rok(store, "g"));
+        for (source, of, bounds) in [(1, f, false), (2, g, true), (3, f, true), (4, g, false), (5, f, false), (6, g, true)] {
+            a.mark(source, of);
+            if bounds {
+                a.check_bounds(X0, Operand::Reg(X1));
+            } else {
+                a.add_checked(Int::I64, X0, X0, Operand::Reg(X1));
+            }
+        }
+        a.ret();
+    })
+    .unwrap();
+    let f = store.get(id).unwrap();
+    let (overflow, bounds) = (Rt::PanicOverflow.name(), Rt::PanicBounds.name());
+    assert_eq!(f.calls().map(|s| store.name(s)).collect::<Vec<_>>(), [overflow, bounds, bounds, overflow]);
+    let end = f.epilogues[0].end;
+    let sites: Vec<(u32, &str)> = f.source_map.iter().filter(|m| m.code >= end).map(|m| (m.source, store.name(m.of))).collect();
+    // A call that two places share is no place's.
+    let expected = [(1, "f"), (0, "f"), (5, "f"), (2, "g"), (0, "g"), (6, "g"), (3, "f"), (4, "g")];
+    assert_eq!(sites, expected);
+}
+
+/// The bytes of a function with a failed check in each of `defs` definitions inlined into it, and the least time of
+/// three to make them.
+fn inlined(defs: u32) -> (usize, std::time::Duration) {
+    let mut store = Artifacts::new(Target::AARCH64_MACOS);
+    let mut a = Asm::new(&mut store).unwrap();
+    let symbols: Vec<SymbolId> = (0..defs).map(|d| rok(&mut store, &format!("d{d:05}"))).collect();
+    let f = rok(&mut store, "f");
+    let mut made = (0, std::time::Duration::MAX);
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let id = a
+            .function(&mut store, f, |a, _| {
+                for &of in &symbols {
+                    a.mark(1, of);
+                    a.add_checked(Int::I64, X0, X0, Operand::Reg(X1));
+                }
+                a.ret();
+            })
+            .unwrap();
+        made = (store.get(id).unwrap().bytes.len(), made.1.min(start.elapsed()));
+    }
+    made
+}
+
+/// Sixteen times the definitions take sixteen times the bytes, and well under 64 times the time. Searching for each
+/// kind and definition's places among all took 256 times: 1,253 ms for 8,000 definitions with four kinds each.
+#[test]
+fn failed_checks_of_many_inlined_definitions_take_bytes_and_time_in_proportion() {
+    let ((small, fast), (large, slow)) = (inlined(1000), inlined(16_000));
+    println!("1,000 definitions: {small} bytes, {fast:?}; 16,000: {large} bytes, {slow:?}");
+    assert_eq!((small / 1000, large / 16_000), (small / 1000, small / 1000), "{small} and {large} bytes");
+    assert!(slow < fast * 64, "{fast:?} for 1,000 definitions, {slow:?} for 16,000");
 }
 
 /// The code of a function's body and what follows, without the prologue, in instructions.
@@ -938,7 +1062,7 @@ fn slots_are_apart_while_they_are_in_use_and_used_again_after() {
 #[test]
 fn what_an_emitter_gets_wrong_is_an_error_and_no_function() {
     type Bad = fn(&mut Asm, &mut Artifacts);
-    let cases: [(Bad, AsmError); 21] = [
+    let cases: [(Bad, AsmError); 22] = [
         (|a, _| a.put_fitting(add_imm(W64, X0, X1, 4097)), AsmError::Operand),
         (|a, _| a.add_imm(W32, X0, X1, 1 << 32), AsmError::Operand),
         (|a, _| a.add_imm(W32, X0, X1, i64::from(i32::MIN) - 1), AsmError::Operand),
@@ -984,6 +1108,8 @@ fn what_an_emitter_gets_wrong_is_an_error_and_no_function() {
             },
             AsmError::Frame,
         ),
+        // A slot that no function took.
+        (|a, _| a.release(Slot::default()), AsmError::Frame),
         (|a, _| a.store(Store::B64, X16, X17, 1 << 20), AsmError::Scratch),
         (|a, _| a.mul_checked(Int::I64, X0, X16, Operand::Reg(X17)), AsmError::Scratch),
     ];
@@ -1016,6 +1142,21 @@ fn what_an_emitter_gets_wrong_is_an_error_and_no_function() {
     })
     .unwrap();
     assert_eq!(a.function(&mut store, f, |a, _| a.b(kept.unwrap())), Err(AsmError::Label));
+    // A slot of another function, even where this one has a slot of its size: given again, it would overlap that.
+    let mut kept = None;
+    a.function(&mut store, f, |a, _| {
+        kept = Some(a.slot(8, 8));
+        a.ret();
+    })
+    .unwrap();
+    let foreign = |a: &mut Asm, _: &mut Artifacts| {
+        let own = a.slot(8, 8);
+        a.release(kept.unwrap());
+        let again = a.slot(8, 8);
+        assert_ne!(own.offset(), again.offset());
+        a.ret();
+    };
+    assert_eq!(a.function(&mut store, f, foreign), Err(AsmError::Frame));
     let mut other = Artifacts::new(Target::AARCH64_MACOS);
     let g = rok(&mut other, "g");
     assert!(matches!(a.function(&mut store, f, |a, _| a.call(g)), Err(AsmError::Artifact(_))));

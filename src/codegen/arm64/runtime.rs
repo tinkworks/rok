@@ -40,7 +40,8 @@ pub enum Rt {
     WriteFailed,
     /// x0: a file. x1: a signed number. x2: a character to write after it. Gives what `Write` does.
     WriteI64,
-    /// x0: a file. x1, x2: bytes and their number. Writes until all are out and gives 0, or 1 if that fails.
+    /// x0: a file. x1, x2: bytes and their number. Writes until all are out and gives 0, or 1 if that fails:
+    /// `_write` gave 0, or -1 more than `RETRIES` times in a row.
     Write,
 }
 
@@ -188,24 +189,38 @@ fn string(a: &mut Asm, address: Reg, len: Reg, text: &str) {
     a.constant(len, text.len() as u64);
 }
 
+/// How many times in a row `write_all` asks again after `_write` gives -1, as it does when a signal stops it before it
+/// wrote anything (`EINTR`). Which error it was is in `errno`, which only another function of the C library reads, so
+/// every error is asked again this often; one that lasts, or `EAGAIN` of output that doesn't block, then ends the
+/// program as before. See docs/codegen.md.
+pub const RETRIES: u64 = 3;
+
 fn write_all(a: &mut Asm, write: SymbolId) {
-    let (file, at, left) = (X19, X20, X21);
-    let (again, done, failed) = (a.label(), a.label(), a.label());
+    let (file, at, left, tries) = (X19, X20, X21, X22);
+    let (again, some, done, failed) = (a.label(), a.label(), a.label(), a.label());
     for (to, from) in [(file, X0), (at, X1), (left, X2)] {
         a.save(to);
         a.put(mov(W64, to, from));
     }
+    a.save(tries);
+    a.constant(tries, RETRIES);
     a.bind(again);
     a.cbz(W64, left, done);
     for (to, from) in [(X0, file), (X1, at), (X2, left)] {
         a.put(mov(W64, to, from));
     }
     a.call(write);
-    // -1 is an error. 0 would be asked for again for ever.
+    // 0 would be asked for again for ever. Less is an error, which may be a signal's.
     a.cmp(Int::I64, X0, Operand::Imm(0));
-    a.b_if(Cond::Le, failed);
+    a.b_if(Cond::Gt, some);
+    a.b_if(Cond::Eq, failed);
+    a.cbz(W64, tries, failed);
+    a.add_imm(W64, tries, tries, -1);
+    a.b(again);
+    a.bind(some);
     a.put(add(W64, at, at, X0));
     a.put(sub(W64, left, left, X0));
+    a.constant(tries, RETRIES);
     a.b(again);
     a.bind(failed);
     a.constant(X0, 1);
