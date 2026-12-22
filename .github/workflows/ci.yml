@@ -90,7 +90,7 @@ jobs:
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: "2" # a pull request's merge commit, and the main it was merged into
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -101,7 +101,7 @@ jobs:
       # tests/cranelift.rs. A pull request goes without if ci-verdict.toml says that it can't change an ELF program; without
       # an answer, on main and in a dispatch they are installed.
       - continue-on-error: true
-        uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+        uses: tinkworks/ci-verdict@61561f374973c37969b19da6d76c029b1455477a # 0.4.3
       # ci-verdict writes the output itself, and only once it has an answer.
       - id: plan
         if: github.event_name == 'pull_request'
@@ -182,7 +182,7 @@ jobs:
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
       # Without it, needs-check.sh answers that `macos` is needed.
       - continue-on-error: true
-        uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+        uses: tinkworks/ci-verdict@61561f374973c37969b19da6d76c029b1455477a # 0.4.3
       - id: plan
         run: scripts/needs-check.sh macos
         env:
@@ -200,7 +200,7 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
       # What Linux leaves out is only compiled here, and what only Linux uses is unused here.
@@ -248,7 +248,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
@@ -287,7 +287,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+      - uses: tinkworks/ci-verdict@61561f374973c37969b19da6d76c029b1455477a # 0.4.3
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
