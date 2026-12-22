@@ -1223,8 +1223,8 @@ impl<'a> Fun<'a> {
             let arg = match self.kind(t) {
                 TypeKind::Ref { mutable, to, .. } => {
                     let path = self.ref_target(at, o)?;
-                    // The callee's writes through one would be missed through the other: rok's borrow rules forbid
-                    // this, and until they are checked (#5) the export refuses it.
+                    // The callee's writes through one would be missed through the other. Borrow checking refuses this
+                    // in a source; MIR that hasn't been through it, such as the text form's, is refused here.
                     if refs.iter().any(|(p, m)| (mutable || *m) && overlap(p, &path)) {
                         return self.no(at, "two references to one place in one call, one of them `&mut`");
                     }

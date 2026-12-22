@@ -111,6 +111,67 @@ fn what_the_export_doesnt_cover_is_an_error_that_names_it() {
     assert_eq!(refused(discarded, &[]).what, "a reference that is made and never used");
 }
 
+/// Two references to one place given to one call, one of them `&mut`, would make a model that does something else:
+/// the callee's writes through one aren't seen through the other. Borrow checking refuses such a source, but the MIR
+/// text form, and any MIR given to `export`, hasn't been through it.
+#[test]
+fn two_references_to_one_place_in_one_call_are_refused() {
+    let callees = "struct Point {i64, i64}
+
+fn two(_0: &mut i64, _1: &mut i64) -> i64 {
+  _0.* = 1i64
+  _1.* = 2i64
+  %0 = load _0.*
+  return %0
+}
+
+fn one(_0: &mut i64, _1: &i64) -> i64 {
+  _0.* = 1i64
+  %0 = load _1.*
+  return %0
+}
+
+fn whole(_0: &mut i64, _1: &Point) -> i64 {
+  _0.* = 1i64
+  %0 = load _1.*.0
+  return %0
+}
+
+fn read(_0: &i64, _1: &i64) -> i64 {
+  %0 = load _0.*
+  %1 = load _1.*
+  %2 = checked_add %0, %1
+  return %2
+}
+";
+    let with = |body: &str| {
+        let f = format!(
+            "fn f(_0: i64, _1: &mut Point) -> i64 {{\n  live _2: i64\n  _2 = _0\n  live _3: [i64; 2]\n  _3 = make(_0, 2i64)\n{body}}}\n"
+        );
+        lean(&format!("{callees}\n{f}"), &[])
+    };
+    for body in [
+        "  %0 = ref mut _2\n  %1 = ref mut _2\n  %2 = call two(%0, %1)\n  return %2\n",
+        "  %0 = ref mut _2\n  %1 = ref _2\n  %2 = call one(%0, %1)\n  return %2\n",
+        // A reference kept in a local is its place.
+        "  live _4: &mut i64\n  %0 = ref mut _2\n  _4 = %0\n  %1 = ref _2\n  %2 = call one(_4, %1)\n  return %2\n",
+        "  live _4: &i64\n  %0 = ref _2\n  _4 = %0\n  %1 = ref mut _2\n  %2 = call one(%1, _4)\n  return %2\n",
+        "  %0 = ref mut _1.*.0\n  %1 = ref _1.*.0\n  %2 = call one(%0, %1)\n  return %2\n",
+        // One inside the other.
+        "  %0 = ref mut _1.*.0\n  %1 = ref _1.*\n  %2 = call whole(%0, %1)\n  return %2\n",
+        // Two indexes count as the same element, whatever they are.
+        "  %0 = ref mut _3[0u64]\n  %1 = ref mut _3[1u64]\n  %2 = call two(%0, %1)\n  return %2\n",
+    ] {
+        let e = with(body).expect_err(body);
+        assert_eq!((e.function.as_str(), e.what.as_str()), ("f", "two references to one place in one call, one of them `&mut`"), "{body}");
+    }
+    // Apart, or neither a `&mut`: the model is right.
+    let apart = with("  %0 = ref mut _1.*.0\n  %1 = ref mut _1.*.1\n  %2 = call two(%0, %1)\n  return %2\n").unwrap();
+    assert!(apart.contains("let («%2», «_1'», «_1''») ← two «_1».f0 «_1».f1\n"), "{apart}");
+    let shared = with("  %0 = ref _2\n  %1 = ref _2\n  %2 = call read(%0, %1)\n  return %2\n").unwrap();
+    assert!(shared.contains("read «_2» «_2»"), "{shared}");
+}
+
 #[test]
 fn the_same_bodies_give_the_same_text_in_any_order() {
     let p = program(include_str!("../../tests/mir/structs.mir"));

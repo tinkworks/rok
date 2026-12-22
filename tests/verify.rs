@@ -9,7 +9,7 @@ use std::process::Command;
 use rok::mir::{Code, Limits, Stop, Why, run, validate};
 use rok::query::{Db, DefId, Namespace, View};
 use rok::target::Target;
-use rok::verify::{LEAN_VERSION, PRELUDE, SourceNames, Unsupported, export};
+use rok::verify::{LEAN_VERSION, PRELUDE, SourceNames, export};
 
 /// Functions of each kind the export covers: integers and `bool`, structs, `if`, `loop`, calls and recursion, every
 /// way to stop, `&mut` parameters, arrays and slices.
@@ -194,11 +194,6 @@ fn functions(view: View<'_>) -> Vec<(String, DefId)> {
 
 /// The Lean text of every function of a program, which has to have no error.
 fn model(view: View<'_>) -> String {
-    exported(view).unwrap()
-}
-
-/// The export of every function of a program, which has to have no error until the export.
-fn exported(view: View<'_>) -> Result<String, Unsupported> {
     let mut bodies = Vec::new();
     for (name, d) in functions(view) {
         let checked = view.type_check(d).unwrap();
@@ -207,7 +202,7 @@ fn exported(view: View<'_>) -> Result<String, Unsupported> {
         assert_eq!(validate(body), Ok(()));
         bodies.push((d, body));
     }
-    export(&bodies, &SourceNames { view })
+    export(&bodies, &SourceNames { view }).unwrap()
 }
 
 /// The `lean` to run, if one of the version the export is written for is installed. A toolchain that elan installed
@@ -379,16 +374,11 @@ fn names_that_lean_has_already_are_the_models_own() {
     }
 }
 
-/// Two references to one place given to one call, one of them `&mut`, would make a model that does something else:
-/// the callee's writes through one aren't seen through the other. Borrow checking isn't built yet, so rok accepts them.
+/// The calls that the export refuses, two references to one place with one of them `&mut`, are refused by borrow
+/// checking first: from source, they never reach the MIR. src/verify/tests.rs has the export refuse them in MIR text.
 #[test]
-fn two_references_to_one_place_in_one_call_are_refused() {
-    let functions = "
-struct Point {
-    x: i64,
-    y: i64,
-}
-
+fn two_references_to_one_place_in_one_call_have_no_mir() {
+    let callees = "
 fn two(a: &mut i64, b: &mut i64) -> i64 {
     *a = 1;
     *b = 2;
@@ -399,36 +389,13 @@ fn one(a: &mut i64, b: &i64) -> i64 {
     *a = 1;
     *b
 }
-
-fn whole(a: &mut i64, p: &Point) -> i64 {
-    *a = 1;
-    p.x
-}
-
-fn read(a: &i64, b: &i64) -> i64 {
-    *a + *b
-}
 ";
-    let refused = |body: &str| {
-        let mut db = database(&format!("{functions}\nfn f(x: i64, p: &mut Point) -> i64 {{\n{body} + p.y + x\n}}\n"));
-        let e = exported(db.sync()).expect_err(body);
-        assert_eq!((e.function.as_str(), e.what.as_str()), ("f", "two references to one place in one call, one of them `&mut`"), "{body}");
-    };
-    refused("let mut y = x;\ntwo(&mut y, &mut y)");
-    refused("let mut y = x;\none(&mut y, &y)");
-    // A reference kept in a local is its place.
-    refused("let mut y = x;\nlet r = &mut y;\none(r, &y)");
-    refused("let mut y = x;\nlet r = &y;\none(&mut y, r)");
-    refused("two(&mut p.x, &mut p.x)");
-    refused("one(&mut p.y, &p.y)");
-    refused("whole(&mut p.x, p)");
-    // Two indexes count as the same place, whatever they are.
-    refused("let mut xs = [x, 2];\ntwo(&mut xs[0], &mut xs[1])");
-    // Apart, or neither `&mut`: the model is right.
-    let mut db =
-        database(&format!("{functions}\nfn f(x: i64, p: &mut Point) -> i64 {{\nlet y = x;\nread(&y, &y) + two(&mut p.x, &mut p.y)\n}}\n"));
-    let text = model(db.sync());
-    assert!(text.contains("← two p.x p.y\n"), "{text}");
+    for body in ["two(&mut y, &mut y)", "one(&mut y, &y)", "let r = &mut y;\none(r, &y)"] {
+        let mut db = database(&format!("{callees}\nfn f(x: i64) -> i64 {{\nlet mut y = x;\n{body}\n}}\n"));
+        let view = db.sync();
+        let f = functions(view).into_iter().find(|(n, _)| n == "f").unwrap().1;
+        assert!(view.mir(f).unwrap().body().is_none(), "{body}");
+    }
 }
 
 /// What the interpreter says a call gives, as the prelude's `report` writes it.

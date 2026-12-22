@@ -82,7 +82,8 @@ place. `alloc_array`'s slice belongs to the local alone.
 A call is given no two references that may reach the same place when one of them is `&mut`: `two(&mut y, &y)`, or
 `&mut p.x` with `&p`, is an `Unsupported`, since the callee's writes through one would be missed through the other. Two
 places may overlap when they are of the same local and no field tells them apart; two indexes count as the same
-element. rok's borrow rules forbid such a call, but aren't checked yet (#5).
+element. Borrow checking refuses such a call in a source (borrow.md, rules 5 and 6), so it never reaches the MIR from
+there; the export refuses it for MIR that hasn't been through borrow checking, such as the text form's.
 
 **A loop** is `def f.loop0`, numbered as the MIR text numbers loops. It takes the locals the loop uses that began
 before it, and the `&mut` parameters if it may return, and runs one turn. It gives a `Flow`: `.brk n s` to leave loop
@@ -143,9 +144,9 @@ A proof about a model says something about the program only as far as these hold
   interpreter, on chosen and random inputs, and that is all that ties them.
 - **The export** writes what the MIR does. The same comparison checks it, for the programs in the tests.
 - **The MIR** is what the program means: lowering and the interpreter agree with `src/lower/eval.rs` (mir.md).
-- **No borrow rule.** Borrow checking isn't built yet (#5), and the export doesn't count on it: a reference kept in a
-  local is the name of its place, a callee can't write through a `&`, and a call given two references that may reach
-  one place, one of them `&mut`, is refused.
+- **No borrow rule.** The export doesn't count on borrow checking (borrow.md), which MIR from the text form hasn't been
+  through: a reference kept in a local is the name of its place, a callee can't write through a `&`, and a call given
+  two references that may reach one place, one of them `&mut`, is refused.
 - **An index that the MIR uses without `bounds`** is in bounds: `load` and `store` check it again and stop with `bounds`,
   which a right MIR never does.
 - **No array has 2^64 elements** or more, so `len` is exact; each comes from `alloc`, which stops before that, or has a
