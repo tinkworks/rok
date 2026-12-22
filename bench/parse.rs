@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 mod program;
 
 use program::program;
-use rok::fmt::{format, format_tree};
+use rok::fmt::{format, format_on, format_tree, format_tree_on};
 use rok::syntax::{lex, parse, parse_on};
 
 const RUNS: usize = 200;
@@ -78,7 +78,8 @@ fn main() {
     let mut counts = vec![1, 2, 3, 4, 6, 8, 12, all.get()];
     counts.retain(|&n| n <= all.get());
     counts.dedup();
-    for threads in counts.into_iter().filter_map(NonZeroUsize::new) {
+    let counts: Vec<NonZeroUsize> = counts.into_iter().filter_map(NonZeroUsize::new).collect();
+    for &threads in &counts {
         assert_eq!(parse_on(&text, threads).expect("parse"), tree);
         let (min, med) = time(RUNS, || {
             black_box(parse_on(black_box(&text), threads).expect("parse"));
@@ -117,4 +118,22 @@ fn main() {
         "lex, parse and format: min {all_min:>10.3?}  median {all_med:>10.3?}  ({:.2} times lex and parse)",
         all_med.as_secs_f64() / parse_med.as_secs_f64()
     );
+    for threads in counts {
+        assert_eq!(format_on(&text, threads).expect("format"), formatted);
+        let (_, parse_here) = time(RUNS, || {
+            black_box(parse_on(black_box(&text), threads).expect("parse"));
+        });
+        let (_, tree_med) = time(RUNS, || {
+            black_box(format_tree_on(black_box(&tree), black_box(&text), threads).expect("format"));
+        });
+        let (min, med) = time(RUNS, || {
+            black_box(format_on(black_box(&text), threads).expect("format"));
+        });
+        println!(
+            "{threads:>2} threads: format the tree median {tree_med:>10.3?}; lex, parse and format min {min:>10.3?}  median {med:>10.3?}  \
+             ({:.2} times lex and parse on as many, {:.2} times on one)",
+            med.as_secs_f64() / parse_here.as_secs_f64(),
+            med.as_secs_f64() / parse_med.as_secs_f64()
+        );
+    }
 }

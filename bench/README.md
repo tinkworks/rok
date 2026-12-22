@@ -89,27 +89,48 @@ program, which comes out as 136,843 lines, and on the tree of what it printed: a
 as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
 parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-21, 22:39 to 22:41 UTC, the same Apple M3 Max, macOS, 1-minute load 5, rustc 1.100.1, `cargo bench --bench parse`, three runs:
+2026-12-22, 00:38 to 00:40 UTC, the same Apple M3 Max, macOS, 1-minute load 11 to 13, rustc 1.100.1,
+`cargo bench --bench parse`, three runs, on one thread:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.11 to 4.15 ms | 4.37 to 4.43 ms | |
-| Format the tree | 5.20 to 5.34 ms | 5.62 to 5.68 ms | 1.27 to 1.30 |
-| The same with `// é` as a first line | 5.27 to 5.49 ms | 5.56 to 5.64 ms | |
-| Lex, parse and format | 9.58 to 9.89 ms | 9.98 to 10.04 ms | 2.26 to 2.30 |
-| Format the tree of the formatted text | 5.00 to 5.06 ms | 5.32 to 5.34 ms | 1.20 to 1.21 |
+| Lex and parse | 4.15 to 4.22 ms | 4.38 to 4.54 ms | |
+| Format the tree | 3.09 to 3.17 ms | 3.25 to 3.32 ms | 0.72 to 0.76 |
+| The same with `// é` as a first line | 3.14 to 3.27 ms | 3.31 to 3.57 ms | |
+| Lex, parse and format | 7.31 to 7.52 ms | 7.70 to 8.44 ms | 1.75 to 1.86 |
+| Format the tree of the formatted text | 2.72 to 2.78 ms | 2.82 to 3.06 ms | 0.64 |
 
-One character that isn't ASCII used to make the whole format a quarter slower (median 7.15 to 7.30 ms against
-5.64 to 5.69 ms, three runs the same day at 22:31 UTC, load 16 to 21): every token's characters were counted.
+On several threads (`format_on`: `parse_on`, then the items split over as many), the same three runs. Other work
+shared the machine, so the medians spread:
 
-**The goal is not met**: together they take about 2.3 times the parse.
-Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
+| Threads | Lex, parse and format, min | Median | Median / lex and parse on as many | On one |
+|---|---|---|---|---|
+| 1 | 7.39 to 7.69 ms | 7.71 to 8.24 ms | 1.75 to 1.76 | 1.76 to 1.81 |
+| 2 | 4.28 to 4.37 ms | 4.42 to 5.07 ms | 1.56 to 1.89 | 0.98 to 1.16 |
+| 4 | 2.46 to 2.79 ms | 2.53 to 3.65 ms | 1.61 to 1.68 | 0.58 to 0.83 |
+| 8 | 1.59 to 1.93 ms | 1.69 to 2.25 ms | 1.29 to 1.69 | 0.38 to 0.51 |
+| 16 | 1.35 to 1.65 ms | 1.46 to 2.07 ms | 1.63 to 1.76 | 0.33 to 0.46 |
+
+**The goal, by how it is read:** both on one thread against the parse on one: not met, 1.75. Both against the parse on
+as many threads: not met, mostly 1.6 to 1.7. Both on two threads or more against the parse on one: met. Formatting alone
+against the parse: met, 0.75, but that was so before (1.3).
+
+Where the time of one thread goes, by timing each part (load 8 to 23): 0.9 ms to mark the tokens from the
+nodes, 1.0 ms to look at the space before each token, and 1.3 ms for the rest: starting lines, printing those that
+change, and copying. It is instructions, about 6 a cycle, not cache misses: a 16 KiB text takes about as long a token.
+One thread would need another 1 ms less.
 
 No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
-same machine and command, 2026-12-21 20:48 UTC, load 5 to 9). What made the difference: the space between two
-tokens from a table of their kinds; runs of text that are formatted already copied at once, line breaks
-included; comments found by a search for `//` and `/*` rather than gap by gap; and a line that fits as it is
-printed without looking for the lists and operators in it.
+same machine and command, 2026-12-21 20:48 UTC, load 5 to 9), the second 5.6 ms: the space between two tokens
+from a table of their kinds, and runs of text that are formatted already copied at once. From there to 3.3 ms:
+
+- A line's tokens are checked without a branch for each, and the line is copied if every gap is right.
+- Such a line holds no comment, so comments are looked for only in gaps that aren't right, not in the whole text.
+- A line break with its indentation is one 16-byte comparison, also around a line comment.
+- The items are found while marking, not by a walk of their own, which took 0.5 ms in cache misses.
+
+Tried and dropped: the tokens and nodes as slices rather than through `kind(i)` and `span(i)`, no faster; one
+pass over all tokens that notes the lines without a loop for each, 1.14 ms instead of 0.95.
 
 ## rustc baseline
 
