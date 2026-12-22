@@ -10,7 +10,7 @@ use crate::check::{Place, SigKind, Ty};
 use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::link::{Image, Options};
 use crate::lower::Refused;
-use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, View, symbol_name};
+use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, ShownFix, View, symbol_name};
 use crate::syntax::{NodeId, Span, TooLarge};
 
 /// Room for a patch to put larger functions in. `rok build` always links everything, so it would only make each program
@@ -244,10 +244,9 @@ impl<'v> Sources<'v> {
         let mut diagnostic = self.of(main.file).error(main.span, main.message);
         diagnostic.code = Some(code.as_str());
         diagnostic.related = related.into_iter().map(|n| Related { place: self.of(n.file).place(n.span), message: n.message }).collect();
-        diagnostic.fix = fix.map(|Note { file, span, message: replacement }| {
-            let there = text(self.view, file).get(span.start as usize..span.end as usize).unwrap_or_default();
-            let message = if there.is_empty() { format!("write `{replacement}` here") } else { format!("write `{replacement}`") };
-            Fix { message, edits: vec![Edit { place: self.of(file).place(span), replacement }] }
+        diagnostic.fix = fix.map(|ShownFix { message, edits }| {
+            let edit = |n: Note| Edit { place: self.of(n.file).place(n.span), replacement: n.message };
+            Fix { message, edits: edits.into_iter().map(edit).collect() }
         });
         diagnostic
     }
