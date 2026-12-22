@@ -78,7 +78,7 @@ impl Words<'_, '_> {
                 let place = if let ExprKind::Deref(_) = self.body.expr(e).kind { format!("({place})") } else { place.into() };
                 let bytes = bytes.map_or_else(|| "more than 2^64".into(), |b| b.to_string());
                 let reason = format!("`{name}` takes {bytes} bytes, and only up to {COPIED_BYTES} are copied without asking");
-                Why { reason, copy: Some(Fix { at: self.at(e), with: format!("{place}.copy()") }) }
+                Why { reason, copy: Some(Fix::one(format!("write `{place}.copy()`"), self.at(e), format!("{place}.copy()"))) }
             }
             _ => Why { reason: format!("`{name}` owns memory, so it is never copied without asking"), copy: None },
         })
@@ -114,7 +114,7 @@ impl Words<'_, '_> {
                 let what = if borrowed { "borrowed as `&mut`" } else { "changed" };
                 let message = format!("`{name}` isn't `mut`, so it can't be {what}: write `mut {name}` where it is defined");
                 let mut d = Diagnostic::new(Code::NotMut, self.at(at), message).with(None, self.defined(local), "it is defined here");
-                d.fix = Some(Fix { at: self.defined(local), with: format!("mut {name}") });
+                d.fix = Some(Fix::one(format!("write `mut {name}`"), self.defined(local), format!("mut {name}")));
                 d
             }
             Found::BehindShared { local, at } => {

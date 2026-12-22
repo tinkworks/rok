@@ -7,9 +7,11 @@ use crate::check::{Body, ExprId, ExprKind};
 pub(super) const ASSIGNS: u8 = 1;
 /// Something is called in it, which may write through a reference.
 pub(super) const CALLS: u8 = 2;
+/// Of a variable: something in the body has its name, to read it or to write to it.
+pub(super) const NAMED: u8 = 4;
 
 /// Fills `writes`, by expression, with what may happen in it, and `changed`, by variable, with what may write to
-/// that variable: nothing, for most.
+/// that variable: nothing, for most; and whether it is [`NAMED`].
 pub(super) fn scan(body: &Body, writes: &mut Vec<u8>, changed: &mut Vec<u8>) {
     writes.clear();
     changed.clear();
@@ -27,6 +29,10 @@ pub(super) fn scan(body: &Body, writes: &mut Vec<u8>, changed: &mut Vec<u8>) {
                 ASSIGNS
             }
             ExprKind::Call { .. } => CALLS,
+            ExprKind::Local(l) => {
+                changed[l.0 as usize] |= NAMED;
+                0
+            }
             _ => 0,
         };
         body.parts(e.kind, |p| is |= writes[p.index()]);

@@ -686,8 +686,17 @@ pub struct Shown {
     pub code: Code,
     pub main: Note,
     pub related: Vec<Note>,
-    /// The text to put in place of what is there, as its message, to make the error go away.
-    pub fix: Option<Note>,
+    pub fix: Option<ShownFix>,
+}
+
+/// What makes an error go away, all of its edits together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownFix {
+    /// What it does.
+    pub message: String,
+    /// Each with the text to put in place of what is there as its message, in the order of the file, and none in
+    /// another.
+    pub edits: Vec<Note>,
 }
 
 fn item_name<'a>(tree: &Tree, item: NodeId, text: &'a str) -> &'a str {
@@ -811,7 +820,10 @@ impl<'db> View<'db> {
             let (file, span) = self.place_span(r.def.unwrap_or(def), r.at)?;
             Some(Note { file, span, message: r.message.clone() })
         });
-        let fix = d.fix.as_ref().and_then(|f| place(f.at, f.with.clone()));
+        let fix = d.fix.as_ref().and_then(|f| {
+            let edits = f.edits.iter().map(|e| place(e.at, e.with.clone())).collect::<Option<_>>()?;
+            Some(ShownFix { message: f.message.clone(), edits })
+        });
         Some(Shown { code: d.code, main: place(d.at, message)?, related: related.collect(), fix })
     }
 

@@ -96,7 +96,7 @@ fn many_references(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(out, "    x += *r{i};");
     }
-    out + "}\n"
+    out + "    print_i64(x);\n}\n"
 }
 
 /// `n` references that a loop gives each to the next: the worst there is, for each round may learn one more step.

@@ -101,12 +101,16 @@ impl Gen<'_> {
 
     fn int(&mut self, depth: usize) -> String {
         match self.rng.below(if depth == 0 || self.narrow { 4 } else { 9 }) {
-            0 => self.rng.pick(&["0", "1", "2"]).into(),
+            0 => match self.var(|t| t == T::P || matches!(t, T::Ref(_, P))) {
+                Some(v) if self.rng.chance(20) => format!("{v}.c.len()"),
+                _ => self.rng.pick(&["0", "1", "2"]).into(),
+            },
             1..=3 => self.int_place(false),
             4 => format!("({} + {})", self.int(depth - 1), self.int(depth - 1)),
             5 => format!("get({})", self.reference(false, INT, depth - 1)),
             6 => match self.var(|t| t == T::Big) {
-                Some(o) if self.rng.chance(50) => format!("eat({o})"),
+                Some(o) if self.rng.chance(40) => format!("eat({o})"),
+                Some(o) if self.rng.chance(40) => format!("eat({o}.copy())"),
                 Some(o) => format!("look(&{o})"),
                 None => "3".into(),
             },
@@ -202,12 +206,14 @@ impl Gen<'_> {
             T::Int => self.int(2),
             T::P => match self.var(|t| t == T::P || matches!(t, T::Ref(_, P))) {
                 Some(v) if self.vars.iter().any(|x| x.name == v && x.ty == T::P) => v,
+                Some(v) if self.rng.chance(30) => format!("{v}.copy()"),
                 Some(v) if self.rng.chance(60) => format!("*{v}"),
                 _ => format!("P {{ a: {}, b: 2, c: [{}, 4] }}", self.int(1), self.int(1)),
             },
             T::Big => match self.rng.below(4) {
                 0 => self.var(|t| t == T::Big),
                 1 if self.rng.chance(40) => self.var(|t| t == T::Both).map(|v| format!("{v}.o")),
+                1 | 2 => self.var(|t| t == T::Both).map(|v| format!("{v}.o.copy()")),
                 _ => None,
             }
             .unwrap_or_else(|| "big(5)".into()),

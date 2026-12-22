@@ -50,7 +50,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
 
 fn wide(
     first_argument_with_a_long_name: i64,
-    second_argument_with_a_long_name: &mut [u64],
+    _second_argument_with_a_long_name: &mut [u64],
     third: bool,
 ) -> bool {
     third && first_argument_with_a_long_name > 0 // the last expression is the value

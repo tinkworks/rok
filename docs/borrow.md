@@ -317,15 +317,15 @@ body and shares no code with the checker. The numbers of bits, bounds and overfl
 The same programs, with a function that starts them, also go through lowering and the MIR's interpreter, which stops at a use of storage
 that has ended, and must do what a walk over their text does (`what_borrow_checking_accepts_runs_as_written` in `src/lower/tests.rs`). So
 a rule that the checker and lowering read differently shows. Of 1,000,000 programs
-(`cargo test --release --lib lower -- --ignored --nocapture`, 2026-12-22) 146,464 were accepted whole, 19,600 of them with moves. All
-1,171,712 runs returned, with the same output both ways.
+(`cargo test --release --lib lower -- --ignored --nocapture`, 2026-12-22) 145,986 were accepted whole, 22,220 of them with moves. All
+1,167,888 runs returned, with the same output both ways.
 
 `src/borrow/written.rs` writes random programs full of references. `cargo test --release --lib borrow -- --ignored
 --nocapture`, 2026-12-22, 1,000,000 programs, each function run 40 times with other inputs:
 
-- 558,345 functions were accepted, and none broke a rule in any run.
-- 853,536 were refused. 809,149 of them broke a rule in some run.
-- 44,387 broke none: of the 602,732 that did nothing wrong in 40 runs, 7.4% were refused. Most have one `R0306`.
+- 556,983 functions were accepted, and none broke a rule in any run.
+- 854,014 were refused. 809,178 of them broke a rule in some run.
+- 44,836 broke none: of the 601,819 that did nothing wrong in 40 runs, 7.5% were refused. Most have one `R0306`.
 
 The programs refused without breaking a rule are ones where the reason can't be seen by one walk: conditions that are never true
 together, a call that returns the other argument, two indexes that differ, and values given in a condition. They are random, so this says

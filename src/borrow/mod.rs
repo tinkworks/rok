@@ -847,6 +847,8 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                 for &a in self.body.list(args) {
                     self.eval(a, to);
                 }
+                // `x.len()` and `x.copy()` borrow `x` and are done with it: nothing is moved.
+                self.room.state.clear(to);
                 if which == Builtin::AllocArray {
                     self.room.state.set_refs(to, Some(Rc::new(Refs::new(true, Root::Heap(e), PathId::default(), Some(e)))));
                 }

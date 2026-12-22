@@ -272,6 +272,8 @@ impl<'v> Eval<'v> {
                         let cell = self.cell(V::Parts((0..n).map(|_| zero.clone()).collect()));
                         return Ok(V::Ref(Place { cell, way: Vec::new(), len: n }));
                     }
+                    (Builtin::Len, V::Ref(p)) => return Ok(V::Bits(p.len)),
+                    (Builtin::Copy, V::Ref(p)) => return Ok(self.at(&p).clone()),
                     (which, arg) => panic!("{which:?} of {arg:?}"),
                 }
                 V::Unit

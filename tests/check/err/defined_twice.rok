@@ -28,5 +28,5 @@ fn S() {}
 struct S {}
 //     ^ R0103 a struct named `S` is defined already
 
-fn a(x: bool) {}
+fn a(_x: bool) {}
 // ^ R0103 a function named `a` is defined already

@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use super::machine::Machine;
 use super::written::{COMMON, written};
 use super::*;
+use crate::lower;
+use crate::lower::tests::function;
 use crate::query::{Db, View};
 
 /// The definitions of a program, where `Owner` stands in for a type that owns memory: there is none yet.
@@ -31,30 +33,26 @@ impl<'v> Env<'v> for Standin<'v> {
     }
 }
 
+/// Its unused results and variables say so, for this isn't about them.
 fn db(text: &str) -> Db {
-    let mut db = Db::new();
-    db.set_threads(1);
-    db.set_source("a.rok", text.to_string()).unwrap();
-    db
+    lower::tests::db(&[text])
 }
 
-fn named(view: View<'_>, name: &str) -> DefId {
-    let file = view.file("a.rok").unwrap();
-    *view.items(file).defs.iter().find(|&&d| view.def_key(d).name == name).unwrap()
-}
-
-/// The errors in the function `name`: codes, and the text each is at.
+/// The errors in the function `name`: codes, and the text each is at, as the test wrote it.
 fn errors(view: View<'_>, name: &str) -> Vec<String> {
-    let def = named(view, name);
+    let def = function(view, name);
     let typed = view.type_check(def).unwrap();
     let said: Vec<_> = typed.diagnostics.iter().map(|d| view.show(def, d).unwrap().main.message).collect();
-    let text = &view.parse_file(view.file("a.rok").unwrap()).unwrap().text;
+    let text = &view.parse_file(view.files()[0]).unwrap().text;
     assert!(!typed.broken, "{said:?} in {}", &**text);
     let found = check(typed, &mut Standin(view, def)).unwrap();
     assert_eq!(found.broken, !found.diagnostics.is_empty());
     let show = |d| {
         let shown = view.show(def, d).unwrap();
-        format!("{} {}", shown.code.as_str(), &text[shown.main.span.start as usize..shown.main.span.end as usize])
+        let at = &text[shown.main.span.start as usize..shown.main.span.end as usize];
+        let written: String =
+            at.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_').map(|w| w.trim_start_matches('_')).collect();
+        format!("{} {written}", shown.code.as_str())
     };
     found.diagnostics.iter().map(show).collect()
 }
@@ -264,6 +262,51 @@ fn what_leaves_a_function_weakened_is_looked_at_too() {
     assert_eq!(of("fn f() -> &i64 { { let x = 1; &x } }"), ["R0308 &x"]);
 }
 
+#[test]
+fn copy_and_len_take_nothing_away() {
+    for (text, want) in [
+        ("let o = big(1); eat(o.copy()); eat(o);", &NONE[..]),
+        ("let o = big(1); eat(o); eat(o.copy());", &["R0304 o"]),
+        ("let b = Both { o: big(1), n: 1 }; eat(b.o.copy()); let r = &b; eat(r.o.copy()); eat(b.o.copy());", &NONE),
+        ("let a = [1; 9]; let n = a.len(); let b = a; print_i64(n + b.len());", &NONE),
+        ("let a = [1; 9]; let b = a; print_i64(a.len() + b[0]);", &["R0304 a"]),
+        // They read what they are of, and are done then.
+        ("let mut p = P { a: 1, b: 2, c: [3, 4] }; let r = &mut p; let q = p.copy(); r.a = q.a;", &["R0306 p"]),
+        ("let mut p = P { a: 1, b: 2, c: [3, 4] }; let r = &mut p; let q = r.copy(); r.a = q.a; p.b = r.c.len();", &NONE),
+        ("let mut a = [1, 2]; let r = &mut a; r[r.len() - 1] = 3; a[0] = a.len();", &NONE),
+        ("let x: [i64; 2]; print_i64(x.len());", &["R0303 x"]),
+    ] {
+        assert_eq!(body("", text), want, "{text}");
+    }
+}
+
+/// Applying what the errors offer leaves no error that offers something.
+#[test]
+fn a_fix_makes_its_error_go_away() {
+    for (program, fixes) in
+        [(include_str!("../../tests/check/err/borrow_moved.rok"), 5), (include_str!("../../tests/check/err/borrow_mut.rok"), 6)]
+    {
+        let mut text = program.to_string();
+        let mut applied = 0;
+        loop {
+            let mut db = Db::new();
+            db.set_source("a.rok", text.clone()).unwrap();
+            let view = db.sync();
+            let all = view.items(view.files()[0]).defs.iter();
+            let fix = all
+                .flat_map(|&d| view.borrow_check(d).unwrap().diagnostics.iter().map(move |e| (d, e)))
+                .find_map(|(d, e)| view.show(d, e).unwrap().fix);
+            let Some(fix) = fix else { break };
+            applied += 1;
+            assert!(applied <= fixes, "{text}");
+            for e in fix.edits.iter().rev() {
+                text.replace_range(e.span.start as usize..e.span.end as usize, &e.message);
+            }
+        }
+        assert_eq!(applied, fixes, "{text}");
+    }
+}
+
 /// Rule 2 of docs/borrow.md: whether a parameter of this type can be used twice.
 #[test]
 fn what_is_copied_takes_up_to_64_bytes_with_its_padding() {
@@ -289,7 +332,7 @@ fn what_is_copied_takes_up_to_64_bytes_with_its_padding() {
 fn a_size_that_no_number_holds_is_said_to_be_large() {
     let mut db = db("fn f(x: [i64; 18446744073709551615]) { let _a = x; let _b = x; }");
     let view = db.sync();
-    let found = view.borrow_check(named(view, "f")).unwrap();
+    let found = view.borrow_check(function(view, "f")).unwrap();
     assert!(found.diagnostics[0].message.contains("takes more than 2^64 bytes"), "{:?}", found.diagnostics);
 }
 
@@ -308,7 +351,7 @@ fn what_owns_memory_is_moved_however_small_and_is_not_offered_a_copy() {
     let mut db = db("struct Owner { x: i64 } fn f(a: Owner) { let _b = a; let _c = a; let _d = [Owner { x: 1 }; 2]; }");
     let view = db.sync();
     assert_eq!(errors(view, "f"), ["R0304 a", "R0305 Owner { x: 1 }"]);
-    let def = named(view, "f");
+    let def = function(view, "f");
     let found = check(view.type_check(def).unwrap(), &mut Standin(view, def)).unwrap();
     assert!(found.diagnostics.iter().all(|d| d.fix.is_none() && d.message.contains("`Owner` owns memory")), "{found:?}");
 }
@@ -375,7 +418,7 @@ fn a_body_that_type_checking_did_not_finish_is_refused_and_nothing_is_said() {
     for text in ["fn f() { g(1); } fn g(x: Nothing) {}", "fn f(x: i64) { let y: S = h(); } struct S { x: Nothing } fn h() -> S { h() }"] {
         let mut db = db(text);
         let view = db.sync();
-        let found = view.borrow_check(named(view, "f")).unwrap();
+        let found = view.borrow_check(function(view, "f")).unwrap();
         assert!(found.broken && found.diagnostics.is_empty(), "{text}");
     }
 }
@@ -432,7 +475,7 @@ fn judge(seeds: std::ops::Range<u64>) {
         let mut db = db(&text);
         let view = db.sync();
         // Where a reference is weakened: what is around it.
-        for def in ["g", "f"].map(|name| named(view, name)) {
+        for def in ["g", "f"].map(|name| function(view, name)) {
             let body = view.type_check(def).unwrap().body().unwrap();
             let weakened = |e: ExprId| matches!(body.expr(e).kind, ExprKind::Coerce(_));
             if weakened(body.root) {
@@ -455,7 +498,7 @@ fn judge(seeds: std::ops::Range<u64>) {
         // `f` calls `g`, so it is judged only if `g` is right.
         for name in ["g", "f"] {
             let errors = errors(view, name);
-            let broken = (0..RUNS).find_map(|i| Machine::run(view, named(view, name), i));
+            let broken = (0..RUNS).find_map(|i| Machine::run(view, function(view, name), i));
             if errors.is_empty() {
                 assert!(broken.is_none(), "seed {seed}, `{name}`: {broken:?}\n{text}");
                 accepted += 1;

@@ -460,6 +460,11 @@ impl<'v> Machine<'v> {
                 let args = body.list(args).iter().map(|&a| self.eval(f, a)).collect::<Ran<Vec<V>>>()?;
                 self.call(def, args)?
             }
+            ExprKind::CallBuiltin { which: which @ (Builtin::Len | Builtin::Copy), args } => {
+                let V::Ref(r) = self.eval(f, body.list(args)[0])? else { panic!("it takes a reference") };
+                let cells = self.read(r)?;
+                if which == Builtin::Copy { V::Cells(cells) } else { one(i64::try_from(cells.len()).unwrap()) }
+            }
             ExprKind::CallBuiltin { which, args } => {
                 let x = self.cells(f, body.list(args).iter().copied())?;
                 if which == Builtin::AllocArray {

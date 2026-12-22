@@ -248,6 +248,9 @@ an edit in a callee's body doesn't make its callers' MIR again, and a new field 
   than 64 bytes is moved ([borrow.md](borrow.md), rule 2). What lowering made for one use is moved, whatever its size.
 - A variable that is moved into an operand and given another value while that waits, as in `f(a, { a = g(); 1 })`, is moved to a
   local of its own first.
+- **`x.copy()`** is what a use of a variable that is copied is, whatever its type: nothing is moved out of `x`.
+  **`x.len()`** is `len` and a conversion to `i64`, or the number itself for an array in a variable.
+- What a `let` gives a variable that nothing names, such as `_`, is computed and kept in no local.
 - A value never owns what has to be dropped; only locals may.
 - `a[2]` of an array of three has no `bounds`.
 

@@ -223,6 +223,34 @@ Without borrow checking:
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
 
+## Monitoring
+
+`monitor.rs` measures what monitoring costs (#15, [../docs/monitor.md](../docs/monitor.md)): a cold check of the same
+100k-line program on one thread, with nothing on, nothing again, one query run in 64 timed, the build's record as
+well, and all of it with the live view. A round has all five, in an order in which each comes as often after every
+other. It prints, for each, the median of the differences to "nothing" in the same round, and a 95% interval by rank.
+
+One check takes about 35 ms, and a build under 50 ms never publishes. So a second build does the check ten times, in
+about 350 ms: it makes its file, publishes four times or so, and removes it.
+
+2026-12-22, 02:35 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 8 to 10 (other
+builds were running), rustc 1.100.1, `cargo bench --bench monitor`, three runs. The intervals span all three:
+
+| On | One check, 600 rounds: median | 95% intervals | Ten checks, 100 rounds: median | 95% intervals |
+|---|---|---|---|---|
+| Nothing again | −0.02% to +0.23% | −0.24% to +0.37% | −0.17% to +0.38% | −0.69% to +0.73% |
+| One run in 64 timed | +0.15% to +0.50% | −0.05% to +0.71% | +0.02% to +0.34% | −0.32% to +0.52% |
+| And the record | +0.15% to +0.45% | −0.05% to +0.68% | +0.03% to +0.38% | −0.44% to +0.64% |
+| And the live view | +0.31% to +0.36% | +0.05% to +0.53% | +0.10% to +0.53% | −0.24% to +1.03% |
+
+**A build that doesn't publish pays under 1%.** For one that does, every median is under 0.6%, but "nothing again" differs
+nearly as much, and one of the three intervals reaches 1.03%. So under 1% is likely there, not shown.
+
+For a program of one function (2,000 rounds) all of it adds 9.4 to 10.9 µs, nearly all for starting the thread: about 0.1%
+of the 8 ms goal for `fib`. Making the file, publishing once and removing it takes 89 to 142 µs, publishing 40 counters
+2.6 to 2.8 µs, both on the live view's own thread, and listing one process 24 to 28 µs (medians). Several
+threads were not measured, nor the queries' counters, which can't be switched off.
+
 ## Code generation
 
 `codegen.rs` times the machine layer of the back end (#6, [../docs/codegen.md](../docs/codegen.md)) on one thread. The
@@ -390,3 +418,19 @@ the tree, since only the faster way was kept:
 | 31 MB: edit to output | 62 to 65 ms | 26 to 28 ms |
 
 A second run took the same time either way: about 2 ms, and 17 ms for the larger file.
+
+## What the rules cost
+
+`rules/cost.rs` times, in Rust, what some of the language's rules cost: a check on every addition, float sums in strict
+order, and passing a large struct by copy. The owner chose after seeing these numbers (docs/design.md, "The language's
+rules so far"). Best of 15, each the mean of 2,000 calls, 2026-12-21, on an Apple M3 Max with rustc 1.100.1:
+
+```bash
+rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /tmp/cost
+```
+
+| What | One way | The other |
+|---|---|---|
+| Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
+| Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
+| Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |

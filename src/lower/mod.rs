@@ -3,11 +3,13 @@
 
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod fixes;
 mod function;
 mod scan;
 mod storage;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod uses;
 
 use crate::check::{self, Sig};

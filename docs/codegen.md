@@ -143,7 +143,8 @@ caller's sp ->  +------------------------+
 
 ## Checks
 
-A check that fails stops the program, in every build: the owner's decision of 2026-12-21. `Asm` has one function for each:
+A check that fails stops the program. Overflow and wide shifts are checked in dev builds only, the rest in every
+build ([design.md](design.md)). `Asm` has one function for each:
 
 | Function | Stops at |
 |---|---|
