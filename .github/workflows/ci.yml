@@ -179,7 +179,7 @@ jobs:
           echo "$ran of at least $want _on_macos tests ran"
           ((ran >= want))
         env:
-          MIN: 22
+          MIN: 28
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -21,6 +21,7 @@ mod text;
 mod threads;
 
 pub use build_id::NoBuildId;
+pub(crate) use build_id::is_running;
 pub use codegen::{CODE_TARGET, Generated, NoCode, symbol_name};
 pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, ShownFix, View};
 pub use engine::Cycle;
@@ -375,7 +376,6 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 *sum += dbs[3].1.stats().get(kind).loaded;
             }
         }
-        eprintln!("SEEN {cycles} {loaded:?} {wrong} {right} {lowered}");
         // The programs reach what this is about.
         assert!(cycles > 25, "{cycles} definitions in cycles");
         assert!(loaded[..3].iter().all(|&n| n > 10), "{loaded:?} results found in the store");
