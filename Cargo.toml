@@ -29,6 +29,11 @@ path = "bench/codegen.rs"
 harness = false
 
 [[bench]]
+name = "compare"
+path = "bench/compare/main.rs"
+harness = false
+
+[[bench]]
 name = "cranelift"
 path = "bench/cranelift.rs"
 harness = false
@@ -76,6 +81,11 @@ harness = false
 [[bench]]
 name = "quick"
 path = "bench/quick.rs"
+harness = false
+
+[[bench]]
+name = "sums"
+path = "bench/sums.rs"
 harness = false
 
 [dependencies]

@@ -46,6 +46,19 @@ fn fmt_check_lists_the_unformatted_files_and_changes_nothing() {
 }
 
 #[test]
+fn fmt_removes_a_byte_order_mark_and_check_lists_the_file() {
+    let marked = format!("\u{FEFF}{FORMATTED}");
+    let d = dir("fmt-mark", &[("a.rok", marked.as_str())]);
+    let (path, file) = (d.to_str().unwrap(), d.join("a.rok"));
+    let listed = format!("{}\n", file.display());
+    assert_eq!(rok(&["fmt", "--check", path]), (Some(1), listed.clone(), String::new()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), marked);
+    assert_eq!(rok(&["fmt", path]), (Some(0), listed, String::new()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), FORMATTED);
+    assert_eq!(rok(&["fmt", "--check", path]).0, Some(0));
+}
+
+#[test]
 fn fmt_rewrites_and_lists_what_it_changed() {
     let d = dir("fmt-write", &[("a.rok", FORMATTED), ("b.rok", UNFORMATTED)]);
     let path = d.to_str().unwrap();

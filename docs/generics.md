@@ -103,10 +103,14 @@ free).
   in one place.
 - **The error names the part,** since a new field can break a `==` far away: ``this needs `==`, and `User` has none: its field `login` is a `Login`, whose
   field `key` is `secret` (src/login.rok:4)``.
-- **Printed as the code that makes it,** with all fields (**question 1**) and texts in quotes: `User { name: "Ann", age: 17 }`, `Payment.Card(number: 42,
-  bank: Bank.Home)`. So `Show` has a second method, `show_part`, which is `show` unless a type says otherwise; texts add the quotes in it.
-- **`debug(x)` and the debugger need no `Show`:** they show any value, and write `secret` for such a part. `print` and `debug` lend what they are given, so
-  `print(user.name)` moves nothing.
+- **Printed as the code that makes it,** with texts in quotes: `User { name: "Ann", age: 17 }`, `Payment.Card(number: 42, bank: Bank.Home)`. In the folder
+  of the type every field shows. In any other folder, one below it too, only its `pub` fields do, and `..` stands for the rest: `User { name: "Ann", .. }`
+  (*owner's*). So a value that is shown cut short says so.
+- **The folder that counts** is the one in which the `print` or the `f"…"` is written (*ours*). A generic function that prints a `T` is in its own folder,
+  so it shows a `User` from outside; a `User` in a list or in another struct follows the same rule. An own `Show` prints the same everywhere. `Show` has a
+  second method for a value inside another, `show_part`, which is `show` unless a type says otherwise; texts add the quotes in it.
+- **`debug(x)` and the debugger need no `Show`:** they show any value with all its fields, in every folder, and write `secret` for such a part. `print` and
+  `debug` lend what they are given, so `print(user.name)` moves nothing.
 
 **What the parts are made of** (*ours*). "If `T`" means: if its parts have it. A `T?` prints as `none` or as its value, a list as `[1, 2]`, a map as `{"a": 1}` in
 its own order.
@@ -211,7 +215,8 @@ impl<view T> Seq<T> {
   or `to_vec`. `sum` of floats adds in fixed groups.
 - **Where a chain starts:** `trait Sequence { view type Item; fn seq(&self) -> Seq<Self.Item>; }`, in which `each`, `filter` and the rest have bodies that
   call `self.seq()`. Arrays, slices and lists have it and give `&T`; a range `0..n` has it and gives numbers. `each_mut(f: fn(&mut T))` is a method of its own
-  and starts no chain. A `Map` has its own `each(|key, value| …)`; `entries()` gives views with both.
+  and starts no chain. `xs.swap(i, j)` trades two elements, and `xs.with_two(i, j, |a, b| { … })` lends two at once and stops the program if `i` and `j`
+  are the same (*owner's; the second name is ours*). A `Map` has its own `each(|key, value| …)`; `entries()` gives views with both.
 - `|x| *x > 5` needs its `*`. We recommend that operators read through a reference to a number or a `bool` (types.md refuses it), with #110.
 
 ### `for`
@@ -219,6 +224,7 @@ impl<view T> Seq<T> {
 ```rok
 for user in users { if user.age > 99 { break; } print(user.name); }     // `user` is a `&User`
 for i in 0..10 { print(f"{i}"); }                                       // 0 to 9
+for user in &mut users { user.age += 1; }                               // `user` is a `&mut User`
 ```
 
 - **`for x in e { … }` means `e.each(|x| { … })`** (*owner's*). So it takes whatever has an `each` for one item: lists, ranges, a `Seq` such as
@@ -226,7 +232,9 @@ for i in 0..10 { print(f"{i}"); }                                       // 0 to 
 - **Its body is checked as a loop's body** (*ours*), and `break`, `continue`, `return`, `?` and `throw` do in it what they do in a loop. A view made from what
   this turn holds, put in a variable outside, is `R0307`. `users` is lent until the loop ends, so `users.push(…)` in it is `R0306`. As in every closure, a
   variable from outside can't be given away.
-- `x` is a new name or `_`. The loop gives no value. How it changes the items is **question 2**. `rok fmt` turns neither form into the other (*ours*).
+- **`for x in &mut e { … }` means `e.each_mut(|x| { … })`** and changes the items (*owner's*). `for x in e` only reads them; an assignment to `x`
+  there is an error that offers `&mut`.
+- `x` is a new name or `_`. The loop gives no value. `rok fmt` turns neither form into the other (*ours*).
 - **`a..b` is an ordinary value** of the type `Range`, two `i64`s, `from` and `to`. So it can be an argument, as in `text.get(2..5)`. Other numbers are a
   *refusal*. In brackets either end may be left out: `text[2..]`.
 
@@ -388,13 +396,3 @@ The milestone's common order: a letter is a lane with files of its own (cases.md
 **Tests.** A counter shows that finding an impl takes one lookup with 10 impls and with 10,000. Generated generic programs answer as with each `T` written
 out, and chains as loops, with `break`, `return` and drops, in the interpreter and both back ends. With the check switched off, the interpreter has to stop at
 the programs that rules 3 and 4 of Closures refuse.
-
-## Questions for the owner
-
-1. **Does printing by itself show private fields in another folder?** `f"{user}"` works for every struct that can be printed.
-   - (a) **Yes, all fields. Recommended;** as Kotlin's data classes do. Only `secret` hides a value from a person, and whoever wants to show less writes their
-     own `Show`. The text above follows this.
-   - (b) Only `pub` fields. Then two values that differ can look the same.
-2. **How does a `for` loop change the items?** `for user in users` only reads them. Until this is decided it is an error that names `each_mut`.
-   - (a) **`for user in &mut users { user.age += 1; }`. Recommended:** it shows the change, as `sort(&mut items)` does. It means `each_mut`.
-   - (b) Not at all: only `users.each_mut(|user| user.age += 1)`. One form less, but Rust programmers will write (a).

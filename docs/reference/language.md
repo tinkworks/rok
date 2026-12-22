@@ -1,0 +1,120 @@
+# rok: language reference
+
+<!-- Made by src/explain/reference.rs: don't edit. tests/reference.rs says how to make it again. -->
+
+The first subset of rok. [llms.txt](../../llms.txt) has the rules in prose, and [errors.md](errors.md) the errors.
+
+## Keywords
+
+`break` `continue` `else` `false` `fn` `if` `let` `loop` `mut` `return` `struct` `true` `while`
+
+## Punctuation
+
+```text
+! % & ( ) * + , - . / : ; < = > [ ] ^ { | } != %= && &= *= += -= -> /= << <= == >= >> ^= |= || <<= >>=
+```
+
+## Operators
+
+Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of them.
+
+1. before a value: `!` `&` `*` `-` `&&`
+2. `%` `*` `/`
+3. `+` `-`
+4. `<<` `>>`
+5. `&`
+6. `^`
+7. `|`
+8. `!=` `<` `<=` `==` `>` `>=`
+9. `&&`
+10. `||`
+11. `%=` `&=` `*=` `+=` `-=` `/=` `<<=` `=` `>>=` `^=` `|=`, grouped from the right
+
+## Built-in types
+
+- `i64`: an integer from -2^63 to 2^63 - 1
+- `u64`: an integer from 0 to 2^64 - 1
+- `bool`: `true` or `false`
+
+## Built-in functions
+
+- `x.len()`: the length of an array or a slice, an `i64`
+- `x.copy()`: a copy of a number, a `bool`, an array or a struct, not of a slice
+- `print("text")`: writes a string literal and a line break
+- `print_i64(x)`: writes an `i64` and a line break
+- `alloc_array(n)`: makes a `&mut [T]` of `n` elements, each 0 or `false`; `T` comes from the `let`'s type, else `i64`
+- `i64(x)`: converts a `u64`; the program stops if it doesn't fit
+- `u64(x)`: converts an `i64`; the program stops if it doesn't fit
+
+## Tokens
+
+```text
+whitespace    = (' ' | '\t' | '\n' | '\r')+             and U+FEFF as a file's first character
+line_comment  = '//' (any byte but '\n')*
+block_comment = '/*' (block_comment | any)* '*/'        nested, as in Rust; unclosed runs to the end
+ident         = (letter | '_') (letter | digit | '_')*    unless it is a keyword
+int           = digit (digit | '_')* suffix?  |  '0' ('x' | 'o' | 'b') (letter | digit | '_')*
+float         = digit (digit | '_')* '.' digit (digit | '_')* suffix?
+suffix        = (letter | digit | '_')+                  such as `i64`, judged by the type checker
+string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
+escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'     one to six hex digits
+keyword       = break continue else false fn if let loop mut return struct true while
+punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
+                & && &= | || |= ^ ^= !
+```
+
+## Grammar
+
+`?` is optional, `*` is any number, `( )` groups.
+
+```text
+file       = item*
+item       = fn | struct
+fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? contract block
+contract   = ('requires' cond)* ('ensures' cond)*       names anywhere else (contracts.md)
+param      = 'mut'? ident ':' type
+struct     = 'struct' ident '{' (field (',' field)* ','?)? '}'
+field      = ident ':' type
+
+type       = ident                         i64, u64, bool, a struct
+           | '[' type ';' expr ']'         fixed array
+           | '[' type ']'                  slice
+           | ('&' | '&&') 'mut'? type      reference; `&&` is two
+
+block      = '{' stmt* expr? '}'           the last expression without `;` is the block's value
+stmt       = 'let' 'mut'? ident (':' type)? ('=' expr)? ';'
+           | block_like ';'?               ends at its `}`, as in Rust
+           | expr ';'
+           | ';'
+block_like = if | while | loop | block
+
+expr       = assign
+assign     = or (assign_op assign)?        right-associative
+assign_op  = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>='
+or         = and ('||' and)*
+and        = cmp ('&&' cmp)*
+cmp        = bitor (('==' | '!=' | '<' | '<=' | '>' | '>=') bitor)*
+bitor      = bitxor ('|' bitxor)*
+bitxor     = bitand ('^' bitand)*
+bitand     = shift ('&' shift)*
+shift      = sum (('<<' | '>>') sum)*
+sum        = product (('+' | '-') product)*
+product    = prefix (('*' | '/' | '%') prefix)*
+prefix     = ('-' | '!' | '*') prefix
+           | ('&' | '&&') 'mut'? prefix
+           | postfix
+postfix    = atom ('(' (expr (',' expr)* ','?)? ')' | '[' expr ']' | '.' (ident | int))*
+atom       = int | float | string | 'true' | 'false'
+           | ident
+           | ident '{' (ident (':' expr)? (',' ident (':' expr)?)* ','?)? '}'    struct literal
+           | '(' expr ')'
+           | '[' (expr (',' expr)* ','?)? ']'
+           | '[' expr ';' expr ']'
+           | block_like
+           | 'break' expr? | 'continue' | 'return' expr?
+if         = 'if' cond block ('else' (if | block))?
+while      = 'while' cond block
+loop       = 'loop' block
+cond       = expr, without a struct literal outside parentheses: `if x {` opens the body;
+             in a contract it doesn't start with `{` either
+```

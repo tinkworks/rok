@@ -35,6 +35,8 @@ fails leaves the file as it was.
   the rename: an edit in the instant between the two would still be lost. If the file holds the formatted
   text by then, another run was first, and that is no error.
 
+A byte-order mark (U+FEFF) at the start of a file is removed, so there is still one way to write a file.
+
 ## Layout
 
 - **Indent** 4 spaces, never tabs. Lines end in `\n`, with no trailing spaces; the file ends in one
@@ -69,7 +71,9 @@ from the outside in, and where the author broke it doesn't matter. The rules are
 - **Lists of short values** are filled: as many on each line as fit. An array or a call's arguments, if
   every element is a literal of at most 26 columns or a name of at most 10 (rustfmt's limit for both),
   perhaps after prefix operators, which count, and has no comment inside it. 26 fits any 64-bit integer
-  with its `_`: one of those shouldn't put each of the others on its own line. A comment that ends
+  without a suffix, in decimal with `_` every three digits or in hexadecimal with `_` every two or more: one of
+  those shouldn't put each of the others on its own line. With a suffix the longest don't fit:
+  `18_446_744_073_709_551_615u64` is 29 columns. A comment that ends
   a line ends it here too, so the rows of a table stay as they were marked, and an element with a label
   ([below](#comments)) starts one. An array of arrays isn't filled, so a matrix keeps a row a line:
 
@@ -159,6 +163,18 @@ Where they go:
   }
   ```
 
+- Anywhere else, in an expression, a type or a header, a block comment that starts a line and has code
+  after it on that line keeps that code: the line starts with the two together. One of several lines
+  stays above the code.
+
+  ```rok
+  fn f() {
+      let area = (
+          /* width */ w + 2)
+          /* height */ * h;
+  }
+  ```
+
 - Any other comment on a line of its own stays on its own line, indented as the code after it (inside a
   block, as the block's contents), with a blank line before it kept.
 - Any other comment after code on the same line stays after it, one space apart, or none after a `(` or
@@ -190,14 +206,19 @@ names long enough to break lines and comments of every kind, and damaged, and ov
 elements: short ones, tables with comments and long numbers, and arguments with labels (`ROK_FMT_CASES=200000 cargo test --release --lib fmt` for a long run):
 
 - `fmt(fmt(x)) == fmt(x)`;
-- the tokens are the same, but for a list's trailing comma; so a definition's hash (#4) must leave out
-  trivia and a trailing comma, and then formatting never changes it;
+- the tokens are the same, but for a list's trailing comma;
+- no definition's hash changes ([query.md](query.md) leaves out trivia and that comma), and after formatting
+  no definition is resolved, checked (types and borrows), lowered to MIR or compiled again, by the query engine's
+  own counts;
+- the result is the same on any number of threads;
 - the comments are the same, in the same order, but for the two changes above;
 - without comments, the result is the same whatever spaces and line breaks were between the tokens;
-- a label is on the line of its element, and a comment that ended a line on that of what was before it;
+- a label is on the line of its element, and one that started a line anywhere is on that of its code;
+- a comment that ended a line is on that of what was before it;
 - a line of a filled list has no room for the next element, unless a comment ends it or a label starts the next;
 - no line over the width has a place left where it could break;
 - the result parses without an error, and a file with errors is refused, not changed.
 
-Speed: formatting the parsed tree of [bench](../bench/README.md#format)'s 100,000-line program takes about 1.3
-times as long as parsing it, and both together about 2.3 times. The goal (#26) is 1.5 for both: not met.
+Speed, on [bench](../bench/README.md#format)'s 100,000-line program: `rok fmt` parses and formats a large file on
+all the cores there are. The goal (#26) is both in at most 1.5 times the parse on one thread, and is met on two threads
+or more: 1.0 times on two, 0.4 on eight, when those cores are free (2026-12-22). On one thread it is 1.75 to 1.86.
