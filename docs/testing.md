@@ -72,20 +72,23 @@ that must leave a certain remainder can stay large: steps go by powers of two an
 
 ### A run
 
-Saved failures run first. If one still fails, that is the result. Otherwise new cases run until one fails, enough
+Saved failures run first, all of them, whatever the time limit is. If some still fail, the first is the result, and the
+report says how many do. Otherwise new cases run until one fails, enough
 passed, or the time is up.
 
 **The inputs** come from the property's name and a seed. An ordinary run has seed 0, so its cases depend only on the
 source: an unrelated change can't turn CI red, and mek can reuse the result. Only the time limit can end two runs at
 different cases. The nightly search runs the same tests with another seed each night, such as the date, and saves what
-it finds in the same files, so that ordinary runs have it from then on. The report always has the seed, which repeats
+it finds in the same folder: once that is committed, ordinary runs have it. The report always has the seed, which repeats
 that night's cases. `rok test` needs a flag for it, and CI a scheduled job, once there is a `rok test`.
 
 A run that tested nothing is never a pass. These have their own results:
 
-- **Too many skipped:** `requires` threw away 10 cases for each that passed, or 100 at the start.
+- **Too many skipped:** `requires` threw away 10 cases for each that passed, or 100 at the start. Cases that couldn't
+  be made, because they were too large, count too, and the report names them apart.
 - **Out of time** before one case passed. With some passed it is a pass, and the report says how many.
-- **No value:** the types are too large, or an enum has no variants.
+- **No value:** no case passed, and the types are too large or an enum has no variants.
+- **No cases** were asked for.
 - **Flaky:** the failing case did something else when it ran again.
 
 A case that hangs or crashes is for whoever runs it: a panic aborts in rok, so `rok test` runs cases in a child
@@ -122,12 +125,12 @@ it removes items of any list. A failing case reads `push(0); push(1); get(1)`.
 
 ### Saved failures
 
-One text file for each property, `rok-failures/` beside the project file and in it `shop.total_is_small.txt`:
+Each failure has a small text file of its own in `rok-failures/`, beside the project file. This one is
+`shop.total_is_small.cc91d2e3ea85438c.txt`:
 
 ```text
-rok saved failures 1
+rok saved failure 1
 property shop::total_is_small
-
 case prices = [1001]
 failed the total is 1001
 at shop.rok:3
@@ -136,21 +139,22 @@ hash 3ea939534009ff0d
 ```
 
 `choices` is what runs again, and `case` is the check on it. If the types changed so that the choices give another
-case, the entry is **stale**: the case it gives now still runs, and a failure of it is a new failure, but a pass
-isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` here, keeps the entry valid.
+case, the failure is **stale**: the case it gives now still runs, and a failure of it is a new failure, but a pass
+isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` here, keeps it valid.
 
 - **Nothing is removed.** A failure that passes now stays and keeps running, as a regression test. To remove one, delete
-  its lines or the file.
-- **A damaged file is an error,** because its failures didn't run. `hash` covers `case` and `choices`, so an entry
-  that was cut short or edited isn't taken for one whose types changed. `failed` and `at` may be edited.
-- **It is stable.** Failures are sorted by case, and nothing in one depends on the run or the seed, so the file is the
-  same in whatever order they are found. Adding one changes no other line, and comments (`#`) stay.
-- **It merges.** Git merges two failures added at different places by itself. At one place it reports a conflict,
-  where keeping both sides is right. `rok-failures/* merge=union` in `.gitattributes` does that by itself.
-- **Several writers:** each writes its own temporary file and renames it, so a file is always whole. Of two runs of one
-  property at once, the last one's file stays, and the next run finds the other's failure again.
-- **File names** are different for any two properties, also where `A` and `a` are the same name. They end in `.txt`,
-  because many projects tell Git to ignore names such as `bank.o`. A property that is renamed leaves its file
+  its file.
+- **A damaged file is an error,** because its failure didn't run. `hash` covers `case` and `choices`, so a file that was
+  cut short or edited isn't taken for one whose types changed. `failed` and `at` may be edited, and lines that start
+  with `#` are comments. A whole file that is missing can't be noticed: that is how one is removed.
+- **Nothing is lost when two save at once.** A file's name has a hash of its text, and rok never writes it again. So two
+  runs, or two branches, write different files or the same one, and Git merges them without a conflict.
+- **The same case is one failure,** also when two branches found it with the check in different lines. Both files stay,
+  and it runs once. To remove it, delete both.
+- **A run that is killed while it saves** leaves a file that ends in `.tmp`. It is never read, and the property's next
+  run removes it.
+- **File names** start differently for any two properties, also where `A` and `a` are the same name. They end in `.txt`,
+  because many projects tell Git to ignore names such as `bank.o`. A property that is renamed leaves its files
   behind; `rok test` must report a file that belongs to no property.
 
 **Open: the defaults.** `Config` has proposals: 1,000 cases, 5 s a property, 10 skips for each pass, and 10,000 runs

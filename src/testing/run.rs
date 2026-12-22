@@ -21,7 +21,7 @@ pub struct Config {
     pub cases: u32,
     /// No case starts after this.
     pub time: Duration,
-    /// How many cases may be skipped for each that passes.
+    /// How many cases may be skipped, or not be made, for each that passes.
     pub skips: u32,
     /// How often shrinking may run the test, and for how long.
     pub shrink_runs: u32,
@@ -40,8 +40,11 @@ pub struct Report {
     pub seed: u64,
     /// New cases, without the saved ones.
     pub passed: u32,
+    /// `requires` didn't hold.
     pub skipped: u32,
-    /// What each saved failure did, in the file's order.
+    /// No value could be made: it was too large, or a type has none.
+    pub not_made: u32,
+    /// What each saved failure did, in the order of [`Saved::entries`].
     pub saved: Vec<Replay>,
     pub verdict: Verdict,
 }
@@ -65,7 +68,7 @@ pub enum Verdict {
     Failed(Found),
     /// The case failed, and then did something else with the same choices.
     Flaky(Found),
-    /// `requires` threw away too many cases: this is no pass.
+    /// Too many cases were skipped or couldn't be made: this is no pass.
     TooManySkipped,
     /// No case could be made.
     Undrawable(Undrawable),
@@ -89,7 +92,7 @@ pub struct Found {
 /// Runs `test`. `clock` gives the time since any fixed moment.
 pub fn check(test: &mut dyn Test, saved: &Saved, config: &Config, clock: &dyn Fn() -> Duration) -> Report {
     let start = clock();
-    let mut report = Report { seed: config.seed, passed: 0, skipped: 0, saved: Vec::new(), verdict: Verdict::Passed };
+    let mut report = Report { seed: config.seed, passed: 0, skipped: 0, not_made: 0, saved: Vec::new(), verdict: Verdict::Passed };
     let mut found = None;
     let mut other = None;
     for (nth, entry) in saved.entries.iter().enumerate() {
@@ -131,10 +134,11 @@ pub fn check(test: &mut dyn Test, saved: &Saved, config: &Config, clock: &dyn Fn
             }
             Err(why) => {
                 undrawable = Some(why);
-                report.skipped += 1;
+                report.not_made += 1;
             }
         }
-        if report.skipped >= config.skips.saturating_mul(report.passed.max(FIRST)) {
+        let without = report.skipped.saturating_add(report.not_made);
+        if without > 0 && without >= config.skips.saturating_mul(report.passed.max(FIRST)) {
             report.verdict = match undrawable {
                 Some(why) if report.passed == 0 => Verdict::Undrawable(why),
                 _ => Verdict::TooManySkipped,
@@ -205,10 +209,12 @@ impl Report {
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.verdict {
+            Verdict::Passed if self.passed == 0 => write!(f, "not tested: no cases were asked for")?,
             Verdict::Passed => write!(f, "passed")?,
             Verdict::OutOfTime if self.passed == 0 => write!(f, "not tested: the time was up before a case passed")?,
             Verdict::OutOfTime => write!(f, "passed the cases there was time for")?,
-            Verdict::TooManySkipped => write!(f, "not tested: `requires` threw away too many cases")?,
+            Verdict::TooManySkipped if self.not_made == 0 => write!(f, "not tested: `requires` threw away too many cases")?,
+            Verdict::TooManySkipped => write!(f, "not tested: too many cases were thrown away or couldn't be made")?,
             Verdict::Undrawable(Undrawable::TooLarge) => write!(f, "not tested: its values are too large")?,
             Verdict::Undrawable(Undrawable::NoValue) => write!(f, "not tested: one of its types has no value")?,
             Verdict::Failed(found) | Verdict::Flaky(found) => {
@@ -223,7 +229,15 @@ impl fmt::Display for Report {
                 }
             }
         }
-        write!(f, "\n  {} passed, {} skipped, seed {}", self.passed, self.skipped, self.seed)?;
+        write!(f, "\n  {} passed, {} skipped, ", self.passed, self.skipped)?;
+        if self.not_made > 0 {
+            write!(f, "{} not made, ", self.not_made)?;
+        }
+        write!(f, "seed {}", self.seed)?;
+        let fail = self.saved.iter().filter(|r| **r == Replay::Fails).count();
+        if fail > 1 {
+            write!(f, "\n  {fail} saved failures still fail; this is the first")?;
+        }
         for (replay, what) in [
             (Replay::Passes, "pass now"),
             (Replay::Skipped, "say nothing now: `requires` doesn't hold for them"),
@@ -322,6 +336,40 @@ mod tests {
     }
 
     #[test]
+    fn what_was_not_tested_is_named() {
+        let report = |config: &Config, shape: Shape, outcome: fn(i128) -> Outcome| {
+            let report = check(&mut property(shape, outcome), &Saved::new("p"), config, &still);
+            assert!(!report.is_pass());
+            report.to_string()
+        };
+        let text = report(&Config { cases: 0, ..Config::default() }, Shape::I64, |_| Outcome::Pass);
+        assert!(text.starts_with("not tested: no cases were asked for"), "{text}");
+        let none = Config { skips: 0, ..Config::default() };
+        let text = report(&none, Shape::I64, |x| if x == 0 { Outcome::Pass } else { Outcome::Skip });
+        assert!(text.contains("`requires` threw away") && text.contains(" 1 skipped"), "{text}");
+        assert!(check(&mut property(Shape::I64, |_| Outcome::Pass), &Saved::new("p"), &none, &still).is_pass());
+        // The empty list fits, and nearly every other one is too large.
+        let item = Shape::Array { item: Box::new(Shape::Bool), len: 8_190 };
+        let text = report(&none, Shape::Slice(Box::new(item)), |_| Outcome::Pass);
+        assert!(text.contains("couldn't be made") && text.contains(" 0 skipped, 1 not made"), "{text}");
+    }
+
+    #[test]
+    fn every_saved_failure_that_still_fails_is_counted() {
+        let bug = |x| if x > 1_000 { fail("big") } else { Outcome::Pass };
+        let mut saved = Saved::new("p");
+        for n in [1_001, 1_002, 5] {
+            saved.add(SavedFailure {
+                case: format!("x = {n}"),
+                failure: Failure { place: "here".into(), message: String::new() },
+                tape: vec![Entry::Value, Entry::Number(n), Entry::Choice(0), Entry::Close],
+            });
+        }
+        let report = check(&mut property(Shape::I64, bug), &saved, &Config::default(), &still);
+        assert!(report.to_string().contains("2 saved failures still fail; this is the first"), "{report}");
+    }
+
+    #[test]
     fn types_without_values_are_no_pass() {
         let huge = Shape::Array { item: Box::new(Shape::Bool), len: 1_000_000 };
         for (shape, why) in [(huge, Undrawable::TooLarge), (Shape::Enum(vec![]), Undrawable::NoValue)] {
@@ -367,7 +415,7 @@ mod tests {
         let bug = |x| if x > 1_000 { fail("big") } else { Outcome::Pass };
         let mut saved = Saved::new("p");
         let report = check(&mut property(Shape::I64, bug), &saved, &Config::default(), &still);
-        saved.add(report.new_failure().unwrap());
+        saved.add(report.new_failure().unwrap().into());
         assert_eq!(saved.entries[0].case, "x = 1001");
 
         // Still there: the first thing that runs is the saved case, and no new one does.
@@ -447,8 +495,7 @@ mod tests {
                 results.push(test.machine.failed);
                 let Some(found) = report.new_failure() else { continue };
                 assert_eq!(found.case.matches("send(").count(), last, "{last} of {len}");
-                saved.add(found);
-                let saved = Saved::from_text("p", &saved.to_text()).unwrap();
+                saved.add(SavedFailure::from_text("p", &SavedFailure::from(found).to_text("p")).unwrap());
                 assert_eq!(check(&mut test, &saved, &config, &still).saved, [Replay::Fails], "{last} of {len}");
             }
             assert!(results.contains(&true) && results.contains(&false), "{last}: the limit isn't among these");
