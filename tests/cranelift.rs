@@ -224,3 +224,83 @@ fn a_write_that_a_signal_interrupts_is_tried_again_and_one_of_a_part_goes_on() {
     let Some(nothing) = injected("nothing", "retval=0:when=1") else { return };
     assert_eq!(nothing.0, Ended { output: String::new(), errors: "error: the program's output can't be written\n".into(), how: 74 });
 }
+
+/// One function `main` that runs `body` and prints `%r`.
+fn stops(body: &str) -> String {
+    format!("fn main() {{\n{body}\n  print_i64 %r\n  return\n}}\n")
+}
+
+#[test]
+fn each_kind_of_stop_stops_at_its_place_and_overflow_wraps() {
+    let cases = [
+        // What has no answer stops in every build.
+        (stops("  %r = checked_div 7i64, 0i64 @3"), "division by zero at node 3"),
+        (stops("  %0 = checked_rem 7u32, 0u32 @4\n  %r = checked_convert %0 to i64"), "division by zero at node 4"),
+        (stops("  %r = wrapping_div 7i64, 0i64 @5"), "division by zero at node 5"),
+        (stops("  %r = checked_div -9223372036854775808i64, -1i64 @6"), "smallest number divided by -1 at node 6"),
+        (stops("  %r = checked_rem -9223372036854775808i64, -1i64 @7"), "smallest number divided by -1 at node 7"),
+        (stops("  %0 = checked_div -128i8, -1i8 @8\n  %r = checked_convert %0 to i64"), "smallest number divided by -1 at node 8"),
+        (stops("  %0 = bounds 3i64, 3u64 @9\n  %r = wrapping_convert %0 to i64"), "index out of bounds at node 9"),
+        (stops("  %0 = bounds -1i64, 3u64 @10\n  %r = wrapping_convert %0 to i64"), "index out of bounds at node 10"),
+        // A narrow index is widened by its sign: -1 is past any length, and not 255.
+        (stops("  %0 = bounds -1i8, 1000u64 @15\n  %r = wrapping_convert %0 to i64"), "index out of bounds at node 15"),
+        (stops("  %0 = checked_convert 300i64 to u8 @11\n  %r = checked_convert %0 to i64"), "fit the type it is converted to at node 11"),
+        (stops("  %0 = checked_convert -1i32 to u64 @12\n  %r = wrapping_convert %0 to i64"), "fit the type it is converted to at node 12"),
+        (stops("  %r = checked_convert 18446744073709551615u64 to i64 @13"), "fit the type it is converted to at node 13"),
+        (
+            stops("  %0 = alloc_array -1i64 to &mut [i64] @14\n  %1 = len %0\n  %r = wrapping_convert %1 to i64"),
+            "an array this large at node 14",
+        ),
+    ];
+    let programs: Vec<Program> = cases.iter().map(|(text, _)| parse(text).unwrap()).collect();
+    let found = differences("stops", &programs);
+    assert!(found.wrong.is_empty(), "{}", found.wrong.join("\n"));
+    for (i, (_, said)) in cases.iter().enumerate() {
+        let ended = found.ended[i].clone().unwrap();
+        assert_eq!(ended.how, TRAPPED, "{ended:?}");
+        assert!(ended.errors.contains(said) && ended.errors.ends_with(" of main\n"), "{ended:?}");
+    }
+
+    // A release build wraps where the interpreter stops; the smallest number by -1 in the wrapping form is itself, and 0.
+    let wraps = [
+        (stops("  %r = checked_add 9223372036854775807i64, 1i64"), "-9223372036854775808"),
+        (stops("  %0 = checked_mul 100i8, 3i8\n  %r = checked_convert %0 to i64"), "44"),
+        (stops("  %r = checked_neg -9223372036854775808i64"), "-9223372036854775808"),
+        (stops("  %0 = checked_sub 0u64, 1u64\n  %r = wrapping_convert %0 to i64"), "-1"),
+        (stops("  %r = checked_shl 1i64, 65i64"), "2"),
+        (stops("  %0 = checked_shr -128i8, 9u8\n  %r = checked_convert %0 to i64"), "-64"),
+        (stops("  %r = checked_shl 1i64, -1i64"), "-9223372036854775808"),
+        (stops("  %r = wrapping_div -9223372036854775808i64, -1i64"), "-9223372036854775808"),
+        (stops("  %r = wrapping_rem -9223372036854775808i64, -1i64"), "0"),
+        (stops("  %0 = clamping_convert -5i64 to u8\n  %r = checked_convert %0 to i64"), "0"),
+        (stops("  %0 = clamping_convert 18446744073709551615u64 to i32\n  %r = checked_convert %0 to i64"), "2147483647"),
+        // And a narrow index that is in bounds is itself.
+        (stops("  %0 = bounds 7i8, 1000u64\n  %r = wrapping_convert %0 to i64"), "7"),
+    ];
+    let programs: Vec<Program> = wraps.iter().map(|(text, _)| parse(text).unwrap()).collect();
+    let found = differences("wraps", &programs);
+    assert!(found.wrong.is_empty(), "{}", found.wrong.join("\n"));
+    for (i, (_, printed)) in wraps.iter().enumerate() {
+        assert_eq!(found.ended[i].clone().unwrap(), Ended { output: format!("{printed}\n"), errors: String::new(), how: 0 });
+    }
+}
+
+#[test]
+fn programs_that_are_hard_for_a_back_end_do_the_same_here_and_in_the_interpreter() {
+    // Making and reading them takes most of the time: 300 take 10 s in a debug build here, and CI is slower.
+    let programs: Vec<Program> =
+        (0..60).map(|seed| parse(&trouble::program(&mut Rng(seed), [3, 10, 40][usize::try_from(seed % 3).unwrap()])).unwrap()).collect();
+    let found = differences("trouble", &programs);
+    let shortest = found.wrong.iter().min_by_key(|w| w.len());
+    assert!(found.wrong.is_empty(), "{} of {} are wrong, such as {}", found.wrong.len(), programs.len(), shortest.unwrap());
+    assert!(found.returned + found.stopped > 50, "{found:?}");
+}
+
+/// An array whose bytes fit in an `i64` and that Linux has no memory for: `mmap` fails, and the program stops there.
+#[test]
+fn an_array_the_system_has_no_memory_for_stops_the_program() {
+    let p = parse(&stops("  %0 = alloc_array 1152921504606846975i64 to &mut [i64] @3\n  %1 = len %0\n  %r = wrapping_convert %1 to i64"))
+        .unwrap();
+    let errors = "panic: no memory for an array this large at node 3 of main\n".into();
+    assert_eq!(ran("no-memory", &built(&p, 1).unwrap()), Ended { output: String::new(), errors, how: TRAPPED });
+}
