@@ -380,8 +380,8 @@ checking and lowering, E MIR, F `quick`, J tools. These are the ones this docume
 | A6 | `else`, `throw`, `?` after a call | `parser/exprs.rs`, `fmt/exprs.rs` | A2 |
 | A7 | `when`, patterns, `if let`; where arms begin, in the form's hash | `parser/patterns.rs`, `fmt/patterns.rs`, `query/queries.rs` | A2 |
 | B1 | The walk that checks covering, with its bound and the test against every value | `check/cover.rs` | |
-| B5 | Enums in signatures, making one, `when` | `check/{signature,cases,when}.rs` | A7, B1, B4 (`needs`) |
-| B6 | `throws`, then `T?` | `check/{signature,throws,missing}.rs` | A6, B5 |
+| B5 | Enums in signatures, making one, `when` | `check/signature.rs`, `check/checker/{cases,when}.rs` | A7, B1, B4 (`needs`) |
+| B6 | `throws`, then `T?` | `check/signature.rs`, `check/checker/{throws,missing,settle}.rs` | A6, B5 |
 | E2 | Enum types, `T?`, `case`, `make`, `@`, `switch`; layouts, interpreter, generator | `mir/` | E1 (type arguments) |
 | F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
 | F2 | `case`, `make`, `switch` by comparisons, search and table | `quick/cases.rs`, `arm64/asm.rs` | E2 |

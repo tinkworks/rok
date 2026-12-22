@@ -1,7 +1,7 @@
 //! The ELF writer (docs/link.md) through its public function: hand-assembled programs for x86-64 and arm64 Linux,
 //! run on this machine or under qemu, and read by binutils' and LLVM's tools. A part that needs a processor, qemu
-//! or a tool this machine doesn't have is skipped, and says so on stderr. With `ROK_ELF_RUNS=all` in the environment, as in CI,
-//! a program that can't run is a failure.
+//! or a tool this machine doesn't have is skipped, and says so on stderr. With `ROK_ELF_RUNS=all` in the environment, which CI
+//! sets when it installs qemu (`[check.elf]` in ci-verdict.toml), a program that can't run is a failure.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -85,10 +85,10 @@ impl Code {
     /// The second argument is the address of `data`.
     fn address(&mut self, data: SymbolId) {
         match self.arch {
-            // lea rsi, [rip + data]
+            // lea rsi, [rip + data]: the field ends the instruction.
             Arch::X86_64 => {
                 self.bytes.extend([0x48, 0x8d, 0x35]);
-                self.reloc(RelocKind::PageOffset, data, 0);
+                self.reloc(RelocKind::PcRel32, data, -4);
             }
             // adrp x1, data; add x1, x1, :lo12:data
             Arch::Aarch64 => {

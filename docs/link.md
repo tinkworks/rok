@@ -2,7 +2,8 @@
 
 rok writes its executables itself, and changes functions in an executable without linking it again (#7).
 A back end (#6) hands over artifacts; `src/link/` places them, fills in addresses, and writes and signs the
-file: for arm64 macOS, and for x86-64 and arm64 Linux ([below](#linux-the-elf-file-srclinkelfrs)). The back end's machine layer is in [codegen.md](codegen.md); its emitter doesn't exist yet. The
+file: for arm64 macOS, and for x86-64 and arm64 Linux ([below](#linux-the-elf-file-srclinkelfrs)). The back ends are in
+[codegen.md](codegen.md), arm64 for dev builds, and [cranelift.md](cranelift.md), x86-64 for release builds. The
 linker's own tests use hand-assembled functions (`tests/program/`).
 
 ## Artifacts (`src/artifact.rs`)
@@ -29,7 +30,8 @@ crash tables. Locals for the debugger have no place yet.
 
 **Several stores make one program.** Each back-end thread fills its own, without locks, and `Image::link` and
 `Image::patch` take them all, uncopied. A name means the same definition in every store. The ids to link come in
-the definitions' order, so neither the number of threads nor who made what changes the output.
+the order of the definitions' keys (folder, namespace, name; docs/query.md), so neither the number of threads, nor who made
+what, nor the files the definitions are in change the output.
 
 **An id belongs to one store,** and says which. Any other store refuses it, so code can't call what another store
 has under the same number.
@@ -55,7 +57,9 @@ format is #13's work.
    List a constant's id after its function's, every time: the linker keeps the first.
 4. **Relocations.** A call or tail call is `bl` or `b` with `Call`. An address is `adrp` with `Page`, then `add` or a
    load or store with `PageOffset`: same target, same addend. A function reaches its own labels and jump tables by
-   `adr` and branches, without a relocation, and its own start by one.
+   `adr` and branches, without a relocation, and its own start by one. On x86-64 the offset is that of a 32-bit field:
+   `Call` is the displacement of `call`, `jmp` or `jcc`, and data is `[rip + disp32]` with `PcRel32`, whose addend
+   counts from the field itself, as ELF's `R_X86_64_PC32`: -4 when the field ends the instruction.
 5. **Hello world:** `mov x0, #1`; `adrp x1` with `Page`; `add x1, x1` with `PageOffset`; the length in x2; `bl` with
    `Call` to `_write`. `Program::print` in `tests/program/` is this.
 6. **Every function has a frame,** as `Prologue` shows: the owner's decision for frame pointers has no exception for
@@ -74,11 +78,12 @@ format is #13's work.
 11. **System libraries** other than libSystem's functions: see "Imports" below. `Artifacts::import` gives the id for a library's path and a name. Call
     a function with `Call`. Load any import's address with `adrp` and `PointerPage`, then an 8-byte `ldr` and
     `PointerPageOffset`: the only way to data, and to learn whether a weak import is there.
-12. `Image::link` all ids, in the definitions' order. After an edit, `Image::patch` with the changed ids and `write`; on
+12. `Image::link` all ids, in the order of the definitions' keys. After an edit, `Image::patch` with the changed ids and `write`; on
     `Relink`, link all.
 
 **The runtime** is a few functions the compiler adds as artifacts of its own, only those a program uses, linked after the
-program's: `src/codegen/arm64/runtime.rs`, described in [codegen.md](codegen.md). They need no second language, no file and no
+program's: `src/codegen/arm64/runtime.rs`, described in [codegen.md](codegen.md), and for x86-64 Linux
+`src/codegen/cranelift/runtime.rs`, in [cranelift.md](cranelift.md#the-runtime). They need no second language, no file and no
 change to the linker.
 
 ## The file (`src/link/macho.rs`)
@@ -215,7 +220,8 @@ The file ends with `.symtab`, `.strtab` and the section headers, which aren't lo
   empty one takes none: its address can be the end of a segment.
 - **The entry** is where the system jumps, with the stack pointer at the argument count and the arguments above it.
   Nothing calls it, so it must not return: a runtime's start function calls `main` and ends the program with the
-  system call `exit_group`. The tests write their own (`tests/elf.rs`).
+  system call `exit_group`. A release build's is `rok.rt.start` ([cranelift.md](cranelift.md#the-runtime)); the tests
+  of `tests/elf.rs` write their own.
 - **The build ID** (`NT_GNU_BUILD_ID`, 20 bytes, as GNU ld writes) is BLAKE3 of each 64 KiB of the file with the ID
   zero, then of those hashes. Nothing checks it, and SHA-256 took 13 times as long without the processor's SHA
   instructions: 29.5 ms against 2.2 ms for the 100,000 functions below, on x86-64 with one thread.
@@ -224,11 +230,11 @@ The file ends with `.symtab`, `.strtab` and the section headers, which aren't lo
 - The same artifacts in the same order give the same bytes, with any number of threads and stores. A test pins
   their hash.
 
-**Relocations.** arm64 uses `aarch64.rs`, as the Mach-O file does, with no import's pointer. `RelocKind` has no x86-64 kinds yet, so on
+**Relocations.** arm64 uses `aarch64.rs`, as the Mach-O file does, with no import's pointer, and refuses `PcRel32`. On
 x86-64 `x86_64.rs` reads the offset as that of the 32-bit field, and takes `Call` for the displacement of `call`,
-`jmp` or `jcc`, and `PageOffset` for that of `[rip + disp32]`, which must end its instruction. It refuses `Page`,
-`PointerPage` and `PointerPageOffset`, checks the byte before the field, and refuses a field that the artifact's own
-bytes cut short. This reading is open: `RelocKind` should get a kind of its own for x86-64.
+`jmp` or `jcc` from the field's end, with no addend, and `PcRel32` for that of `[rip + disp32]`: the target, which
+must be data, plus the addend minus the field's address. It refuses arm64's kinds, checks the byte before the field
+(the opcode, or a ModRM byte that means `[rip + disp32]`), and refuses a field that the artifact's own bytes cut short.
 
 **Measured.** Linking the 100,000 functions of `tests/elf.rs`: 100,005 artifacts with 100,004 relocations on x86-64 and 100,005 on arm64, each
 function calling the one before. The Mach-O writer links the same arm64 code, so the two can be compared.
@@ -252,13 +258,14 @@ of it in SHA-256 for the signature, which macOS requires. More threads barely he
 grows with the functions.
 
 **Not yet:** writable data, which artifacts can't hold; patching an ELF file; call-frame tables (`.eh_frame`) and
-debug information; a `Target` for Linux in `src/target.rs` (`link::elf::X86_64_LINUX` and `AARCH64_LINUX` stand in
-for them); and an x86-64 back end, whose code this writer has only seen hand-assembled.
+debug information; and a `Target` for Linux in `src/target.rs` (`link::elf::X86_64_LINUX` and `AARCH64_LINUX` stand in
+for them). The x86-64 code it links comes from Cranelift in release builds, and is hand-assembled in `tests/elf.rs`.
 
 **In CI** the `rust` job runs the programs of `tests/elf.rs` for both processors: x86-64 by itself, arm64 under
 `qemu-aarch64`, from Ubuntu's package `qemu-user`. That is an emulator of the processor and of Linux's system calls, with a loader of its own, so no
-arm64 kernel has loaded these files there. With `ROK_ELF_RUNS=all`, as CI sets it, a program that can't be run is a failure. Elsewhere it
-is skipped, which the test says on stderr.
+arm64 kernel has loaded these files there. With `ROK_ELF_RUNS=all`, which CI sets when it installs the emulator, a program that can't be run is
+a failure. Elsewhere it is skipped, which the test says on stderr. A pull request that changes no path of `[check.elf]` in `ci-verdict.toml` goes
+without the emulator, and so without the arm64 runs; every run on main has it.
 
 ## Patching (`src/link/patch.rs`)
 
@@ -315,8 +322,9 @@ file and ask `codesign --verify --strict` end in `_on_macos`; elsewhere they are
 them as `SKIP`, and `cargo test` prints why. CI's `macos` job runs them on Apple silicon when a path in
 `ci-verdict.toml` or a file with such a test changes, and fails if fewer ran than there are. They must pass on a Mac before the pinned hash changes.
 
-**`strip`:** `tests/strip/` links 500 random programs and checks on any host that the parts of `__LINKEDIT` are where `strip` looks for them. On a
-Mac it strips 30 others, which must then pass `codesign` and run.
+**`strip`:** `tests/strip/` links 500 random programs, about half with an odd number of imported variables, and checks on any host that the
+parts of `__LINKEDIT` are where `strip` looks for them. On a Mac it strips 30 others and three made from rok sources, two of them from
+`bench/compare`, which must then pass `codesign` and run.
 
 **Imports and entitlements:** `tests/macho/` reads the tables without the linker's code. What it reads is compared with
 `tests/fixtures/imports.txt`, which `otool` and `dyld_info` printed on a Mac, and the two forms of the entitlements with the hashes of

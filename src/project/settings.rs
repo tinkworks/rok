@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::code::Code;
-use super::{Place, Problem, is_name, not_a_name};
+use super::{Place, Problem, is_name, is_word, not_a_name};
 use crate::check::closest;
 use crate::fixes::{Edit, Fix};
 use crate::syntax::{BYTE_ORDER_MARK, Span};
@@ -17,13 +17,13 @@ use crate::syntax::{BYTE_ORDER_MARK, Span};
 /// The values of a `rok.toml`. A key that isn't there, or whose value is wrong, is `None`; a wrong entry of a list is left out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// A rok name.
+    /// A rok name that may have `-` in it: `my-tool`. Files and messages have it as it is, and [`word`] is what code writes.
     pub name: Option<Text>,
     /// Three numbers with dots between them.
     pub version: Option<Text>,
     /// The folders that are optimized in a dev build, with those below them, as a `use` writes them: `net.codec`.
     pub optimize: Option<List>,
-    /// The libraries that may call code that isn't rok.
+    /// The libraries that may call code that isn't rok, each by the `name` in its own `rok.toml`. No two have one [`word`].
     pub native: Option<List>,
 }
 
@@ -56,7 +56,11 @@ struct Rule {
     example: &'static str,
 }
 
-const NAME: Rule = Rule { check: check_name, mend: |text| Some((text.replace('-', "_"), false)), example: "notes" };
+const NAME: Rule = Rule {
+    check: check_name,
+    mend: |text| Some((text.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-"), false)),
+    example: "notes",
+};
 const VERSION: Rule = Rule { check: check_version, mend: |_| None, example: "0.1.0" };
 const FOLDER: Rule = Rule {
     check: check_folder,
@@ -72,9 +76,18 @@ const FOLDER: Rule = Rule {
 const KEYS: &[(&str, bool, Rule)] =
     &[("name", false, NAME), ("version", false, VERSION), ("optimize", true, FOLDER), ("native", true, NAME)];
 
+/// What a `use` writes for a project of this name: `my_tool` for `my-tool`.
+pub fn word(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 fn check_name(text: &str) -> Result<(), String> {
-    if !is_name(text) {
-        Err(format!("`{text}` is not a name: {}", not_a_name(text)))
+    if text.contains('-') && text.split('-').any(str::is_empty) {
+        Err(format!("`{text}` is not a name: a `-` stands between two other characters, and never beside another `-`"))
+    } else if !is_name(&word(text)) {
+        let why =
+            if is_word(text) { not_a_name(text) } else { "a project's name has letters, digits, `_` and `-`, and no digit first".into() };
+        Err(format!("`{text}` is not a name: {why}"))
     } else if text == "std" {
         Err("`std` is the standard library".into())
     } else if text.len() > LONGEST_NAME {
@@ -480,10 +493,11 @@ impl Reader<'_> {
             }
         }
         if let (Some(name), Some(native)) = (&settings.name, &mut settings.native)
-            && let Some(i) = native.entries.iter().position(|(library, _)| *library == name.text)
+            && let Some(i) = native.entries.iter().position(|(library, _)| word(library) == word(&name.text))
         {
-            let (_, at) = native.entries.remove(i);
-            self.report(Code::BadValue, at, format!("`{}` is this project, whose own code always may", name.text));
+            let (library, at) = native.entries.remove(i);
+            let what = if library == name.text { "is this project" } else { "is the same name in a `use` as this project's" };
+            self.report(Code::BadValue, at, format!("`{library}` {what}, whose own code always may"));
         }
         settings
     }
@@ -536,7 +550,8 @@ impl Reader<'_> {
                 return None;
             }
         };
-        let mut first: HashMap<String, Span> = HashMap::new();
+        // By what a `use` writes. A folder has no `-`.
+        let mut first: HashMap<String, (String, Span)> = HashMap::new();
         let mut entries = Vec::new();
         for item in items {
             let at = match item {
@@ -552,13 +567,19 @@ impl Reader<'_> {
                 Value::List(_) | Value::Broken | Value::Unclosed => continue,
             };
             let Some(text) = self.check(rule, at) else { continue };
-            if let Some(&before) = first.get(&text) {
+            if let Some((other, before)) = first.get(&word(&text)) {
                 let path = self.path.to_path_buf();
-                let problem = self.report(Code::Twice, at, format!("`{text}` is in `{key}` twice"));
+                let before = *before;
+                let message = if *other == text {
+                    format!("`{text}` is in `{key}` twice")
+                } else {
+                    format!("`{text}` and `{other}` are both `{}` in a `use`", word(&text))
+                };
+                let problem = self.report(Code::Twice, at, message);
                 problem.related.push((Place { path, span: Some(before) }, "the first one".into()));
                 continue;
             }
-            first.insert(text.clone(), at);
+            first.insert(word(&text), (text.clone(), at));
             entries.push((text, at));
         }
         Some(entries)

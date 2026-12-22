@@ -6,8 +6,8 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 
 | Command | What it does | Its own JSON fields |
 |---|---|---|
-| `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
-| `rok run [--timeout <SECONDS>] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
+| `rok build [--release] [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
+| `rok run [--timeout <SECONDS>] [--release] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
 | `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)), and how values and references are used ([borrow.md](borrow.md)) | `file_count` |
 | `rok fix [--check] [--diff] [--all-errors] <PATHS>...` | Fixes errors in place, where there is only one way to ([below](#fixing-errors)) | `file_count`, `changed`, `fixable`, `fixes`, `diff` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
@@ -22,8 +22,10 @@ two programs in one folder are to be checked one by one: each has a `main`. If o
 the others is checked, since a name may be missing for that reason. The same if one has a part of rok that isn't built yet
 (`R0060`), and as text it says so at the end. `check` finds what `build` would, but needs no `main`.
 
-`build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
-then say that this system has no back end yet.
+`build` and `run` make dev builds for macOS on Apple silicon, and only there. With `--release` they make release builds
+([cranelift.md](cranelift.md)) for x86-64 Linux, and only there. Elsewhere they report the errors in the code, and then say
+that this system has no back end yet for that kind of build: never one of the other kind instead. A `rok` built without its
+Cargo feature `cranelift` says that it has no release builds.
 
 ## Exit codes
 
@@ -36,7 +38,7 @@ The same for every command (the owner's decision, 2026-12-21). With several reas
 | 2 | The command line is wrong. Nothing was done |
 | 3 | The rok code has errors |
 | 4 | No input, or something that can't be read or written |
-| 5 | Temporary: rok can't build programs on this system yet. It goes away once it can on each |
+| 5 | Temporary: rok can't make this kind of build on this system yet. It goes away once it can on each |
 
 `rok run` exits with the program's own code (the owner's decision, 2026-12-21). When rok itself fails, so that the
 program didn't run, it prints a message and exits with a code from the table. With `--json`, `program_exit` tells the
@@ -46,7 +48,7 @@ signal's number, as in a shell.
 ## Fixing errors
 
 `rok fix` finds what `rok check` does and makes the changes that the errors suggest, but only those that can be nothing but
-what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the owner's:*
+what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, but for the removal of an unused variable, which the owner decided:*
 
 | Suggestion | Made by `rok fix` | Why |
 |---|---|---|
@@ -56,13 +58,18 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
 | `mut` on a parameter, or on a `let` that holds a `&mut` (`R0301`) | no | The change may be lost: `&mut` in the parameter's type, or `*x = …`, may be what was meant |
 | `let _ = ` before a value that nothing uses (`R0220`) | no | The value may have been meant for something, as in `x == 1;` for `x = 1;` |
 | Take out a `;` that drops a block's value (`R0201`, `R0202`) | no | What should be returned may be missing instead |
-| Remove an unused variable with what is only for it, or name it `_x` (`R0223`) | no | What reads it may not be written yet |
+| Remove an unused variable, with the values that only it used (`R0223`) | yes | The owner's decision, 2026-12-22: "Remove it at once". The program does what it did (below) |
+| Name an unused variable or parameter `_x`, where it can't be removed (`R0223`) | no | It removes nothing, and the error was all that told of it |
 | `.copy()` (`R0304`, `R0305`) | no | It takes time and memory, and `&x` is often better |
 | Work an argument out on a line before the call (`R0306`) | no | It makes up a name, and two in one function would make up the same one |
 
 - **It works in rounds** (`src/fixes`). After each the code is checked again, so an error that only shows once another is gone is
   fixed too. A fix is refused if it would bring a syntax error, remove a comment, cut one from outside, or change anything but its own
   place.
+- **An unused variable goes, and what it does stays.** `let x = f();` becomes `let _ = f();`: calls stay (the owner's rule), in their order, and so does
+  what can stop the program, such as `xs[i]`, `a / b`, `n + 1` and `u64(n)` (ours). It goes if the numbers written there show that it can't, as in
+  `60 * 60`. A variable with an `x += 1` can't be removed so: the suggestion `_x` is only shown. A parameter stays too: if only the removed variable
+  used it, its own error is what is left ([types.md](types.md), rule 9). A line with nothing else on it goes whole.
 - **It says what it did,** a line for each fix on stdout, ``a.rok:2:17: fixed[R0201]: write `0u64` ``. Then it reports the errors that are
   left as `rok check` does. One with a suggestion says why that wasn't made, as text and in `not_applied` of its `fix`. All places are those in
   the files as the fixes make them.
@@ -73,7 +80,7 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
 - **Nothing is changed** if a file can't be read, if one has a part of rok that isn't built yet (`R0060`) or more
   syntax errors than rok keeps, or if a function or struct is defined more than once, `main` aside: what a name
   means isn't sure then. A file with syntax errors is left alone, and so is a function that would only
-  have another error instead.
+  have another error instead, other than one about an unused variable.
 
 ## Running a program
 
@@ -119,6 +126,9 @@ The same program run by itself holds no line, and prints
 panic: index out of bounds at node 13 of at
 ```
 
+A release build says the same and ends the same way, but it doesn't stop at an overflow, which wraps there
+([design.md](design.md#the-languages-rules-so-far)).
+
 13 is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), and only rok can turn it into a line, from
 the same source. A function whose name starts with `_` has `rok.` in front there, as in a debugger, so that it can't be taken for one
 of the system's. If a program is ended by another signal, rok says which.
@@ -134,9 +144,9 @@ The owner's decision, 2026-12-21 (`src/cli/output.rs`).
   already gets none: it may hold someone's own files, and git would silently ignore them.
 - Only finished programs go there, never the cache, and `rok run` leaves nothing in it.
 - If `build` is a symlink or a file, that is an error: a program never lands somewhere else unasked.
-- A program is always a new file, renamed to its place ([link.md](link.md)). So a symlink of that name is replaced, whatever it leads
-  to, a program that is running goes on, and after any error the one that was there is still whole. If the file holds the same
-  program already, it is left alone, and macOS doesn't check it again when it starts.
+- A program is always a new file, renamed to its place ([link.md](link.md)), in both kinds of build. So a symlink of that name is
+  replaced, whatever it leads to, a program that is running goes on, and after any error the one that was there is still whole. If the
+  file holds the same program already, it is left alone, and macOS doesn't check it again when it starts.
 - A path without a name for a program, such as `..rok`, needs `-o`. An output that is one of the program's own files is refused,
   and so is one that ends in `.rok`: it would replace code, or look like it. All are exit code 2.
 - The name and the place may change. `BUILD_FOLDER` is the one constant that holds them.

@@ -558,19 +558,24 @@ Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a 
 
 ### Release builds through Cranelift
 
-`cranelift.rs` links `fib` and `sieve` of `tests/mir`, with the numbers above, through the Cranelift back end (#115,
-[../docs/cranelift.md](../docs/cranelift.md)), with the system's `cc` and a runtime in C, and times them beside the same
-functions in Rust at `-O3`: the fastest and the median of ten runs, after one. It needs x86-64 Linux, rustc and `cc`; elsewhere it says so and exits with 2.
+`cranelift.rs` builds `fib` and `sieve` of `tests/fixtures` with `rok build --release` (#115,
+[../docs/cranelift.md](../docs/cranelift.md)), with rok's own runtime and linker, and times them beside the same functions
+in Rust at `-O3`: the fastest and the median of ten runs, after one. Then it times `rok build --release` of hello world
+and of `program.rs`'s 100,000 lines, whole processes, against `rustc -O3` of the same in Rust. It needs x86-64 Linux and
+rustc; elsewhere it says so and exits with 2.
 
-2026-12-22, 04:17 to 04:20 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
-load 0.8 to 1.0, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
+2026-12-22, 15:44 to 15:53 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
+load 1.2 to 1.8, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
 
-| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+| | `rok build --release`, median | `rustc -O3`, median | Ratio of medians |
 |---|---|---|---|
-| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
-| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+| `fib(35)` | 114.0 to 120.0 ms | 77.4 to 77.7 ms | 1.47 to 1.54 |
+| `sieve(50000000)` | 784.3 to 848.3 ms | 796.5 to 871.5 ms | 0.97 to 1.00 |
+| Compiling hello world | 6.2 to 6.6 ms | 180.6 to 200.8 ms | 0.03 |
+| Compiling the 100,000 lines | 837 to 916 ms | 27.2 to 28.8 s | 0.03 |
 
-docs/cranelift.md says why `fib` is slower, and what Cranelift costs the build of rok.
+docs/cranelift.md says why `fib` is slower, how rustc is made to compile all of the 100,000 lines, and what Cranelift
+costs the build of rok.
 
 ## Levenshtein
 
@@ -681,6 +686,11 @@ of the 100k-line program with a `main`, and 100 edits of it. Each writes its fil
   (`an_edit_in_one_body_makes_only_that_definitions_code_again`). `Image::patch` would save most of the 4 ms of linking, in a process
   that keeps the image. `rok build` starts anew each time, and has no store of results yet (#13), so a second build of a large
   program costs as much as the first.
+- **Since then the functions are sorted by their keys before they are linked,** so that moving one to another file changes no byte. That
+  costs about 0.8 ms of this program: "Link" took 4.7 to 5.3 ms without it and 5.6 to 6.2 ms with it, and all of an edit 11.6 to 12.3 ms and
+  12.4 to 12.7 ms, in three runs of each in turn on 2026-12-22 at 14:07 UTC, 1-minute load 13 to 14. Comparing the first 16 bytes of
+  the names first, as one number, saves about half of that: for an edit "Link" took 5.8 to 6.3 ms before and 5.3 to 5.7 ms with it, in three
+  runs of each in turn at 15:30 UTC, load 13 to 14.
 - **The whole process takes longer than its parts:** memory that is used for the first time, reading the file, and the start.
   Before 2026-12-22 it also gave all memory back at its end, 9 of 37 ms.
 - **Next for a large program**, from a profile of the build on one thread: parsing runs on one thread although `parse_on` can use several

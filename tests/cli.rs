@@ -19,6 +19,8 @@ fn rok(args: &[&str]) -> (Option<i32>, String, String) {
 
 /// Whether `rok build` can make programs here.
 const ON_A_MAC: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+/// Release builds are made here (docs/cranelift.md).
+const RELEASE_HERE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "cranelift"));
 
 /// A fresh directory under `CARGO_TARGET_TMPDIR` with these files.
 fn dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
@@ -407,18 +409,64 @@ mod fixing {
 
     #[test]
     fn what_needs_a_person_is_shown_and_left() {
-        let text = "fn f() -> i64 { let x = 1; g(); g() }\nfn g() -> i64 { 1; }\n";
+        let text = "fn f(x: i64) -> i64 { g(); g() }\nfn g() -> i64 { 1; }\n";
         let d = dir("fix-left", &[("a.rok", text)]);
         let file = d.join("a.rok");
         let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str(), read(&file).as_str()), (Some(3), "", text));
-        for fix in ["remove `x`", "write `let _ = ` before it", "remove the `;`"] {
+        for fix in ["name it `_x`", "write `let _ = ` before it", "remove the `;`"] {
             assert!(stderr.contains(&format!("\nfix: {fix} (not applied: it may not be what you mean)\n")), "{fix}: {stderr}");
         }
         let found = json(&["fix", "--json", file.to_str().unwrap()]);
         let why = array(&found, "diagnostics").iter().map(|d| string(d.get("fix").unwrap(), "not_applied"));
         assert_eq!(why.collect::<Vec<_>>(), ["it may not be what you mean"; 3]);
-        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: remove `x`\n"), "only `fix` says why");
+        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: name it `_x`\n"), "only `fix` says why");
+    }
+
+    /// With its line, and in rounds: `d` is in what `a` is given. Calls, comments and what may stop the program stay, and so does a
+    /// parameter, which is shown.
+    #[test]
+    fn an_unused_variable_is_removed_at_once() {
+        let text = "fn f(xs: &[i64], i: i64, n: i64) {
+    // the total
+    let total = g();
+    let a = { let d = 1; d };
+    let b = 2; // why
+    let c = /* how */ 3;
+    let first = xs[i];
+    let e =
+        n;
+\tlet h = e | 1;\t
+}
+fn g() -> i64 { let mut n = 0; n += 1; 1 }
+";
+        let left = "fn f(xs: &[i64], i: i64, n: i64) {
+    // the total
+    let _ = g();
+     // why
+    let c = /* how */ 3;
+    let _ = xs[i];
+}
+fn g() -> i64 { let mut n = 0; n += 1; 1 }
+";
+        for (name, text, left) in
+            [("lf", text.to_string(), left.to_string()), ("crlf", text.replace('\n', "\r\n"), left.replace('\n', "\r\n"))]
+        {
+            let d = dir(&format!("fix-unused-{name}"), &[("a.rok", &text)]);
+            let file = d.join("a.rok");
+            let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
+            assert_eq!((code, read(&file)), (Some(3), left), "{stderr}");
+            assert_eq!(stdout.matches(": fixed[R0223]: remove `").count(), 5, "{stdout}");
+            assert_eq!(stderr.matches("fix: name it `_n` (not applied: it may not be what you mean)\n").count(), 2, "{stderr}");
+            assert_eq!(stderr.matches("fix: remove `c` (not applied: it would remove a comment)\n").count(), 1, "{stderr}");
+            assert_eq!(stderr.matches(": error").count(), 3, "{stderr}");
+            assert_eq!(rok(&["fix", file.to_str().unwrap()]).1, "", "a second run has nothing to do");
+        }
+        // One error goes, and two that it hid come.
+        let d = dir("fix-unused-two", &[("a.rok", "fn f(n: i64, m: i64) {\n    let a = n | m;\n}\n")]);
+        let (code, _, stderr) = rok(&["fix", d.to_str().unwrap()]);
+        assert_eq!((code, stderr.matches(": error").count()), (Some(3), 2), "{stderr}");
+        assert_eq!(read(&d.join("a.rok")), "fn f(n: i64, m: i64) {\n}\n");
     }
 
     /// `i` is compared with a `u64`, and later needed as an `i64`: `0u64` may be the wrong way out.
@@ -581,10 +629,15 @@ mod fixing {
             let made = array(&found, "fixes").len();
             count += made;
             let after = json(&["check", "--all-errors", "--json", folder]);
+            let mut new = 0;
             for (error, n) in errors(&after) {
-                assert!(n <= before.get(&error).copied().unwrap_or(0), "{name}: {error:?} is new");
+                let more = n.saturating_sub(before.get(&error).copied().unwrap_or(0));
+                // What only something unused used, if that alone can't be removed.
+                assert!(more == 0 || error.0 == "R0223", "{name}: {error:?} is new");
+                new += more;
             }
-            assert_eq!(before.values().sum::<usize>() - errors(&after).values().sum::<usize>(), made, "{name}: one error for each fix");
+            let gone = before.values().sum::<usize>() + new - errors(&after).values().sum::<usize>();
+            assert_eq!(gone, made, "{name}: one error for each fix");
             assert_eq!(array(&json(&["fix", "--check", "--json", folder]), "fixes"), [], "{name}: a second run has nothing to do");
             // What is left has its reason, and none is that the engine refused.
             for d in array(&found, "diagnostics").iter().filter_map(|d| d.get("fix")) {
@@ -690,7 +743,7 @@ mod table {
             // A code, a second place and a fix.
             ("wrong.rok", "fn g(x: u64) {}\nfn h() { let a = 1; g(a); }\n"),
             ("fixable.rok", FIXABLE),
-            ("unused.rok", "fn f() { let x = 1; }\n"),
+            ("unused.rok", "fn f(x: i64) {}\n"),
         ];
         let d = dir("table-json", &files);
         std::fs::write(d.join("latin1.txt"), b"\xe9").unwrap();
@@ -1057,7 +1110,7 @@ mod programs {
     use rok::cli::program::{NoProgram, Program, faults, link};
 
     use super::emulator::{Ended, How, Writes, execute};
-    use super::{ON_A_MAC, dir, rok};
+    use super::{ON_A_MAC, RELEASE_HERE, dir, rok};
 
     const HELLO: &str = include_str!("fixtures/hello.rok");
     const FIB: &str = include_str!("fixtures/fib.rok");
@@ -1167,6 +1220,37 @@ fn main() {
         assert_eq!(linked(&[a, ("b.rok", "// b\nfn b() {\n    print(\"b\");\n    print(\"a\");\n}\n")]), bytes);
         assert_eq!(execute(&bytes, Writes::ALL, |_, _| ()), ended("a\nb\na\n", "", How::Exit(0)));
         assert_ne!(linked(&[a, ("b.rok", "fn b() { print(\"c\"); }")]), bytes);
+    }
+
+    /// Neither the functions' order nor that of their texts, which are in the file in the order they are first used, comes from
+    /// the files.
+    #[test]
+    fn moving_a_definition_changes_no_byte_of_the_program() {
+        let items = [
+            "struct Pair { a: i64, b: i64 }",
+            "fn main() -> i64 { print(\"main\"); zero(); _write(Pair { a: 1, b: 2 }) + last(3) }",
+            "fn zero() { print(\"shared\"); print(\"zero\"); }",
+            "fn _write(p: Pair) -> i64 { print(\"write\"); p.a + middle(p.b) }",
+            "fn last(n: i64) -> i64 { print(\"last\"); print(\"shared\"); n }",
+            "fn middle(n: i64) -> i64 { print(\"middle\"); n * 10 }",
+        ];
+        // The numbers of the items in each file.
+        let program = |files: &[(&str, &[usize])]| {
+            let texts = files.iter().map(|(path, of)| (*path, of.iter().map(|&i| items[i]).collect::<Vec<_>>().join("\n")));
+            let texts: Vec<_> = texts.collect();
+            linked(&texts.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>())
+        };
+        let bytes = program(&[("a.rok", &[0, 1, 2, 3, 4, 5])]);
+        assert_eq!(execute(&bytes, Writes::ALL, |_, _| ()), ended("main\nshared\nzero\nwrite\nmiddle\nlast\nshared\n", "", How::Exit(24)));
+        for files in [
+            &[("a.rok", &[5, 4, 3, 2, 1, 0][..])][..],
+            &[("renamed/z.rok", &[0, 1, 2, 3, 4, 5])],
+            &[("a.rok", &[0, 1, 2, 3, 4]), ("b.rok", &[5])],
+            &[("a.rok", &[5]), ("b.rok", &[0, 1, 2, 3, 4])],
+            &[("a.rok", &[4]), ("b/c.rok", &[2, 0]), ("d.rok", &[]), ("e.rok", &[3, 1, 5])],
+        ] {
+            assert!(program(files) == bytes, "{files:?}");
+        }
     }
 
     #[test]
@@ -1309,6 +1393,11 @@ fn main() {
             if ON_A_MAC {
                 let says = format!("rok {command}: none.rok: there is no function `main` here to start in\n");
                 assert_eq!(run(&[command, "none.rok"]), (Some(3), String::new(), says));
+            } else if RELEASE_HERE {
+                let says = format!(
+                    "rok {command}: rok can't make dev builds on this system yet, only on macOS on Apple silicon: `--release` makes a release build here\n"
+                );
+                assert_eq!(run(&[command, "ok.rok"]), (Some(5), String::new(), says));
             } else {
                 let says = format!("rok {command}: rok can't build programs on this system yet, only on macOS on Apple silicon\n");
                 assert_eq!(run(&[command, "ok.rok"]), (Some(5), String::new(), says));
@@ -1750,6 +1839,164 @@ fn main() {
             let mut run = d.command(env!("CARGO_BIN_EXE_rok"));
             let (code, _, stderr) = said(&run.args(["run", "b.rok"]).env("TMPDIR", d.0.join("nowhere")).output().unwrap());
             assert!(code == Some(4) && stderr.starts_with("rok run: no folder for the program: "), "{stderr}");
+        }
+    }
+
+    /// Release builds (docs/cranelift.md): made only on x86-64 Linux, and refused plainly elsewhere.
+    #[cfg(unix)]
+    mod release {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        use std::path::{Path, PathBuf};
+        use std::process::{Command, Output};
+
+        use super::{BOUNDS, OVERFLOW, RELEASE_HERE, all, dir};
+
+        /// What a program that stopped itself ends with: `SIGTRAP`, as in a dev build.
+        const TRAPPED: Option<i32> = Some(128 + 5);
+
+        struct Folder(PathBuf);
+
+        impl Folder {
+            fn new(name: &str, files: &[(&str, &str)]) -> Folder {
+                let d = dir(name, files);
+                fs::create_dir(d.join("tmp")).unwrap();
+                Folder(d)
+            }
+
+            fn command(&self, program: impl AsRef<Path>) -> Command {
+                let mut command = Command::new(program.as_ref());
+                command.current_dir(&self.0).env("TMPDIR", self.0.join("tmp"));
+                command
+            }
+
+            fn rok(&self, args: &[&str]) -> (Option<i32>, String, String) {
+                let out = self.command(env!("CARGO_BIN_EXE_rok")).args(args).output().unwrap();
+                assert_eq!(fs::read_dir(self.0.join("tmp")).unwrap().count(), 0, "{args:?} left something");
+                said(&out)
+            }
+
+            fn built(&self, name: &str) -> PathBuf {
+                let said = self.rok(&["build", "--release", &format!("{name}.rok")]);
+                assert_eq!(said, (Some(0), format!("build/{name}\n"), String::new()));
+                self.0.join("build").join(name)
+            }
+        }
+
+        fn said(out: &Output) -> (Option<i32>, String, String) {
+            let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+            (out.status.code(), text(&out.stdout), text(&out.stderr))
+        }
+
+        /// Runs on every system, so that the macOS job sees the refusal.
+        #[test]
+        fn a_release_build_is_made_only_where_it_can_be_on_macos() {
+            let d = Folder::new("release-where", &[("a.rok", "fn main() { print(\"a\"); }"), ("bad.rok", "fn main() { x }")]);
+            // An error in the code comes first, as without `--release`.
+            assert_eq!(d.rok(&["build", "--release", "bad.rok"]).0, Some(3));
+            for command in ["build", "run"] {
+                let said = d.rok(&[command, "--release", "a.rok"]);
+                if RELEASE_HERE {
+                    let printed = if command == "run" { "a\n" } else { "build/a\n" };
+                    assert_eq!(said, (Some(0), printed.into(), String::new()), "{command}");
+                } else {
+                    // Never a dev build instead.
+                    let says = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                        format!("rok {command}: this rok was built without release builds: its Cargo feature `cranelift` was off\n")
+                    } else {
+                        format!("rok {command}: rok can't make release builds on this system yet, only on x86-64 Linux\n")
+                    };
+                    assert_eq!(said, (Some(5), String::new(), says), "{command}");
+                    assert!(!d.0.join("build").exists());
+                }
+            }
+        }
+
+        #[test]
+        #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64", feature = "cranelift")), ignore = "needs x86-64 Linux")]
+        fn programs_build_and_run_in_a_release_build() {
+            for (name, text, output, code) in all() {
+                let d = Folder::new(&format!("release-{name}"), &[(&format!("{name}.rok"), &text)]);
+                let expected = (Some(code), output, String::new());
+                assert_eq!(d.rok(&["run", "--release", &format!("{name}.rok"), "--", "an argument"]), expected, "{name}");
+                assert!(!d.0.join("build").exists(), "`run` leaves nothing there");
+                let path = d.built(name);
+                assert_eq!(said(&d.command(&path).output().unwrap()), expected, "{name}");
+                // The same again is the same file.
+                let before = fs::metadata(&path).unwrap();
+                d.built(name);
+                assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+            }
+            // With `--json` too.
+            let d = Folder::new("release-json", &[("a.rok", "fn main() -> i64 { print(\"a\"); 3 }")]);
+            let (code, json, _) = d.rok(&["run", "--release", "--json", "a.rok"]);
+            assert_eq!(code, Some(3));
+            assert!(json.contains(r#""program_exit":3,"stdout":"a\n","stderr":"""#), "{json}");
+        }
+
+        #[test]
+        #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64", feature = "cranelift")), ignore = "needs x86-64 Linux")]
+        fn a_stopped_release_program_says_where_and_overflow_wraps() {
+            let d = Folder::new("release-stopped", &[("bounds.rok", BOUNDS), ("overflow.rok", OVERFLOW)]);
+            let (code, stdout, stderr) = d.rok(&["run", "--release", "bounds.rok"]);
+            assert_eq!((code, stdout), (TRAPPED, "7\n".repeat(10)));
+            assert_eq!(
+                stderr,
+                "bounds.rok:3:5: error: the program stopped in `at`: index out of bounds\n3 |     items[i]\n  |     ^^^^^^^^\n"
+            );
+            // `big + 1` wraps in a release build, and the smallest number is no exit code.
+            let (code, stdout, stderr) = d.rok(&["run", "--release", "overflow.rok"]);
+            assert_eq!((code, stdout.as_str()), (TRAPPED, "é\n"));
+            assert!(stderr.starts_with("overflow.rok:1:4: error: the program stopped in `main`: `main` returned a number"), "{stderr}");
+            // By itself it knows the function, and a number that only rok can look up.
+            let alone = said(&d.command(d.built("bounds")).output().unwrap());
+            assert!(
+                alone.0.is_none() && alone.2.starts_with("panic: index out of bounds at node ") && alone.2.ends_with(" of at\n"),
+                "{alone:?}"
+            );
+        }
+
+        #[test]
+        #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64", feature = "cranelift")), ignore = "needs x86-64 Linux")]
+        fn a_release_build_replaces_what_is_there_and_follows_nothing() {
+            let d = Folder::new("release-replace", &[("a.rok", "fn main() { print(\"new\"); }"), ("precious", "precious")]);
+            let path = d.built("a");
+            fs::copy(&path, d.0.join("same")).unwrap();
+            for target in ["../precious", "../missing", "../same"] {
+                fs::remove_file(&path).unwrap();
+                symlink(target, &path).unwrap();
+                d.built("a");
+                assert!(!path.is_symlink(), "{target}");
+            }
+            assert_eq!(fs::read_to_string(d.0.join("precious")).unwrap(), "precious");
+            assert!(!d.0.join("missing").exists());
+            // After an error the old program is still there.
+            fs::write(d.0.join("a.rok"), "fn main() { x }").unwrap();
+            assert_eq!(d.rok(&["build", "--release", "a.rok"]).0, Some(3));
+            assert_eq!(said(&d.command(&path).output().unwrap()).1, "new\n");
+        }
+
+        /// The bytes don't depend on the files' order, on which file a definition is in, or on its text's layout.
+        #[test]
+        #[cfg(feature = "cranelift")]
+        fn the_same_definitions_give_the_same_release_build() {
+            use super::{Program, faults};
+
+            let linked = |files: &[(&str, &str)]| {
+                let mut program = Program::new();
+                for (path, text) in files {
+                    program.add(Path::new(path), (*text).into());
+                }
+                let view = program.view();
+                assert_eq!(faults(view, true), []);
+                rok::cli::program::link_release(view).unwrap()
+            };
+            let (a, b) = (("a.rok", "fn main() { print(\"a\"); b(); }"), ("b.rok", "fn b() { print(\"b\"); print(\"a\"); }"));
+            let bytes = linked(&[a, b]);
+            assert_eq!(linked(&[b, a]), bytes);
+            assert_eq!(linked(&[a, ("b.rok", "// b\nfn b() {\n    print(\"b\");\n    print(\"a\");\n}\n")]), bytes);
+            assert_eq!(linked(&[("one.rok", "fn b() { print(\"b\"); print(\"a\"); }\nfn main() { print(\"a\"); b(); }")]), bytes);
+            assert_ne!(linked(&[a, ("b.rok", "fn b() { print(\"c\"); }")]), bytes);
         }
     }
 }
