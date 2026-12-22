@@ -230,6 +230,11 @@ link's and hashing only those that changed.
 one first, as an earlier version did, took 1.0 to 1.1 ms (22:26 UTC, load 7.5 to 9.4). The ids that make this safe name
 their store, which made relocations 4 bytes larger: a link from one store took 0.78 to 0.79 ms in memory before.
 
+**The table of system libraries costs a program that doesn't need it nothing** (#41). 2026-12-22, 00:25 UTC, the same Mac,
+1-minute load 12 to 15, this bench built before and after the change and run in turn, three runs each, medians on 8 threads
+from one store: 0.79 to 0.88 ms before and 0.79 to 0.95 ms after, in memory. Relocations, the part it changed, took 183 to 184 µs
+before and 179 to 181 µs after. The program's only imports are `_write` and `_exit`.
+
 The first patch of an image takes 0.41 to 0.43 ms in memory, because it indexes the names. A process that starts from the
 file reads and parses it first, in 0.13 to 0.14 ms. In a folder that holds 10,000 other files, writing the output takes
 0.44 to 0.47 ms, as in an empty one.

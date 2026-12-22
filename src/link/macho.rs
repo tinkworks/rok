@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use super::aarch64::{self, Failed, INSTRUCTION, Refused, STUB};
 use super::bytes::{array, le32, le64, put, round_up, slice, slice_mut, within};
+use super::libraries::{Loaded, Used, Uses};
 use super::stores::Stores;
-use super::{LinkError, Malformed, Options, Times, sign};
+use super::{LinkError, Malformed, Options, System, Times, sign};
 use crate::artifact::{ArtifactId, ArtifactKind, Artifacts, NameIndex, Origin, SymbolId, hash_name};
 use crate::target::{Arch, Environment, ObjectFormat, Os, Target, Version};
 
@@ -30,6 +31,7 @@ const LC_SYMTAB: u32 = 0x2;
 const LC_DYSYMTAB: u32 = 0xb;
 const LC_LOAD_DYLIB: u32 = 0xc;
 const LC_LOAD_DYLINKER: u32 = 0xe;
+const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
 const LC_UUID: u32 = 0x1b;
 const LC_CODE_SIGNATURE: u32 = 0x1d;
 const LC_BUILD_VERSION: u32 = 0x32;
@@ -57,6 +59,8 @@ const CONST_SECTION: u8 = 3;
 /// A symbol local to the file, defined in a section; and one another library defines.
 const LOCAL: u8 = 0x0e;
 const UNDEFINED: u8 = 0x01;
+/// In an undefined symbol's description: it may be missing.
+const WEAK: u16 = 0x40;
 
 /// The parts of the file, in order. The segments start at 0, `got.start` and `fixups.start`.
 #[derive(Clone, Debug, Default)]
@@ -76,6 +80,8 @@ struct Plan {
     entry: u32,
     defined: u32,
     imports: u32,
+    /// The first of the imports, which have stubs. The others are data.
+    functions: u32,
     page: u32,
 }
 
@@ -175,9 +181,9 @@ fn packed(v: Version) -> u32 {
     (u32::from(v.major) << 16) | (minor << 8) | patch
 }
 
-/// The header and load commands. Their size doesn't depend on the plan. The UUID is left zero, and comes
-/// back as an offset.
-fn header(target: &Target, p: &Plan) -> Option<(Vec<u8>, u32)> {
+/// The header and load commands. Their size depends on the libraries, not on the plan. The UUID is left zero, and
+/// comes back as an offset.
+fn header(target: &Target, p: &Plan, libraries: &[Loaded<'_>]) -> Option<(Vec<u8>, u32)> {
     let mut c = Commands::default();
     let mapped = |r: &Range<u32>| address(r.start)..address(r.end);
     let text = 0..p.got.start;
@@ -205,7 +211,7 @@ fn header(target: &Target, p: &Plan) -> Option<(Vec<u8>, u32)> {
         file: data,
         protection: READ | WRITE,
         flags: READ_ONLY_AFTER_BINDING,
-        sections: &[section("__got", &p.got, 3, 6, [p.imports, 0])],
+        sections: &[section("__got", &p.got, 3, 6, [p.functions, 0])],
     })?;
     let end = round_up(link.end, p.page.max(1))?;
     c.segment(&Segment {
@@ -219,7 +225,7 @@ fn header(target: &Target, p: &Plan) -> Option<(Vec<u8>, u32)> {
     c.data(LC_CHAINED_FIXUPS, &p.fixups)?;
     let symbols = p.defined.checked_add(p.imports)?;
     c.command(LC_SYMTAB, |c| c.words(&[p.symtab.start, symbols, p.strtab.start, len(&p.strtab)]))?;
-    let indirect = p.imports.checked_mul(2)?;
+    let indirect = p.functions.checked_add(p.imports)?;
     c.command(LC_DYSYMTAB, |c| {
         c.words(&[0, p.defined, p.defined, 0, p.defined, p.imports, 0, 0, 0, 0, 0, 0, p.indirect.start, indirect, 0, 0, 0, 0]);
     })?;
@@ -231,11 +237,14 @@ fn header(target: &Target, p: &Plan) -> Option<(Vec<u8>, u32)> {
     c.command(LC_UUID, |c| c.longs(&[0, 0]))?;
     c.command(LC_BUILD_VERSION, |c| c.words(&[1, packed(target.min_os), packed(target.sdk), 0]))?;
     c.command(LC_MAIN, |c| c.longs(&[u64::from(p.entry), 0]))?;
-    c.command(LC_LOAD_DYLIB, |c| {
-        // The name's offset, a fixed timestamp, and any version of the library.
-        c.words(&[24, 2, 0x1_0000, 0x1_0000]);
-        c.bytes.extend_from_slice(b"/usr/lib/libSystem.B.dylib\0");
-    })?;
+    for library in libraries {
+        c.command(if library.weak { LC_LOAD_WEAK_DYLIB } else { LC_LOAD_DYLIB }, |c| {
+            // The name's offset, and a fixed timestamp.
+            c.words(&[24, 2, packed(library.current), packed(library.compatibility)]);
+            c.bytes.extend_from_slice(library.path.as_bytes());
+            c.bytes.push(0);
+        })?;
+    }
     c.data(LC_CODE_SIGNATURE, &p.signature)?;
 
     let mut all = Commands::default();
@@ -246,7 +255,7 @@ fn header(target: &Target, p: &Plan) -> Option<(Vec<u8>, u32)> {
 }
 
 /// The chained fixups: the names to bind, and where each page's chain of pointers starts.
-fn fixups(p: &Plan, imported: &[&[u8]]) -> Option<Vec<u8>> {
+fn fixups(p: &Plan, imported: &[Used<'_>]) -> Option<Vec<u8>> {
     // Offsets of the parts: starts per image, starts of the one segment that has any, imports, names.
     const IMAGE: u32 = 32;
     const SEGMENT: u32 = 24;
@@ -272,11 +281,10 @@ fn fixups(p: &Plan, imported: &[&[u8]]) -> Option<Vec<u8>> {
     c.bytes.resize(imports as usize, 0);
 
     let mut text = vec![0u8];
-    for name in imported {
+    for import in imported {
         let at = u32::try_from(text.len()).ok().filter(|at| *at < 1 << 23)?;
-        // From the first library, not weak.
-        c.words(&[1 | (at << 9)]);
-        text.extend_from_slice(name);
+        c.words(&[u32::from(import.library) | (u32::from(import.weak) << 8) | (at << 9)]);
+        text.extend_from_slice(import.name);
         text.push(0);
     }
     c.bytes.extend_from_slice(&text);
@@ -328,8 +336,8 @@ struct Placed<'a> {
     addresses: Vec<Option<u32>>,
     /// The artifacts, in the order given.
     parts: Vec<Part<'a>>,
-    /// What the system defines and the artifacts use, in the order they first use it.
-    imported: Vec<u32>,
+    /// What the system defines and the artifacts use: functions, then data, each in the order they first use it.
+    uses: Uses<'a>,
     /// The names the file shows: the artifacts', then the imports'. No other name in the stores, and nothing of
     /// the order they were interned in, reaches the file, so a compiler that stays running and a new one
     /// write the same bytes.
@@ -387,13 +395,13 @@ impl<'a> Placed<'a> {
         Ok(())
     }
 
-    /// Gives each import that is used its stub.
-    fn import(&mut self, cursor: &mut Cursor) -> Result<(), LinkError> {
-        let start = cursor.take(0, INSTRUCTION).ok_or(LARGE)?.start;
+    /// Finds the imports in use, and their libraries.
+    fn find_imports(&mut self, system: &'a System, target: &Target) -> Result<(), LinkError> {
         // Of each store's symbols: the system's, and not seen yet. One byte each, as every relocation looks here.
         let global = self.stores.global();
         let mut new: Vec<bool> = global.iter().map(|i| self.stores.origin(*i) == Some(Origin::System)).collect();
         let mut listed = vec![false; self.stores.len()];
+        let mut found = Vec::new();
         for part in &self.parts {
             let new = new.get_mut(part.symbols..).unwrap_or(&mut []);
             for r in part.store.relocs(part.id) {
@@ -403,49 +411,63 @@ impl<'a> Placed<'a> {
                 // Another store may have used it before.
                 if let Some(listed) = listed.get_mut(symbol as usize).filter(|listed| !**listed) {
                     *listed = true;
-                    self.imported.push(symbol);
+                    found.push((symbol, self.stores.name(symbol).ok_or(LARGE)?));
                 }
             }
         }
-        for symbol in self.imported.clone() {
-            self.define(symbol, cursor.take(STUB, INSTRUCTION).ok_or(LARGE)?.start)?;
-        }
-        self.plan.stubs = start..cursor.0;
-        self.plan.imports = u32::try_from(self.imported.len()).map_err(|_| LARGE)?;
+        self.uses = Uses::new(&system.libraries, found, target.min_os)?;
+        self.plan.functions = u32::try_from(self.uses.functions).map_err(|_| LARGE)?;
+        self.plan.imports = u32::try_from(self.uses.imports.len()).map_err(|_| LARGE)?;
         Ok(())
     }
 
-    fn imported_names(&self) -> Option<Vec<&'a [u8]>> {
-        self.imported.iter().map(|symbol| self.stores.name(*symbol)).collect()
+    /// Gives each imported function its stub. Data has only its pointer.
+    fn stubs(&mut self, cursor: &mut Cursor) -> Result<(), LinkError> {
+        let start = cursor.take(0, INSTRUCTION).ok_or(LARGE)?.start;
+        for i in 0..self.uses.functions {
+            let Some(symbol) = self.uses.imports.get(i).map(|import| import.symbol) else { continue };
+            self.define(symbol, cursor.take(STUB, INSTRUCTION).ok_or(LARGE)?.start)?;
+        }
+        self.plan.stubs = start..cursor.0;
+        Ok(())
+    }
+
+    /// Where the pointer is that the system fills in with the symbol's address.
+    fn pointer(&self, symbol: u32) -> Option<u32> {
+        self.uses.find(symbol)?.checked_mul(POINTER)?.checked_add(self.plan.got.start)
     }
 
     /// The parts after the constants.
-    fn rest(&mut self, cursor: &mut Cursor, identifier: &str) -> Option<()> {
+    fn rest(&mut self, cursor: &mut Cursor, identifier: &str, blobs: &[Vec<u8>]) -> Option<()> {
         // The empty name first.
         self.names.push(0);
-        for symbol in self.parts.iter().map(|part| part.symbol).chain(self.imported.iter().copied()) {
+        for symbol in self.parts.iter().map(|part| part.symbol).chain(self.uses.imports.iter().map(|import| import.symbol)) {
             self.names.extend_from_slice(self.stores.name(symbol)?);
             self.names.push(0);
         }
-        let imported = self.imported_names()?;
         let p = &mut self.plan;
         p.table = cursor.take(p.defined.checked_mul(ENTRY)?.checked_add(TABLE_HEADER)?, 4)?;
         p.got = cursor.take(p.imports.max(1).checked_mul(POINTER)?, p.page)?;
         p.fixups = cursor.take(0, p.page)?;
-        p.fixups = cursor.take(u32::try_from(fixups(p, &imported)?.len()).ok()?, p.page)?;
+        p.fixups = cursor.take(u32::try_from(fixups(p, &self.uses.imports)?.len()).ok()?, p.page)?;
         p.symtab = cursor.take(p.defined.checked_add(p.imports)?.checked_mul(NLIST)?, 8)?;
-        p.indirect = cursor.take(p.imports.checked_mul(8)?, 4)?;
+        p.indirect = cursor.take(p.functions.checked_add(p.imports)?.checked_mul(4)?, 4)?;
         p.strtab = cursor.take(u32::try_from(self.names.len()).ok()?, 1)?;
         let signed = cursor.take(0, 16)?.start;
-        p.signature = cursor.take(sign::size(signed, identifier)?, 1)?;
+        p.signature = cursor.take(sign::size(signed, identifier, blobs)?, 1)?;
         Some(())
     }
 }
 
-fn place<'a>(stores: Stores<'a>, target: &Target, ids: &[ArtifactId], options: &Options<'_>) -> Result<Placed<'a>, LinkError> {
+fn place<'a>(
+    stores: Stores<'a>,
+    target: &Target,
+    ids: &[ArtifactId],
+    options: &Options<'_>,
+    system: &'a System,
+    blobs: &[Vec<u8>],
+) -> Result<Placed<'a>, LinkError> {
     let plan = Plan { page: target.page_size, ..Plan::default() };
-    let (head, _) = header(target, &plan).ok_or(LARGE)?;
-    let mut cursor = Cursor(u32::try_from(head.len()).map_err(|_| LARGE)?);
     let part = |id: &ArtifactId| {
         let (store, symbols) = stores.store(*id)?;
         let (symbol, kind, align, size) = store.outline(*id)?;
@@ -454,9 +476,12 @@ fn place<'a>(stores: Stores<'a>, target: &Target, ids: &[ArtifactId], options: &
     };
     let parts = ids.iter().map(part).collect::<Option<_>>().ok_or(LinkError::NoArtifact)?;
     let addresses = vec![None; stores.len()];
-    let mut all = Placed { plan, stores, addresses, parts, imported: Vec::new(), names: Vec::new() };
+    let mut all = Placed { plan, stores, addresses, parts, uses: Uses::default(), names: Vec::new() };
     all.share_constants()?;
+    all.find_imports(system, target)?;
 
+    let (head, _) = header(target, &all.plan, &all.uses.libraries).ok_or(LARGE)?;
+    let mut cursor = Cursor(u32::try_from(head.len()).map_err(|_| LARGE)?);
     let start = cursor.take(0, PLACE).ok_or(LARGE)?.start;
     all.add(ArtifactKind::Code, &mut cursor)?;
     let entry = all.stores.number(options.entry);
@@ -464,20 +489,21 @@ fn place<'a>(stores: Stores<'a>, target: &Target, ids: &[ArtifactId], options: &
     all.plan.entry = at.ok_or_else(|| LinkError::NoEntry(entry.map_or("?".to_string(), |entry| all.stores.text(entry))))?;
     let spare = round_up(options.spare, PLACE).and_then(|size| cursor.take(size, PLACE)).ok_or(LARGE)?;
     (all.plan.text, all.plan.spare) = (start..spare.end, spare.start);
-    all.import(&mut cursor)?;
+    all.stubs(&mut cursor)?;
 
     let start = cursor.take(0, PLACE).ok_or(LARGE)?.start;
     all.add(ArtifactKind::ReadOnlyData, &mut cursor)?;
     all.plan.constants = start..cursor.0;
-    let placed = |symbol: &u32| all.addresses.get(*symbol as usize).is_some_and(Option::is_some);
+    let has_address = |symbol: u32| all.addresses.get(symbol as usize).is_some_and(Option::is_some);
+    let placed = |symbol: &u32| has_address(*symbol) || all.uses.find(*symbol).is_some();
     if let Some([symbol, _]) = all.stores.both().iter().find(|both| both.iter().all(placed)) {
         return Err(LinkError::Duplicate(all.stores.text(*symbol)));
     }
-    all.rest(&mut cursor, options.identifier).ok_or(LARGE)?;
+    all.rest(&mut cursor, options.identifier, blobs).ok_or(LARGE)?;
     Ok(all)
 }
 
-pub(super) fn build(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Result<(Vec<u8>, Times), LinkError> {
+pub(super) fn build(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>, system: &System) -> Result<(Vec<u8>, Times), LinkError> {
     let mut times = Times::default();
     let mut clock = Instant::now();
     let mut lap = |to: &mut std::time::Duration| {
@@ -492,12 +518,13 @@ pub(super) fn build(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_
     }
     lap(&mut times.names);
 
-    let placed = place(stores, target, ids, options)?;
+    let blobs = sign::blobs(&system.entitlements).ok_or(LARGE)?;
+    let placed = place(stores, target, ids, options, system, &blobs)?;
     lap(&mut times.layout);
 
     let p = &placed.plan;
     let mut out = vec![0; p.signature.end as usize];
-    let (head, uuid) = header(target, p).ok_or(LARGE)?;
+    let (head, uuid) = header(target, p, &placed.uses.libraries).ok_or(LARGE)?;
     put(&mut out, 0, &head).ok_or(LARGE)?;
     for part in &placed.parts {
         put(&mut out, part.place.start, part.store.bytes(part.id)).ok_or(LARGE)?;
@@ -512,12 +539,14 @@ pub(super) fn build(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_
         let code = slice_mut(&mut out, place.start, len(place)).ok_or(LARGE)?;
         let own = addresses.get(*symbols..).unwrap_or(&[]);
         let address = |id: SymbolId| own.get(id.index()).copied().flatten();
-        aarch64::relocate(code, place.start, store.relocs(*id), p.constants.start, address)
+        let pointer = |id: SymbolId| placed.pointer(*placed.stores.global().get(symbols.checked_add(id.index())?)?);
+        aarch64::relocate(code, place.start, store.relocs(*id), p.constants.start, address, pointer)
             .map_err(|e| explain(e, store, placed.stores.text(*symbol)))?;
     }
     lap(&mut times.relocations);
 
-    sign::write(&mut out, p.signature.start, uuid, options.identifier, p.got.start, options.threads).ok_or(LARGE)?;
+    let says = sign::Says { identifier: options.identifier, text: p.got.start, blobs: &blobs, threads: options.threads };
+    sign::write(&mut out, p.signature.start, uuid, &says).ok_or(LARGE)?;
     lap(&mut times.signing);
     Ok((out, times))
 }
@@ -525,7 +554,12 @@ pub(super) fn build(all: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_
 /// `of` is the artifact's name, and `store` its store.
 pub(super) fn explain(e: Failed, store: &Artifacts, of: String) -> LinkError {
     match e {
-        Failed::Undefined(id) => LinkError::Undefined(store.name(id).to_string()),
+        // Every import in use has a pointer, and a stub unless it is data.
+        Failed::NoPointer(offset, _) => LinkError::Relocation { of, offset, why: "only an import has a pointer" },
+        Failed::Undefined(offset, id) if store.origin(id) == Some(Origin::System) => {
+            LinkError::Relocation { of, offset, why: "imported data is reached only through its pointer" }
+        }
+        Failed::Undefined(_, id) => LinkError::Undefined(store.name(id).to_string()),
         Failed::At(offset, Refused::Far(why) | Refused::Wrong(why)) => LinkError::Relocation { of, offset, why },
     }
 }
@@ -537,11 +571,13 @@ fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
     let mut stubs = Vec::with_capacity(len(&p.stubs) as usize);
     let mut pointers = Vec::with_capacity(len(&p.got) as usize);
     let per_page = p.page / POINTER;
-    for i in 0..p.imports {
+    for i in 0..p.functions {
         let pointer = i.checked_mul(POINTER)?.checked_add(p.got.start)?;
         for word in aarch64::stub(p.stubs.start.checked_add(i.checked_mul(STUB)?)?, pointer).ok()? {
             stubs.extend_from_slice(&word.to_le_bytes());
         }
+    }
+    for i in 0..p.imports {
         // The import's number, how many 4-byte steps to the page's next pointer, and that it is a bind.
         let last = i.checked_add(1)? == p.imports || i.checked_rem(per_page)? == per_page.checked_sub(1)?;
         let next: u64 = if last { 0 } else { 2 };
@@ -574,17 +610,16 @@ fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
         let section = if *kind == ArtifactKind::Code { TEXT_SECTION } else { CONST_SECTION };
         symbol(next(*id)?, LOCAL, section, 0, address(place.start));
     }
-    // Imports come from the first library.
-    for id in &placed.imported {
-        symbol(next(*id)?, UNDEFINED, 0, 1 << 8, 0);
+    for import in &placed.uses.imports {
+        let description = (u16::from(import.library) << 8) | if import.weak { WEAK } else { 0 };
+        symbol(next(import.symbol)?, UNDEFINED, 0, description, 0);
     }
     put(out, p.table.start, &table)?;
     put(out, p.symtab.start, &nlist)?;
-    put(out, p.fixups.start, &fixups(p, &placed.imported_names()?)?)?;
+    put(out, p.fixups.start, &fixups(p, &placed.uses.imports)?)?;
     // The stubs' symbols, then the pointers'.
-    let numbers: Vec<u8> = (0..p.imports).filter_map(|i| i.checked_add(p.defined)).flat_map(u32::to_le_bytes).collect();
-    put(out, p.indirect.start, &numbers)?;
-    put(out, p.indirect.start.checked_add(p.imports.checked_mul(4)?)?, &numbers)?;
+    let numbers = (0..p.functions).chain(0..p.imports).filter_map(|i| i.checked_add(p.defined));
+    put(out, p.indirect.start, &numbers.flat_map(u32::to_le_bytes).collect::<Vec<u8>>())?;
     put(out, p.strtab.start, &placed.names)
 }
 
@@ -602,9 +637,13 @@ pub(super) struct Map {
     pub(super) text: Range<u32>,
     stubs: Range<u32>,
     constants: Range<u32>,
+    /// The pointers to the imports.
+    got: u32,
     table: u32,
     defined: u32,
     imports: u32,
+    /// The first of the imports, which have stubs.
+    functions: u32,
     /// The room for growth, and where its free part starts.
     spare: Range<u32>,
     pub(super) free: u32,
@@ -626,6 +665,7 @@ struct Found {
     stubs: Option<Range<u32>>,
     constants: Option<Range<u32>>,
     table: Option<Range<u32>>,
+    got: Option<Range<u32>>,
     symtab: Option<[u32; 4]>,
     uuid: Option<u32>,
     version: Option<[u32; 4]>,
@@ -678,6 +718,7 @@ impl Found {
                 b"__stubs" => self.stubs = range,
                 b"__const" => self.constants = range,
                 b"__rok_link" => self.table = range,
+                b"__got" => self.got = range,
                 _ => {}
             }
         }
@@ -695,6 +736,7 @@ impl Map {
         let missing = Malformed("a section or load command is missing");
         let (text, stubs) = (f.text.ok_or(missing)?, f.stubs.ok_or(missing)?);
         let (constants, table) = (f.constants.ok_or(missing)?, f.table.ok_or(missing)?);
+        let got = f.got.ok_or(missing)?;
         let [symtab, symbols, strtab, strtab_size] = f.symtab.ok_or(missing)?;
         let [signed, signature_size] = f.signature.ok_or(missing)?;
         if signed.checked_add(signature_size).is_none_or(|end| end as usize != b.len()) {
@@ -705,7 +747,7 @@ impl Map {
         let all = 0..signed;
         let strtab = strtab..strtab.checked_add(strtab_size).ok_or(RANGE)?;
         let nlists = symbols.checked_mul(NLIST).and_then(|n| symtab.checked_add(n)).ok_or(RANGE)?;
-        if ![&text, &stubs, &constants, &table, &strtab, &(symtab..nlists)].iter().all(|r| within(r, &all)) {
+        if ![&text, &stubs, &constants, &table, &got, &strtab, &(symtab..nlists)].iter().all(|r| within(r, &all)) {
             return Err(RANGE);
         }
 
@@ -717,11 +759,14 @@ impl Map {
         let imports = symbols.checked_sub(defined).ok_or(odd)?;
         let size = defined.checked_mul(ENTRY).and_then(|n| n.checked_add(TABLE_HEADER)).ok_or(odd)?;
         let spare = spare..spare_end;
-        let sizes = len(&table) == size && imports.checked_mul(STUB) == Some(len(&stubs));
+        let functions = len(&stubs) / STUB;
+        let stubs_fit = functions <= imports && functions.checked_mul(STUB) == Some(len(&stubs));
+        let sizes = len(&table) == size && stubs_fit && imports.max(1).checked_mul(POINTER) == Some(len(&got));
         if !sizes || !within(&spare, &text) || spare.end != text.end || !within(&(free..free), &spare) {
             return Err(odd);
         }
-        let map = Self { text, stubs, constants, table: table.start, defined, imports, spare, free, symtab, strtab, signature };
+        let (table, got) = (table.start, got.start);
+        let map = Self { text, stubs, constants, got, table, defined, imports, functions, spare, free, symtab, strtab, signature };
         map.check_entries(b).ok_or(Malformed("`__rok_link` and the symbols don't agree"))?;
         Ok(map)
     }
@@ -789,12 +834,18 @@ impl Map {
         Some((self.nlist(i)?.checked_add(8)?, address(at).to_le_bytes()))
     }
 
-    /// The address every reference to symbol `i` uses: a home, or an import's stub.
+    /// The address every reference to symbol `i` uses: a home, or an import's stub. Imported data has none.
     pub(super) fn address(&self, b: &[u8], i: u32) -> Option<u32> {
         match i.checked_sub(self.defined) {
             None => Some(self.entry(b, i)?.home.start),
-            Some(import) => self.stubs.start.checked_add(import.checked_mul(STUB)?),
+            Some(import) if import < self.functions => self.stubs.start.checked_add(import.checked_mul(STUB)?),
+            Some(_) => None,
         }
+    }
+
+    /// Where the pointer to symbol `i` is, if that is an import.
+    pub(super) fn pointer(&self, i: u32) -> Option<u32> {
+        i.checked_sub(self.defined)?.checked_mul(POINTER)?.checked_add(self.got)
     }
 
     pub(super) fn origin(&self, i: u32) -> Origin {

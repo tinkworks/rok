@@ -33,7 +33,8 @@ impl SymbolId {
 pub enum Origin {
     /// An artifact.
     Rok,
-    /// A function in the system's C library, libSystem on macOS.
+    /// A function or data of a system library: the C library, libSystem on macOS, unless the linker is given
+    /// a table that says otherwise (`link::Libraries`).
     System,
 }
 
@@ -189,6 +190,11 @@ pub enum RelocKind {
     Page,
     /// The rest of the address: `add`, or a load or store with an unsigned offset, scaled by its size.
     PageOffset,
+    /// The 4 KiB page of an import's pointer, which the system fills in with the symbol's address: `adrp`. It is how
+    /// code reaches imported data, and learns whether a weak import is there: the pointer is 0 if not.
+    PointerPage,
+    /// The rest of the pointer's address: `ldr` of 8 bytes, which loads the symbol's address.
+    PointerPageOffset,
 }
 
 /// A resource a GPU kernel's parameter is bound to. Machine code has none.
@@ -515,6 +521,10 @@ impl Artifacts {
         name.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
     }
 
+    pub(crate) fn origin(&self, id: SymbolId) -> Option<Origin> {
+        if id.store == self.number { self.symbols.origin(id.index) } else { None }
+    }
+
     pub(crate) fn number(&self) -> u32 {
         self.number
     }
@@ -543,12 +553,17 @@ impl Artifacts {
     /// Puts a new artifact of the same symbol in the place of `id`, which stays valid, so after an edit only
     /// what changed is compiled and pushed. The old one's space is taken back once half of all is unused.
     ///
+    /// A row that `constant` made can't be replaced, as its name says what is in it: make a new constant instead.
+    ///
     /// Another store's artifact doesn't fit here: list its id instead of the old one, and nothing is replaced.
     pub fn replace(&mut self, id: ArtifactId, a: Artifact<'_>) -> Result<(), ArtifactError> {
         a.check(self.number, self.target.arch)?;
         let old = self.get(id).ok_or(ArtifactError::NotHere)?;
         if old.symbol != a.symbol {
             return Err(ArtifactError::OtherSymbol);
+        }
+        if self.constants.get(&a.symbol) == Some(&id) {
+            return Err(ArtifactError::NamedByContent);
         }
         let dead = old.elements();
         let new = self.arrays.add(&a)?;
@@ -615,6 +630,8 @@ pub enum ArtifactError {
     NotHere,
     /// A replacement is for another symbol.
     OtherSymbol,
+    /// A replacement is for a row that `constant` made.
+    NamedByContent,
     TooLarge,
 }
 
@@ -630,6 +647,7 @@ impl fmt::Display for ArtifactError {
             Self::BadFrame => "a function without a possible frame, or data with one",
             Self::NotHere => "an id is not from this store",
             Self::OtherSymbol => "a replacement has another symbol",
+            Self::NamedByContent => "a constant is named by its content, so it can't be replaced",
             Self::TooLarge => "more than 4 GiB of artifacts or names",
         })
     }
@@ -789,6 +807,12 @@ mod tests {
         assert!(a.name(hello) != a.name(wide) && a.name(hello) != a.name(empty));
         // Pinned: a patch finds a constant of an earlier build by it.
         assert_eq!(a.name(hello), "rok.const.70c33d0e7cf7b84d71fe4046347160ca");
+        // So another content can't take its place.
+        let other = Artifact { bytes: b"other", ..a.get(id).unwrap() };
+        let mut store = Artifacts::new(Target::AARCH64_MACOS);
+        let (symbol, id) = store.constant(b"hello", 1).unwrap();
+        assert_eq!(store.replace(id, Artifact { symbol, ..other }), Err(ArtifactError::NamedByContent));
+        assert_eq!((store.constant(b"hello", 1), store.get(id).unwrap().bytes), (Ok((symbol, id)), &b"hello"[..]));
     }
 
     #[test]

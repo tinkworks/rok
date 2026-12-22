@@ -2,33 +2,27 @@
 //! interprets the instructions that `tests/program` and the linker's stubs use. So CI, which has no Mac,
 //! checks what a linked or patched program does, not only its bytes.
 
-const BASE: u64 = 1 << 32;
+use crate::macho::{BASE, command, tables, text, u32_at, u64_at};
+
 const STACK: u64 = 0x10_0000;
 const STACK_SIZE: usize = 1 << 20;
 /// Where the system's functions are: the first import bound is here, the next one instruction on.
 const SYSTEM: u64 = 0x10;
+/// Where the system's variables are, and what each holds.
+const VARIABLE: u64 = 0x20_0000;
+const TRUE: u64 = 0x7e57;
 
-fn u32_at(b: &[u8], at: u64) -> u32 {
-    let at = usize::try_from(at).unwrap();
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
+const CORE_FOUNDATION: &str = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+const METAL: &str = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal";
 
-fn u64_at(b: &[u8], at: u64) -> u64 {
-    u64::from(u32_at(b, at)) | u64::from(u32_at(b, at + 4)) << 32
-}
-
-fn text(b: &[u8], at: u64) -> String {
-    let rest = &b[usize::try_from(at).unwrap()..];
-    String::from_utf8(rest[..rest.iter().position(|c| *c == 0).unwrap()].to_vec()).unwrap()
-}
-
-/// The load command `id` of the file, by its offset.
-fn command(b: &[u8], id: u32) -> u64 {
-    let mut at = 32;
-    while u32_at(b, at) != id {
-        at += u64::from(u32_at(b, at + 4));
+/// The library that has a symbol. Of libSystem, any name but those that say they are missing.
+fn library_of(name: &str) -> Option<&'static str> {
+    match name {
+        "_CFBooleanGetValue" | "_kCFBooleanTrue" => Some(CORE_FOUNDATION),
+        "_MTLCreateSystemDefaultDevice" => Some(METAL),
+        name if name.contains("missing") => None,
+        _ => Some("/usr/lib/libSystem.B.dylib"),
     }
-    at
 }
 
 /// A symbol as the file lists it.
@@ -62,58 +56,24 @@ struct Loaded {
 }
 
 fn load(b: &[u8]) -> Loaded {
-    let (mut segments, mut entry, mut fixups) = (Vec::new(), None, None);
-    let mut at = 32;
-    for _ in 0..u32_at(b, 16) {
-        match u32_at(b, at) {
-            0x19 => {
-                let start = u64_at(b, at + 24);
-                segments.push((start, start + u64_at(b, at + 32), u64_at(b, at + 40), u32_at(b, at + 60)));
-            }
-            0x8000_0028 => entry = Some(BASE + u64_at(b, at + 8)),
-            0x8000_0034 => fixups = Some(u64::from(u32_at(b, at + 8))),
-            _ => {}
-        }
-        at += u64::from(u32_at(b, at + 4));
-    }
-    // The chained fixups: every segment's pages, each a chain of pointers to bind.
-    let fixups = fixups.expect("the file has fixups");
-    let part = |i| fixups + u64::from(u32_at(b, fixups + i));
-    let (starts, imports, names) = (part(4), part(8), part(12));
+    let t = tables(b);
     let (mut file, mut bound) = (b.to_vec(), Vec::new());
-    assert_eq!(u32_at(b, starts) as usize, segments.len());
-    for segment in 0..segments.len() as u64 {
-        let info = match u32_at(b, starts + 4 + 4 * segment) {
-            0 => continue,
-            offset => starts + u64::from(offset),
+    for (address, import) in &t.binds {
+        let import = &t.imports[*import];
+        let path = t.libraries[import.library - 1].path.as_str();
+        let value = match library_of(&import.name) {
+            Some(library) if library == path && import.name.starts_with("_k") => VARIABLE,
+            Some(library) if library == path => SYSTEM + 4 * bound.len() as u64,
+            _ if import.weak => 0,
+            _ => panic!("{path} has no {}", import.name),
         };
-        let page_size = u64::from(u32_at(b, info + 4) & 0xffff);
-        let start = u64_at(b, info + 8);
-        assert_eq!(BASE + start, segments[usize::try_from(segment).unwrap()].0);
-        for page in 0..u64::from(u32_at(b, info + 20) & 0xffff) {
-            let first = u32_at(b, info + 22 + 2 * page) & 0xffff;
-            if first == 0xffff {
-                continue;
-            }
-            let mut pointer = start + page * page_size + u64::from(first);
-            loop {
-                assert_eq!((pointer - start) / page_size, page, "a chain runs on into the next page");
-                let value = u64_at(b, pointer);
-                assert_eq!(value >> 63, 1, "every pointer is a bind");
-                let import = u32_at(b, imports + 4 * (value & 0xff_ffff));
-                assert_eq!(import & 0xff, 1, "from the first library");
-                let at = usize::try_from(pointer).unwrap();
-                file[at..at + 8].copy_from_slice(&(SYSTEM + 4 * bound.len() as u64).to_le_bytes());
-                bound.push(text(b, names + u64::from(import >> 9)));
-                match (value >> 51) & 0xfff {
-                    0 => break,
-                    // A chain ends with its page: the system starts the next page's chain itself.
-                    next => pointer += 4 * next,
-                }
-            }
-        }
+        let segment = t.segments.iter().find(|(start, end, ..)| (*start..*end).contains(address)).unwrap();
+        let at = usize::try_from(address - segment.0 + segment.2).unwrap();
+        file[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        bound.push(import.name.clone());
     }
-    Loaded { file, segments, entry: entry.expect("the file has an entry"), bound }
+    let entry = BASE + u64_at(b, command(b, 0x8000_0028) + 8);
+    Loaded { file, segments: t.segments, entry, bound }
 }
 
 pub(crate) struct Machine {
@@ -135,6 +95,9 @@ impl Machine {
     }
 
     pub(crate) fn load(&self, at: u64) -> u64 {
+        if at == VARIABLE {
+            return TRUE;
+        }
         u64_at(self.memory(at, 1), 0)
     }
 
@@ -172,6 +135,8 @@ pub(crate) fn watch(file: &[u8], mut see: impl FnMut(u64, &Machine)) -> (Vec<u8>
                     cpu.x[0] = cpu.x[2];
                 }
                 "_exit" => return (out, i32::try_from(cpu.x[0]).unwrap()),
+                "_CFBooleanGetValue" => cpu.x[0] = u64::from(cpu.x[0] == TRUE),
+                "_MTLCreateSystemDefaultDevice" => cpu.x[0] = 1 << 40,
                 name => panic!("a call of {name}"),
             }
             pc = cpu.x[30];
@@ -220,6 +185,8 @@ pub(crate) fn watch(file: &[u8], mut see: impl FnMut(u64, &Machine)) -> (Vec<u8>
             0xd100_43ff => cpu.x[31] -= 16,
             0xd65f_03c0 => next = cpu.x[30],
             0x3600_005f => next = pc + 8,
+            // cbz x0, .+8
+            0xb400_0040 => next = if cpu.x[0] == 0 { pc + 8 } else { next },
             0x9240_1e60 => cpu.x[0] = cpu.x[19] & 0xff,
             _ if w >> 21 == 0xd280_0000 >> 21 => cpu.x[d as usize] = u64::from((w >> 5) & 0xffff),
             _ if w & 0xffe0_ffe0 == 0xaa00_03e0 => cpu.x[d as usize] = cpu.get(k),

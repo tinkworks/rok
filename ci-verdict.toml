@@ -31,6 +31,10 @@ paths = [
     "src/runtime/**",
     "src/target.rs",
     "tests/emulator/**",
+    "tests/entitlements/**",
+    "tests/fixtures/imports.txt",
+    "tests/imports/**",
     "tests/link.rs",
+    "tests/macho/**",
     "tests/program/**",
 ]

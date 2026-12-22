@@ -71,7 +71,10 @@ format is #13's work.
 10. **Bounds checks:** compare, branch to a block after the function's last return, and call the panic function there. If that
     call is the last instruction, its return address is the next function's: look a return address up at one
     instruction less.
-11. `Image::link` all ids, in the definitions' order. After an edit, `Image::patch` with the changed ids and `write`; on
+11. **System libraries** other than libSystem's functions: see "Imports" below. Intern the name with `Origin::System`. Call
+    a function with `Call`. Load any import's address with `adrp` and `PointerPage`, then an 8-byte `ldr` and
+    `PointerPageOffset`: the only way to data, and to learn whether a weak import is there.
+12. `Image::link` all ids, in the definitions' order. After an edit, `Image::patch` with the changed ids and `write`; on
     `Relink`, link all.
 
 **The runtime, proposed for milestone 1:** a few functions the compiler adds as artifacts of its own, hand-assembled as
@@ -93,18 +96,66 @@ happened is in the source map.
 
 | Segment | Holds |
 |---|---|
-| `__TEXT` | the headers; the functions in the order they are listed, each on 16 bytes; the spare room, zeros; a stub for each import; constants; `__rok_link` |
+| `__TEXT` | the headers; the functions in the order they are listed, each on 16 bytes; the spare room, zeros; a stub for each imported function; constants; `__rok_link` |
 | `__DATA_CONST` | a pointer for each import, which the system fills in (chained fixups) |
 | `__LINKEDIT` | the fixups, the symbol table, the names, the signature |
 
 - Everything is at the same offset in the file and in memory.
-- Imports are functions of libSystem. One that the system doesn't have stops the program from starting.
+- Imports are functions of libSystem, unless the caller's table says otherwise. One that the system doesn't have
+  stops the program from starting.
 - Every function has a symbol, so `nm`, `otool` and debuggers name it.
 - `__rok_link` says where each function's place is, so a later process can patch the file.
 - The signature is ad hoc: SHA-256 of every 4 KiB page, by the `sha2` crate, which uses the processor's SHA-256
   instructions and has portable code without them. The UUID is a hash of those hashes.
 - The same artifacts in the same order give the same bytes, with any number of threads and stores. Only the names of what is
   linked or used are written, so names from earlier edits, and the order names came up in, change nothing.
+
+### Imports (`src/link/libraries.rs`)
+
+`Image::link_with` takes a `System`: a table of libraries, and entitlements. The table, `Libraries`, has a library's
+install name and its two versions from the SDK, and for each of its symbols the name, whether it is a function or data,
+and the first system version that has it.
+
+- **It may list a whole SDK.** A link looks up only the imports in use. Unused lines and the table's order change nothing in
+  the file.
+- **A name that isn't listed** is taken for a function of libSystem. If it isn't one, the program doesn't start, and the
+  system names the symbol.
+- **Load commands:** libSystem first, always as version 1.0.0, then the other libraries in use in the order of their
+  paths. At most 240: the format has one byte for the number.
+- **Weak imports:** a symbol that came after the target's oldest system is weak. On a system without it the program starts,
+  and its pointer is 0. Calling it then crashes, so the compiler has to ask for a check first. A library of which only
+  weak symbols are in use may be missing too.
+- **A missing library or symbol** that isn't weak stops the program before its first instruction, by SIGABRT, with a
+  message that names it (`Library not loaded: …`, `Symbol not found: …`). The linker can't warn: macOS keeps its libraries in
+  one cache, not as files, and the linker never reads the host.
+- **A library that is only looked up by name while running,** such as one for its Objective-C classes, isn't loaded unless
+  a symbol of it is used. A class is a data symbol, `_OBJC_CLASS_$_NAME`.
+- **Data** has a pointer and no stub. A call of it is an error.
+
+**How a program will name them is the owner's decision.** The linker only needs the table. Three ways to fill it:
+
+| | The program says | For | Against |
+|---|---|---|---|
+| 1. In the source (recommended) | a block that names the library once and declares what it uses of it: type, and the first system version if it is later than the oldest supported | works for any library, nothing to ship, a reader sees what is outside rok | each symbol is written by hand, and a wrong type isn't noticed |
+| 2. From the SDK | only `use` of a framework; a table made from Apple's SDK gives names, types and versions | nothing to write, types and versions are right | needs a reader for C and Objective-C headers, and a table for each SDK to ship or build |
+| 3. In the project file | names as in 1, but libraries in the project's settings | as C does it | the source doesn't say where a symbol comes from, and one-file programs have no project file |
+
+The first comes first in any case: the second can later write the same blocks. In each, using a symbol that is newer than
+the oldest supported system without a check should be a compile error.
+
+### Entitlements (`src/link/entitlements.rs`)
+
+What a program asks to be allowed, such as `com.apple.security.hypervisor`. The values are true or false, integers, texts
+and lists of texts. With any, the signature is what `codesign` writes for the same property list, byte for byte except
+the pages' hashes: empty requirements, the XML form, the DER form, an empty certificate blob, and in the code directory seven slots
+before the pages', with the hashes of the first three. Without any it is as before: one blob, no such slots.
+
+- It is not marked as made by a linker then, so `codesign` replaces it only when told to (`--force`): the entitlements
+  would be lost.
+- An ad-hoc signature can't carry every entitlement. macOS 26.6.2 kills a program (SIGKILL, no message) that has a restricted
+  one, or one with a name it doesn't know, and does the same to one that `codesign` signed. Those need Apple's certificate. The
+  linker doesn't know which they are.
+- They aren't in the image's UUID, which names the code.
 
 `aarch64.rs` fills in relocations and knows no file format; `macho.rs` is one writer over the artifacts. A
 library or an ELF file would be another.
@@ -126,6 +177,12 @@ Then the pages that changed are hashed again, once, and the first page, which ha
 **When the spare room runs out** (128 KiB unless the caller asks for more), the patch is refused with
 `Relink::NoRoom` and the image is unchanged. So is a patch that adds a function, uses a symbol the file doesn't
 have, or grows a constant. The answer is a full link, which places every function afresh with all the room free.
+
+- **A changed string literal always needs a full link.** A constant is named by its content, so the new text is a new symbol.
+  `Artifacts::replace` refuses a row that `constant` made, for the same reason.
+- **Imports:** patched code may call or load any import that the file has already, whichever function used it before. A
+  new one needs a full link. So does a change to the table or the entitlements, which a patch doesn't see: the caller has to
+  link then.
 
 ### On disk
 
@@ -158,10 +215,15 @@ file and ask `codesign --verify --strict` end in `_on_macos`; elsewhere they are
 them as `SKIP`, and `cargo test` prints why. CI's `macos` job runs them on Apple silicon when a path in
 `ci-verdict.toml` or a file with such a test changes, and fails if fewer ran than there are. They must pass on a Mac before the pinned hash changes.
 
+**Imports and entitlements:** `tests/macho/` reads the tables without the linker's code. What it reads is compared with
+`tests/fixtures/imports.txt`, which `otool` and `dyld_info` printed on a Mac, and the two forms of the entitlements with the hashes of
+what `codesign` wrote there. On a Mac the tests ask the three tools again. They also run programs that use
+CoreFoundation and Metal, and one that asks the system which entitlements it has.
+
 ## Not yet
 
 - Pointers in constant data (tables of functions or strings), and data that is written to.
-- Imports of data, and from other libraries.
+- Loading a library of which no symbol is used, and libraries of the user's own next to the program.
 - Adding or removing a function by a patch: a full link does it.
 - Call-frame tables for crash reporters, from the prologues.
 - Code over 128 MiB, which a call can't cross: an error today.
