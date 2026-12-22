@@ -210,6 +210,8 @@ These are from before borrow checking ([../docs/borrow.md](../docs/borrow.md)), 
 | Borrow checking alone, ms | 5.6 to 5.9 | 3.1 to 3.3 | 1.7 to 1.9 | 1.3 | 0.9 to 1.3 | 1.0 to 1.3 |
 
 - **Hello world** then takes 2.8 to 2.9 µs.
+- **Two more references in each function**, each made, read once and passed to a call: borrow checking alone takes 15.5 to 16.5 ms on
+  one thread, and 6.7 to 7.3 ms with numbers in their place (02:13 to 02:15 UTC, load 6 to 7.5).
 - **Many references in one function**, all needed to its end: 100 take 33 to 34 µs, 1,000 1.6 to 1.7 ms and 4,000 27 to 29 ms,
   since each access looks at all of them.
 

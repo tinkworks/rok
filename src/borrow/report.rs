@@ -2,13 +2,19 @@
 //! write instead.
 
 use super::state::{How, Lost, Root};
-use super::{Env, Found};
+use super::{COPIED_BYTES, Env, Found, Moves, moves};
 use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, LocalId, Place};
 use crate::query::Cycle;
 
 struct Words<'r, 'a> {
     body: &'r Body,
     ast: Ast<'a>,
+}
+
+/// Why a value is moved.
+struct Why {
+    reason: String,
+    copy: Option<Fix>,
 }
 
 /// The diagnostics, in the order of the text. The tree is read only if there is one.
@@ -18,7 +24,20 @@ pub(super) fn diagnostics<'a>(body: &Body, env: &mut impl Env<'a>, found: &[Foun
     }
     let Some(ast) = env.ast()? else { return Ok(Vec::new()) };
     let words = Words { body, ast };
-    let mut out: Vec<Diagnostic> = found.iter().map(|f| words.diagnostic(f)).collect();
+    let mut out = Vec::with_capacity(found.len());
+    for f in found {
+        out.push(match *f {
+            Found::UsedAfterMove { local, at, moved } => {
+                let why = words.why(moved, env)?;
+                words.used_after_move(local, at, moved, &why)
+            }
+            Found::CantMove { at, repeated } => {
+                let why = words.why(at, env)?;
+                words.cant_move(at, repeated, &why)
+            }
+            _ => words.diagnostic(f),
+        });
+    }
     out.sort_by_key(|d| (ast.span(d.at).start, d.code));
     Ok(out)
 }
@@ -48,6 +67,45 @@ impl Words<'_, '_> {
         if text.len() > 40 || text.contains('\n') { "this".into() } else { format!("`{text}`") }
     }
 
+    /// Why the value of an expression is moved, and how to copy it if that can be done.
+    fn why<'e>(&self, e: ExprId, env: &mut impl Env<'e>) -> Result<Why, Cycle> {
+        let ty = self.body.expr(e).ty;
+        let why = moves(&self.body.types, ty, env)?;
+        let name = self.body.types.show(ty, &|def| env.name(def));
+        Ok(match why {
+            Some(Moves::Large(bytes)) => {
+                let place = self.ast.source(self.at(e));
+                let place = if let ExprKind::Deref(_) = self.body.expr(e).kind { format!("({place})") } else { place.into() };
+                let reason = format!("`{name}` takes {bytes} bytes, and only up to {COPIED_BYTES} are copied without asking");
+                Why { reason, copy: Some(Fix { at: self.at(e), with: format!("{place}.copy()") }) }
+            }
+            _ => Why { reason: format!("`{name}` owns memory, so it is never copied without asking"), copy: None },
+        })
+    }
+
+    fn used_after_move(&self, local: LocalId, at: ExprId, moved: ExprId, why: &Why) -> Diagnostic {
+        let name = self.name(local);
+        let copy = if why.copy.is_some() { format!(", or copy it there with `{name}.copy()`") } else { String::new() };
+        let message = format!("`{name}` was moved, so it holds nothing here: {}. Lend it there with `&{name}`{copy}", why.reason);
+        let loops = if moved >= at { ", the last time round the loop" } else { "" };
+        let mut d =
+            Diagnostic::new(Code::UsedAfterMove, self.at(at), message).with(None, self.at(moved), format!("it is moved here{loops}"));
+        d.fix.clone_from(&why.copy);
+        d
+    }
+
+    fn cant_move(&self, at: ExprId, repeated: bool, why: &Why) -> Diagnostic {
+        let message = if repeated {
+            format!("`[x; n]` makes copies: {}. Write out the elements", why.reason)
+        } else {
+            let copy = if why.copy.is_some() { ", or copy it with `.copy()`" } else { "" };
+            format!("this can't be moved out of the place it is in: {}. Lend it with `&`{copy}", why.reason)
+        };
+        let mut d = Diagnostic::new(Code::CantMove, self.at(at), message);
+        d.fix.clone_from(&why.copy);
+        d
+    }
+
     fn diagnostic(&self, found: &Found) -> Diagnostic {
         match *found {
             Found::NotMut { local, at, borrowed } => {
@@ -75,20 +133,7 @@ impl Words<'_, '_> {
                 };
                 Diagnostic::new(Code::NotGiven, self.at(at), message).with(None, self.defined(local), "it is defined here without one")
             }
-            Found::UsedAfterMove { local, at, moved } => {
-                let name = self.name(local);
-                let message = format!("`{name}` was moved, so it holds nothing here: use it before, or lend it with `&{name}` instead");
-                let loops = if moved >= at { ", the last time round the loop" } else { "" };
-                Diagnostic::new(Code::UsedAfterMove, self.at(at), message).with(None, self.at(moved), format!("it is moved here{loops}"))
-            }
-            Found::CantMove { at, repeated } => {
-                let message = if repeated {
-                    "`[x; n]` needs a value that can be copied, and this one is moved: write out the elements"
-                } else {
-                    "this can't be moved out of the place it is in, which would be left without a value: lend it with `&`"
-                };
-                Diagnostic::new(Code::CantMove, self.at(at), message.into())
-            }
+            Found::UsedAfterMove { .. } | Found::CantMove { .. } => unreachable!("these ask why the value is moved"),
             Found::Rebound { local, at } => {
                 let name = self.name(local);
                 let message = format!("`{name}` is given another reference while this is using the one it had: do that before");

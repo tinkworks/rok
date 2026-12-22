@@ -101,7 +101,6 @@ pub(super) struct Machine<'v> {
     memory: Vec<Memory>,
     tags: u32,
     fuel: u32,
-    owns: &'v dyn Fn(DefId) -> bool,
 }
 
 fn unit() -> V {
@@ -122,8 +121,8 @@ fn one(x: i64) -> V {
 impl<'v> Machine<'v> {
     /// Runs a function on small numbers and `bool`s that follow from `seed`, and on memory of its own for each
     /// reference it takes. `None` if it broke no rule.
-    pub(super) fn run(view: View<'v>, owns: &'v dyn Fn(DefId) -> bool, def: DefId, seed: u64) -> Option<Broken> {
-        let mut m = Machine { view, memory: Vec::new(), tags: 0, fuel: 3000, owns };
+    pub(super) fn run(view: View<'v>, def: DefId, seed: u64) -> Option<Broken> {
+        let mut m = Machine { view, memory: Vec::new(), tags: 0, fuel: 3000 };
         let body = view.type_check(def).unwrap().body().unwrap();
         // The first three `bool`s are the seed's lowest bits, so eight seeds have them all.
         let mut bools = (0..64).map(|i| i64::from(seed >> i & 1 != 0));
@@ -158,15 +157,28 @@ impl<'v> Machine<'v> {
         }
     }
 
-    fn moved(&self, types: &Types, ty: Ty) -> bool {
+    /// How many bytes a value takes, and what its address is a multiple of, as docs/borrow.md counts them.
+    fn bytes(&self, types: &Types, ty: Ty) -> (u64, u64) {
         match types.kind(ty) {
-            TypeKind::Array { elem, .. } => self.moved(types, elem),
+            _ if ty == Ty::BOOL => (1, 1),
+            TypeKind::Array { elem, len } => {
+                let (size, align) = self.bytes(types, elem);
+                (size * len, align)
+            }
             TypeKind::Struct(def) => {
                 let sig = self.view.signature(def).unwrap();
-                (self.owns)(def) || sig.fields().iter().any(|f| self.moved(&sig.types, f.ty))
+                let (size, align) = sig.fields().iter().fold((0u64, 1), |(at, most), f| {
+                    let (size, align) = self.bytes(&sig.types, f.ty);
+                    (at.next_multiple_of(align) + size, align.max(most))
+                });
+                (size.next_multiple_of(align), align)
             }
-            _ => false,
+            _ => (8, 8),
         }
+    }
+
+    fn moved(&self, types: &Types, ty: Ty) -> bool {
+        matches!(types.kind(ty), TypeKind::Struct(_) | TypeKind::Array { .. }) && self.bytes(types, ty).0 > 64
     }
 
     fn tag(&mut self) -> u32 {

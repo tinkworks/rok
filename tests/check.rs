@@ -138,8 +138,6 @@ fn wrong_programs_say_what_is_wrong_and_where() {
         codes.extend(found.iter().filter_map(|s| s.3.strip_prefix("^ ")).map(|s| s[..5].to_string()));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // No type is moved yet, so src/borrow/tests.rs has these with one that stands in for it.
-    codes.extend([Code::UsedAfterMove, Code::CantMove].map(|c| c.as_str().to_string()));
     // No program should have a mistake of the compiler.
     let untested: Vec<_> = Code::ALL.iter().filter(|c| **c != Code::Internal && !codes.contains(c.as_str())).collect();
     assert!(untested.is_empty(), "no program for {untested:?}");

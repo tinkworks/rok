@@ -15,15 +15,19 @@ mod tests;
 mod written;
 
 use std::cell::Cell as Shared;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::check::{Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, List, LocalId, Sig, Ty, TypeKind, Types};
+use crate::check::{Ast, BinOp, Body, Builtin, Checked, Code, ExprId, ExprKind, Layout, List, LocalId, Sig, Target, Ty, TypeKind, Types};
 use crate::query::{Cycle, DefId};
-use state::{Cell, Given, How, Lost, PathId, Paths, Refs, Root, Slot, Slots, State, Step, Target, Way, either};
+use state::{Cell, Given, How, Lost, PathId, Paths, Referred, Refs, Root, Slot, Slots, State, Step, Way, either};
 
 /// What the check may ask of the definitions: their signatures, never their bodies.
 pub(crate) trait Env<'a> {
     fn signature(&mut self, def: DefId) -> Result<&'a Sig, Cycle>;
+
+    /// The definition's name.
+    fn name(&self, def: DefId) -> &'a str;
 
     /// The function's own tree, read only to word an error.
     fn ast(&mut self) -> Result<Option<Ast<'a>>, Cycle>;
@@ -34,9 +38,30 @@ pub(crate) trait Env<'a> {
     }
 }
 
-/// Whether using a value of this type leaves it where it was. A struct is copied if all its fields are: the
-/// one place that decides it (docs/borrow.md, rule 2).
+/// The most bytes that a struct or an array may take and still be copied by itself.
+pub(crate) const COPIED_BYTES: u64 = 64;
+
+/// What sizes are counted on when they decide that: the same for every target, so that a program means the same on
+/// all of them. How a target lays a value out is another matter.
+const COUNTED_ON: Target = Target { pointer_bytes: 8 };
+
+/// Why using a value takes it out of where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moves {
+    /// It, or something in it, owns memory.
+    Owns,
+    /// It takes this many bytes, more than [`COPIED_BYTES`].
+    Large(u64),
+}
+
+/// Whether using a value of this type leaves it where it was: the one place that decides it (docs/borrow.md,
+/// rule 2).
 pub(crate) fn copied<'a>(types: &Types, ty: Ty, env: &mut impl Env<'a>) -> Result<bool, Cycle> {
+    Ok(moves(types, ty, env)?.is_none())
+}
+
+/// Why a value of this type is moved; `None` if it is copied.
+pub(crate) fn moves<'a>(types: &Types, ty: Ty, env: &mut impl Env<'a>) -> Result<Option<Moves>, Cycle> {
     fn inside(types: &Types, mut ty: Ty) -> Option<DefId> {
         loop {
             match types.kind(ty) {
@@ -46,21 +71,37 @@ pub(crate) fn copied<'a>(types: &Types, ty: Ty, env: &mut impl Env<'a>) -> Resul
             }
         }
     }
-    let mut found: Vec<DefId> = inside(types, ty).into_iter().collect();
-    let mut i = 0;
-    while let Some(&def) = found.get(i) {
+    if !matches!(types.kind(ty), TypeKind::Struct(_) | TypeKind::Array { .. }) {
+        return Ok(None);
+    }
+    // Each struct's layout, after those of the structs in it. No recursion: they can nest as deep as a file is long.
+    let mut known: HashMap<DefId, Option<Layout>> = HashMap::new();
+    let mut todo: Vec<(DefId, bool)> = inside(types, ty).map(|def| (def, false)).into_iter().collect();
+    while let Some((def, ready)) = todo.pop() {
+        if !ready && known.contains_key(&def) {
+            continue;
+        }
         if env.owns(def) {
-            return Ok(false);
+            return Ok(Some(Moves::Owns));
         }
         let sig = env.signature(def)?;
-        for inner in sig.fields().iter().filter_map(|f| inside(&sig.types, f.ty)) {
-            if !found.contains(&inner) {
-                found.push(inner);
+        if ready {
+            let mut fields = Vec::with_capacity(sig.fields().len());
+            for f in sig.fields() {
+                fields.push(Layout::of(&sig.types, f.ty, &COUNTED_ON, &mut |d| known.get(&d).copied().flatten()));
             }
+            let layout = fields.into_iter().collect::<Option<Vec<_>>>().and_then(|f| Layout::fields(f, |_| ()));
+            known.insert(def, layout);
+            continue;
         }
-        i += 1;
+        known.insert(def, None);
+        todo.push((def, true));
+        todo.extend(sig.fields().iter().filter_map(|f| inside(&sig.types, f.ty)).map(|d| (d, false)));
     }
-    Ok(true)
+    let layout = Layout::of(types, ty, &COUNTED_ON, &mut |d| known.get(&d).copied().flatten());
+    // One whose size doesn't fit in 64 bits is large.
+    let size = layout.map_or(u64::MAX, |l| l.size);
+    Ok((size > COPIED_BYTES).then_some(Moves::Large(size)))
 }
 
 /// Checks a function's body. The result has no body: only what is wrong, in the order of the text, and whether
@@ -268,7 +309,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         for i in 0..self.body.params {
             self.declare(LocalId(i), true);
             if self.is_ref(self.body.locals[i as usize].ty) {
-                let target = Target { root: Root::Param(i), path: PathId::default(), from: Slots::default(), made: None, lost: None };
+                let target = Referred { root: Root::Param(i), path: PathId::default(), from: Slots::default(), made: None, lost: None };
                 let mutable = self.is_mut_ref(self.body.locals[i as usize].ty);
                 self.room.state.set_refs(i, Some(Rc::new(Refs { mutable, to: vec![target] })));
             }
@@ -315,6 +356,19 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         });
         self.room.copied.push((ty, copied));
         copied
+    }
+
+    fn owns(&mut self, ty: Ty) -> bool {
+        if self.copied(ty) {
+            return false;
+        }
+        match moves(&self.body.types, ty, self.env) {
+            Ok(why) => why == Some(Moves::Owns),
+            Err(cycle) => {
+                self.cycle = Some(cycle);
+                false
+            }
+        }
     }
 
     /// Something wrong here, if anything gets here.
@@ -378,7 +432,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     fn touch(&mut self, (root, path): (Root, PathId), by: Option<(Slot, &Slots)>, lost: Lost) {
         let reads = matches!(lost.how, How::Read | How::Updated | How::Borrowed { mutable: false });
         let paths = std::mem::take(&mut self.room.paths);
-        let hit = |t: &Target| t.lost.is_none() && t.root == root && paths.overlap(t.path, path);
+        let hit = |t: &Referred| t.lost.is_none() && t.root == root && paths.overlap(t.path, path);
         self.change_refs(|slot, refs| {
             if reads && !refs.mutable || by.is_some_and(|(b, from)| b == slot || from.contains(slot)) || !refs.to.iter().any(hit) {
                 return None;
@@ -420,7 +474,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     }
 
     /// Reads, changes or borrows what is behind the reference in a slot, or a part of it. Gives where that is.
-    fn through(&mut self, slot: Slot, path: PathId, at: ExprId, how: How) -> Vec<Target> {
+    fn through(&mut self, slot: Slot, path: PathId, at: ExprId, how: How) -> Vec<Referred> {
         let Some(refs) = self.use_ref(slot, at) else { return Vec::new() };
         let is_local = (slot as usize) < self.body.locals.len();
         let borrows = matches!(how, How::Borrowed { .. });
@@ -433,7 +487,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                 if is_local {
                     from.insert(slot);
                 }
-                out.push(Target { root: t.root, path, from, made: Some(at), lost: None });
+                out.push(Referred { root: t.root, path, from, made: Some(at), lost: None });
             }
         }
         if borrows && is_local {
@@ -502,7 +556,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     }
 
     /// Reads, changes or borrows a place. Gives where it is if it is borrowed.
-    fn access(&mut self, spot: Spot, at: ExprId, how: How) -> Vec<Target> {
+    fn access(&mut self, spot: Spot, at: ExprId, how: How) -> Vec<Referred> {
         match spot {
             Spot::Of { local, path } => {
                 let root = Root::Local(local.0);
@@ -513,7 +567,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                     return Vec::new();
                 }
                 self.room.lent[local.0 as usize] = true;
-                vec![Target { root, path, from: Slots::default(), made: Some(at), lost: None }]
+                vec![Referred { root, path, from: Slots::default(), made: Some(at), lost: None }]
             }
             Spot::Behind { slot, path, turn, .. } => {
                 if let Some(&now) = self.room.turns.get(slot as usize)
@@ -535,6 +589,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         {
             return self.lend(local, self.is_mut_ref(ty), e, to);
         }
+        debug_assert!(!self.is_ref(ty), "a reference is in a variable of its own: `Types::storable`");
         let spot = self.place(e, to);
         if let Spot::Of { local, .. } = spot {
             self.need(local, e);
@@ -614,7 +669,8 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             ExprKind::Unary { of, .. } | ExprKind::Convert { of, .. } => self.eval(of, to),
             ExprKind::Repeat { value } => {
                 self.eval(value, to);
-                if !self.copied(self.body.expr(value).ty) {
+                // That many copies are asked for in so many words, so a large value is no mistake.
+                if self.owns(self.body.expr(value).ty) {
                     self.wrong(Found::CantMove { at: value, repeated: true });
                 }
             }
@@ -641,7 +697,8 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                     self.eval(a, to);
                 }
                 if which == Builtin::AllocArray {
-                    let target = Target { root: Root::Heap(e), path: PathId::default(), from: Slots::default(), made: Some(e), lost: None };
+                    let target =
+                        Referred { root: Root::Heap(e), path: PathId::default(), from: Slots::default(), made: Some(e), lost: None };
                     self.room.state.set_refs(to, Some(Rc::new(Refs { mutable: true, to: vec![target] })));
                 }
             }
@@ -742,7 +799,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             if !self.room.long.contains(&e) {
                 self.room.temps.push(e);
             }
-            vec![Target { root: Root::Temp(e), path: PathId::default(), from: Slots::default(), made: Some(e), lost: None }]
+            vec![Referred { root: Root::Temp(e), path: PathId::default(), from: Slots::default(), made: Some(e), lost: None }]
         } else {
             self.access(spot, e, How::Borrowed { mutable })
         };

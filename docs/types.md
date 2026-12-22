@@ -67,7 +67,7 @@ Each rule below is marked:
     *Refusal.*
 18. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
     how large one is depends on the target, so whether it is too large is for the back end to say. *Proposed.*
-    One made only of numbers and other simple data is copied when it is used; one that owns memory will be moved.
+    One of simple data that takes up to 64 bytes is copied when it is used; a larger one, or one that owns memory, is moved ([borrow.md](borrow.md)).
     *Settled 2026-12-21; for the borrow checker to do.*
 19. **What never gives a value**, such as `return x`, `break` or `loop {}`, fits in every place that wants one, an
     operand included: `1 + return` is right. The end of a block, or of the function, isn't reached if something in it

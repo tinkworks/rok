@@ -8,14 +8,14 @@ use super::written::{COMMON, written};
 use super::*;
 use crate::query::{Db, View};
 
-/// The definitions of a program, where structs whose name starts with `Owned` are moved.
+/// The definitions of a program, where `Owner` stands in for a type that owns memory: there is none yet.
 struct Standin<'v>(View<'v>, DefId);
 
-fn owned(view: View<'_>, def: DefId) -> bool {
-    view.def_key(def).name.starts_with("Owned")
-}
-
 impl<'v> Env<'v> for Standin<'v> {
+    fn name(&self, def: DefId) -> &'v str {
+        self.0.def_key(def).name
+    }
+
     fn signature(&mut self, def: DefId) -> Result<&'v Sig, Cycle> {
         self.0.signature(def)
     }
@@ -25,7 +25,7 @@ impl<'v> Env<'v> for Standin<'v> {
     }
 
     fn owns(&self, def: DefId) -> bool {
-        owned(self.0, def)
+        self.name(def) == "Owner"
     }
 }
 
@@ -66,33 +66,74 @@ fn body(params: &str, body: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_type_that_owns_something_is_moved_and_one_of_numbers_is_copied() {
+fn a_large_value_is_moved_and_a_small_one_is_copied() {
     for (text, want) in [
-        ("let o = own(1); eat(o); eat(o);", &["R0304 o"][..]),
-        ("let o = own(1); look(&o); eat(o);", &NONE),
-        ("let o = own(1); eat(o); look(&o); eat(o);", &["R0304 o"]),
+        ("let o = big(1); eat(o); eat(o);", &["R0304 o"][..]),
+        ("let o = big(1); look(&o); eat(o);", &NONE),
+        ("let o = big(1); eat(o); look(&o); eat(o);", &["R0304 o"]),
         // It is moved if anything in it is.
-        ("let b = Both { o: own(1), n: 1 }; let _c = b; print_i64(b.n);", &["R0304 b.n"]),
-        ("let b = [own(1), own(2)]; let _c = b; let _d = b;", &["R0304 b"]),
+        ("let b = Both { o: big(1), n: 1 }; let _c = b; print_i64(b.n);", &["R0304 b.n"]),
+        ("let b = [big(1), big(2)]; let _c = b; let _d = b;", &["R0304 b"]),
         ("let p = P { a: 1, b: 2, c: [3, 4] }; let _q = p; let _r = p; print_i64(p.a);", &NONE),
         // On one way, and the next time round.
-        ("let o = own(1); if c { eat(o); } eat(o);", &["R0304 o"]),
-        ("let o = own(1); if c { eat(o); return; } eat(o);", &NONE),
-        ("let o = own(1); while c { eat(o); }", &["R0304 o"]),
-        ("let mut o = own(1); while c { eat(o); o = own(2); }", &NONE),
-        ("let mut o = own(1); while c { eat(o); if c { continue; } o = own(2); }", &["R0304 o"]),
+        ("let o = big(1); if c { eat(o); } eat(o);", &["R0304 o"]),
+        ("let o = big(1); if c { eat(o); return; } eat(o);", &NONE),
+        ("let o = big(1); while c { eat(o); }", &["R0304 o"]),
+        ("let mut o = big(1); while c { eat(o); o = big(2); }", &NONE),
+        ("let mut o = big(1); while c { eat(o); if c { continue; } o = big(2); }", &["R0304 o"]),
         // Given another, which only a `mut` can be.
-        ("let o = own(1); eat(o); o = own(2); look(&o);", &["R0301 o"]),
+        ("let o = big(1); eat(o); o = big(2); look(&o);", &["R0301 o"]),
         // Out of a part, or from behind a reference.
-        ("let b = Both { o: own(1), n: 1 }; eat(b.o);", &["R0305 b.o"]),
-        ("let o = own(1); let r = &o; eat(*r);", &["R0305 *r"]),
-        ("let os = [own(1), own(2)]; eat(os[0]);", &["R0305 os[0]"]),
-        ("let _os = [own(1); 2];", &["R0305 own(1)"]),
-        ("eat(Both { o: own(1), n: 1 }.o);", &NONE),
-        ("let o = own(1); let r = &o; eat(o); look(r);", &["R0306 o"]),
+        ("let b = Both { o: big(1), n: 1 }; eat(b.o);", &["R0305 b.o"]),
+        ("let o = big(1); let r = &o; eat(*r);", &["R0305 *r"]),
+        ("let os = [big(1), big(2)]; eat(os[0]);", &["R0305 os[0]"]),
+        ("let os = [big(1); 2]; look(&os[1]);", &NONE),
+        ("eat(Both { o: big(1), n: 1 }.o);", &NONE),
+        ("let o = big(1); let r = &o; eat(o); look(r);", &["R0306 o"]),
     ] {
         assert_eq!(body("c: bool", text), want, "{text}");
     }
+}
+
+/// Rule 2 of docs/borrow.md: whether a parameter of this type can be used twice.
+#[test]
+fn what_is_copied_takes_up_to_64_bytes_with_its_padding() {
+    let copied = |ty: &str| {
+        let structs = "struct Gap { a: bool, b: i64, c: bool } struct Tail { x: i64, b: bool } struct Two { t: Tail, c: bool }
+            struct Full { a: [i64; 8] } struct Over { a: [i64; 8], b: bool } struct Flags { a: [i64; 7], b: [bool; 8] }
+            struct Empty {} struct Owner { x: i64 } struct Holds { a: bool, o: Owner }";
+        let mut db = db(&format!("{structs} fn f(x: {ty}) {{ let _a = x; let _b = x; }}"));
+        errors(db.sync(), "f").is_empty()
+    };
+    for ty in
+        ["i64", "&[i64]", "[i64; 8]", "[bool; 64]", "Full", "Flags", "[Tail; 4]", "[Two; 2]", "[Gap; 2]", "[Empty; 1000]", "[[i64; 0]; 9]"]
+    {
+        assert!(copied(ty), "{ty}");
+    }
+    // A `Gap` and a `Two` take 24 bytes, a `Tail` 16.
+    for ty in ["[i64; 9]", "[bool; 65]", "Over", "[Tail; 5]", "[Two; 3]", "[Gap; 3]", "[[bool; 9]; 8]", "Owner", "Holds", "[Owner; 1]"] {
+        assert!(!copied(ty), "{ty}");
+    }
+}
+
+#[test]
+fn structs_that_nest_deep_or_share_much_are_counted_at_once() {
+    let mut text = "struct S0 { x: bool } struct E0 {}".to_string();
+    for i in 1..3000 {
+        text += &format!("struct S{i} {{ x: S{} }} struct E{i} {{ x: E{}, y: E{} }}", i - 1, i - 1, i - 1);
+    }
+    let mut db = db(&(text + "fn f(s: S2999, e: E2999) { let _a = s; let _b = s; let _c = e; let _d = e; }"));
+    assert_eq!(errors(db.sync(), "f"), NONE);
+}
+
+#[test]
+fn what_owns_memory_is_moved_however_small_and_is_not_offered_a_copy() {
+    let mut db = db("struct Owner { x: i64 } fn f(a: Owner) { let _b = a; let _c = a; let _d = [Owner { x: 1 }; 2]; }");
+    let view = db.sync();
+    assert_eq!(errors(view, "f"), ["R0304 a", "R0305 Owner { x: 1 }"]);
+    let def = named(view, "f");
+    let found = check(view.type_check(def).unwrap(), &mut Standin(view, def)).unwrap();
+    assert!(found.diagnostics.iter().all(|d| d.fix.is_none() && d.message.contains("`Owner` owns memory")), "{found:?}");
 }
 
 /// Rule 10 of docs/borrow.md, which lowering follows too.
@@ -207,11 +248,10 @@ fn judge(seeds: std::ops::Range<u64>) {
         let text = written(seed);
         let mut db = db(&text);
         let view = db.sync();
-        let owns = |def| owned(view, def);
         // `f` calls `g`, so it is judged only if `g` is right.
         for name in ["g", "f"] {
             let errors = errors(view, name);
-            let broken = (0..RUNS).find_map(|i| Machine::run(view, &owns, named(view, name), i));
+            let broken = (0..RUNS).find_map(|i| Machine::run(view, named(view, name), i));
             if errors.is_empty() {
                 assert!(broken.is_none(), "seed {seed}, `{name}`: {broken:?}\n{text}");
                 accepted += 1;

@@ -330,6 +330,10 @@ impl Query for TypeCheck {
 struct Borrows<'c, 'db>(&'c mut Cx<'db>, DefId);
 
 impl<'db> borrow::Env<'db> for Borrows<'_, 'db> {
+    fn name(&self, def: DefId) -> &'db str {
+        self.0.def_name(def)
+    }
+
     fn signature(&mut self, def: DefId) -> Result<&'db Sig, Cycle> {
         self.0.get::<Signature>(def)
     }

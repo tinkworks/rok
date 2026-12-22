@@ -61,6 +61,31 @@ fn borrows(text: &str, threads: usize) -> Duration {
     t.elapsed()
 }
 
+/// The program with two more references in every function, each made once, used once and lent to a call once: about
+/// what a view of two would add (docs/borrow.md, "Short-lived views").
+fn with_more_references(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some((start, rest)) = line.split_once("let mut x = a * 3 + ") {
+            let _ =
+                writeln!(out, "{start}let s = &b[0];\n{start}let t = &b[1];\n{start}let mut x = a * 3 + *s + *t + least(s, t) + {rest}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out + "fn least(a: &i64, b: &i64) -> i64 {\n    if *a < *b { *a } else { *b }\n}\n"
+}
+
+/// The same lines without any reference in them.
+fn with_more_numbers(text: &str) -> String {
+    with_more_references(text)
+        .replace("= &b[0]", "= b[0]")
+        .replace("= &b[1]", "= b[1]")
+        .replace("*s + *t", "s + t")
+        .replace("(a: &i64, b: &i64)", "(a: i64, b: i64)")
+        .replace("if *a < *b { *a } else { *b }", "if a < b { a } else { b }")
+}
+
 /// One function with `n` references that are all still needed at its end, and a change to what each refers to
 /// a part of, so that every access looks at every reference.
 fn many_references(n: usize) -> String {
@@ -113,6 +138,10 @@ fn main() {
 
     for threads in [1, 2, 4, 8, 12, 16] {
         println!("borrow check alone, {threads:>2} threads: {}", time(60, || borrows(&text, threads)));
+    }
+    for (what, text) in [("references", with_more_references(&text)), ("numbers", with_more_numbers(&text))] {
+        assert_eq!(errors(&text), 0);
+        println!("with two more {what:>10}, 1 thread: {}", time(60, || borrows(&text, 1)));
     }
     for n in [100, 1000, 4000] {
         let text = many_references(n);

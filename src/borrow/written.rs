@@ -2,11 +2,11 @@
 
 use crate::testgen::Rng;
 
-/// What every program has. `Owned` stands in for a type that is moved.
+/// What every program has. A `Big` takes 72 bytes, so it is moved.
 pub(super) const COMMON: &str = "\
 struct P { a: i64, b: i64, c: [i64; 2] }
-struct Owned { h: i64 }
-struct Both { o: Owned, n: i64 }
+struct Big { h: i64, rest: [i64; 8] }
+struct Both { o: Big, n: i64 }
 fn put(x: &mut i64, v: i64) { *x = v; }
 fn get(x: &i64) -> i64 { *x }
 fn two(x: &mut i64, y: &mut i64) { let t = *x; *x = *y; *y = t; }
@@ -16,16 +16,16 @@ fn part(p: &P) -> &i64 { &p.c[1] }
 fn first(p: &mut P, x: &i64) -> &i64 { if *x > p.a { x } else { &p.a } }
 fn larger(x: &mut i64, y: &mut i64) -> &mut i64 { if *x > *y { x } else { y } }
 fn whole(p: &mut P) -> &mut P { p }
-fn eat(o: Owned) -> i64 { o.h }
-fn look(o: &Owned) -> i64 { o.h }
-fn own(h: i64) -> Owned { Owned { h: h } }
+fn eat(o: Big) -> i64 { o.h }
+fn look(o: &Big) -> i64 { o.h }
+fn big(h: i64) -> Big { Big { h: h, rest: [0; 8] } }
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum T {
     Int,
     P,
-    Owned,
+    Big,
     Both,
     /// To an integer or a `P`, and whether it is a `&mut`.
     Ref(bool, bool),
@@ -89,7 +89,7 @@ impl Gen<'_> {
             1..=3 => self.int_place(false),
             4 => format!("({} + {})", self.int(depth - 1), self.int(depth - 1)),
             5 => format!("get({})", self.reference(false, INT, depth - 1)),
-            6 => match self.var(|t| t == T::Owned) {
+            6 => match self.var(|t| t == T::Big) {
                 Some(o) if self.rng.chance(50) => format!("eat({o})"),
                 Some(o) => format!("look(&{o})"),
                 None => "3".into(),
@@ -123,7 +123,7 @@ impl Gen<'_> {
                 let value = if to == P {
                     "P { a: 1, b: 2, c: [3, 4] }"
                 } else {
-                    self.rng.pick(&["7", "own(7).h", "[7, 8][c0i]", "*&mut 7", "*&mut own(7).h"])
+                    self.rng.pick(&["7", "big(7).h", "[7, 8][c0i]", "*&mut 7", "*&mut big(7).h"])
                 };
                 return self
                     .rng
@@ -181,13 +181,13 @@ impl Gen<'_> {
                 Some(v) if self.rng.chance(60) => format!("*{v}"),
                 _ => format!("P {{ a: {}, b: 2, c: [{}, 4] }}", self.int(1), self.int(1)),
             },
-            T::Owned => match self.rng.below(4) {
-                0 => self.var(|t| t == T::Owned),
+            T::Big => match self.rng.below(4) {
+                0 => self.var(|t| t == T::Big),
                 1 if self.rng.chance(40) => self.var(|t| t == T::Both).map(|v| format!("{v}.o")),
                 _ => None,
             }
-            .unwrap_or_else(|| "own(5)".into()),
-            T::Both => format!("Both {{ o: {}, n: {} }}", self.value(T::Owned), self.int(1)),
+            .unwrap_or_else(|| "big(5)".into()),
+            T::Both => format!("Both {{ o: {}, n: {} }}", self.value(T::Big), self.int(1)),
             T::Ref(mutable, to) => self.reference(mutable, to, 2),
         }
     }
@@ -199,7 +199,7 @@ impl Gen<'_> {
         match self.rng.below(12) {
             0 | 1 => T::Int,
             2 => T::P,
-            3 => T::Owned,
+            3 => T::Big,
             4 => T::Both,
             5..=7 => T::Ref(true, INT),
             8 | 9 => T::Ref(false, INT),
@@ -235,7 +235,7 @@ impl Gen<'_> {
                 let shown = match ty {
                     T::Int => "i64",
                     T::P => "P",
-                    T::Owned => "Owned",
+                    T::Big => "Big",
                     T::Both => "Both",
                     T::Ref(true, INT) => "&mut i64",
                     T::Ref(false, INT) => "&i64",

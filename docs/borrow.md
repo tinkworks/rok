@@ -18,13 +18,15 @@ without breaking a program, or **proposed**.
    if x < 0 { s = -1; } else { s = 1; }   // right: both ways give it one
    ```
 
-2. **Copied or moved.** "A struct made only of numbers and other simple data is copied by itself, so it behaves like a
-   number. One that owns memory, such as a list, is moved instead" (*settled 2026-12-21*). So a struct is moved if
-   anything in it is, and an array as its elements are. One function decides it, `borrow::copied`. Nothing in
-   milestone 1 owns memory, so nothing is moved yet; the tests use a type that stands in for one.
+2. **Copied or moved.** "Copy small ones only": a struct of simple data that takes up to 64 bytes is copied by itself, as a
+   number is. A larger one is lent with `&`, moved, or copied on purpose with `.copy()`. One that owns memory, such as a list,
+   is always moved. *Settled 2026-12-21.* A fixed array has the same limit: `[i64; 8]` is copied, `[i64; 9]` is moved. *Ours.*
+   - [How bytes are counted](#how-bytes-are-counted) is the same on every target. `borrow::copied` decides it, for lowering too, and
+     `borrow::moves` says why. Numbers, `bool`s and references aren't structs, and are never moved.
    - After a move the variable holds nothing (`R0304`), and a `mut` one can be given another value.
-   - A value can't be moved out of a field, an element or from behind a reference, nor repeated in `[x; n]` (`R0305`).
-     *Refusal.*
+   - A value can't be moved out of a field, an element or from behind a reference (`R0305`). *Refusal.*
+   - Both errors say how many bytes it takes, and have a fix that copies it where it was moved, unless it owns memory.
+   - `[x; n]` copies `x` whatever its size, for that is what it says. Only what owns memory is refused there (`R0305`). *Proposed.*
 
 3. **Only `mut` changes.** Assigning to a variable or a part of it, and `&mut` of it, need `let mut` or a `mut`
    parameter (`R0301`). One that was defined without a value may be given one once. Through a `&` nothing can be
@@ -78,6 +80,20 @@ without breaking a program, or **proposed**.
 
 12. **Code that nothing reaches** can still break rule 3, which looks at no order, and none of the others.
     *Proposed.*
+
+### How bytes are counted
+
+As a C compiler for a 64-bit machine would, whatever the target is, and with nothing left out or moved closer:
+
+- a `bool` takes 1 byte; an `i64` and a `u64` take 8. A number of *b* bits will take *b* / 8 bytes, rounded up to a
+  power of two. Each is aligned to its own size;
+- a reference counts as 8 bytes, and one to a slice as 16, aligned to 8;
+- `[T; n]` takes *n* times the size of `T` and is aligned as `T` is;
+- a struct's fields are laid out in the order they are written, each at the next multiple of its alignment. The struct is aligned as
+  its most aligned field, and its size is rounded up to a multiple of that. With no field it takes 0 bytes.
+
+So `struct S { a: bool, b: i64, c: bool }` takes 24 bytes, and `[S; 3]`, with 72, is moved. This count decides what is copied
+and nothing else: a target may lay a value out in another way. If one ever puts fields in another order, the count stays.
 
 ### Which values a `let` keeps
 
@@ -135,6 +151,84 @@ what to write instead. `R0301` has a fix that a tool can apply.
   A reference that such an exit carries out of a call ([mir.md](mir.md)) comes from what the call was given, as its result
   does (rule 9), and the exit ends the blocks that it leaves (rule 10).
 
+## Short-lived views: a design
+
+*Settled 2026-12-21:* "A struct may hold a reference if it never outlives the function that made the data", with no lifetime
+notes in signatures. For after milestone 1; nothing of it is built. The examples use slicing and `T?`, which don't exist yet either.
+
+```rust
+view struct Parser { text: &[u8], at: i64 }
+
+fn word(p: &mut Parser) -> &[u8] {
+    let start = p.at;
+    while p.at < p.text.len() && p.text[p.at] != 32 { p.at += 1; }
+    let found = &p.text[start..p.at];
+    p.at += 1;
+    found                               // comes from the text, not from `p`
+}
+
+fn both(text: &[u8]) -> bool {
+    let mut p = Parser { text: text, at: 0 };
+    let a = word(&mut p);
+    let b = word(&mut p);               // right: `a` borrows `text`, so `p` is free
+    same(a, b)
+}
+```
+
+**The rule.** A struct with a reference in it, or with another view, is a view. A view is borrowed from everything that its references
+may refer to, and rules 4, 9 and 10 hold for it as for a reference. It may be in a variable, a parameter, a result and a
+field of another view, and not in an array, a list, or a struct that isn't a view. In more detail:
+
+1. **One set for each view,** not one for each field: a view of `a` and `b` borrows both until its last use. Giving a field
+   another reference adds to the set; giving the variable another view replaces it.
+2. **What a function returns** may come from every reference and view that it was given (rule 9). Given a reference to a view, it comes from
+   what the view *holds*, and the function is refused if it returns `&p.at`, a part of the view itself.
+3. **A view that holds a `&mut`** is lent on: what comes out of it borrows the view too. Else two calls could give the same `&mut` twice.
+4. **A function can't put a reference from elsewhere into a view that it was lent:** `p.text = other` is refused if `other` is another
+   parameter, for the caller couldn't tell. `p.text = &p.text[1..]` is right, and so is returning a new view.
+5. A view of `&`s is copied or moved by its size, as any struct. One that holds a `&mut` is moved, never copied.
+
+**A signature** says nothing more than its types. That a type is a view, and whether it holds a `&mut`, is part of the struct's signature.
+
+**An iterator** is a view with `next()`:
+
+```rust
+view struct Lines { rest: &[u8] }
+fn next(l: &mut Lines) -> &[u8]?        // the lines borrow the text: they can be kept side by side
+
+view struct Cells { all: &mut [i64], at: i64 }
+fn next(c: &mut Cells) -> &mut i64?     // by 3 it borrows `c`: one cell at a time, as a loop needs it
+```
+
+**Checked per function,** as now. A view variable is tracked as a reference variable is. A parameter that is a reference to a view
+stands for two things that differ, the view and what it holds. No body but the function's is read, and nothing is solved for.
+
+**What Rust allows and this refuses:** two lifetimes in one struct, so that one field's data can end before the other's; a
+reference to a view's own field as a result; putting a parameter's reference into a view behind `&mut` (`p.reset(text)`: make a new
+view); views in a list or an array, such as a `Vec<Token>` whose tokens hold their text (keep positions, as with an arena);
+an iterator over `&mut` whose items are kept side by side.
+
+**Cost.** Estimated, not built. In the 100k-line program with two more references in each of its 9,210 functions, each made,
+read once and passed to a call, borrow checking takes 8.8 to 9.8 ms more on one thread than with two numbers in their place
+(`cargo bench --bench check`, Apple M3 Max, 2026-12-22, load 6 to 7, three runs): about 0.5 µs a reference. A view has one set, so it should cost
+about what one reference does: 4 to 5 ms on one thread if every function had one, and nothing where there are none. More things in a
+set cost more, which wasn't measured. Most of the time goes to allocating the sets, which can be made cheaper.
+
+**In the checker as it is,** nothing stands in the way. Three things assume that a struct holds no reference, each in one place: `is_ref`
+says which variables are tracked; `value_of` lends a reference only out of a variable, and asserts that there is no other; and a
+parameter has one `Root`, where one to a view needs two. What is known of a variable has room for both already: whether
+it is lent and what it refers to are kept apart. In type checking, `storable` is what forbids it.
+
+**For the owner,** the recommended first:
+
+1. **Does the struct say that it is a view?** (a) `view struct`: adding a reference to a plain struct is then an error there, and not in every
+   place that stored it. (b) No word: the fields say it, but not when the reference is in a struct inside.
+2. **What a result borrows from,** given a reference to a view. (a) What it holds, as above. (b) The view as well: simpler to say, but then
+   a parser can't give two words. (c) A word in the signature that chooses.
+3. **Views in lists.** (a) Not at first. (b) A list of views is a view, with one set for all: `Vec<Token>` works, and rule 4 has to
+   refuse pushing to a list that was lent. It can be added later without breaking a program.
+4. **Sets for each field.** (a) One for each view. (b) One for each field: accepts more, costs more. Also possible later.
+
 ## Compared
 
 From general knowledge of these languages, not from tests against their compilers.
@@ -142,7 +236,7 @@ From general knowledge of these languages, not from tests against their compiler
 | | rok | Rust | Hylo | Swift |
 |---|---|---|---|---|
 | Lifetimes in signatures | none | where not implied | none | none for `inout` |
-| A reference in a struct | no | yes | no (as a projection, limited) | no |
+| A reference in a struct | not yet (short-lived views) | yes | no (as a projection, limited) | no |
 | A reference in a variable | yes, to its last use | yes, to its last use | yes, `let` and `inout` bindings | no |
 | What a returned one borrows from | all it could be | what the lifetimes say | what the subscript yields from | nothing is returned |
 | Two literal indexes | overlap | overlap | overlap | overlap |
@@ -154,6 +248,7 @@ What a Rust programmer will notice:
 - `let y = get(&mut x);` with a `&` result leaves `x` readable. Rust keeps it borrowed as `&mut`.
 - A reference that is returned on one way isn't borrowed on the others: `let r = at(p, 0); if *r > 0 { return r; } p.a = 1;`
   is right. Rust refuses it until its new checker (Polonius) is done.
+- A struct or an array over 64 bytes is moved, without `Copy` being written or left out anywhere.
 - `r = &5;` outside a `let` doesn't keep the value, and rule 9 borrows from more than elided lifetimes would.
 
 ## How it is checked

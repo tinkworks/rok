@@ -164,7 +164,7 @@ pub(super) struct Lost {
 
 /// One thing a reference may refer to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Target {
+pub(super) struct Referred {
     pub(super) root: Root,
     pub(super) path: PathId,
     /// The variables whose references this one was surely made from. Using it leaves those usable: they
@@ -179,7 +179,7 @@ pub(super) struct Target {
 pub(super) struct Refs {
     pub(super) mutable: bool,
     /// Each place once.
-    pub(super) to: Vec<Target>,
+    pub(super) to: Vec<Referred>,
 }
 
 impl Refs {
