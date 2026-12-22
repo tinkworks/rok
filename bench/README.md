@@ -452,6 +452,22 @@ The 100k-line program's code grew because it divides by 2 and 4 in every functio
 
 Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
 
+### Release builds through Cranelift
+
+`cranelift.rs` links `fib` and `sieve` of `tests/mir`, with the numbers above, through the Cranelift back end (#115,
+[../docs/cranelift.md](../docs/cranelift.md)), with the system's `cc` and a runtime in C, and times them beside the same
+functions in Rust at `-O3`: the fastest and the median of ten runs, after one. It needs x86-64 Linux, rustc and `cc`; elsewhere it says so and exits with 2.
+
+2026-12-22, 04:17 to 04:20 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
+load 0.8 to 1.0, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
+
+| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+|---|---|---|---|
+| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
+| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+
+docs/cranelift.md says why `fib` is slower, and what Cranelift costs the build of rok.
+
 ## Levenshtein
 
 [levenshtein/](levenshtein/README.md) has one task, the distances of many pairs of strings (#77), in three rows that are never
