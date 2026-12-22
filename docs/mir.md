@@ -76,11 +76,13 @@ order of whatever can be seen: calls, prints and stops.
 
 - **The owner's rule is that overflow is checked in dev builds, the interpreter and `rok test`, and wraps in release builds**
   (2026-12-21). The MIR is the same for all of them: lowering emits the `checked_` forms, and the back end of a release build
-  makes `checked_` `add`, `sub`, `mul`, `div`, `rem`, `shl`, `shr` and `neg` as `wrapping_`. The wrapping forms are for a later
-  operator such as `+%`, and wrap in every build. Neither is undefined, ever.
-- **What stops in every build:** dividing by zero, `bounds`, and `checked_convert`.
-- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 overflows, for `rem`
-  as for `div`. A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
+  makes `checked_` `add`, `sub`, `mul`, `shl`, `shr` and `neg` as `wrapping_`, but never `checked_` `div` or `rem`. The wrapping
+  forms are for a later operator such as `+%`, and wrap in every build. Neither is undefined, ever.
+- **What stops in every build:** dividing by zero, the smallest number by -1, for `rem` as for `div`, `bounds`, and
+  `checked_convert`.
+- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 wraps in the wrapping form. The
+  reason a stop gives for it is `Why::Overflow`, the same as for an addition, which a release build doesn't stop at.
+- A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
 - **A bounds check is an operation of its own,** and a place's index is taken as checked. Where the compiler proves an
   index, it leaves the `bounds` out. A constant index past the end of a fixed array is refused: that proof is wrong.
 - Later, on `Op::Binary`, which has two bytes free: a flag that a float operation may be reordered. Fused multiply-add will be

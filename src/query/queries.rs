@@ -266,11 +266,12 @@ impl Query for Signature {
     }
 }
 
-/// The result of a stage that doesn't exist yet: a hash of its input, so that it changes exactly when
-/// its input does. Code generation replaces it (#6).
+/// The result of a query that only tests ask (probe.rs): a hash of what it read.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stage(pub ContentHash);
+pub(crate) struct Stage(pub(crate) ContentHash);
 
+#[cfg(test)]
 impl Value for Stage {
     fn same(&self, old: &Self) -> bool {
         self == old
@@ -281,6 +282,7 @@ impl Value for Stage {
     }
 }
 
+#[cfg(test)]
 impl Persist for Stage {
     fn write(&self, _: &Db, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.0);
@@ -289,10 +291,6 @@ impl Persist for Stage {
     fn read(_: &Db, bytes: &[u8]) -> Option<Self> {
         Some(Stage(ContentHash(bytes.try_into().ok()?)))
     }
-}
-
-fn stage(name: &'static str, input: ContentHash) -> Stage {
-    Stage(StableHasher::new(name).write_hash(input).finish())
 }
 
 /// What each name in a definition means. Reads its form and the names it uses, whether they are found or not.
@@ -355,18 +353,6 @@ impl Query for BorrowCheck {
     fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Checked, Cycle> {
         let checked = cx.get::<TypeCheck>(def)?;
         borrow::check(checked, &mut Borrows(cx, def))
-    }
-}
-
-/// Placeholder: reads the type check. Not stored: its name will need the target (docs/query.md).
-pub(super) struct Codegen;
-
-impl Query for Codegen {
-    type Key = DefId;
-    const KIND: QueryKind = QueryKind::Codegen;
-
-    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Stage, Cycle> {
-        Ok(stage("codegen", cx.get::<TypeCheck>(def)?.fingerprint(cx.db())))
     }
 }
 

@@ -2,6 +2,7 @@
 
 pub mod artifact;
 mod borrow;
+pub mod cache;
 pub mod check;
 pub mod cli;
 pub mod codegen;

@@ -12,17 +12,21 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::build_id::{BuildId, NoBuildId};
+use super::codegen::{self, Codegen, Generated};
 use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
 use super::names::Names;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{BorrowCheck, Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, Stage, TypeCheck};
+#[cfg(test)]
+use super::queries::Stage;
+use super::queries::{BorrowCheck, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
+use crate::artifact::{ArtifactError, Artifacts, SymbolId};
 use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
 use crate::lower::Lowered;
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
@@ -72,7 +76,7 @@ pub enum QueryKind {
     BorrowCheck,
     /// Its MIR, if nothing is wrong with it.
     Mir,
-    /// Placeholder until code generation exists (#6).
+    /// Its machine code, if it has MIR.
     Codegen,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
     #[cfg(test)]
@@ -235,7 +239,7 @@ fn text_hash(text: Option<&Text>) -> ContentHash {
 
 /// A result to name with [`View::content_key`]. These are the front end's: named by what they read and
 /// nothing else, so every target shares them. An artifact will be a variant of its own that can't be
-/// made without its back end, instance and target (docs/query.md); until then `codegen` has no name.
+/// made without its back end, instance and target (docs/query.md); until then only this crate names `codegen`'s.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKey {
@@ -780,8 +784,14 @@ impl<'db> View<'db> {
         self.get::<Mir>(def)
     }
 
-    pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
+    /// Its machine code for [`CODE_TARGET`](super::CODE_TARGET), or why it has none (docs/codegen.md).
+    pub fn codegen(self, def: DefId) -> Result<&'db Generated, Cycle> {
         self.get::<Codegen>(def)
+    }
+
+    /// Gives a definition's symbol in a store of artifacts, as its code names it.
+    pub fn symbol(self, store: &mut Artifacts, def: DefId) -> Result<SymbolId, ArtifactError> {
+        codegen::symbol(self.0, store, def)
     }
 
     /// Where a node of a definition's tree is in its file now. A result made from the definition's
@@ -843,6 +853,16 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             let _ = cx.get::<Mir>(def);
+        });
+        defs.len()
+    }
+
+    /// Makes the code of every function of every file that has no error, on [`Db::set_threads`] threads. Returns how
+    /// many definitions there are.
+    pub fn generate(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            let _ = cx.get::<Codegen>(def);
         });
         defs.len()
     }

@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use super::LinkError;
-use crate::artifact::{ArtifactId, Artifacts, NameIndex, Origin, SymbolId};
+use crate::artifact::{ArtifactId, Artifacts, NameIndex, Origin, SymbolId, readable};
 use crate::target::Target;
 
 const LARGE: LinkError = LinkError::TooLarge;
@@ -115,6 +115,7 @@ impl<'a> Stores<'a> {
         self.found_in.len()
     }
 
+    /// The name as a store holds it: an import's may have its library.
     pub(super) fn name(&self, i: u32) -> Option<&'a [u8]> {
         self.found_in.get(i as usize).and_then(|(store, local)| store.symbols().name(*local))
     }
@@ -125,7 +126,7 @@ impl<'a> Stores<'a> {
 
     /// The name, for an error.
     pub(super) fn text(&self, i: u32) -> String {
-        String::from_utf8_lossy(self.name(i).unwrap_or(b"?")).into_owned()
+        readable(self.name(i).unwrap_or(b"?"))
     }
 
     /// Pairs of symbols that have one name, one of them the system's. Both can't be in one file.
