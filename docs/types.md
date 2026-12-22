@@ -78,8 +78,9 @@ Each rule below is marked:
      name may be meant to be the variable; nor, when the body ends without its value, of one that has the type of it.
 10. **Length.** `items.len()` is the length of an array or a slice, also through a reference. It is an `i64`:
     *settled 2026-12-21.* `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer than the
-    largest `i64`, since memory isn't. It borrows what it is called on, as `&items` does. *Proposed.* `items.len`
-    alone is an error, with the fix. *Refusal.*
+    largest `i64`, since memory isn't. It reads the length and nothing else, so it can be called while an element is
+    borrowed ([borrow.md](borrow.md), rule 6). *Settled 2026-12-22.* `items.len` alone is an error, with the fix.
+    *Refusal.*
 11. **Copies.** Structs and arrays of simple data up to 64 bytes copy by themselves; larger ones are borrowed, moved, or
     copied on purpose with `x.copy()`. *Settled 2026-12-21; that arrays have the same limit is ours, and what copies by
     itself is for the borrow checker to say.* `copy()` is a method of every number, `bool`, struct and array, small ones

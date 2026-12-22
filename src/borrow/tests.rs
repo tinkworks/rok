@@ -136,7 +136,7 @@ fn references_may_trade_places() {
         // Each of the two is the other's here on one way.
         ("let mut x = a; let mut y = b; if c { y = x; } x[0] = 1; y[0] = 1;".into(), &["R0306 x[0]"]),
         ("let mut x = a; let mut y = b; while c { x[0] = 1; y[0] = 1; y = x; }".into(), &["R0306 x[0]"]),
-        ("let mut x = a; let mut y = b; while c { row(x, y); let t = x; x = y; y = x; t[0] = 1; }".into(), &["R0306 x", "R0306 x"]),
+        ("let mut x = a; let mut y = b; while c { row(x, y); let t = x; x = y; y = x; t[0] = 1; }".into(), &["R0306 x"]),
         // What they refer to is still theirs alone.
         (
             "let mut p = [1]; let mut x: &mut [i64] = &mut p; let mut y = b; while c { let t = x; x = y; y = t; p[0] = 1; }".into(),
@@ -299,6 +299,176 @@ fn copy_and_len_take_nothing_away() {
         ("let x: [i64; 2]; print_i64(x.len());", &["R0303 x"]),
     ] {
         assert_eq!(body("", text), want, "{text}");
+    }
+}
+
+/// Rule 6 of docs/borrow.md: a `&mut` that is an argument excludes other uses from when the call begins.
+#[test]
+fn arguments_may_read_what_the_call_changes() {
+    let params = "c: bool, p: &mut P, mut r: &mut i64, other: &mut i64, xs: &mut [i64]";
+    for (text, want) in [
+        // A variable, a field, an element, and what a `&mut` refers to.
+        ("let mut x = 1; put(&mut x, x);", &NONE[..]),
+        ("let mut x = 1; put(&mut x, x * 2 + get(&x));", &NONE),
+        ("let mut q = *p; put(&mut q.a, q.a + q.b + q.c[0]); all(&mut q, q, q.a);", &NONE),
+        ("put(r, *r); put(&mut *r, *r); put(&mut p.a, p.a + p.c[1]); all(p, *p, p.b); all(p, p.copy(), get(&p.a));", &NONE),
+        ("fill(xs, xs.len(), xs[0]); put(&mut xs[xs.len() - 1], xs[0]); fill(&mut p.c, p.c.len(), p.c[1]);", &NONE),
+        // Nested, in branches, and on the way out.
+        ("put(r, bump(other, *r)); put(r, if c && *r > 1 { *r } else { 2 });", &NONE),
+        ("put(r, { let s = &*r; let t = s; *t + *s });", &NONE),
+        ("put(r, { let mut i = 0; while i < *r { i += *r; } i });", &NONE),
+        ("while c { put(r, if *r > 1 { break } else { *r }); put(r, if *r > 1 { continue } else { *r }); }", &NONE),
+        ("put(r, if *r > 1 { return; } else { *r }); *r = 1;", &NONE),
+        ("let s = &*r; put(r, *s);", &NONE),
+        // What is read may not be kept until the call or after it.
+        ("let mut x = 1; mix(&mut x, &x);", &["R0306 &x"]),
+        ("mix(r, r);", &["R0306 r"]),
+        ("mix(&mut p.a, part(p));", &["R0306 p"]),
+        ("mix(&mut p.a, &p.b);", &NONE),
+        ("let mut s = &*r; put(r, { s = &*r; 1 }); print_i64(*s);", &["R0306 r"]),
+        ("let s = &*r; put(r, 1); print_i64(*s);", &["R0306 r"]),
+        ("let s = &*r; put(r, *s); print_i64(*s);", &["R0306 r"]),
+        // A change inside a change, whatever makes it.
+        ("put(r, bump(r, 1) * 2);", &["R0306 r"]),
+        ("let mut x = 1; put(&mut x, bump(&mut x, 1) * 2);", &["R0306 &mut x"]),
+        ("let mut x = 1; put(&mut x, { x = 2; x });", &["R0306 x"]),
+        ("let mut x = 1; put(&mut x, { x += 2; x });", &["R0306 x"]),
+        ("let mut x = 1; put(&mut x, { let y = &mut x; *y = 1; 1 });", &["R0306 &mut x"]),
+        ("put(r, if c { *r = 1; 1 } else { 2 });", &["R0306 *r"]),
+        ("if c && bump(r, bump(r, 1)) > 1 { }", &["R0306 r"]),
+        ("while bump(r, bump(r, 1)) > 1 { }", &["R0306 r"]),
+        ("two(&mut p.a, &mut p.a); two(&mut p.a, &mut p.b); pair(r, 1, r, *r);", &["R0306 &mut p.a", "R0306 r"]),
+        ("let mut o = big(1); put(&mut o.h, eat(o));", &["R0306 o"]),
+        // Only the way that the reference was borrowed can still read.
+        ("let mut x = 1; let s = &mut x; put(s, x);", &["R0306 x"]),
+        ("let mut x = 1; let s = &mut x; put(&mut x, *s);", &["R0306 &mut x"]),
+        ("let s = &mut *r; put(s, *r);", &["R0306 *r"]),
+        ("put(at(xs, 0), xs[0]);", &["R0306 xs[0]"]),
+        ("put(&mut *at(xs, 0), xs[0]);", &["R0306 xs[0]"]),
+        ("put(if c { r } else { other }, *r);", &["R0306 *r"]),
+        // Another reference in the variable: what it was before is still what the call changes.
+        ("put(r, { r = other; *r });", &NONE),
+        ("put(r, { r = other; 1 }); *r = 1;", &NONE),
+        ("put(r, { if c { r = other; } *r });", &NONE),
+        ("let s = &*r; put(r, { r = other; 1 }); print_i64(*s);", &["R0306 r"]),
+        ("let s = &*r; put(r, { if c { r = other; } 1 }); print_i64(*s);", &["R0306 r"]),
+        ("let mut s = &*other; put(r, { s = &*r; r = other; 1 }); print_i64(*s);", &["R0306 r"]),
+    ] {
+        let mut db = db(&format!(
+            "{COMMON} fn at(xs: &mut [i64], i: i64) -> &mut i64 {{ &mut xs[i] }} fn f({params}) {{ {} }}",
+            text.replace("all(", "let _ = all(").replace("fill(", "let _ = fill(").replace("pair(", "let _ = pair(")
+        ));
+        assert_eq!(errors(db.sync(), "f"), want, "{text}");
+    }
+}
+
+/// `x.len()` reads what is in no element, and only that.
+#[test]
+fn a_length_can_be_read_while_an_element_is_borrowed() {
+    for (text, want) in [
+        ("let r = &mut a[0]; *r = a.len(); *r += 1;", &NONE[..]),
+        ("let r = &mut xs[0]; while xs.len() > *r { *r += 1; }", &NONE),
+        ("let r = &mut p.c[1]; *r = p.c.len(); *r += 1;", &NONE),
+        ("let r = &mut ps[0].c[1]; *r = ps.len() + ps[1].c.len(); *r += 1;", &NONE),
+        ("two(&mut xs[0], &mut p.c[xs.len() - 1]);", &NONE),
+        // All of it is borrowed, or could be by what is known.
+        ("let r = &mut a; let n = a.len(); r[0] = n;", &["R0306 a"]),
+        ("let r = &mut *xs; let n = xs.len(); r[0] = n;", &["R0306 xs"]),
+        ("let r = &mut *p; let n = p.c.len(); r.a = n;", &["R0306 p.c"]),
+        ("let r = &mut ps[0]; let n = ps[1].c.len(); r.a = n;", &["R0306 ps[1].c"]),
+        ("let r = at(xs, 0); *r = xs.len(); *r += 1;", &["R0306 xs"]),
+        // Nothing but the length, and `copy()` is no length.
+        ("let r = &mut a[0]; let b = a.copy(); *r = b[0];", &["R0306 a"]),
+        ("let r = &mut a[0]; let b = &a; *r = b.len();", &["R0306 &a"]),
+        ("let r = &mut xs[0]; *r = count(xs); *r += 1;", &["R0306 xs"]),
+        // It needs a value, and a reference that is still good.
+        ("let b = [1; 9]; let c = b; print_i64(b.len() + c[0]);", &["R0304 b"]),
+        ("let r: &[i64] = &a; a[0] = 1; print_i64(r.len());", &["R0306 a[0]"]),
+        ("let r = &mut a[{ a = [1, 2]; a.len() - 1 }]; *r = a.len(); *r = 1;", &NONE),
+    ] {
+        let mut db = db(&format!(
+            "{COMMON} fn at(xs: &mut [i64], i: i64) -> &mut i64 {{ &mut xs[i] }} fn count(xs: &[i64]) -> i64 {{ xs.len() }}
+             fn f(xs: &mut [i64], p: &mut P, ps: &mut [P]) {{ let mut a = [1, 2]; {text} print_i64(a[0]); }}"
+        ));
+        assert_eq!(errors(db.sync(), "f"), want, "{text}");
+    }
+}
+
+/// The text after every fix that the errors offer, one after the other, and the errors that are left.
+fn fixed(text: &str) -> (String, usize) {
+    let mut text = text.to_string();
+    for _ in 0..10 {
+        let mut db = Db::new();
+        db.set_source("a.rok", text.clone()).unwrap();
+        let view = db.sync();
+        let defs = view.items(view.files()[0]).defs.iter();
+        let all = |d| view.type_check(d).unwrap().diagnostics.iter().chain(&view.borrow_check(d).unwrap().diagnostics);
+        let shown: Vec<_> = defs.flat_map(|&d| all(d).map(move |e| view.show(d, e).unwrap())).collect();
+        let Some(fix) = shown.iter().find_map(|s| s.fix.clone()) else { return (text, shown.len()) };
+        for e in fix.edits.iter().rev() {
+            text.replace_range(e.span.start as usize..e.span.end as usize, &e.message);
+        }
+    }
+    panic!("it never ends: {text}")
+}
+
+#[test]
+fn a_change_inside_a_change_is_fixed_with_two_lines() {
+    let common = "struct P { a: i64, b: i64 }
+fn put(x: &mut i64, v: i64) { *x = v; }
+fn bump(x: &mut i64, v: i64) -> i64 { *x += v; *x }
+fn add(p: &mut P, n: u64) -> u64 { p.a += i64(n); n }
+fn three(a: i64, x: &mut i64, v: i64) -> i64 { *x = v; a }
+fn all(x: &mut i64, p: P) { *x = p.a; }
+fn made(x: &mut i64) -> P { *x = 1; P { a: 1, b: 2 } }
+";
+    let whole = |body: &str| {
+        format!("{common}fn main() {{\n    let mut s = 1;\n    let mut p = P {{ a: 1, b: 2 }};\n{body}    print_i64(s + p.a + p.b);\n}}\n")
+    };
+    for (body, want) in [
+        ("    put(&mut s, bump(&mut s, 1) * 2);\n", "    let value = bump(&mut s, 1) * 2;\n    put(&mut s, value);\n"),
+        ("    let n = 3; put(&mut s, bump(&mut s, n));\n", "    let n = 3; let value = bump(&mut s, n); put(&mut s, value);\n"),
+        ("    let r = &mut s;\n    put(r, bump(r, 1));\n", "    let r = &mut s;\n    let value = bump(r, 1);\n    put(r, value);\n"),
+        // Its type is said where the function's parameter said it.
+        ("    let _ = add(&mut p, { p.a = 2; 3 });\n", "    let value: u64 = { p.a = 2; 3 };\n    let _ = add(&mut p, value);\n"),
+        ("    all(&mut s, made(&mut s));\n", "    let value: P = made(&mut s);\n    all(&mut s, value);\n"),
+        // A comment that says `value` takes no name, and a variable does.
+        ("    put(&mut s, bump(&mut s, 1)); // value\n", "    let value = bump(&mut s, 1);\n    put(&mut s, value); // value\n"),
+        (
+            "    let value = 2;\n    put(&mut s, bump(&mut s, value));\n",
+            "    let value = 2;\n    let value2 = bump(&mut s, value);\n    put(&mut s, value2);\n",
+        ),
+        // From the inside out.
+        (
+            "    put(&mut s, bump(&mut s, bump(&mut s, 1)));\n",
+            "    let value = bump(&mut s, 1);\n    let value2 = bump(&mut s, value);\n    put(&mut s, value2);\n",
+        ),
+        (
+            "    p.b = 1 + bump(&mut p.a, bump(&mut p.a, 1));\n",
+            "    let value = bump(&mut p.a, 1);\n    p.b = 1 + bump(&mut p.a, value);\n",
+        ),
+        (
+            "    if bump(&mut s, bump(&mut s, 1)) > 1 {\n        s = 1;\n    }\n",
+            "    let value = bump(&mut s, 1);\n    if bump(&mut s, value) > 1 {\n        s = 1;\n    }\n",
+        ),
+    ] {
+        assert_eq!(fixed(&whole(body)), (whole(want), 0));
+    }
+    // Nothing is offered where the argument would run earlier than something that could notice, or not as often.
+    for body in [
+        "    let _ = three(s, &mut s, bump(&mut s, 1));\n",
+        "    let _ = three(bump(&mut p.a, 1), &mut s, bump(&mut s, 1));\n",
+        "    p.a = s + bump(&mut s, bump(&mut s, 1));\n",
+        "    p.a += bump(&mut p.a, bump(&mut p.a, 1));\n",
+        "    while bump(&mut s, bump(&mut s, 1)) < 9 {}\n",
+        "    if s > 1 && bump(&mut s, bump(&mut s, 1)) > 1 {}\n",
+        "    if s > 1 {} else if bump(&mut s, bump(&mut s, 1)) > 1 {}\n",
+        "    (put(&mut s, bump(&mut s, 1)));\n",
+        "    let mut xs = [1, 2]; let mut i = 0; put(&mut xs[i], { i = 1; xs[i] = 3; i });\n",
+        "    let mut t = 2; let mut r = &mut s; put(r, { *r = 1; r = &mut t; *r });\n",
+        "    let r = &mut s; put(r, { s = 2; 1 });\n",
+    ] {
+        assert_eq!(fixed(&whole(body)), (whole(body), 1), "{body}");
     }
 }
 
@@ -494,9 +664,28 @@ fn what_is_accepted_breaks_no_rule_when_it_runs_at_length() {
     judge(1_000_000..2_000_000);
 }
 
+/// Whether a call in it has an argument that is a `&mut`, and a later one that names the variable in that.
+fn reads_what_a_call_changes(body: &Body) -> bool {
+    let names = |e: ExprId| {
+        let (mut out, mut todo) = (Vec::new(), vec![e]);
+        while let Some(e) = todo.pop() {
+            let kind = body.expr(e).kind;
+            out.extend(if let ExprKind::Local(l) = kind { Some(l) } else { None });
+            body.parts(kind, |p| todo.push(p));
+        }
+        out
+    };
+    let changes = |&a: &ExprId| matches!(body.types.kind(body.expr(a).ty), TypeKind::Ref { mutable: true, .. });
+    body.exprs().iter().any(|e| {
+        let ExprKind::Call { args, .. } = e.kind else { return false };
+        let args = body.list(args);
+        args.iter().enumerate().any(|(i, a)| changes(a) && args[i + 1..].iter().any(|&b| names(b).iter().any(|l| names(*a).contains(l))))
+    })
+}
+
 fn judge(seeds: std::ops::Range<u64>) {
     const RUNS: u64 = 40;
-    let (mut accepted, mut refused, mut spared) = (0, 0, 0);
+    let (mut accepted, mut refused, mut spared, mut reads) = (0, 0, 0, 0);
     // By the error's code: how many functions with that one error alone broke a rule, and how many none.
     let mut alone: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut broke: BTreeMap<String, u32> = BTreeMap::new();
@@ -531,6 +720,7 @@ fn judge(seeds: std::ops::Range<u64>) {
             let errors = errors(view, name);
             let broken = (0..RUNS).find_map(|i| Machine::run(view, function(view, name), i));
             if errors.is_empty() {
+                reads += u32::from(reads_what_a_call_changes(view.type_check(function(view, name)).unwrap().body().unwrap()));
                 assert!(broken.is_none(), "seed {seed}, `{name}`: {broken:?}\n{text}");
                 accepted += 1;
                 continue;
@@ -551,12 +741,13 @@ fn judge(seeds: std::ops::Range<u64>) {
         }
     }
     println!("accepted {accepted}; refused {refused}, {spared} of which broke no rule in {RUNS} runs");
+    println!("{reads} of the accepted have a call with a `&mut` and a later argument that uses the same variable");
     println!("rules broken by refused functions: {broke:?}");
     println!("with one error alone, how many broke a rule and how many none: {alone:?}");
     println!("where a reference is weakened: {weak:?}");
     for place in ["root", "Let", "Assign", "Call", "Return", "of Block", "of If", "of Loop", "of Call", "of Ref", "of Local"] {
         assert!(weak.get(place).is_some_and(|&n| n > 10), "{place}: {weak:?}");
     }
-    assert!(accepted > 1000 && refused > 1000, "{accepted} {refused}");
+    assert!(accepted > 1000 && refused > 1000 && reads > 100, "{accepted} {refused} {reads}");
     assert!(broke.len() == 4 && broke.values().all(|&n| n > 10), "{broke:?}");
 }
