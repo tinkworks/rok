@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::{VERSION, private};
+use super::{VERSION, private, size};
 
 /// Something in a folder.
 pub(super) struct Found {
@@ -131,6 +131,10 @@ impl Files for Disk {
     }
 
     fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        // Beyond it the system would end the process (SIGXFSZ), not fail the write.
+        if size(bytes) > largest_file() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -158,6 +162,18 @@ impl Files for Disk {
     fn now(&self) -> SystemTime {
         SystemTime::now()
     }
+}
+
+/// The largest file this process may write, by its limit (`ulimit -f`), which is read anew each time: the process may
+/// change it.
+#[cfg(unix)]
+pub(super) fn largest_file() -> u64 {
+    rustix::process::getrlimit(rustix::process::Resource::Fsize).current.unwrap_or(u64::MAX)
+}
+
+#[cfg(not(unix))]
+pub(super) fn largest_file() -> u64 {
+    u64::MAX
 }
 
 /// Makes a folder and those it is in, each for this user only. Fine if it is there.

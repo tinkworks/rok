@@ -94,7 +94,9 @@ impl Cache {
     /// another user could read or change what is in it. A sweep keeps all packs together under `cap` bytes.
     pub fn open(root: &Path, compiler: Compiler, cap: u64) -> Result<Self, Refused> {
         let all = private::prepare(root, VERSION)?;
-        let limits = Limits { cap, small: 64 << 10, pack: 64 << 20, pending: 16 << 20, held: 64 };
+        // Half the largest file the process may write leaves room for a pack's index, which grows with its rows.
+        let pack = (64 << 20).min(files::largest_file() / 2);
+        let limits = Limits { cap, small: 64 << 10, pack, pending: 16 << 20, held: 64 };
         let disk = Disk { root: root.into(), all: all.clone() };
         Ok(Self::with(Arc::new(disk), all, compiler, limits))
     }

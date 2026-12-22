@@ -224,6 +224,487 @@ fn a_folder_that_was_made_anew_during_a_run_is_checked_again() {
     assert_eq!(files(&root).len(), 0);
 }
 
+mod processes {
+    //! Processes of their own on one cache, as worktrees that build at once have: each is this test program, started
+    //! with `worker`. Those here take seconds; `stress` runs for as long as it is told, with its seed printed.
+
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use rok::cache::{Cache, Compiler, DEFAULT_CAP};
+    use rok::check::Checked;
+    use rok::query::{ContentHash, Db, Store as _, hash_str};
+
+    use super::{files, scratch};
+
+    /// In the folder that holds a cache of these tests, so that a worker is never pointed at a real one.
+    const MADE_HERE: &str = "made-by-rok-cache-tests";
+    /// How long a worker may say nothing: generous, as a loaded machine is slow.
+    const LIMIT: Duration = Duration::from_mins(1);
+    const HOUR: Duration = Duration::from_hours(1);
+
+    /// `SplitMix64`.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    fn name(n: u64) -> ContentHash {
+        hash_str(&format!("process {n}"))
+    }
+
+    /// The one right result under a name, as the engine's are: every tenth is too large for its pack to be read whole.
+    fn entry(n: u64) -> Vec<u8> {
+        format!("{n}:").into_bytes().repeat(if n.is_multiple_of(10) { 5000 } else { usize::try_from(1 + n % 7).unwrap() })
+    }
+
+    /// A worktree's sources: most are the same in all, a few differ, and one has an error in some.
+    fn sources(worktree: u64) -> Vec<(String, String)> {
+        let shared: Vec<String> = (0..40).map(|i| format!("fn f{i}(a: i64) -> i64 {{ a * {i} + {} }}\n", (i + 3) % 40)).collect();
+        let own: Vec<String> = (0..5).map(|i| format!("fn g{i}(a: i64) -> i64 {{ f{i}(a) + {} }}\n", worktree % 3)).collect();
+        let mut own = own.concat();
+        if worktree % 3 == 2 {
+            own.push_str("fn wrong() -> i64 {\n    f1(true)\n}\n");
+        }
+        vec![("src/main.rok".into(), shared.concat()), (format!("src/w{}.rok", worktree % 3), own)]
+    }
+
+    fn checked(sources: &[(String, String)], cache: Option<Arc<Cache>>) -> Vec<Checked> {
+        let mut db = Db::new();
+        db.set_threads(2);
+        if let Some(cache) = cache {
+            db.set_store(cache);
+        }
+        for (path, text) in sources {
+            db.set_source(path, text.clone()).unwrap();
+        }
+        let view = db.sync();
+        view.check();
+        let defs = view.files().iter().flat_map(|&f| view.items(f).defs.iter().copied());
+        defs.map(|d| view.type_check(d).unwrap().clone()).collect()
+    }
+
+    /// Sets a file's time of last change back by two hours, as if a run had left it long ago.
+    fn age(path: &Path) {
+        let then = SystemTime::now() - HOUR * 2;
+        fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_modified(then)).unwrap();
+    }
+
+    fn var(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+
+    fn number(name: &str) -> Option<u64> {
+        var(name).map(|v| v.parse().unwrap_or_else(|_| panic!("{name} is no number: {v}")))
+    }
+
+    /// Not a test of its own: the process that the others start. It opens the cache, says `ready`, and once its input
+    /// ends gets or puts every result its worktree wants, checks its sources with and without the cache, and flushes.
+    /// It says what it wrote, and fails on a wrong result.
+    #[test]
+    #[ignore = "started by other tests"]
+    fn worker() {
+        let root = PathBuf::from(var("ROK_TEST_CACHE").expect("ROK_TEST_CACHE: this is started by another test"));
+        assert!(root.parent().is_some_and(|p| p.join(MADE_HERE).is_file()), "{} isn't a folder of these tests", root.display());
+        let (seed, worktree) = (number("ROK_TEST_SEED").unwrap_or(0), number("ROK_TEST_WORKTREE").unwrap_or(0));
+        #[cfg(unix)]
+        if let Some(limit) = number("ROK_TEST_FILE_LIMIT") {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+            setrlimit(Resource::Fsize, Rlimit { current: Some(limit), maximum: getrlimit(Resource::Fsize).maximum }).unwrap();
+        }
+        let say = |what: &str| println!("rok-worker: {what}");
+        let cache = Arc::new(Cache::open(&root, Compiler::named("test"), number("ROK_TEST_CAP").unwrap_or(DEFAULT_CAP)).unwrap());
+        say("ready");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+
+        let mut rng = Rng(seed);
+        let from = worktree * 100;
+        let wants: Vec<u64> = (from..from + 300).chain((0..20).map(|_| rng.below(1000))).collect();
+        let mut put = BTreeSet::new();
+        for (i, &n) in wants.iter().enumerate() {
+            if i % 40 == 0 {
+                say("step");
+            }
+            if let Some(got) = cache.get(name(n)) {
+                assert!(got == entry(n), "{n} is wrong: {} bytes", got.len());
+            } else {
+                cache.put(name(n), &entry(n));
+                put.insert(n);
+            }
+        }
+        let sources = sources(worktree);
+        assert!(checked(&sources, Some(cache.clone())) == checked(&sources, None), "the cache changed what a check says");
+        if var("ROK_TEST_SWEEP").is_some() {
+            // Due now.
+            let mark = fs::read_dir(&root).unwrap().map(|e| e.unwrap().path().join("swept")).find(|p| p.is_file());
+            if let Some(mark) = mark {
+                age(&mark);
+            }
+        }
+        say("flushing");
+        match cache.flush() {
+            Ok(()) => say(&format!("flushed {}", put.iter().map(u64::to_string).collect::<Vec<_>>().join(","))),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => say(&format!("full: {e}")),
+            Err(e) => say(&format!("not written: {e}")),
+        }
+    }
+
+    /// A worker that is killed and waited for however its test ends.
+    struct Running {
+        child: Child,
+        go: Option<ChildStdin>,
+        lines: Receiver<String>,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// What a worker said within a time.
+    enum Said {
+        Line(String),
+        Ended,
+        Nothing,
+    }
+
+    /// How a worker ended.
+    #[derive(Debug, Default)]
+    struct Done {
+        /// What it put, if it says its flush wrote it.
+        flushed: Option<Vec<u64>>,
+        /// Why its flush failed.
+        failed: Option<String>,
+        /// That it ended well, and wasn't killed.
+        ok: bool,
+    }
+
+    impl Running {
+        fn start(root: &Path, vars: &[(&str, String)]) -> Running {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture", "processes::worker"])
+                .env("ROK_TEST_CACHE", root)
+                .envs(vars.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let out = child.stdout.take().unwrap();
+            let (send, lines) = channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(said) = line.strip_prefix("rok-worker: ")
+                        && send.send(said.to_string()).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let go = child.stdin.take();
+            let running = Running { child, go, lines };
+            assert_eq!(running.next().as_deref(), Some("ready"));
+            running
+        }
+
+        /// What it says next; `None` once it ended.
+        fn next(&self) -> Option<String> {
+            match self.next_within(LIMIT) {
+                Said::Line(line) => Some(line),
+                Said::Ended => None,
+                Said::Nothing => panic!("a worker said nothing for {LIMIT:?}"),
+            }
+        }
+
+        fn next_within(&self, limit: Duration) -> Said {
+            match self.lines.recv_timeout(limit) {
+                Ok(line) => Said::Line(line),
+                Err(RecvTimeoutError::Disconnected) => Said::Ended,
+                Err(RecvTimeoutError::Timeout) => Said::Nothing,
+            }
+        }
+
+        fn go(&mut self) {
+            let mut go = self.go.take().unwrap();
+            go.write_all(b"go\n").unwrap();
+        }
+
+        /// Waits for it to end, or kills it after so many lines, `None` for never: `delay` later, or at its next line if
+        /// that comes first.
+        fn finish(mut self, kill_after: Option<usize>, delay: Duration) -> Done {
+            let mut done = Done::default();
+            let mut seen = 0;
+            let mut kill_at: Option<Instant> = None;
+            loop {
+                let line = match kill_at {
+                    None => self.next(),
+                    Some(at) => match self.next_within(at.saturating_duration_since(Instant::now())) {
+                        Said::Line(line) => Some(line),
+                        Said::Ended => None,
+                        // The moment came first.
+                        Said::Nothing => Some(String::new()),
+                    },
+                };
+                if kill_at.take().is_some() {
+                    // It may have ended already.
+                    let _ = self.child.kill();
+                }
+                let Some(line) = line else { break };
+                if let Some(names) = line.strip_prefix("flushed ") {
+                    done.flushed = Some(names.split(',').filter(|n| !n.is_empty()).map(|n| n.parse().unwrap()).collect());
+                } else if line.starts_with("full: ") || line.starts_with("not written: ") {
+                    done.failed = Some(line);
+                }
+                seen += 1;
+                if kill_after == Some(seen) {
+                    kill_at = Some(Instant::now() + delay);
+                }
+            }
+            // Its output ended: it is ending, or was killed.
+            done.ok = self.child.wait().unwrap().success();
+            done
+        }
+    }
+
+    /// A worker's environment.
+    type Vars = Vec<(&'static str, String)>;
+
+    /// Starts workers, lets them go at once, and waits for all, killing each after the lines it says.
+    fn round(root: &Path, jobs: Vec<(Vars, Option<usize>)>) -> Vec<Done> {
+        round_with_delays(root, jobs.into_iter().map(|(vars, kill)| (vars, kill, Duration::ZERO)).collect())
+    }
+
+    /// [`round`], each killed only after its delay too.
+    fn round_with_delays(root: &Path, jobs: Vec<(Vars, Option<usize>, Duration)>) -> Vec<Done> {
+        let mut started: Vec<_> = jobs.iter().map(|(vars, _, _)| Running::start(root, vars)).collect();
+        started.iter_mut().for_each(Running::go);
+        let ends = jobs.iter().map(|j| (j.1, j.2));
+        std::thread::scope(|scope| {
+            let waits: Vec<_> =
+                started.into_iter().zip(ends).map(|(w, (kill, delay))| scope.spawn(move || w.finish(kill, delay))).collect();
+            waits.into_iter().map(|w| w.join().unwrap()).collect()
+        })
+    }
+
+    fn job(seed: u64, worktree: u64) -> Vars {
+        vec![("ROK_TEST_SEED", seed.to_string()), ("ROK_TEST_WORKTREE", worktree.to_string())]
+    }
+
+    /// A folder for a cache of these tests.
+    fn folder(name: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(name);
+        fs::write(dir.join(MADE_HERE), "").unwrap();
+        let root = dir.join("rok");
+        (dir, root)
+    }
+
+    /// Whether a new process finds each of these, and right.
+    fn missing(root: &Path, written: &BTreeSet<u64>) -> Vec<u64> {
+        let cache = Cache::open(root, Compiler::named("test"), DEFAULT_CAP).unwrap();
+        written.iter().copied().filter(|&n| cache.get(name(n)) != Some(entry(n))).collect()
+    }
+
+    fn temporary(root: &Path) -> Vec<PathBuf> {
+        files(root).into_iter().filter(|f| f.extension().is_some_and(|e| e == "tmp")).collect()
+    }
+
+    #[test]
+    fn processes_at_once_find_right_results_and_lose_none() {
+        let (_dir, root) = folder("processes");
+        let mut written = BTreeSet::new();
+        for r in 0..3 {
+            for done in round(&root, (0..8).map(|i| (job(r * 8 + i, i % 3), None)).collect()) {
+                assert!(done.ok && done.failed.is_none(), "{done:?}");
+                written.extend(done.flushed.unwrap());
+            }
+        }
+        assert!(written.len() > 500, "{}", written.len());
+        assert_eq!(missing(&root, &written), [0; 0]);
+        assert_eq!(temporary(&root), Vec::<PathBuf>::new());
+    }
+
+    /// Workers killed at any of their steps: the next ones find right results, nothing written goes missing, and what
+    /// was being written goes once it is an hour old.
+    #[test]
+    fn killed_processes_harm_nothing_and_their_leftovers_go() {
+        let (_dir, root) = folder("killed");
+        let mut rng = Rng(7);
+        let mut written = BTreeSet::new();
+        let mut killed = 0;
+        for r in 0..4 {
+            // Lines: ready is read at the start; then 9 steps, flushing and flushed.
+            let jobs = (0..6).map(|i| (job(r * 6 + i, i % 4), (i % 3 != 0).then(|| 1 + usize::try_from(rng.below(11)).unwrap())));
+            for done in round(&root, jobs.collect()) {
+                killed += usize::from(!done.ok);
+                assert!(done.failed.is_none(), "{done:?}");
+                written.extend(done.flushed.into_iter().flatten());
+            }
+        }
+        assert!(killed > 8, "{killed}");
+        assert_eq!(missing(&root, &written), [0; 0]);
+
+        // One that is being written now stays, one from an hour ago goes, with the next sweep.
+        let folder = fs::read_dir(root.join("v1")).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+        let (fresh, old) = (folder.join("4000000000-0.tmp"), folder.join("4000000001-0.tmp"));
+        fs::write(&fresh, "half").unwrap();
+        fs::write(&old, "half").unwrap();
+        temporary(&root).iter().filter(|t| **t != fresh).for_each(|t| age(t));
+        // Results nobody has written: only a run that writes, or is the first in an hour to use a pack, sweeps.
+        let done = round(&root, vec![([job(99, 20), vec![("ROK_TEST_SWEEP", "1".into())]].concat(), None)]);
+        assert!(done[0].ok && done[0].flushed.is_some(), "{done:?}");
+        assert_eq!(temporary(&root), [fresh]);
+        assert_eq!(missing(&root, &written), [0; 0], "a sweep under the cap removes no pack");
+    }
+
+    /// Past the limit `ulimit -f` sets, a write would end the process. It writes smaller packs instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_limit_on_the_size_of_files_ends_no_run() {
+        let (_dir, root) = folder("file-limit");
+        let limit = 64 << 10;
+        let done = round(&root, vec![([job(1, 0), vec![("ROK_TEST_FILE_LIMIT", limit.to_string())]].concat(), None)]);
+        assert!(done[0].ok, "{done:?}");
+        let written = done[0].flushed.clone().unwrap().into_iter().collect();
+        assert_eq!(missing(&root, &written), [0; 0]);
+        assert!(files(&root).iter().all(|f| fs::metadata(f).unwrap().len() <= limit));
+    }
+
+    /// The cache's folder is removed while workers run, as a cleaner may: they make it again, and what they wrote is found.
+    #[test]
+    fn a_folder_removed_while_processes_run_is_made_again() {
+        let (_dir, root) = folder("vanished");
+        let mut started: Vec<_> = (0..4).map(|i| Running::start(&root, &job(i, i))).collect();
+        fs::remove_dir_all(&root).unwrap();
+        started.iter_mut().for_each(Running::go);
+        let mut written = BTreeSet::new();
+        for done in started.into_iter().map(|w| w.finish(None, Duration::ZERO)) {
+            assert!(done.ok, "{done:?}");
+            written.extend(done.flushed.unwrap());
+        }
+        assert_eq!(missing(&root, &written), [0; 0]);
+    }
+
+    /// A folder this user can't write in: right results, an error from the flush, and nothing left in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_gives_right_results_and_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, root) = folder("read-only");
+        let first = round(&root, vec![(job(1, 0), None)]);
+        assert!(first[0].ok && first[0].flushed.is_some(), "{first:?}");
+        let folder = fs::read_dir(root.join("v1")).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+        let before = files(&folder);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        // Root may write all the same.
+        let privileged = fs::write(folder.join("probe"), "").and_then(|()| fs::remove_file(folder.join("probe"))).is_ok();
+        let done = round(&root, vec![(job(2, 1), None)]);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(done[0].ok, "{done:?}");
+        if !privileged {
+            assert!(done[0].failed.as_ref().is_some_and(|f| f.contains("ermission denied")), "{done:?}");
+            assert_eq!(files(&folder), before);
+        }
+    }
+
+    /// `ROK_STRESS_SEED=<n> ROK_STRESS_ROUNDS=<n> ROK_STRESS_PROCESSES=<n> ROK_STRESS_DIR=<folder> cargo test --test cache --
+    /// --ignored --exact processes::stress --nocapture`: rounds of workers at once from six worktrees, some killed at
+    /// random moments, some with a small cap and a sweep due. The folder (by default one of the tests) gets a new folder of
+    /// its own, removed at the end; a small file system there gives a full disk.
+    #[test]
+    #[ignore = "a long run, by hand: see docs/cache.md"]
+    fn stress() {
+        let seed = number("ROK_STRESS_SEED").unwrap_or_else(|| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        let rounds = number("ROK_STRESS_ROUNDS").unwrap_or(20);
+        let processes = number("ROK_STRESS_PROCESSES").unwrap_or(16);
+        let base = var("ROK_STRESS_DIR").map_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).to_path_buf(), PathBuf::from);
+        println!("stress: seed {seed}, {rounds} rounds of {processes} processes, in {}", base.display());
+        let dir = base.join(format!("rok-cache-stress-{seed}"));
+        fs::create_dir(&dir).expect("a new folder for this seed");
+        fs::write(dir.join(MADE_HERE), "").unwrap();
+        let root = dir.join("rok");
+        let mut rng = Rng(seed);
+        let mut written = BTreeSet::new();
+        let (mut killed, mut flushed, mut full, mut failed, mut leftovers, mut swept, mut verified) = (0, 0, 0, 0, 0, 0, 0);
+        for r in 0..rounds {
+            // A quarter of the rounds have a worker with a small cap, whose sweep is due.
+            let mut sweeps = rng.below(4) == 0;
+            let sweeper = rng.below(processes);
+            let jobs: Vec<_> = (0..processes)
+                .map(|i| {
+                    let mut vars = job(seed ^ (r * 1000 + i), rng.below(6));
+                    if sweeps && i == sweeper {
+                        vars.push(("ROK_TEST_CAP", ((1 + rng.below(4)) << 20).to_string()));
+                        vars.push(("ROK_TEST_SWEEP", "1".into()));
+                    }
+                    let kill = (rng.below(3) == 0).then(|| 1 + usize::try_from(rng.below(10)).unwrap());
+                    (vars, kill, Duration::from_micros(rng.below(3000)))
+                })
+                .collect();
+            for done in round_with_delays(&root, jobs) {
+                killed += usize::from(!done.ok);
+                flushed += usize::from(done.flushed.is_some());
+                match &done.failed {
+                    Some(f) if f.starts_with("full: ") => {
+                        full += 1;
+                        sweeps = true;
+                    }
+                    Some(f) => {
+                        failed += 1;
+                        println!("stress: round {r}: {f}");
+                    }
+                    None => {}
+                }
+                written.extend(done.flushed.into_iter().flatten());
+            }
+            leftovers += temporary(&root).len();
+            if sweeps {
+                // Some may be gone, and rightly.
+                swept += 1;
+                written.clear();
+            } else {
+                let lost = missing(&root, &written);
+                assert!(lost.is_empty(), "seed {seed}, round {r}: lost {lost:?}");
+                verified += written.len();
+            }
+        }
+        // Then one run, an hour later, leaves no temporary file.
+        for t in temporary(&root) {
+            age(&t);
+        }
+        // It has results nobody wrote, so that it sweeps.
+        let done = round(&root, vec![([job(seed, 20), vec![("ROK_TEST_SWEEP", "1".into())]].concat(), None)]);
+        let left = temporary(&root);
+        println!(
+            "stress: seed {seed}: {} runs, {killed} killed, {flushed} wrote, {full} found the disk full, {failed} failed otherwise, \
+             {swept} rounds swept, {verified} results written found again, temporary files seen after a round {leftovers}, after the last {}; {} files, {} bytes",
+            rounds * processes,
+            left.len(),
+            files(&root).len(),
+            files(&root).iter().map(|f| fs::metadata(f).map_or(0, |m| m.len())).sum::<u64>(),
+        );
+        assert!(done[0].ok, "seed {seed}: {done:?}");
+        assert!(left.is_empty(), "seed {seed}: {left:?}");
+        if dir.join(MADE_HERE).is_file() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 /// Not a test of its own: the program that [`a_running_compiler_never_takes_another_builds_identity`] starts. It says who it is
 /// once its input ends.
 #[test]
@@ -307,11 +788,19 @@ fn a_running_compiler_never_takes_another_builds_identity() {
             fs::rename(at.join("v1"), at.join("old")).unwrap();
             fs::rename(at.join("v2"), at.join("v1")).unwrap();
         }),
+        // As cargo puts a new build in place: the old file's name is removed.
+        ("replaced", &|at| {
+            fs::remove_file(at.join("v1/rok")).unwrap();
+            fs::copy(at.join("v2/rok"), at.join("v1/rok")).unwrap();
+        }),
     ] {
         for (got, right) in said(by, switch).iter().zip(&right) {
-            // Linux still knows the file that runs.
             assert!(got == right || got.starts_with("none, "), "{by}: {got}, not {right}");
             assert!(!cfg!(target_os = "macos") || got.contains("another build is in its place"), "{by}: {got}");
+            // Linux knows the file that runs, by any name it has now, and that it has none once it was removed.
+            if cfg!(target_os = "linux") {
+                assert!(if by == "replaced" { got.starts_with("none, ") } else { got == right }, "{by}: {got}, not {right}");
+            }
         }
     }
 }
