@@ -5,9 +5,9 @@ fn f(x: i64) -> i64 {
 }
 
 fn g(x: i64) {
-    let y: i64 = if x > 0 { 1 };
-//                          ^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
-//                            - without an `else`, an `if` gives no value
-    let z = -9223372036854775809;
-//          ^^^^^^^^^^^^^^^^^^^^ R0209 `-9223372036854775809` doesn't fit `i64`, which goes from -9223372036854775808 to 9223372036854775807
+    let _y: i64 = if x > 0 { 1 };
+//                           ^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
+//                             - without an `else`, an `if` gives no value
+    let _z = -9223372036854775809;
+//           ^^^^^^^^^^^^^^^^^^^^ R0209 `-9223372036854775809` doesn't fit `i64`, which goes from -9223372036854775808 to 9223372036854775807
 }

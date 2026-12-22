@@ -59,7 +59,7 @@ fn f(n: i64, p: P, xs: &[i64]) {
     loop { break n; };
 //  ^^^^^^^^^^^^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
-    let k = {
+    let _k = {
         compute(3);
 //      ^^^^^^^^^^ R0220 what `compute` returns is never used: write `let _ = …` if that is meant
 //      + let _ =

@@ -1,8 +1,8 @@
-fn takes(n: u64) {}
-//       ------ the parameter is defined here
+fn takes(_n: u64) {}
+//       ------- the parameter is defined here
 
-fn shows(n: i64) {}
-//       ------ the parameter is defined here
+fn shows(_n: i64) {}
+//       ------- the parameter is defined here
 
 struct P {
     n: u64,
@@ -28,8 +28,8 @@ fn counter(n: u64, xs: &[i64]) -> u64 {
     let field = 2;
 //      ----- `field` is an `i64` because nothing here says otherwise: write `2u64` to make it a `u64`
 //              + 2u64
-    let p = P { n: field };
-//                 ^^^^^ R0201 expected `u64`, found `i64`
+    let _p = P { n: field };
+//                  ^^^^^ R0201 expected `u64`, found `i64`
     let last = 3;
 //      ---- `last` is an `i64` because nothing here says otherwise: write `3u64` to make it a `u64`
 //             + 3u64
@@ -47,13 +47,13 @@ fn lengths(n: u64, xs: &[i64]) {
     }
     takes(xs.len());
 //        ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
-    let long = xs.len() == n;
-//             -------- both sides must have one type
-//                         ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let _long = xs.len() == n;
+//              -------- both sides must have one type
+//                          ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
     let count = xs.len();
-    let more = count < n;
-//             ----- both sides must have one type
-//                     ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let _more = count < n;
+//              ----- both sides must have one type
+//                      ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
     let mut j = 0u64;
     while j < xs.len() {
 //        - both sides must have one type
@@ -66,28 +66,29 @@ fn lengths(n: u64, xs: &[i64]) {
 fn needed(n: u64, m: i64) {
     let a = 0;
     shows(a * 2);
-    let b = a == n;
-//          - both sides must have one type
-//               ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let _b = a == n;
+//           - both sides must have one type
+//                ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
     let mut c = 0;
     c += m;
     c = n;
 //  - it is assigned to this
 //      ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let _ = c;
     let d = 1;
-    let e = d + 1 > -1;
+    let _e = d + 1 > -1;
     takes(d);
 //        ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
     let g = 1;
-    let h: i64 = g;
+    let _h: i64 = g;
     let k = n + g;
 //          - both sides must have one type
 //              ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
     let l = 0;
-    let o = -l;
-    let q = l < n;
-//          - both sides must have one type
-//              ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let _o = -l;
+    let _q = l < n;
+//           - both sides must have one type
+//               ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
 }
 
 // What is after it says so itself.
@@ -95,8 +96,8 @@ fn after(n: u64) {
     let i = 0;
 //      - `i` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
 //          + 0u64
-    let a = i < n;
-//          ^^^^^ R0201 both sides of `<` must have one type, found `i64` and `u64`
+    let _a = i < n;
+//           ^^^^^ R0201 both sides of `<` must have one type, found `i64` and `u64`
     shows(i);
 //        ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
 }

@@ -1,4 +1,4 @@
-fn two(a: i64, b: bool) {}
+fn two(_a: i64, _b: bool) {}
 // --- defined here
 
 fn f(n: i64) {

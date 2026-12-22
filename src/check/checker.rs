@@ -3,6 +3,7 @@
 //! only a literal waits for its place to say which integer it is (infer.rs).
 
 use std::cell::Cell;
+use std::collections::HashSet;
 
 use super::ast::{Ast, NO_NAME, is_type};
 use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, List, Local, LocalId, Lossy, UnOp};
@@ -39,6 +40,7 @@ pub(crate) fn check<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId, sig: &
                 let first = ret_node.or_else(|| ast.part(Kind::ParamList)).map_or(0, |n| n.0 + 1);
                 let mut c = Checker::new(ast, env, names, sig, *ret, ret_node, first, block);
                 c.locals.extend(params.iter().map(|p| Local { node: p.node, ty: p.ty, mutable: ast.is_mut(p.node) }));
+                c.reads.resize(params.len(), 0);
                 for n in first..=block.0 {
                     c.node(NodeId(n))?;
                 }
@@ -96,6 +98,7 @@ struct Room {
     ends: Vec<bool>,
     lists: Vec<ExprId>,
     locals: Vec<Local>,
+    reads: Vec<u32>,
     slots: Vec<u32>,
     leaving: Vec<ExprId>,
     unusual: Vec<ExprId>,
@@ -117,6 +120,8 @@ struct Checker<'e, 'a, E> {
     ret_node: Option<NodeId>,
     table: Table,
     locals: Vec<Local>,
+    /// Of each variable, how many of its names read it: one that is only assigned to doesn't.
+    reads: Vec<u32>,
     exprs: Vec<Expr>,
     /// Of each expression, whether control never comes out of it.
     ends: Vec<bool>,
@@ -197,6 +202,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         room.ends.clear();
         room.lists.clear();
         room.locals.clear();
+        room.reads.clear();
         room.slots.clear();
         room.slots.resize(nodes, NOTHING);
         room.leaving.clear();
@@ -212,6 +218,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             ret_node,
             table: Table::new(sig.types.clone()),
             locals: room.locals,
+            reads: room.reads,
             exprs: room.exprs,
             ends: room.ends,
             lists: room.lists,
@@ -721,6 +728,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             Res::Error => Some(self.error(n)),
             Res::Local(i) => {
                 let ty = self.locals.get(i as usize).map_or(Ty::ERROR, |l| l.ty);
+                if let Some(n) = self.reads.get_mut(i as usize) {
+                    *n += 1;
+                }
                 Some(self.push(n, ty, ExprKind::Local(LocalId(i)), false))
             }
             Res::Def(_) | Res::Builtin(_) => {
@@ -793,6 +803,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
                 self.abandon(r);
                 return self.push(n, Ty::UNIT, ExprKind::Error, ends);
             }
+            self.wrote(l);
             self.operands(n, op, l, r);
             // Nothing outside says what is assigned.
             self.default(l);
@@ -825,6 +836,24 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         }
     }
 
+    /// The variable that all or a part of is assigned to: that is no use of it. What a reference points to is
+    /// another's.
+    fn assigned(&self, mut to: ExprId) -> Option<LocalId> {
+        loop {
+            to = match self.expr(to).kind {
+                ExprKind::Local(l) => return Some(l),
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => base,
+                _ => return None,
+            };
+        }
+    }
+
+    fn wrote(&mut self, to: ExprId) {
+        if let Some(l) = self.assigned(to) {
+            self.reads[l.0 as usize] -= 1;
+        }
+    }
+
     fn assignable(&mut self, to: ExprId) -> bool {
         let ok = self.is_place(to);
         if !ok {
@@ -840,6 +869,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             self.abandon(value);
             return self.push(n, Ty::UNIT, ExprKind::Error, ends);
         }
+        self.wrote(to);
         if open(self.ty(to)) && !matches!(self.table.kind(self.ty(to)), TypeKind::Slice { .. }) {
             // A part of a value that was just made: what is assigned says what it is, as an operator's other
             // operand would.
@@ -1385,6 +1415,7 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         };
         let local = LocalId(index(self.locals.len()));
         self.locals.push(Local { node: n, ty, mutable: self.ast.is_mut(n) });
+        self.reads.push(0);
         let ends = init.is_some_and(|e| self.ends(e));
         self.push(n, Ty::UNIT, ExprKind::Let { local, init }, ends)
     }
@@ -1535,6 +1566,57 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         Some(last)
     }
 
+    /// Reports the variables and parameters that nothing reads, unless another error may be why.
+    #[cold]
+    fn unread(&mut self, params: u32, no_value: bool, wrong: &mut Vec<Diagnostic>) {
+        let ast = self.ast;
+        // An unknown name may be meant to be any of them. One that is called isn't.
+        let called = |n: NodeId| ast.token(ast.tree.token_range(n).1) == Kind::LParen;
+        let unknown = |d: &Diagnostic| matches!(d.code, Code::UnknownName | Code::UsedBeforeLet) && !called(d.at.node);
+        if self.names.diagnostics.iter().any(unknown) {
+            return;
+        }
+        let entry = wrong.iter().any(|d| d.code == Code::MainSignature);
+        // Those whose own `let`, parameter or first value is wrong.
+        let mut skip: HashSet<NodeId> = wrong.iter().chain(&self.wrong).map(|d| d.at.node).collect();
+        let mut written: HashSet<LocalId> = HashSet::new();
+        for e in &self.exprs {
+            match e.kind {
+                ExprKind::Let { init: Some(init), .. } if matches!(self.expr(init).kind, ExprKind::Error) => {
+                    skip.insert(e.node);
+                }
+                ExprKind::Assign { to, .. } | ExprKind::AssignOp { to, .. } => written.extend(self.assigned(to)),
+                _ => {}
+            }
+        }
+        let own = self.locals.iter().map(|l| l.node).chain(self.names.refs.iter().map(|r| r.0));
+        let taken: HashSet<&str> = own.filter_map(|n| ast.name(n)).filter(|n| n.starts_with('_')).collect();
+        for (i, l) in self.locals.iter().enumerate().filter(|&(i, _)| self.reads[i] == 0) {
+            let Some(name) = ast.name(l.node).filter(|n| !n.starts_with('_')) else { continue };
+            // Those of `main` have to go, which was said of the first.
+            if i < params as usize && entry {
+                continue;
+            }
+            // A body that ends without a value may have been meant to end with this one.
+            if l.ty == Ty::ERROR || (no_value && l.ty == self.ret) || skip.contains(&l.node) {
+                continue;
+            }
+            let other = format!("_{name}");
+            let written = written.contains(&LocalId(index(i)));
+            let what = if written { "is given values, but nothing reads them" } else { "is never used" };
+            let mut d = Diagnostic::new(
+                Code::UnusedVariable,
+                Place::name(l.node),
+                format!("`{name}` {what}: remove it, or name it `{other}` if that is meant"),
+            );
+            // The names that write it would have to change too, and one that is there already would mean another.
+            if !written && !taken.contains(&*other) {
+                d.fix = Some(Fix { at: Place::name(l.node), with: other });
+            }
+            wrong.push(d);
+        }
+    }
+
     /// The body, and whether the signatures it used are right.
     fn finish(mut self, block: NodeId, params: u32, wrong: &mut Vec<Diagnostic>) -> (Body, bool) {
         let root = self.operand(block, Some(block));
@@ -1560,6 +1642,9 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
         for i in 0..self.unusual.len() {
             self.in_range(self.unusual[i]);
         }
+        if self.reads.contains(&0) {
+            self.unread(params, no_value, wrong);
+        }
         let sound = !self.sigs.iter().any(|s| s.1.broken);
         if !sound || !self.clean || !self.wrong.is_empty() {
             // Something that gave up may have left a type unsettled.
@@ -1584,8 +1669,8 @@ impl<'e, 'a, E: Env<'a>> Checker<'e, 'a, E> {
             strings: self.strings,
             root,
         };
-        let Checker { exprs, ends, lists, locals, slots, leaving, unusual, todo, guesses, .. } = self;
-        ROOM.set(Room { exprs, ends, lists, locals, slots, leaving, unusual, todo, guesses });
+        let Checker { exprs, ends, lists, locals, reads, slots, leaving, unusual, todo, guesses, .. } = self;
+        ROOM.set(Room { exprs, ends, lists, locals, reads, slots, leaving, unusual, todo, guesses });
         (body, sound)
     }
 

@@ -2,10 +2,10 @@ struct P {
     x: i64,
 }
 
-fn takes(n: u64, p: P, r: &P) {}
-//       ------ the parameter is defined here
-//               ---- the parameter is defined here
-//                     ----- the parameter is defined here
+fn takes(_n: u64, _p: P, _r: &P) {}
+//       ------- the parameter is defined here
+//                ----- the parameter is defined here
+//                       ------ the parameter is defined here
 
 fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
 //                                           ------- expected because of this return type
@@ -23,6 +23,7 @@ fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
     c = &n;
 //  - it is assigned to this
 //      ^^ R0201 expected `u64`, found `&i64`
+    let _ = c;
     takes(n, r, p);
 //        ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
 //           ^ R0201 expected `P`, found `&P`: put `*` before it to read the value
@@ -50,9 +51,9 @@ fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
     let j = n + u;
 //          - both sides must have one type
 //              ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
-    let k = { n } == u;
-//          ----- both sides must have one type
-//                   ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
+    let _k = { n } == u;
+//           ----- both sides must have one type
+//                    ^ R0201 expected `i64`, found `u64`: `i64(…)` converts it
     let l: P = "text";
 //         - expected because of this type
 //             ^^^^^^ R0201 expected `P`, found a string literal
@@ -74,7 +75,7 @@ fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
     loop { n }
 //         ^ R0201 expected `()`, found `i64`: to ignore it, write `let _ = …;`
 //           - a loop's body gives no value
-    let o = loop {
+    let _o = loop {
         if true { break 1; }
 //                ------- every `break` of a loop gives one type
         if true { break; }
@@ -84,6 +85,6 @@ fn f(n: i64, u: u64, p: P, m: &mut P, r: &P) -> bool {
     };
     return n;
 //         ^ R0201 expected `bool`, found `i64`
-    { let x = 1; { if true { n } else { 2 } } }
-//                           ^ R0201 expected `bool`, found `i64`
+    { let _x = 1; { if true { n } else { 2 } } }
+//                            ^ R0201 expected `bool`, found `i64`
 }

@@ -1,0 +1,100 @@
+struct P {
+    x: i64,
+}
+
+fn parameters(a: i64, mut b: i64, c: &P) -> i64 {
+//            ^ R0223 `a` is never used: remove it, or name it `_a` if that is meant
+//            + _a
+//                        ^ R0223 `b` is given values, but nothing reads them: remove it, or name it `_b` if that is meant
+//                                ^ R0223 `c` is never used: remove it, or name it `_c` if that is meant
+//                                + _c
+    b = 1;
+    2
+}
+
+fn variables(n: i64, r: &mut P) -> i64 {
+    let a = n;
+//      ^ R0223 `a` is never used: remove it, or name it `_a` if that is meant
+//      + _a
+    let mut b: i64 = 2;
+//          ^ R0223 `b` is never used: remove it, or name it `_b` if that is meant
+//          + _b
+    let b = 3;
+    let c = b + 1;
+    if n > 0 {
+        let d = c;
+//          ^ R0223 `d` is never used: remove it, or name it `_d` if that is meant
+//          + _d
+        let mut e = 0;
+//              ^ R0223 `e` is given values, but nothing reads them: remove it, or name it `_e` if that is meant
+        while n > 1 {
+            e += 1;
+        }
+    }
+    let mut p = P { x: 1 };
+//          ^ R0223 `p` is given values, but nothing reads them: remove it, or name it `_p` if that is meant
+    p.x = 2;
+    let mut xs = [0; 3];
+//          ^^ R0223 `xs` is given values, but nothing reads them: remove it, or name it `_xs` if that is meant
+    xs[n] = n;
+    let q = r;
+    q.x = 1;
+    let _g = 1;
+    let g = 2;
+//      ^ R0223 `g` is never used: remove it, or name it `_g` if that is meant
+    let i = { let h = 3; 4 };
+//      ^ R0223 `i` is never used: remove it, or name it `_i` if that is meant
+//      + _i
+//                ^ R0223 `h` is never used: remove it, or name it `_h` if that is meant
+//                + _h
+    return n;
+    let j = n;
+//      ^ R0223 `j` is never used: remove it, or name it `_j` if that is meant
+//      + _j
+}
+
+// One mistake is one error: what is wrong already isn't unused as well.
+fn misspelt(n: i64) -> i64 {
+    let count = n;
+    cuont
+//  ^^^^^ R0101 unknown name `cuont`: did you mean `count`?
+}
+
+fn too_early() -> i64 {
+    let a = b;
+//          ^ R0104 `b` is used before its `let`
+    let b = 1;
+//      - it is defined here
+    a
+}
+
+fn of_no_type(a: Missing) {
+//               ^^^^^^^ R0102 unknown type `Missing`
+    let b: Missing = 1;
+//         ^^^^^^^ R0102 unknown type `Missing`
+    let c;
+//      ^ R0211 nothing says what type this variable has: give it a type or a value
+    let d: i64 = true;
+//         --- expected because of this type
+//               ^^^^ R0201 expected `i64`, found `bool`
+    let e = [];
+//          ^^ R0211 nothing says what the elements of this array are: give the `let` a type
+}
+
+fn no_value(n: i64) -> i64 {
+//                  ------ expected because of this return type
+    let sum = n + 1;
+}
+//^ R0202 the body ends without a value: expected `i64`
+
+// These are two.
+fn no_function(n: i64) {
+    let a = 1;
+//      ^ R0223 `a` is never used: remove it, or name it `_a` if that is meant
+//      + _a
+    missing(n);
+//  ^^^^^^^ R0101 unknown function `missing`
+}
+
+fn main(a: i64, b: i64) {}
+//      ^^^^^^ R0219 `main` takes no parameters

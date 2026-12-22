@@ -35,7 +35,7 @@ fn f(_: i64, _: bool, n: i64) -> i64 {
 //  ^ R0221 `_` isn't a name, so there is nothing to read from it
     let c: _ = 1;
 //         ^ R0221 `_` isn't a type: write the type, or leave it out if this is a `let`
-    let p = P { x: 1 };
+    let _p = P { x: 1 };
     _(1);
 //  ^ R0221 `_` isn't a name, so there is nothing to read from it
     _

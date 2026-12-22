@@ -40,51 +40,62 @@ Each rule below is marked:
 7. **An ignored result** is an error unless it is written `let _ = compute(x);`, which is the error's fix. A call that
    returns nothing, or never returns, is fine. *Settled 2026-12-21.* Any other value that a `;` drops, as in
    `x + 1;`, is the same error; an assignment gives no value. An `if`, a `loop` or a block with a value is one value:
-   `let _ = if … { 1 } else { 2 };`. Without a `;` it has to be `()` as a statement (rule 18), and the error, a
+   `let _ = if … { 1 } else { 2 };`. Without a `;` it has to be `()` as a statement (rule 19), and the error, a
    mismatch, says how to ignore the value but has no fix, for that takes two edits. When a body's last `;` drops just what
-   the function should return, that is the one error, and its fix takes the `;` out. *Proposed.* An unused variable is no
-   error, and there are no warnings yet. *Open.*
+   the function should return, that is the one error, and its fix takes the `;` out. *Proposed.*
 8. **`_` is no name.** `let _ = …;` computes a value that nothing can read, as often as you like in one function.
    *Settled 2026-12-21.* `_` anywhere else is an error: read, assigned to (`_ = f()`), after `mut`, as the name of a
    parameter, a field, a function or a struct, as a type, and in a `let` without a value. *Refusal.* `_x` and `__`
-   are names like any other. When the value of a `let _` goes away is for the borrow checker to settle, once a
-   value has something to do then. *Open.*
-9. **Length.** `items.len()` is the length of an array or a slice, also through a reference. It is an `i64`:
-   *settled 2026-12-21.* `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer than the
-   largest `i64`, since memory isn't. It borrows what it is called on, as `&items` does. *Proposed.* It is the only method.
-   `items.len` alone is an error, with the fix. *Refusal.*
-10. **Operators.** Both operands have one type. Arithmetic is on integers; `&`, `|`, `^` and `!` are on `bool` too;
+   are names, which rule 9 lets be unused. When the value of a `let _` goes away is for the borrow checker to settle,
+   once a value has something to do then. *Open.*
+9. **An unused variable** is always an error. *Settled 2026-12-21.* The fix names it `_name`; removing it is the other way
+   out. A name that begins with `_` may be unused, and may also be read, as in Rust. *Ours, not the owner's.* The edges
+   are *proposed*:
+   - A parameter is a variable too. Only its name changes, so no caller does.
+   - Giving a variable a value, or a part of it, isn't using it: neither is `x = 1`, `x += 1`, `p.x = 1` or `xs[i] = 1`.
+     Then there is no fix, for the assignments would have to change too. `x = x + 1` does read it, and so does writing
+     through a reference: `r.x = 1` changes what `r` points to.
+   - A use in code that never runs is a use, and `let _ = x;` is one.
+   - Each `let` is a variable of its own: one that a later `let` hides, unread, is unused.
+   - One mistake is one error. Nothing is said of a variable whose own `let`, type or first value is wrong; of any in a
+     function with a syntax error, or with a name that is unknown or comes before its `let` and isn't called, since that
+     name may be meant to be the variable; nor, when the body ends without its value, of one that has the type of it.
+10. **Length.** `items.len()` is the length of an array or a slice, also through a reference. It is an `i64`:
+    *settled 2026-12-21.* `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer than the
+    largest `i64`, since memory isn't. It borrows what it is called on, as `&items` does. *Proposed.* It is the only
+    method. `items.len` alone is an error, with the fix. *Refusal.*
+11. **Operators.** Both operands have one type. Arithmetic is on integers; `&`, `|`, `^` and `!` are on `bool` too;
     `-x` is not on `u64`; `&&` and `||` are on `bool` alone. How far to shift is of either integer type. *Proposed.*
     `==` and `!=` compare integers and `bool`s, `<` and the like integers: not structs, arrays, strings or
     references. An operator doesn't read through a reference: write `*x`. *Refusal.*
-11. **Indexes** and the length given to `alloc_array` are of either integer type, for the programs in
+12. **Indexes** and the length given to `alloc_array` are of either integer type, for the programs in
     [design.md](design.md) index by `i64`. A negative one stops the program like any out of bounds. *Settled 2026-12-21.*
-12. **References.** `&mut T` is accepted as `&T`, and one to an array as one to a slice. `.` and `[]` read through
+13. **References.** `&mut T` is accepted as `&T`, and one to an array as one to a slice. `.` and `[]` read through
     one. A parameter, a result and a `let` can be a reference; a field or an element can't, and neither can what a
     reference points to. `&` of a value that isn't in a variable is allowed. *Proposed; that they aren't stored is
     settled in design.md.*
-13. **Slices** have no size, so one is always behind a reference. *Proposed.*
-14. **String literals** can be kept in a `let` and given to `print`. Their type has no name, so no signature can
+14. **Slices** have no size, so one is always behind a reference. *Proposed.*
+15. **String literals** can be kept in a `let` and given to `print`. Their type has no name, so no signature can
     have it. *Refusal, until there is a standard library.*
-15. **`alloc_array(n)`** gives a `&mut [T]`, `T` being what its place needs, and `i64` if nothing says. `let a: &mut
+16. **`alloc_array(n)`** gives a `&mut [T]`, `T` being what its place needs, and `i64` if nothing says. `let a: &mut
     [bool] = alloc_array(n);` takes a byte an element. *Proposed.*
-16. **An array type's length** and that of `[x; n]` is an integer literal: there are no constants yet. *Refusal.*
-17. **Functions aren't values**: one can only be called. *Refusal.*
-18. **Blocks.** An `if` without `else`, a loop's body, and an `if` or block that is a statement without `;` are `()`.
+17. **An array type's length** and that of `[x; n]` is an integer literal: there are no constants yet. *Refusal.*
+18. **Functions aren't values**: one can only be called. *Refusal.*
+19. **Blocks.** An `if` without `else`, a loop's body, and an `if` or block that is a statement without `;` are `()`.
     Only `loop` gives a value, by `break`. Code after a `return` is checked and allowed. *Proposed.* A `break` or
     `continue` that would leave or repeat a `while` can't be in its condition; one of a loop inside the condition can.
     *Refusal.*
-19. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
+20. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
     how large one is depends on the target, so whether it is too large is for the back end to say. *Proposed.*
     One made only of numbers and other simple data is copied when it is used; one that owns memory will be moved.
     *Settled 2026-12-21; for the borrow checker to do.*
-20. **What never gives a value**, such as `return x`, `break` or `loop {}`, fits in every place that wants one, an
+21. **What never gives a value**, such as `return x`, `break` or `loop {}`, fits in every place that wants one, an
     operand included: `1 + return` is right. The end of a block, or of the function, isn't reached if something in it
     that always runs never ends, so no value is needed there. *Proposed.* There is nothing in it to look at: `*`, `&`,
     `.x`, `[i]` and a call of it are errors. *Refusal.*
-21. **A part of a value that no variable holds** can be assigned to through a reference, as in `*&mut 1 = n;`. What is
+22. **A part of a value that no variable holds** can be assigned to through a reference, as in `*&mut 1 = n;`. What is
     assigned says of which type it is, if it doesn't itself. *Proposed.*
-22. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. *That it is
+23. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. *That it is
     the program's number was settled 2026-12-21; the rest is a refusal.*
 
 A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may
@@ -132,8 +143,8 @@ written by its definition's name.
   lists the `break`s that leave it.
 - **The diagnostics**, each with a code, a place, a message, second places, and perhaps a fix: the text to put
   at a place, or in front of one (`Part::Before`). A place is a node and which part of it, never an offset, so an
-  edit elsewhere and formatting leave the result as it is; `View::show` finds the places in the files as they are now. In another definition a
-  place is its name or a node of its header, whose number its body can't change.
+  edit elsewhere and formatting leave the result as it is; `View::show` finds the places in the files as they are
+  now. In another definition a place is its name or a node of its header, whose number its body can't change.
 - **`broken`**: it has an error here or a syntax error, or something it uses does where its users can see it: in the
   signature of a function it calls, or in a struct or what that holds. That is reported there and not again here.
   `Checked::body` gives nothing then, so no code is made of it. An error inside the body of a function it calls

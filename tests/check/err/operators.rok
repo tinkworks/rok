@@ -37,8 +37,8 @@ fn f(n: i64, u: u64, b: bool, p: P, r: &i64, s: &[i64]) {
     let _ = 1 << u << 2;
     n += b;
 //       ^ R0203 `+=` takes integers, found `bool`
-    let x: u64 = -(1 + 2);
-//               ^^^^^^^^ R0203 `-` takes an `i64`, found `u64`
+    let _x: u64 = -(1 + 2);
+//                ^^^^^^^^ R0203 `-` takes an `i64`, found `u64`
     p * b;
 //  ^ R0203 `*` takes integers, found `P`
 //      ^ R0203 `*` takes integers, found `bool`

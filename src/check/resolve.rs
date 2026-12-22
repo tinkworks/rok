@@ -329,7 +329,8 @@ pub(super) fn without_consequences(ast: Ast<'_>, diagnostics: &mut Vec<Diagnosti
         if d.at.part == Part::Item {
             return true;
         }
-        let ends = matches!(d.code, Code::NoValue) || (unnamed && matches!(d.code, Code::UnknownName));
+        // What reads a variable may be in what couldn't be parsed.
+        let ends = matches!(d.code, Code::NoValue | Code::UnusedVariable) || (unnamed && matches!(d.code, Code::UnknownName));
         // One more token: what is missing is reported at the token after it.
         !ends && statement(ast.tokens(d.at)).is_some_and(|(s, e)| !bad.iter().any(|&t| s <= t && t <= e))
     });

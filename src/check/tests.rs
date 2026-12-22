@@ -215,7 +215,7 @@ fn dump(view: View<'_>, body: &Body, e: ExprId) -> String {
 
 #[test]
 fn a_body_says_what_the_text_leaves_unsaid() {
-    let others = "struct P { x: i64, ok: bool }\nfn g(p: &P, xs: &[i64]) -> u64 { 0 }\n";
+    let others = "struct P { x: i64, ok: bool }\nfn g(_p: &P, _xs: &[i64]) -> u64 { 0 }\n";
     for (text, want) in [
         (
             "fn f(p: &mut P, b: &mut [i64]) { p.x += b[1]; let _ = g(p, b); }",
@@ -235,7 +235,7 @@ fn a_body_says_what_the_text_leaves_unsaid() {
             "{_0: [u64; 2] = [u64; 2]x{7u64}; if false {_0} else {return [0u64, 1u64]; }}",
         ),
         (
-            "fn f() { let x = 1; let x = !x; print(\"\\x41\"); let y: &[bool] = alloc_array(x); }",
+            "fn f() { let x = 1; let x = !x; print(\"\\x41\"); let _y: &[bool] = alloc_array(x); }",
             "{_0: i64 = 1i64; _1: i64 = Not(_0); print!(\"A\"); _2: &[bool] = <&[bool]>alloc_array!(_1); }",
         ),
         (
@@ -255,7 +255,7 @@ fn a_body_says_what_the_text_leaves_unsaid() {
 
 #[test]
 fn a_parameter_or_a_let_says_whether_it_is_mut() {
-    let mut db = db(&["fn f(a: i64, mut b: i64) { let c = 1; let mut d = 2; }"]);
+    let mut db = db(&["fn f(_a: i64, mut _b: i64) { let _c = 1; let mut _d = 2; }"]);
     let view = db.sync();
     let body = view.type_check(defs(view).next().unwrap()).unwrap().body().unwrap();
     assert_eq!(body.locals.iter().map(|l| l.mutable).collect::<Vec<_>>(), [false, true, false, true]);
@@ -412,13 +412,13 @@ fn what_uses_something_wrong_has_no_body() {
     for (wrong, f) in [
         ("fn g() -> Foo { 1 }", "fn f() { g(); }"),
         ("fn g(x: Foo) {}", "fn f() { if true { g(1); } }"),
-        ("fn g() -> Foo { 1 }", "fn f() { let x = if true { g() } else { [1][0] }; }"),
+        ("fn g() -> Foo { 1 }", "fn f() { let _x = if true { g() } else { [1][0] }; }"),
         ("fn g(x: i64 y: i64) {}", "fn f() { g(1, 2); }"),
-        ("struct A { a: A }", "fn f(a: A) {}"),
-        ("struct A { b: [B; 2] } struct B { a: A }", "fn f(b: &B) { let x = 1; }"),
-        ("struct A { a: A } struct B { a: A } struct C { b: [B; 1] }", "fn f(c: &[C]) {}"),
+        ("struct A { a: A }", "fn f(_a: A) {}"),
+        ("struct A { b: [B; 2] } struct B { a: A }", "fn f(_b: &B) { let _x = 1; }"),
+        ("struct A { a: A } struct B { a: A } struct C { b: [B; 1] }", "fn f(_c: &[C]) {}"),
         ("struct A { a: A } fn g(a: &A) {}", "fn f() { g(return); }"),
-        ("struct A { a: Foo } struct B { a: A }", "fn f(b: &B) {}"),
+        ("struct A { a: Foo } struct B { a: A }", "fn f(_b: &B) {}"),
         ("struct A { x: i64, x: i64 }", "fn f() { let _ = A { x: 1 }; }"),
         ("struct A { x: i64 y: i64 }", "fn f(a: &A) -> i64 { a.x }"),
     ] {
@@ -450,7 +450,7 @@ type Break<'b> = &'b dyn Fn(&mut Body);
 /// The last look at a body finds what the checker should never leave in one.
 #[test]
 fn a_body_with_a_flaw_is_found() {
-    let mut db = db(&["fn f(s: &[i64]) -> i64 { let x = [1]; let _ = &*s; while true { break; } *&2 }"]);
+    let mut db = db(&["fn f(s: &[i64]) -> i64 { let _x = [1]; let _ = &*s; while true { break; } *&2 }"]);
     let view = db.sync();
     let def = defs(view).next().unwrap();
     let (sig, body) = (view.signature(def).unwrap(), view.type_check(def).unwrap().body().unwrap());
@@ -509,6 +509,8 @@ fn a_fix_makes_the_error_go_away() {
         ("fn f(c: bool) { if c { 1 } else { 2 }; }", "fn f(c: bool) { let _ = if c { 1 } else { 2 }; }"),
         ("fn f(c: bool) { if c {} /* é */ f(c); u64(1); }", "fn f(c: bool) { if c {} /* é */ f(c); let _ = u64(1); }"),
         ("fn f(x: i64) -> i64 { x + 1; }", "fn f(x: i64) -> i64 { x + 1 }"),
+        ("fn f() { let x = 1; }", "fn f() { let _x = 1; }"),
+        ("fn f(a: i64, mut b: i64) -> i64 { a }", "fn f(a: i64, mut _b: i64) -> i64 { a }"),
         ("fn f(xs: &[i64]) -> i64 { xs.len }", "fn f(xs: &[i64]) -> i64 { xs.len() }"),
     ] {
         let mut db = db(&[text]);
@@ -547,17 +549,17 @@ fn long_chains_and_deep_nesting_are_checked() {
     for body in [
         format!("x = 1{};", " + 1".repeat(n)),
         format!("x = 1{} + x;", " + 1".repeat(n)),
-        format!("let y: u64 = 1{};", " + 1".repeat(n)),
+        format!("let _y: u64 = 1{};", " + 1".repeat(n)),
         format!("if x == 0 {{}}{}", " else if x == 1 {}".repeat(n)),
         format!("x = if x == 0 {{ 1 }}{} else {{ 2 }};", " else if x == 1 { 3 }".repeat(n)),
         "let x = x; ".repeat(n),
         format!("x = {};", deep("(", "1", ")")),
         format!("x = {};", deep("{ ", "1", " }")),
-        format!("let y = {};", deep("[", "1", "]")),
-        format!("let y: {} = y;", deep("[", "i64", "; 1]")),
-        format!("let y = [{}];", "1, ".repeat(n) + "x"),
+        format!("let _y = {};", deep("[", "1", "]")),
+        format!("let _y: {} = y;", deep("[", "i64", "; 1]")),
+        format!("let _y = [{}];", "1, ".repeat(n) + "x"),
     ] {
-        let mut db = db(&[format!("fn f(mut x: i64) {{ {body} }}")]);
+        let mut db = db(&[format!("fn f(mut x: i64) {{ {body} print_i64(x); }}")]);
         let view = db.sync();
         let found = errors(view);
         assert!(found.is_empty() || (found.len() == 1 && body.contains("= y")), "{:?} for {}", found, &body[..60]);

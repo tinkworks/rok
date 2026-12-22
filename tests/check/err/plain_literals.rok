@@ -1,6 +1,6 @@
-fn takes(n: u64) {}
+fn takes(_n: u64) {}
 
-fn f(n: u64, xs: &[i64]) {
+fn f(n: u64, _xs: &[i64]) {
     let mut i = 0;
 //          - `i` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
 //              + 0u64
@@ -24,11 +24,13 @@ fn f(n: u64, xs: &[i64]) {
     sum = n;
 //        ^ R0201 expected `i64`, found `u64`
     sum = n + 1;
+    let _ = sum;
     let mut m = 0;
 //          - `m` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
 //              + 0u64
     m += n;
 //  ^^^^^^ R0201 both sides of `+=` must have one type, found `i64` and `u64`
+    let _ = m;
     let none = -1;
     n + none;
 //  - both sides must have one type

@@ -64,6 +64,7 @@ codes! {
     UnusedValue = "R0220", "a value is computed and nothing uses it";
     NoName = "R0221", "`_` is used as a name";
     UnknownMethod = "R0222", "the type has no such method";
+    UnusedVariable = "R0223", "nothing reads a variable or a parameter";
     // The compiler's own.
     Internal = "R0901", "a mistake in the compiler, not in the program";
 }
