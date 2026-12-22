@@ -98,6 +98,69 @@ change to the linker.
 `aarch64.rs` fills in relocations and knows no file format; `macho.rs` is one writer over the artifacts. A
 library or an ELF file would be another.
 
+## Linux: the ELF file (`src/link/elf.rs`)
+
+`link::elf::link` writes a static executable for x86-64 or arm64 Linux from the same artifacts, and gives its
+bytes. There is no C library and no dynamic loader, so there are no imports: a relocation to a symbol of the
+system's is `Undefined`. `Image` is the Mach-O writer's, so nothing patches, parses or writes an ELF file yet.
+
+| Segment | Flags | Holds |
+|---|---|---|
+| first | R | the ELF header, the program headers, the build ID's note |
+| second | R E | the functions in the order they are listed, each on 16 bytes; the spare room, zeros |
+| third | R | constants, left out when no constant has a byte |
+
+The file ends with `.symtab`, `.strtab` and the section headers, which aren't loaded.
+
+- **It loads anywhere.** It is `ET_DYN` without an interpreter (a static PIE): every address in the code is relative,
+  so nothing needs fixing up, and Linux picks a random base (`load_elf_binary` in `fs/binfmt_elf.c`).
+- **Everything is at the same offset in the file and in memory**, as in the Mach-O file. Each segment starts on a page
+  of the target's `page_size`: 4 KiB on x86-64, and 64 KiB on arm64, the largest page arm64 Linux has and the
+  `max-page-size` of GNU ld and lld there. The cost is up to two pages of zeros: a hello world is 140 KB on x86-64
+  and 263 KB on arm64, 128 KiB of which is the spare room.
+- **Code is never writable, and the stack isn't executable:** `PT_GNU_STACK` asks for read and write. No segment
+  is writable, as artifacts have no data that is written to.
+- **The entry** is where the system jumps, with the stack pointer at the argument count and the arguments above it.
+  Nothing calls it, so it must not return: a runtime's start function calls `main` and ends the program with the
+  system call `exit_group`. The tests write their own (`tests/elf.rs`).
+- **The build ID** (`NT_GNU_BUILD_ID`, 20 bytes, as GNU ld writes) is BLAKE3 of each 64 KiB of the file with the ID
+  zero, then of those hashes. Nothing checks it, and SHA-256 took 13 times as long without the processor's SHA
+  instructions.
+- **Every function and constant has a symbol**, local, with its size, so `objdump`, `perf` and debuggers name it.
+  As in the Mach-O file, only the names of what is linked are written.
+- The same artifacts in the same order give the same bytes, with any number of threads and stores. A test pins
+  their hash.
+
+**Relocations.** arm64 uses `aarch64.rs`, as the Mach-O file does. `RelocKind` has no x86-64 kinds yet, so on
+x86-64 `x86_64.rs` reads the offset as that of the 32-bit field, and takes `Call` for the displacement of `call`,
+`jmp` or `jcc`, and `PageOffset` for that of `[rip + disp32]`, which must end its instruction. It refuses `Page`,
+and checks the byte before the field. This reading is open: `RelocKind` should get a kind of its own for x86-64.
+
+**Measured.** Linking the 100,000 functions of `tests/elf.rs`: 100,005 artifacts with 100,004 relocations on x86-64 and 100,005 on arm64, each
+function calling the one before. The Mach-O writer links the same arm64 code, so the two can be compared.
+2026-12-22, 03:51 to 03:53 UTC, on a 4-CPU Intel Xeon at 2.20 GHz without SHA instructions, Ubuntu 22.04,
+1-minute load 1.6 to 1.9, rustc 1.100.1, `cargo test --release --test elf -- --ignored --nocapture`, three runs of
+the median of 50 links, in memory:
+
+| Writer, threads | ELF x86-64, 1 | ELF x86-64, 4 | ELF arm64, 1 | ELF arm64, 4 | Mach-O arm64, 1 | Mach-O arm64, 4 |
+|---|---|---|---|---|---|---|
+| Names | 0.18 to 0.19 ms | 0.19 to 0.20 ms | 0.18 to 0.19 ms | 0.19 to 0.20 ms | 0.20 ms | 0.27 to 0.29 ms |
+| Layout | 3.8 to 3.9 ms | 3.9 to 4.0 ms | 4.1 ms | 4.2 to 4.3 ms | 5.3 to 5.6 ms | 8.0 to 8.3 ms |
+| Headers, code and symbols | 3.6 ms | 3.7 ms | 3.7 to 3.8 ms | 3.8 to 3.9 ms | 4.5 to 4.6 ms | 6.4 to 7.1 ms |
+| Relocations | 1.9 ms | 1.9 to 2.0 ms | 1.9 ms | 1.9 to 2.0 ms | 2.0 ms | 3.0 to 3.1 ms |
+| Build ID; Mach-O: signing | 2.2 to 2.3 ms | 2.0 to 2.1 ms | 2.9 ms | 2.5 to 2.6 ms | 42 to 43 ms | 33 to 34 ms |
+| Reading the tables back | none | none | none | none | 1.4 ms | 2.4 to 2.5 ms |
+| **All** | 11.7 to 11.8 ms | 11.8 to 12.0 ms | 12.8 to 12.9 ms | 12.8 ms | 56 ms | 54 to 55 ms |
+
+The files are 5.7 MB on x86-64 and 7.4 MB on arm64. A relocation costs 19 to 20 ns on this machine with either writer, and 3.3 ns
+on an Apple M3 Max (bench/README.md). On this machine the Mach-O writer is 4.4 times as slow, nearly all
+of it in SHA-256 for the signature, which macOS requires. More threads barely help on this machine. The rest
+grows with the functions.
+
+**Not yet:** writable data, which artifacts can't hold; patching an ELF file; call-frame tables (`.eh_frame`) and
+debug information; a `Target` for Linux in `src/target.rs` (`link::elf::X86_64_LINUX` and `AARCH64_LINUX` stand in
+for them); and an x86-64 back end, whose code this writer has only seen hand-assembled.
+
 ## Patching (`src/link/patch.rs`)
 
 `Image::patch` replaces any number of functions, and constants that don't outgrow their places, all of them or

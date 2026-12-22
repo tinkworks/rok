@@ -4,6 +4,7 @@
 
 mod aarch64;
 mod bytes;
+pub mod elf;
 mod file;
 mod macho;
 mod patch;
