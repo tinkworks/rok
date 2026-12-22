@@ -650,3 +650,6 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 | Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
 | Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
 | Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |
+
+`rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
+case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).
