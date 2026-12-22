@@ -1,0 +1,38 @@
+struct P {
+    x: i64,
+    copy: i64,
+}
+
+fn f(p: &P, xs: &[i64], n: i64) -> i64 {
+    let _ = xs.copy();
+//             ^^^^ R0224 `[i64]` can't be copied: it has no size of its own, so there is no place for the copy: copy its elements into an array or an `alloc_array`
+    let _ = (*xs).copy();
+//                ^^^^ R0224 `[i64]` can't be copied: it has no size of its own, so there is no place for the copy: copy its elements into an array or an `alloc_array`
+    let _ = "text".copy();
+//                 ^^^^ R0224 a string literal can't be copied: it is part of the program, and can be used any number of times as it is
+    let _ = print("").copy();
+//                    ^^^^ R0224 `()` can't be copied: there is no value in it
+    let _ = (return 1).copy();
+//                     ^^^^ R0224 something that never gives a value can't be copied: only numbers, `bool`s, structs and arrays can
+    let _ = p.copy(1);
+//                ^^^ R0204 `copy` takes 0 arguments, found 1
+    let _ = n.copy;
+//            ^^^^ R0105 `i64` has no field `copy`: write `copy()`
+//            ++++ copy()
+    let _ = p.copy;
+    let _: u64 = n.copy();
+//         --- expected because of this type
+//               ^^^^^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
+    let _: P = copy(p);
+//             ^^^^ R0101 unknown function `copy`
+    [].copy();
+//  ^^ R0211 nothing says what the elements of this array are: give the `let` a type
+    p.copy();
+//  ^^^^^^^^ R0220 what `copy` returns is never used: write `let _ = …` if that is meant
+//  + let _ =
+    p.copy() = P { x: 1, copy: 2 };
+//  ^^^^^^^^ R0216 this is a value, not a variable or a part of one: it can't be assigned to
+    p.x.copy.copy()
+//      ^^^^ R0105 `i64` has no field `copy`: write `copy()`
+//      ++++ copy()
+}

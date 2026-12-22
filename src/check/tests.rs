@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use crate::query::{Db, QueryKind, View};
+use crate::query::{Db, QueryKind, ShownFix, View};
 use crate::testgen::{Mistake, Rng, damaged, mixed, program, typed};
 
 fn db(files: &[impl AsRef<str>]) -> Db {
@@ -109,6 +109,13 @@ fn verify(view: View<'_>, body: &Body) {
                     Builtin::Print => fits(arg, Ty::STR) && e.ty == Ty::UNIT,
                     Builtin::PrintI64 => fits(arg, Ty::I64) && e.ty == Ty::UNIT,
                     Builtin::AllocArray => (int(ty(arg)) || ty(arg) == Ty::NEVER) && shown(e.ty).starts_with("&mut ["),
+                    Builtin::Len => {
+                        let slice = |to| matches!(t.kind(to), TypeKind::Slice { .. });
+                        matches!(t.kind(ty(arg)), TypeKind::Ref { mutable: false, to, .. } if slice(to)) && e.ty == Ty::I64
+                    }
+                    Builtin::Copy => {
+                        matches!(t.kind(ty(arg)), TypeKind::Ref { mutable: false, to, .. } if to == e.ty && t.kind(to).storable())
+                    }
                     Builtin::ToI64 | Builtin::ToU64 => false,
                 }
             }
@@ -211,12 +218,15 @@ fn dump(view: View<'_>, body: &Body, e: ExprId) -> String {
 
 #[test]
 fn a_body_says_what_the_text_leaves_unsaid() {
-    let others = "struct P { x: i64, ok: bool }\nfn g(p: &P, xs: &[i64]) -> u64 { 0 }\n";
+    let others = "struct P { x: i64, ok: bool }\nfn g(_p: &P, _xs: &[i64]) -> u64 { 0 }\n";
     for (text, want) in [
-        ("fn f(p: &mut P, b: &mut [i64]) { p.x += b[1]; g(p, b); }", "{(*_0).0 Add= (*_1)[1i64]; g(<&P>_0, <&[i64]>_1); }"),
         (
-            "fn f() { let a = [1, 2]; g(&P { ok: true, x: -(1) }, &a); }",
-            "{_0: [i64; 2] = [1i64, 2i64]; g(&P{1: true, 0: -1i64}, <&[i64]>&_0); }",
+            "fn f(p: &mut P, b: &mut [i64]) { p.x += b[1]; let _ = g(p, b); }",
+            "{(*_0).0 Add= (*_1)[1i64]; _2: u64 = g(<&P>_0, <&[i64]>_1); }",
+        ),
+        (
+            "fn f() { let a = [1, 2]; let _ = g(&P { ok: true, x: -(1) }, &a); }",
+            "{_0: [i64; 2] = [1i64, 2i64]; _1: u64 = g(&P{1: true, 0: -1i64}, <&[i64]>&_0); }",
         ),
         ("fn f(u: u64) -> bool { 1 + 2 < u && (1 << 3) != u }", "{And(Lt(Add(1u64, 2u64), _0), Ne(Shl(1u64, 3i64), _0))}"),
         (
@@ -228,8 +238,16 @@ fn a_body_says_what_the_text_leaves_unsaid() {
             "{_0: [u64; 2] = [u64; 2]x{7u64}; if false {_0} else {return [0u64, 1u64]; }}",
         ),
         (
-            "fn f() { let x = 1; let x = !x; print(\"\\x41\"); let y: &[bool] = alloc_array(x); }",
+            "fn f() { let x = 1; let x = !x; print(\"\\x41\"); let _y: &[bool] = alloc_array(x); }",
             "{_0: i64 = 1i64; _1: i64 = Not(_0); print!(\"A\"); _2: &[bool] = <&[bool]>alloc_array!(_1); }",
+        ),
+        (
+            "fn f(a: [bool; 2], b: &mut [P], c: &[i64]) { print_i64(a.len() + b.len() + c.len()); let _ = [1].len(); let _ = (*c).len(); }",
+            "{print_i64!(Add(Add(len!(<&[bool]>&_0), len!(<&[P]>_1)), len!(_2))); _3: i64 = len!(<&[i64]>&[1i64]); _4: i64 = len!(&(*_2)); }",
+        ),
+        (
+            "fn f(p: &mut P, a: [P; 2], n: u64) -> P { let q = a.copy(); let _: [u64; 1] = [n.copy()]; let _ = q[0].x.copy(); p.copy() }",
+            "{_3: [P; 2] = copy!(&_1); _4: [u64; 1] = [copy!(&_2)]; _5: i64 = copy!(&_3[0i64].0); copy!(<&P>_0)}",
         ),
         ("fn f(mut a: P) { ; while a.ok { continue; } a = P { x: 1, ok: false } }", "{while _0.1 {continue; }; _0 = P{0: 1i64, 1: false}}"),
     ] {
@@ -244,7 +262,7 @@ fn a_body_says_what_the_text_leaves_unsaid() {
 
 #[test]
 fn a_parameter_or_a_let_says_whether_it_is_mut() {
-    let mut db = db(&["fn f(a: i64, mut b: i64) { let c = 1; let mut d = 2; }"]);
+    let mut db = db(&["fn f(_a: i64, mut _b: i64) { let _c = 1; let mut _d = 2; }"]);
     let view = db.sync();
     let body = view.type_check(defs(view).next().unwrap()).unwrap().body().unwrap();
     assert_eq!(body.locals.iter().map(|l| l.mutable).collect::<Vec<_>>(), [false, true, false, true]);
@@ -307,7 +325,7 @@ fn generated_typed_programs_have_no_error_and_their_bodies_hold_together() {
 
 #[test]
 fn one_word_changed_is_one_error_in_that_definition() {
-    let mut tried = 0;
+    let (mut tried, mut fixes) = (0, 0);
     for seed in 0..400 {
         let p = typed(seed);
         let mut db = db(&p.files);
@@ -324,12 +342,22 @@ fn one_word_changed_is_one_error_in_that_definition() {
                 .node_span(found[0].0, crate::syntax::NodeId(view.def_syntax(found[0].0).unwrap().0.as_ref().unwrap().tree.root().0))
                 .unwrap();
             assert_eq!(view.path(at), path);
+            let def = found[0].0;
+            let d = &view.type_check(def).unwrap().diagnostics[0];
+            if d.code == Code::UnusedVariable {
+                assert!(d.related.len() <= 8);
+                let fix = view.show(def, d).unwrap().fix.unwrap();
+                let after = apply(&text, &fix);
+                db.set_source(&path, after.clone()).unwrap();
+                assert_eq!(errors(db.sync()), [], "seed {seed}: {fix:?} of\n{text}\ngives\n{after}");
+                fixes += 1;
+            }
             assert!(span.start as usize <= start && start < span.end as usize, "seed {seed}: the error is in another definition");
             db.set_source(&path, p.files[file].clone()).unwrap();
             tried += 1;
         }
     }
-    assert!(tried > 2000, "{tried} mistakes");
+    assert!(tried > 2000 && fixes > 200, "{tried} mistakes, {fixes} fixed");
 }
 
 #[test]
@@ -401,14 +429,14 @@ fn what_uses_something_wrong_has_no_body() {
     for (wrong, f) in [
         ("fn g() -> Foo { 1 }", "fn f() { g(); }"),
         ("fn g(x: Foo) {}", "fn f() { if true { g(1); } }"),
-        ("fn g() -> Foo { 1 }", "fn f() { let x = if true { g() } else { [1][0] }; }"),
+        ("fn g() -> Foo { 1 }", "fn f() { let _x = if true { g() } else { [1][0] }; }"),
         ("fn g(x: i64 y: i64) {}", "fn f() { g(1, 2); }"),
-        ("struct A { a: A }", "fn f(a: A) {}"),
-        ("struct A { b: [B; 2] } struct B { a: A }", "fn f(b: &B) { let x = 1; }"),
-        ("struct A { a: A } struct B { a: A } struct C { b: [B; 1] }", "fn f(c: &[C]) {}"),
+        ("struct A { a: A }", "fn f(_a: A) {}"),
+        ("struct A { b: [B; 2] } struct B { a: A }", "fn f(_b: &B) { let _x = 1; }"),
+        ("struct A { a: A } struct B { a: A } struct C { b: [B; 1] }", "fn f(_c: &[C]) {}"),
         ("struct A { a: A } fn g(a: &A) {}", "fn f() { g(return); }"),
-        ("struct A { a: Foo } struct B { a: A }", "fn f(b: &B) {}"),
-        ("struct A { x: i64, x: i64 }", "fn f() { A { x: 1 }; }"),
+        ("struct A { a: Foo } struct B { a: A }", "fn f(_b: &B) {}"),
+        ("struct A { x: i64, x: i64 }", "fn f() { let _ = A { x: 1 }; }"),
         ("struct A { x: i64 y: i64 }", "fn f(a: &A) -> i64 { a.x }"),
     ] {
         let mut db = db(&[f, wrong]);
@@ -425,8 +453,8 @@ fn what_uses_something_wrong_has_no_body() {
     assert_eq!((b.diagnostics.len(), b.broken), (0, true));
     // What is wrong inside a body is no concern of its callers, and neither is a struct found twice.
     for (other, f) in [
-        ("fn g() -> i64 { true }", "fn f() { g(); }"),
-        ("fn g() -> i64 { 1 + }", "fn f() { g(); }"),
+        ("fn g() -> i64 { true }", "fn f() { let _ = g(); }"),
+        ("fn g() -> i64 { 1 + }", "fn f() { let _ = g(); }"),
         ("struct A { x: i64 } struct B { a: A, b: [A; 2] } struct C { b: B, a: A }", "fn f(c: C) -> i64 { c.b.a.x }"),
     ] {
         let mut db = db(&[f, other]);
@@ -475,7 +503,7 @@ fn a_mistake_of_the_checker_gives_no_body() {
 /// The last look at a body finds what the checker should never leave in one.
 #[test]
 fn a_body_with_a_flaw_is_found() {
-    let mut db = db(&["fn f(s: &[i64]) -> i64 { let x = [1]; &*s; while true { break; } *&2 }"]);
+    let mut db = db(&["fn f(s: &[i64]) -> i64 { let _x = [1]; let _ = &*s; while true { break; } *&2 }"]);
     let view = db.sync();
     let def = defs(view).next().unwrap();
     let (sig, body) = (view.signature(def).unwrap(), view.type_check(def).unwrap().body().unwrap());
@@ -517,27 +545,154 @@ fn a_body_with_a_flaw_is_found() {
     }
 }
 
+fn apply(text: &str, fix: &ShownFix) -> String {
+    let mut after = text.to_string();
+    assert!(fix.edits.is_sorted_by(|a, b| a.span.end <= b.span.start), "{fix:?}");
+    fix.edits.iter().rev().for_each(|e| after.replace_range(e.span.start as usize..e.span.end as usize, &e.message));
+    after
+}
+
 #[test]
 fn a_fix_makes_the_error_go_away() {
     for (text, fixed) in [
         ("fn f(n: u64) { let i = 0; while i < n {} }", "fn f(n: u64) { let i = 0u64; while i < n {} }"),
-        ("fn f(n: u64) { let i = (0x1_f); n == i * i + 1; i == n; }", "fn f(n: u64) { let i = (0x1_fu64); n == i * i + 1; i == n; }"),
+        (
+            "fn f(n: u64) { let i = (0x1_f); let _ = n == i * i + 1; let _ = i == n; }",
+            "fn f(n: u64) { let i = (0x1_fu64); let _ = n == i * i + 1; let _ = i == n; }",
+        ),
         (
             "fn f(n: u64) -> u64 { let mut i = if n == 1 { 2 } else { 3 }; i = n; i }",
             "fn f(n: u64) -> u64 { let mut i: u64 = if n == 1 { 2 } else { 3 }; i = n; i }",
         ),
+        ("fn f(n: u64) { let i = 0; while i + 64 < n {} }", "fn f(n: u64) { let i = 0u64; while i + 64 < n {} }"),
+        ("fn f(xs: &[i64]) { (xs[0] + 1); }", "fn f(xs: &[i64]) { let _ = (xs[0] + 1); }"),
+        ("fn f(c: bool) { if c { 1 } else { 2 }; }", "fn f(c: bool) { let _ = if c { 1 } else { 2 }; }"),
+        ("fn f(c: bool) { if c {} /* é */ f(c); u64(1); }", "fn f(c: bool) { if c {} /* é */ f(c); let _ = u64(1); }"),
+        ("fn f(x: i64) -> i64 { x + 1; }", "fn f(x: i64) -> i64 { x + 1 }"),
+        ("fn f() { let x = 1; }", "fn f() {  }"),
+        ("fn f(a: i64, mut b: i64) -> i64 { a }", "fn f(a: i64, mut _b: i64) -> i64 { a }"),
+        ("fn f(mut b: [i64; 2]) { b[0] = 1; b = [2; 2]; }", "fn f(mut _b: [i64; 2]) { _b[0] = 1; _b = [2; 2]; }"),
+        // What it does stays, and so does what that needs.
+        ("fn f(c: bool) { let y = !c; let mut x = f(y); let _ = c; x = {}; }", "fn f(c: bool) { let y = !c; let _ = f(y); let _ = c;  }"),
+        (
+            "fn f(p: i64, c: bool) { let y = p * 2; let mut z = 0; z += y; let x = [z; 2]; if c { let _ = c; } else { z = 1 } }",
+            "fn f(_p: i64, c: bool) {     if c { let _ = c; } else {  } }",
+        ),
+        ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x = g(); }", "fn g() -> i64 { 1 } fn f() {  let _ = g(); }"),
+        // `n` is still read, though what is taken out reads it, and is in something else that is.
+        (
+            "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; last = if n > 1 { let d = last - n; n } else { 0 }; n }",
+            "fn f(n: i64) -> i64 { let n = n * 2;   n }",
+        ),
+        // The type that the variable said stays.
+        (
+            "fn g() {} fn f() { let mut x: u64 = 0; x = { g(); 18446744073709551615 }; }",
+            "fn g() {} fn f() {  let _: u64 = { g(); 18446744073709551615 }; }",
+        ),
+        ("fn g() {} fn f() { let mut x: &[u64] = &[1]; x = { g(); &[] }; }", "fn g() {} fn f() {  let _: &[u64] = { g(); &[] }; }"),
+        ("fn f(c: bool) -> i64 { if c { 1; } else { 2; } }", "fn f(c: bool) -> i64 { if c { 1 } else { 2 } }"),
+        (
+            "fn f(c: bool) -> u64 { let x: u64 = if c { 1; } else { return 2; }; x }",
+            "fn f(c: bool) -> u64 { let x: u64 = if c { 1 } else { return 2; }; x }",
+        ),
+        ("fn f(c: bool) -> i64 { let x = if c { 1; } else { 2 }; x }", "fn f(c: bool) -> i64 { let x = if c { 1 } else { 2 }; x }"),
+        ("fn f(c: bool) -> i64 { let x = if c { 1 } else { 2; }; x }", "fn f(c: bool) -> i64 { let x = if c { 1 } else { 2 }; x }"),
+        ("fn f() -> u64 { 1 + 2; }", "fn f() -> u64 { 1 + 2 }"),
+        // There is no other way to write these.
+        ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x += g(); }", "fn g() -> i64 { 1 } fn f() { let mut _x = 0; _x += g(); }"),
+        ("fn f() { let mut x = 0; let _ = { let _a = x = 1; }; }", "fn f() { let mut _x = 0; let _ = { let _a = _x = 1; }; }"),
+        ("fn f() { let x = { let mut y = 1; let z = y; y = z; 2 }; }", "fn f() {  }"),
+        ("fn f(xs: [i64; 2]) { let _ = xs.copy; }", "fn f(xs: [i64; 2]) { let _ = xs.copy(); }"),
+        ("fn f(xs: &[i64]) -> i64 { xs.len }", "fn f(xs: &[i64]) -> i64 { xs.len() }"),
     ] {
         let mut db = db(&[text]);
         let view = db.sync();
-        let def = defs(view).next().unwrap();
+        let def = defs(view).find(|&d| !view.type_check(d).unwrap().diagnostics.is_empty()).unwrap_or_else(|| panic!("no error in {text}"));
         let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error in {text}") };
-        let fix = view.show(def, d).unwrap().fix.unwrap();
-        let mut after = text.to_string();
-        after.replace_range(fix.span.start as usize..fix.span.end as usize, &fix.message);
+        let fix = view.show(def, d).unwrap().fix.unwrap_or_else(|| panic!("no fix of {d:?} in {text}"));
+        let after = apply(text, &fix);
         assert_eq!(after, fixed);
         db.set_source("m0.rok", after).unwrap();
         assert_eq!(errors(db.sync()), []);
     }
+}
+
+/// What a piece of code with an error in it does isn't known, so nothing takes it out.
+#[test]
+fn there_is_no_fix_where_something_else_is_wrong() {
+    let load = "fn load() -> i64 { print(\"\"); 1 } ";
+    for body in [
+        "let big = if load().length() > 2 { 1 } else { 0 };",
+        "let mut x = 1; x = if load() { 1 } else { 0 };",
+        "let mut x = 1; x += load().y;",
+        "let y = load(); let x = [y, true][0] == 1 && load();",
+        "let x = { load(); 2 };",
+    ] {
+        let mut db = db(&[format!("{load}fn f() {{ {body} }}")]);
+        let view = db.sync();
+        let def = defs(view).nth(1).unwrap();
+        let found = &view.type_check(def).unwrap().diagnostics;
+        let unused: Vec<_> = found.iter().filter(|d| d.code == Code::UnusedVariable).collect();
+        assert!(found.len() > unused.len(), "{body}");
+        assert!(
+            unused.iter().all(|d| d.fix.is_none() && !d.related.iter().any(|r| r.message.contains("used only"))),
+            "{unused:?} in {body}"
+        );
+    }
+}
+
+/// What is read in a statement inside another is read once.
+#[test]
+fn nothing_that_is_used_is_said_to_be_unused() {
+    for text in [
+        "fn f(a: i64, b: i64) -> i64 { let x = if a > b { let diff = a - b; a } else { b }; a + b }",
+        "fn f(y: i64) -> i64 { let mut b = 0; let a = if y > 0 { b = y; b } else { f(1) }; y }",
+        "fn f(n: i64) -> i64 { let y = n + 1; let mut x = y; x = { let t = x + y; 5 }; y }",
+        "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; let mut i = 0; while i < 3 { last = if i > 1 { let d = last - n; i } else { 0 }; i += 1; } n }",
+    ] {
+        let mut db = db(&[text]);
+        let view = db.sync();
+        let def = defs(view).next().unwrap();
+        for d in &view.type_check(def).unwrap().diagnostics {
+            assert_eq!(d.code, Code::UnusedVariable);
+            let wrong = |r: &Related| {
+                ["`y`", "`n`", "`b` is used only by"].iter().any(|n| r.message.starts_with(n)) || r.message.starts_with("`a`")
+            };
+            assert!(!d.related.iter().any(wrong), "{d:?} in {text}");
+        }
+    }
+}
+
+/// The work grows with what goes, and not with its square.
+#[test]
+fn many_unused_variables_are_one_error_for_each_cause() {
+    let n = 20_000;
+    let mut db = db(&[format!("fn f(x: i64) {{ {} }}", "let x = x; ".repeat(n))]);
+    let view = db.sync();
+    let def = defs(view).next().unwrap();
+    let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error") };
+    assert_eq!((d.related.len(), d.fix.as_ref().unwrap().edits.len()), (8, n + 1));
+    let mut text = String::from("fn f(x: i64) { let mut y = x; ");
+    for i in 0..n {
+        write!(text, "let v{i} = y; y = 1; ").unwrap();
+    }
+    db.set_source("m0.rok", text + "}").unwrap();
+    assert_eq!(errors(db.sync()).len(), n);
+}
+
+/// Each error looks at what came before it, so this is the worst there is.
+#[test]
+fn many_variables_of_the_wrong_type_are_each_reported_once() {
+    let n = 4000;
+    let (mut lets, mut uses) = (String::new(), String::new());
+    for i in 0..n {
+        write!(lets, "let v{i} = 0; ").unwrap();
+        write!(uses, "while v{i} + 1 < n {{}} ").unwrap();
+    }
+    let mut db = db(&[format!("fn f(n: u64) {{ {lets}{uses} }}")]);
+    let found = errors(db.sync());
+    assert_eq!(found.len(), n);
+    assert!(found.iter().all(|e| e.1.starts_with("R0201 both sides of `<`")), "{found:?}");
 }
 
 /// Neither how long a chain is nor how deep the parser lets it nest may overflow the stack.
@@ -548,17 +703,17 @@ fn long_chains_and_deep_nesting_are_checked() {
     for body in [
         format!("x = 1{};", " + 1".repeat(n)),
         format!("x = 1{} + x;", " + 1".repeat(n)),
-        format!("let y: u64 = 1{};", " + 1".repeat(n)),
+        format!("let _y: u64 = 1{};", " + 1".repeat(n)),
         format!("if x == 0 {{}}{}", " else if x == 1 {}".repeat(n)),
         format!("x = if x == 0 {{ 1 }}{} else {{ 2 }};", " else if x == 1 { 3 }".repeat(n)),
         "let x = x; ".repeat(n),
         format!("x = {};", deep("(", "1", ")")),
         format!("x = {};", deep("{ ", "1", " }")),
-        format!("let y = {};", deep("[", "1", "]")),
-        format!("let y: {} = y;", deep("[", "i64", "; 1]")),
-        format!("let y = [{}];", "1, ".repeat(n) + "x"),
+        format!("let _y = {};", deep("[", "1", "]")),
+        format!("let _y: {} = y;", deep("[", "i64", "; 1]")),
+        format!("let _y = [{}];", "1, ".repeat(n) + "x"),
     ] {
-        let mut db = db(&[format!("fn f(mut x: i64) {{ {body} }}")]);
+        let mut db = db(&[format!("fn f(mut x: i64) {{ {body} print_i64(x); }}")]);
         let view = db.sync();
         let found = errors(view);
         assert!(found.is_empty() || (found.len() == 1 && body.contains("= y")), "{:?} for {}", found, &body[..60]);

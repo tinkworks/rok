@@ -247,6 +247,11 @@ impl Asm {
         self.used
     }
 
+    /// Which of the runtime's functions this symbol is.
+    pub fn runtime(&self, symbol: SymbolId) -> Option<Rt> {
+        self.runtime.iter().zip(Rt::ALL).find(|(s, _)| **s == symbol).map(|(_, rt)| rt)
+    }
+
     fn fail(&mut self, e: AsmError) {
         self.error.get_or_insert(e);
     }
