@@ -121,6 +121,9 @@ pub(super) struct State {
     pub(super) next: usize,
     /// Registers that are free, by number: for values, for locals until a call, and for locals across calls.
     values: u32,
+    /// Registers for values that aren't to be used, by number: a test takes some away.
+    #[cfg(test)]
+    pub(super) without: u32,
     short: u32,
     long: u32,
     /// Registers of values that this operation uses, free when it is done.
@@ -159,6 +162,10 @@ fn pop(free: &mut u32) -> Option<Reg> {
 impl State {
     pub(super) fn clear(&mut self) {
         (self.values, self.short, self.long, self.held) = (VALUES, SHORT, LONG, 0);
+        #[cfg(test)]
+        {
+            self.values &= !self.without;
+        }
         self.dropped.clear();
         self.waiting.clear();
         self.homes.clear();
@@ -223,7 +230,8 @@ impl Emit<'_, '_> {
             let oldest = |v: &(InstId, Val)| matches!(v.1.first, Word::Own(_)) || matches!(v.1.second, Some(Word::Own(_)));
             match self.s.waiting.iter().position(oldest) {
                 Some(i) => self.spill(i, false),
-                None => self.fail(Error::Unsupported("so many operands at once")),
+                // `place` says why there is always one.
+                None => self.fail(Error::Registers),
             }
         }
         pop(&mut self.s.values).unwrap_or(X17)

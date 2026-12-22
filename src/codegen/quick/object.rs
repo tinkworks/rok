@@ -5,7 +5,7 @@ use super::{Error, Quick, Symbols};
 use crate::artifact::{
     Artifact, ArtifactError, ArtifactId, ArtifactKind, Artifacts, Epilogue, Origin, Prologue, Reloc, RelocKind, SourceMark,
 };
-use crate::codegen::arm64::runtime::Rt;
+use crate::codegen::arm64::runtime::{Rt, Used};
 use crate::mir::{Body, Callee};
 use crate::query::DefId;
 
@@ -45,12 +45,10 @@ impl Object {
         for def in body.callees.iter().filter_map(Callee::def).chain([def]) {
             known.push((symbols(store, def)?, Refers::Def(def)));
         }
-        for rt in Rt::ALL {
-            known.push((store.intern(rt.name(), Origin::Rok)?, Refers::Runtime(rt)));
-        }
         let missing = || Error::from(ArtifactError::NotHere);
         let a = store.get(id).ok_or_else(missing)?;
-        let refers = |r: &Reloc| Some((r.offset, r.kind, r.addend, known.iter().find(|k| k.0 == r.target)?.1));
+        let known = |s| known.iter().find(|k| k.0 == s).map(|k| k.1).or_else(|| quick.runtime(s).map(Refers::Runtime));
+        let refers = |r: &Reloc| Some((r.offset, r.kind, r.addend, known(r.target)?));
         Ok(Self {
             def,
             bytes: a.bytes.into(),
@@ -104,6 +102,11 @@ impl Object {
     /// What it refers to, once for each place that does.
     pub fn refers(&self) -> impl Iterator<Item = Refers> {
         self.relocs.iter().map(|r| r.3)
+    }
+
+    /// The runtime's functions it calls: a program needs those of all its functions, for `runtime::add_to`.
+    pub fn used(&self) -> Used {
+        self.refers().filter_map(|r| if let Refers::Runtime(rt) = r { Some(rt) } else { None }).collect()
     }
 
     /// Its bytes for a store of results; `put` writes a definition by its name.

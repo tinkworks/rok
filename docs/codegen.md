@@ -29,7 +29,8 @@ It refuses vectors, and integers of other sizes than 8, 16, 32 and 64 bits, with
 - **A value** is one or two words, each on its own: in a register of x9 to x15, in the frame, or not made yet because it is
   a constant, a string's address, or still in a local's register. So `load _1`, `len _1`, a `bounds` and a conversion that keeps the
   bits are often no instruction. If the local changes first, the value gets a register of its own.
-- **When x9 to x15 run out,** the value that was made first goes to a slot, and is loaded where it is used.
+- **When x9 to x15 run out,** the value that was made first goes to a slot, and is loaded where it is used. What the operation itself
+  holds can't go there, so that has a bound: six of the seven, however long a place is. A test takes the seventh away.
 - **A local** has one home from `live` to `dead`: x0 to x7 if nothing is called while it is live, a parameter in the register it came
   in; else x19 to x28; else, or if its address is taken or it is no value, a slot. `Quick::homes` says which, for the debugger (#14).
 - **A number fills its register,** widened by its sign, whatever its type. So one of up to 32 bits is added in 64 without loss, and
@@ -55,14 +56,17 @@ and its address passed, and a larger result is written where x8 points. What rok
 ### What an artifact says
 
 - **Source marks hold nodes, not bytes.** The MIR names a node of the definition's tree, since an offset would change the code
-  with every space. So a failed check says `integer overflow at byte 57 of f` where 57 is a node: whoever shows the message has to
-  look it up, and the runtime's words have to change.
+  with every space. So a failed check says `integer overflow at node 57 of f`, and whoever shows the message has to look the node up.
 - **Relocations and calls** are the machine layer's: `Artifact::calls`, `calls_itself`, and `calls_indirectly`, which is never set so far,
   because MIR has no functions as values.
 - **Where a local lives** is known without a cost, but not between which two bytes of the code: `Asm` doesn't say where it is.
 - **A function's code** follows from its body, the target, and the names of the function and of what it calls. A definition's own name is in it, for
   the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes. The query
   `codegen` makes one for each function ([query.md](query.md)), and `src/cli/program.rs` puts them into one store and links them.
+  `Object::used` says which of the runtime's functions a program made of stored code needs.
+- **The build kind, dev or release, will be a field of an artifact's key,** beside the back end and the `Target` ([query.md](query.md)): checks
+  for overflow are only in dev builds (the owner's decision), so the same definition has other code. `quick` makes dev builds and always checks,
+  so nothing has the field yet. If lowering makes other operations for a release, the MIR's key needs it too.
 
 ## The machine layer
 
@@ -81,7 +85,7 @@ What `quick` calls to make machine code: `src/codegen/arm64/`.
 ```rust
 let mut a = Asm::new(&mut store)?;                 // one for each thread, with its own store
 let id = a.function(&mut store, symbol, |a, store| {
-    a.mark(12, symbol);                            // what follows comes from byte 12 of this definition
+    a.mark(12, symbol);                            // what follows comes from node 12 of this definition
     let slot = a.slot(8, 8);
     a.store(Store::B64, X0, SP, slot.offset());
     a.add_checked(Int::I64, X0, X0, Operand::Imm(1));
@@ -157,10 +161,10 @@ and each place that checks has two instructions, its place in the source and a b
 mark in a row share theirs. Such a program ends with
 
 ```text
-panic: integer overflow at byte 57 of factorial
+panic: integer overflow at node 57 of factorial
 ```
 
-and `brk #1`, a signal, so a debugger or a crash report has the stack. The place counts from the definition's start, as in the
+and `brk #1`, a signal, so a debugger or a crash report has the stack. The place is a node of the definition's tree, as in the
 source map: moving the definition changes neither its code nor the message. When several places share a call, the
 stack only shows the function; the message has the place.
 

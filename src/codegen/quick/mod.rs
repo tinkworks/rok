@@ -21,7 +21,7 @@ mod words;
 use std::fmt;
 
 use super::arm64::asm::{Asm, AsmError};
-use super::arm64::runtime::Used;
+use super::arm64::runtime::{Rt, Used};
 use crate::artifact::{ArtifactError, ArtifactId, Artifacts, SymbolId};
 use crate::check::{Layout, ScalarKind, Ty, TypeKind};
 use crate::mir::{Body, InstId, Layouts, LocalId, Op, Operand, Use};
@@ -40,6 +40,8 @@ pub enum Error {
     Unsupported(&'static str),
     /// A type is larger than a frame can be.
     TooLarge,
+    /// An operation holds more than there are registers: a mistake in this back end.
+    Registers,
     Asm(AsmError),
 }
 
@@ -60,6 +62,7 @@ impl fmt::Display for Error {
         match self {
             Self::Unsupported(what) => write!(f, "the quick back end can't make code for {what} yet"),
             Self::TooLarge => f.write_str("a value is too large for the stack"),
+            Self::Registers => f.write_str("the quick back end ran out of registers, which is a mistake in it"),
             Self::Asm(e) => e.fmt(f),
         }
     }
@@ -114,6 +117,11 @@ impl Quick {
     /// The runtime's functions that were called so far: see `runtime::add_to`.
     pub fn used(&self) -> Used {
         self.asm.used()
+    }
+
+    /// Which of the runtime's functions a symbol of its store is.
+    fn runtime(&self, symbol: SymbolId) -> Option<Rt> {
+        self.asm.runtime(symbol)
     }
 
     /// Where each local of the last function was, from its `live` to its `dead`: one place all that time.

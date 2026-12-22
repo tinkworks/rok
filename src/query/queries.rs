@@ -99,7 +99,7 @@ impl DefSyntaxData {
         let tokens = self.tree.tokens();
         // In a definition without errors a comma before a closing bracket is a list's trailing one. With
         // errors it may be what is wrong, as in `f(,)`, and `rok fmt` leaves such a file alone.
-        let clean = self.tree.diagnostics().is_empty();
+        let clean = Ast::new(&self.tree, &self.text).errors().next().is_none();
         let closes = |k: Kind| matches!(k, Kind::RParen | Kind::RBracket | Kind::RBrace);
         (start..end).filter(move |&t| match tokens.kind(t) {
             Kind::Eof => false,

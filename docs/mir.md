@@ -74,8 +74,11 @@ order of whatever can be seen: calls, prints and stops.
 | `if x {`, `} else {`, `loop '0 {`, `on_exit 1 {`, `on_exit 2, _3: T {`, `}` | regions |
 | `break '0`, `break '0 unless x`, `continue '0`, `return x`, `exit 1`, `exit 2, x` | ways out |
 
-- **The owner's rule is that overflow stops the program,** in every build (2026-12-21). So lowering emits the
-  `checked_` forms. The wrapping ones are for a later operator such as `+%`. Neither is undefined, ever.
+- **The owner's rule is that overflow is checked in dev builds, the interpreter and `rok test`, and wraps in release builds**
+  (2026-12-21). The MIR is the same for all of them: lowering emits the `checked_` forms, and the back end of a release build
+  makes `checked_` `add`, `sub`, `mul`, `div`, `rem`, `shl`, `shr` and `neg` as `wrapping_`. The wrapping forms are for a later
+  operator such as `+%`, and wrap in every build. Neither is undefined, ever.
+- **What stops in every build:** dividing by zero, `bounds`, and `checked_convert`.
 - Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 overflows, for `rem`
   as for `div`. A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
 - **A bounds check is an operation of its own,** and a place's index is taken as checked. Where the compiler proves an
@@ -131,43 +134,31 @@ inlined, an exit is a jump, and what it carries is written to a local first. Not
 Once, forward, with no pass before. `quick` needs a register for each value (by `InstId`), a home for each live local, a
 stack of open regions and a set of free registers:
 
-- **`live`:** a register that calls keep (x19 to x28) if `crosses_call`, else one they lose (x9 to x15), else a slot in the
-  frame. A local that is `addressed` or no value gets a slot. A home stays the same until `dead`, so both ends of a
-  branch and of a loop agree about it without moves. Slots are a stack, because locals are.
+- **`live`:** a register that calls keep if `crosses_call`, else one they lose, else a slot in the frame. A local that
+  is `addressed` or no value gets a slot. A home stays the same until `dead`, so both ends of a branch and of a loop
+  agree about it without moves. Slots are a stack, because locals are.
 - **An operand** that is a value frees its register. A result takes a free one, after its operands gave theirs back.
 - **A place** is an address: base, offset, and an index shifted by the element's size, often one `ldr`.
 - **One operation ahead is worth a look.** If the next one is the only use, which the rule above makes easy to see: a
   comparison and its `if` become `cmp` and `b.cond`, and a result that is `set` to a local is made in its register.
-- **`if`, `loop`:** a label for each, and a list of branches to patch at its end. The registers of values that are
-  not used yet stay taken through the region; at its end the free set is what it was at its start.
-- **A call:** values that are not used yet are stored before it and loaded after, so a register is a value's for as long as it lives.
+- **`if`, `loop`:** a label for each, and a list of branches to patch at its end. A value that isn't used yet has to be in
+  the same place on every way out of the region: `quick` puts it in the frame before the region opens.
+- **A call:** values that are not used yet are stored before it, and loaded where they are used.
 - **A function with exits** returns which way it left in a register of its own, 0 for returning. What an exit carries goes
   where a result of its type goes, and the caller's room for a result in memory has to be large enough for each of them. A
   plain exit costs the number and one comparison after the call.
 - **A check that fails** branches to a block after the function. Its message is `Why::message`, the interpreter's.
 
-`fib`, with `_0` in x19 because it crosses calls:
-
-| MIR | Registers | Code |
-|---|---|---|
-| start | `_0` x19 | prologue, `mov x19, x0` |
-| `%0 = lt _0, 2`, `if %0 {` | | `cmp x19, #2`, `b.ge 1f` |
-| `return _0`, `}` | | `mov x0, x19`, epilogue, `1:` |
-| `%1 = checked_sub _0, 1` | `%1` x9 | `subs x9, x19, #1`, `b.vs overflow` |
-| `%2 = call fib(%1)` | `%1` freed, `%2` x9 | `mov x0, x9`, `bl fib`, `mov x9, x0` |
-| `%3 = checked_sub _0, 2` | `%3` x10 | `subs x10, x19, #2`, `b.vs overflow` |
-| `%4 = call fib(%3)` | `%3` freed, `%4` x10 | `str x9, [sp, #s]`, `mov x0, x10`, `bl fib`, `ldr x9, [sp, #s]`, `mov x10, x0` |
-| `%5 = checked_add %2, %4` | both freed, `%5` x9 | `adds x9, x9, x10`, `b.vs overflow` |
-| `return %5` | `%5` freed | `mov x0, x9`, epilogue |
+Which registers `quick` uses for what, and how it calls: [codegen.md](codegen.md).
 
 What one operation at a time doesn't show:
 
 - **The prologue.** Which kept registers and how large a frame are known only at the end: patch it, or write it last.
-- **`bounds` of a local** needs a register of its own (`mov x12, x10`). It can share the local's only if nothing writes to
+- **`bounds` of a local** needs a register of its own. It can share the local's only if nothing writes to
   the local before the value is used, which takes looking ahead.
 - **`crosses_call` counts the MIR's calls.** One that the back end adds itself, such as a `memcpy` for `copy`, `fill` or `make`,
   isn't in it: it has to keep the registers that a call may lose, or not be a call.
-- **A narrow signed index** is widened by its sign (`sxtb`) before the comparison, as the table above says.
+- **A narrow signed index** is widened by its sign before the comparison, as the table above says.
 
 `bench/mir.rs` makes such a walk, without the machine code. Cranelift makes a variable of each local, and MSL or WGSL
 writes regions and locals as they are.
@@ -180,11 +171,15 @@ until the region ends. `finish` checks the body in a debug build. Ask for a type
 operation that needs it: a type that nothing uses is an error.
 
 `validate` refuses whatever breaks a rule on this page: types, nesting, values used twice, never, too early or in
-another region, storage, what is read and may hold nothing, tables with anything too many. It is one pass forward, loops
-included, and panics on nothing. Regions may nest as deep as an `else if` chain is long. What it remembers for each open
-region is a few bits for each local that is live there, and it refuses a body when that comes to more than 32 MB in all:
-about 6,000 loops in each other with 6,000 live locals around them. `validate_calls` compares what a body says of its callees with them. The
-validator can't tell that an index was checked, or that a reference outlives what it refers to: the interpreter can.
+another region, storage, what is read and may hold nothing, tables with anything too many. It is one pass forward,
+loops included, and panics on nothing. Regions may nest as deep as an `else if` chain is long. What it remembers for
+each open region is a few bits for each local that is live there, and it refuses a body when that comes to more than
+32 MB in all: about 6,000 loops in each other with 6,000 live locals around them. It also stops once it has written 4
+GB of such bits, as for 50,000 `if`s in a row with 100,000 live locals. Such a body isn't known to be wrong, and
+`Invalid::is_limit` says so. A release build of the compiler doesn't check what it builds, so it compiles one, but
+`decode` never takes it, so it is made anew each time. In a debug build `Builder::try_finish` gives the error, and
+`finish` panics with it. `validate_calls` compares what a body says of its callees with them. The validator can't tell
+that an index was checked, or that a reference outlives what it refers to: the interpreter can.
 
 ## The text form
 
@@ -206,10 +201,11 @@ the result's bytes, what was printed and the number of steps. A back end is righ
 - **Values are bytes in the target's layout.** What is between fields is zero, in an argument too, whatever was given there;
   one with a `bool` that is neither 0 nor 1 is refused. A pointer is a buffer and an offset, so
   nothing depends on an address, and one can't come from outside or be returned to it.
-- **It always ends.** A step is a bounded amount of work, so big copies cost several. Memory is counted by the room that
-  is held and not by what is in use: buffers, frames, output, and what is worked out about each function. While something
-  grows, its old and its new room both count. Only 32 KB of freed buffers, kept for the next ones, come on top. A deep
-  recursion reaches the memory limit and not the end of the compiler's stack.
+- **It always ends.** A step is a bounded amount of work, so big copies cost several. Memory is counted by the room
+  that is held and not by what is in use: buffers, frames, output, and what is worked out about each function. While
+  something grows, its old and its new room both count, and the program stops when it can't grow by an eighth. Only 32
+  KB of freed buffers, kept for the next ones, come on top. A deep recursion reaches the memory limit and not the end
+  of the compiler's stack.
 - **It says why it stopped:** the program stopped itself, for a reason (`Why`) and at a node of a definition; a limit was
   reached; or the MIR did something that no MIR may do, such as an index that nobody checked, which is a bug in the compiler.
   It finds a reference to a local that is `dead`, but not one to a local that was moved: that reads the old value.

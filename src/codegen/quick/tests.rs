@@ -8,6 +8,7 @@ use crate::codegen::arm64::runtime::{self, Rt};
 use crate::link::{DEFAULT_SPARE, Image, Options};
 use crate::mir::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Label, Limits, Overflow, Program, Proj, Run, Stop, Why, is_value, parse, run};
 use crate::target::Target;
+use crate::testgen::Rng;
 
 #[expect(dead_code, reason = "the linker's tests use the rest")]
 #[path = "../../../tests/emulator/mod.rs"]
@@ -17,6 +18,11 @@ mod emulator;
 #[expect(clippy::duplicate_mod, reason = "it is private to the MIR's tests")]
 #[path = "../../mir/sample.rs"]
 mod sample;
+
+// The one of tests/quick.rs.
+#[path = "../../../tests/trouble/mod.rs"]
+#[expect(dead_code, reason = "a failure is made small there")]
+mod trouble;
 
 fn index(i: usize) -> u32 {
     u32::try_from(i).unwrap()
@@ -42,17 +48,18 @@ fn interpreted(p: &Program) -> Option<Ended> {
     match result {
         Ok(_) => Some(Ended { output, errors: Vec::new(), how: How::Exit(0) }),
         Err(Stop::Panic { why, def, node }) => {
-            let errors = format!("panic: {} at byte {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
+            let errors = format!("panic: {} at node {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
             Some(Ended { output, errors: errors.into(), how: How::Trap(1) })
         }
         Err(_) => None,
     }
 }
 
-/// A program, linked.
-fn built(p: &Program) -> Result<Image, Error> {
+/// A program, linked. It is made without the registers in `without`.
+fn built(p: &Program, without: u32) -> Result<Image, Error> {
     let mut store = Artifacts::new(Target::AARCH64_MACOS);
     let mut quick = Quick::new(&mut store)?;
+    quick.state.without = without;
     let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
     for (def, body) in &p.bodies {
         quick.function(&mut store, symbols, *def, body)?;
@@ -74,7 +81,7 @@ fn the_samples_of_the_mir_do_the_same_in_the_interpreter_and_the_emulator() {
         let text = sample::program(seed).print();
         let Ok(p) = parse(&text.replace("i32x4", "i32")) else { continue };
         let Some(expected) = interpreted(&p) else { continue };
-        let image = built(&p).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", p.print()));
+        let image = built(&p, 0).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", p.print()));
         let ended = emulator::execute(image.bytes(), Writes::ALL, |_, _| {});
         if ended != expected {
             wrong.push(format!("seed {seed}: {ended:?}, not {expected:?}\n{}", p.print()));
@@ -86,8 +93,22 @@ fn the_samples_of_the_mir_do_the_same_in_the_interpreter_and_the_emulator() {
     assert!(ends[&true] > 1000 && ends[&false] > 200, "{ends:?}");
 }
 
+/// An operation's own operands can't go to the frame, so it must never hold as many registers as there are: it gets by with six.
+#[test]
+fn no_operation_needs_every_register() {
+    let mut made = 0;
+    for seed in 0..300 {
+        let p = parse(&trouble::program(&mut Rng(seed), [3, 10, 40][usize::try_from(seed % 3).unwrap()])).unwrap();
+        let Some(expected) = interpreted(&p) else { continue };
+        let image = built(&p, 1 << 15).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", p.print()));
+        assert_eq!(emulator::execute(image.bytes(), Writes::ALL, |_, _| {}), expected, "seed {seed}");
+        made += 1;
+    }
+    assert!(made > 200, "{made}");
+}
+
 #[test]
 fn what_it_has_no_code_for_is_refused() {
     let p = parse("fn main() {\n  live _0: i32x4\n  _0 = 1i32x4\n  return\n}\n").unwrap();
-    assert_eq!(built(&p).unwrap_err(), Error::Unsupported("vectors"));
+    assert_eq!(built(&p, 0).unwrap_err(), Error::Unsupported("vectors"));
 }

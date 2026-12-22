@@ -1,4 +1,8 @@
 //! Places as addresses, and whatever goes to memory or comes from it.
+//!
+//! An operation can't put its own operands in the frame, so what it holds at once has a bound, however long a place is:
+//! each step gives back what the one before it needed. An address takes one register, two with an index or a length, and
+//! up to four on the way. The most is six of the seven: a store of a value of two words, on the way to its place.
 
 use super::words::{Base, Home, Val, Word};
 use super::{Emit, Error, Shape};
@@ -68,7 +72,10 @@ impl Emit<'_, '_> {
             (Spot::Memory(Way { at: self.home(place.local), index: None }, None), steps)
         };
         for &step in rest {
-            let Spot::Memory(from, _) = way else { break };
+            let Spot::Memory(from, len) = way else { break };
+            if let Some(Word::Own(r)) = len {
+                self.s.release(r);
+            }
             way = match step {
                 Step::Deref => {
                     ty = self.target(ty);
@@ -81,6 +88,7 @@ impl Emit<'_, '_> {
                         Word::Own(len)
                     });
                     self.a.load(Load::U64, r, at.base, at.offset);
+                    self.drop_base(at);
                     Spot::Memory(Way { at: At { base: Base::In(r), offset: 0 }, index: None }, len)
                 }
                 Step::Field(i) => {
@@ -106,6 +114,13 @@ impl Emit<'_, '_> {
             };
         }
         way
+    }
+
+    /// The address isn't used again.
+    fn drop_base(&mut self, at: At) {
+        if let Base::In(r) = at.base {
+            self.s.release(r);
+        }
     }
 
     /// What a reference refers to.
@@ -138,9 +153,7 @@ impl Emit<'_, '_> {
             self.a.put_fitting(add_extended(W64, d, base, d, Extend::Uxtx, 0));
         }
         self.s.release(index);
-        if let Base::In(r) = base {
-            self.s.release(r);
-        }
+        self.drop_base(way.at);
         At { base: Base::In(d), offset: way.at.offset }
     }
 
@@ -341,8 +354,8 @@ impl Emit<'_, '_> {
         let v = whole.is_none().then(|| {
             let v = self.take(value);
             // Once, and not in each turn.
-            let first = if let Word::Number(0) = v.first { v.first } else { Word::Shared(self.reg(v.first)) };
-            Val { first, second: v.second }
+            let mut once = |w| if let Word::Number(0) = w { w } else { Word::Shared(self.reg(w)) };
+            Val { first: once(v.first), second: v.second.map(once) }
         });
         if len == 0 || size == 0 {
             return;
@@ -361,13 +374,20 @@ impl Emit<'_, '_> {
         let (Some(total), Ok(step)) = (size.checked_mul(len).and_then(|n| i64::try_from(n).ok()), i64::try_from(size)) else {
             return self.fail(Error::TooLarge);
         };
-        let whole = whole.map(|from| self.lea(from));
-        let start = self.lea(at);
+        let mut near = |at: At| {
+            let near = self.lea(at);
+            self.drop_base(at);
+            near
+        };
+        let whole = whole.map(&mut near);
+        let start = near(at);
         let Base::In(p) = start.base else { return };
         let end = self.temp();
         self.a.add_imm(W64, end, p, total);
-        // What `move_bytes` takes for a large element.
-        self.reserve(3);
+        if whole.is_some() && size > INLINE {
+            // What `move_bytes` takes.
+            self.reserve(3);
+        }
         let again = self.a.label();
         self.a.bind(again);
         one(self, start, whole);

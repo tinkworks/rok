@@ -14,9 +14,10 @@ Each rule below is marked:
 
 ## Rules
 
-1. **Overflow** always stops the program, the same in every build. Wrapping will have an operator of its own later, such
-   as `+%`. *Settled 2026-12-21; for the back end (#6) to do.* So do dividing by zero, dividing the least `i64` by
-   -1, and shifting by 64 or more. *Settled 2026-12-21.*
+1. **Overflow** stops the program in dev builds and in `rok test`; in a release build the result wraps. Wrapping will
+   have an operator of its own later, such as `+%`. *Settled 2026-12-21; for the back ends (#6, #115) to do.* Dividing
+   by zero and dividing the least `i64` by -1 stop the program in every build. *Settled 2026-12-21.* Shifting by 64 or
+   more stops a dev build, *settled 2026-12-21*; that a release build uses the low six bits of the count is *proposed.*
 2. **Conversions.** rok converts by itself only when no value can be lost, as from 32 to 64 bits. Any other
    conversion is written out and says what happens to a value that doesn't fit: stop, wrap or clamp. With only `i64`
    and `u64` none is lossless, so mixing them is an error. `i64(x)` and `u64(x)` convert, and stop the program if
@@ -53,7 +54,8 @@ Each rule below is marked:
 11. **References.** `&mut T` is accepted as `&T`, and one to an array as one to a slice. `.` and `[]` read through
     one. A parameter, a result and a `let` can be a reference; a field or an element can't, and neither can what a
     reference points to. `&` of a value that isn't in a variable is allowed. *Proposed; that they aren't stored is
-    settled in design.md.*
+    settled in design.md.* In `let r = &5;` the value lives as long as `r` is used, as in Rust. *Settled 2026-12-21;
+    for the borrow checker and the MIR to do.*
 12. **Slices** have no size, so one is always behind a reference. *Proposed.*
 13. **String literals** can be kept in a `let` and given to `print`. Their type has no name, so no signature can
     have it. *Refusal, until there is a standard library.*
@@ -67,7 +69,8 @@ Each rule below is marked:
     *Refusal.*
 18. **Structs.** A struct literal gives every field once. A struct can't contain itself, for it would have no size;
     how large one is depends on the target, so whether it is too large is for the back end to say. *Proposed.*
-    One made only of numbers and other simple data is copied when it is used; one that owns memory will be moved.
+    One of simple data, such as numbers, and of at most 64 bytes is copied when it is used. A larger one, or one that
+    owns memory, is moved, unless it is borrowed or copied with `.copy()`; borrow checking does that, and `.copy()` isn't built yet.
     *Settled 2026-12-21; for the borrow checker to do.*
 19. **What never gives a value**, such as `return x`, `break` or `loop {}`, fits in every place that wants one, an
     operand included: `1 + return` is right. The end of a block, or of the function, isn't reached if something in it
@@ -126,7 +129,9 @@ written by its definition's name.
 - **`broken`**: it has an error here or a syntax error, or something it uses does where its users can see it: in the
   signature of a function it calls, or in a struct or what that holds. That is reported there and not again here.
   `Checked::body` gives nothing then, so no code is made of it. An error inside the body of a function it calls
-  doesn't count.
+  doesn't count. Nor does a syntax error in a comment, such as a text-direction character: a definition's results
+  don't depend on its comments. The file's parse reports it, and whoever builds has to refuse a file with any syntax
+  error.
 
 **What a later stage can rely on.** In a body from `Checked::body` every type is settled, there is no error, every
 value has a size (a slice is only indexed or referred to), what has the type `!` never comes to its end, and the

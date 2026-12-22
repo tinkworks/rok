@@ -41,7 +41,7 @@ fn interpreted(p: &Program) -> Result<Ended, Stop> {
     match ran.result {
         Ok(_) => Ok(Ended { output: ran.output, errors: Vec::new(), how: How::Exit(0) }),
         Err(Stop::Panic { why, def, node }) => {
-            let errors = format!("panic: {} at byte {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
+            let errors = format!("panic: {} at node {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
             Ok(Ended { output: ran.output, errors: errors.into(), how: How::Trap(1) })
         }
         Err(e) => Err(e),
@@ -308,6 +308,44 @@ fn main() {
     assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
 }
 
+/// Both addresses come on the stack, so each takes a register before the loop.
+#[test]
+fn an_array_behind_an_address_is_filled_from_an_element_behind_another() {
+    for (count, long) in [(3, 1), (9, 1), (9, 20)] {
+        let text = format!(
+            "struct V {{[i64; {long}], i64, i64}}
+fn f(_0: i64, _1: i64, _2: i64, _3: i64, _4: i64, _5: i64, _6: i64, _7: i64, _8: [V; {count}], _9: V) -> i64 {{
+  %1 = wrapping_add _0, _7
+  %2 = wrapping_add _1, _6
+  %3 = wrapping_add _2, _5
+  _8 = fill _9
+  %4 = load _8[2u64].2
+  %5 = wrapping_mul %1, %2
+  %6 = wrapping_mul %5, %3
+  %7 = wrapping_add %4, %6
+  return %7
+}}
+fn main() {{
+  live _0: [i64; {long}]
+  _0 = fill 1i64
+  live _1: V
+  _1 = make(_0, 2i64, 3i64)
+  live _2: V
+  _2 = make(_0, 5i64, 6i64)
+  live _3: [V; {count}]
+  _3 = fill _2
+  %0 = call f(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, _3, _1)
+  print_i64 %0
+  return
+}}
+"
+        );
+        let p = parse(&text).unwrap();
+        let expected = Ended { output: b"732\n".into(), errors: Vec::new(), how: How::Exit(0) };
+        assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected), "{count} of {long}");
+    }
+}
+
 /// A value that made room for a register inside the loop went to the frame in each turn, the second time as something else.
 #[test]
 fn values_wait_across_a_fill_that_needs_their_registers() {
@@ -363,7 +401,7 @@ fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
     assert_eq!(quick.homes(), [Home::Registers(X19, X20)]);
 }
 
-/// Links it into a file of its own, runs that, and gives what it did.
+/// Links it into a file of its own, runs that, and gives what it did. Tests run at the same time, so no two may use one name.
 #[cfg(unix)]
 fn native(name: &str, image: &Image) -> Ended {
     use std::os::unix::process::ExitStatusExt as _;
@@ -388,7 +426,7 @@ fn native(name: &str, image: &Image) -> Ended {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
 fn hello_world_from_mir_runs_on_macos() {
     let (_, hello) = files().into_iter().find(|f| f.0 == "hello").unwrap();
-    let ended = native("hello", &built(&hello));
+    let ended = native("hello-world", &built(&hello));
     assert_eq!(ended, Ended { output: b"Hello, world!\n".into(), errors: Vec::new(), how: How::Exit(0) });
 }
 
@@ -397,7 +435,7 @@ fn hello_world_from_mir_runs_on_macos() {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
 fn every_file_does_the_same_on_macos() {
     for (name, p) in &files() {
-        assert_eq!(native(name, &built(p)), interpreted_longer(p), "{name}");
+        assert_eq!(native(&format!("file-{name}"), &built(p)), interpreted_longer(p), "{name}");
     }
 }
 

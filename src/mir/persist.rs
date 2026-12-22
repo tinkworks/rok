@@ -7,7 +7,7 @@
 
 use super::{
     ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, Instance, List, Local, LocalId, Op,
-    Operand, Overflow, Place, PlaceId, Step, Struct, Use, index, validate,
+    Operand, Overflow, Place, PlaceId, Step, Struct, Use, index, seen::Seen, validate,
 };
 use crate::check::{Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types};
 use crate::query::DefId;
@@ -24,6 +24,7 @@ struct Writer {
     out: Vec<u8>,
     /// The definitions written so far.
     defs: Vec<DefId>,
+    seen: Seen<DefId>,
 }
 
 struct Reader<'b> {
@@ -261,7 +262,8 @@ impl Bytes for Operand {
 
 impl Bytes for DefId {
     fn put(&self, w: &mut Writer) {
-        let i = w.defs.iter().position(|d| d == self).unwrap_or_else(|| {
+        let defs = &w.defs;
+        let i = w.seen.find(*self, defs.len(), |i| defs[i]).unwrap_or_else(|| {
             w.defs.push(*self);
             w.defs.len() - 1
         });
@@ -328,7 +330,7 @@ impl<T: Bytes> Bytes for Vec<T> {
 
 /// The bytes of a body: the definitions in it, each as `def` writes it, and then the rest.
 pub fn encode(body: &Body, def: &dyn Fn(DefId, &mut Vec<u8>)) -> Vec<u8> {
-    let mut w = Writer { out: Vec::with_capacity(body.insts.len() * 8), defs: Vec::new() };
+    let mut w = Writer { out: Vec::with_capacity(body.insts.len() * 8), ..Writer::default() };
     body.put(&mut w);
     let mut out = Vec::with_capacity(w.out.len() + 64);
     put_number(&mut out, w.defs.len() as u64);

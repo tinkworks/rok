@@ -130,6 +130,7 @@ impl Persist for Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::arm64::runtime::Rt;
     use crate::codegen::quick::Refers;
     use crate::mir::parse;
 
@@ -176,6 +177,7 @@ fn twice(_0: i64) -> i64 {
             assert_eq!((there.def(), there.fingerprint(other)), (moved[i], object.fingerprint(one)));
             if i == 0 {
                 assert_eq!(there.refers().filter(|r| *r == Refers::Def(moved[1])).count(), 1);
+                assert!(there.used().has(Rt::Print) && there.used().has(Rt::PrintI64) && !there.used().has(Rt::PanicOverflow));
                 assert!((0..2).all(|t| there.refers().any(|r| r == Refers::Text(t))));
             }
             // In a store it is what `function` makes there.

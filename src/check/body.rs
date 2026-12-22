@@ -170,7 +170,8 @@ pub enum ExprKind {
         index: ExprId,
     },
     Deref(ExprId),
-    /// A reference to a place, or to a value kept for as long as the statement runs.
+    /// A reference to a place, or to a value that no variable holds. In `let r = &5;` it lives for as long as `r` is
+    /// used, as in Rust; elsewhere, until the statement ends.
     Ref {
         mutable: bool,
         to: ExprId,
@@ -339,7 +340,8 @@ pub struct Checked {
     pub(super) body: Option<Body>,
     /// In the order of their places.
     pub diagnostics: Vec<Diagnostic>,
-    /// It must not be compiled: it has an error here, or a syntax error, which the file's parse reports, or
+    /// It must not be compiled: it has an error here, or a syntax error, which the file's parse reports (but not
+    /// for one in a comment, which only the file has: whoever builds refuses a file with any syntax error), or
     /// something it uses has one that its users can see, which is reported there.
     pub broken: bool,
 }

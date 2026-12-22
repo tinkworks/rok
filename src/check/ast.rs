@@ -1,7 +1,7 @@
 //! A definition's tree with its text, as the checker reads it: nodes, tokens and names, never an offset.
 
 use super::code::{Part, Place};
-use crate::syntax::{Kind, NodeId, Span, Tree};
+use crate::syntax::{self, Kind, NodeId, Span, Tree};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ast<'a> {
@@ -33,6 +33,23 @@ pub(super) fn is_type(kind: Kind) -> bool {
 impl<'a> Ast<'a> {
     pub(crate) fn new(tree: &'a Tree, text: &'a str) -> Self {
         Ast { tree, text }
+    }
+
+    /// The syntax errors that a definition's form shows: the parser's and those in tokens. One in a comment
+    /// is left out, as the comment is, or a result would change with something that it doesn't read. The
+    /// file's parse has them all, and whoever builds refuses a file with any.
+    pub(crate) fn errors(self) -> impl Iterator<Item = &'a syntax::Diagnostic> {
+        let tokens = self.tree.tokens();
+        self.tree.diagnostics().iter().filter(move |d| {
+            // The first token that ends after the error starts: around it, or after the comment that it is in.
+            let (mut from, mut to) = (0, tokens.len());
+            while from < to {
+                let at = usize::midpoint(from, to);
+                if tokens.span(at).end <= d.span.start { from = at + 1 } else { to = at }
+            }
+            // What is missing at the end of the text is at its last token, which is empty.
+            from == tokens.len() || tokens.span(from).start <= d.span.start
+        })
     }
 
     pub(super) fn kind(self, node: NodeId) -> Kind {
