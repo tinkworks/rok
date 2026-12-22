@@ -218,19 +218,21 @@ This is Maranget's usefulness check as a decision tree [C2]. The problem is NP-c
 switches [C4]. So **the bound is a number of steps, not a time:** a step is one arm looked at in one group, and at 100,000 the `when` is an error of its own (`R0406`): "too many combinations:
 split it into smaller ones". An `else` wouldn't help. It is the same on every machine, and it bounds the code that is made too, since the code follows the groups.
 
-A prototype, `bench/rules/cover.rs`, agrees with trying every value on 300,000 random `when`s, on what is missing and on which arms never run. That and the times are from
-before it took `|`; with `|` it has not been run yet. Best of 50, same machine and day, load 10 to 12:
+A prototype, `bench/rules/cover.rs`, agrees with trying every value on 300,000 random `when`s, on what is missing and on which arms, and
+patterns joined by `|`, never run. Best of 50, same machine, 2026-12-22 06:06 UTC, load 2 to 3:
 
 | `when` | Steps | Time |
 |---|---|---|
-| 100 cases, one arm each; 1,000 cases | 401; 4,001 | 4.9 µs; 49 µs |
-| 100 cases with two parts, each also with a condition | 701 | 18 µs |
-| two values of 100 cases, the 100 equal pairs, and `else` | 1,505 | 45 µs |
-| 1,000 numbers and `else` | 9,005 | 83 µs |
-| made to be hard: 16 `bool`s compared in pairs | 46,571 | 0.86 ms |
-| the same with 24 | over 1,000,000 | 18 ms at that many |
+| 100 cases, one arm each; 1,000 cases | 401; 4,001 | 5.2 µs; 51 µs |
+| 100 cases with two parts, each also with a condition | 701 | 19 µs |
+| 100 cases, joined by `\|`, 10 to an arm | 411 | 9.0 µs |
+| two values of 100 cases, the 100 equal pairs, and `else` | 1,505 | 46 µs |
+| 1,000 numbers and `else` | 9,005 | 92 µs |
+| made to be hard: 16 `bool`s compared in pairs | 46,571 | 0.95 ms |
+| the same with 24 | over 1,000,000 | 20 ms at that many |
+| made to be hard: `true \| false` in each of 16 parts | 524,285 | 26 ms |
 
-So 100,000 steps are about 2 ms at worst, and 11 times what the largest ordinary one here needs.
+So 100,000 steps are about 5 ms at worst, and 11 times what the largest ordinary one here needs.
 
 A `when` reads the signatures of the enums in it, never a body. So one definition is still checked by itself.
 
