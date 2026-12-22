@@ -18,6 +18,8 @@ use programs::{Program, Version};
 pub(crate) enum Language {
     Rust,
     Rok,
+    /// No program is written in it yet: its compiler isn't released (docs/design.md).
+    Blood,
 }
 
 /// Why there is no number. Never a number in its place.
@@ -43,6 +45,11 @@ pub(crate) struct Tool {
     pub(crate) env: Vec<(&'static str, &'static str)>,
     /// It keeps something between builds, so a build after an edit is worth timing.
     pub(crate) incremental: bool,
+    /// It only checks the program and makes nothing to run: it has no run, size or run memory, and an edit is
+    /// judged by its exit status alone.
+    pub(crate) checks_only: bool,
+    /// What it does in the time it is timed for, linking above all, so that the columns are read like for like.
+    pub(crate) does: String,
     pub(crate) missing: Option<Gap>,
     /// Names in `compile` that stand for paths of this machine, which don't belong in the results.
     pub(crate) hidden: Vec<(&'static str, String)>,
@@ -78,12 +85,39 @@ impl Tool {
     }
 }
 
+/// The linker in a command that `rustc --print link-args` printed, for people: the program it starts, and the linker that
+/// one is told to use, if any. Words before it such as `LC_ALL="C"` set its environment.
+pub(crate) fn linker(link_args: &str) -> String {
+    // Words are split at spaces outside quotes: a value in front may have spaces of its own.
+    let mut words = vec![String::new()];
+    let mut quoted = false;
+    for c in link_args.trim().chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => words.push(String::new()),
+            c => words.last_mut().expect("never empty").push(c),
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    let Some(driver) = words.iter().find(|w| !w.contains('=')) else { return "a linker that rustc didn't name".to_owned() };
+    let driver = format!("`{}`", driver.rsplit('/').next().unwrap_or(driver));
+    let rustc_lld = words.iter().any(|w| w.starts_with("-B") && w.ends_with("/gcc-ld"));
+    match words.iter().find_map(|w| w.strip_prefix("-fuse-ld=")) {
+        Some("lld") if rustc_lld => format!("{driver}, which starts rustc's own LLD"),
+        Some(other) => format!("{driver}, which starts `{other}`"),
+        None => format!("{driver} and the system's default linker"),
+    }
+}
+
 /// One program, one tool, one metric: every sample in the order taken, in ms or bytes.
 pub(crate) struct Row {
     pub(crate) program: String,
     pub(crate) tool: usize,
     pub(crate) metric: Metric,
+    /// The runs that count, without those to warm up.
     pub(crate) samples: Result<Vec<f64>, Gap>,
+    /// The very first run of a time, the first to warm up, which may differ from the rest. `None` without warm-ups.
+    pub(crate) first: Option<f64>,
 }
 
 /// Peak memory hardly moves, and `/usr/bin/time` would add its own start to a time: a few runs of its own.
@@ -117,25 +151,33 @@ pub(crate) fn measure(plan: &Plan, programs: &[Program], tools: &[Tool], mut pro
 
 fn measure_program(plan: &Plan, program: &Program, jobs: &mut [Job], rows: &mut Vec<Row>) {
     let expected = &program.base.output;
-    let mut add = |tool, metric, samples| rows.push(Row { program: program.name.clone(), tool, metric, samples });
+    let mut add = |tool, metric, (samples, first)| rows.push(Row { program: program.name.clone(), tool, metric, samples, first });
     let count = plan.warmups + plan.runs;
+    // The runs that count, and the first of all apart.
+    let timed = |samples: Result<Vec<Duration>, Gap>| {
+        let first = samples.as_ref().ok().filter(|_| plan.warmups > 0).and_then(|s| s.first()).map(|s| ms(&[*s])[0]);
+        (samples.map(|s| ms(&s[plan.warmups..])), first)
+    };
     let mut all: Vec<&mut Job> = jobs.iter_mut().collect();
 
     for (tool, samples) in rounds(&mut all, count, |job, _| job.cold()) {
-        add(tool, Metric::Compile, samples.map(|s| ms(&s[plan.warmups..])));
+        add(tool, Metric::Compile, timed(samples));
     }
     // The output is compared after every run, so a wrong binary gives no time at all.
-    for (tool, samples) in rounds(&mut all, count, |job, _| job.run(expected)) {
-        add(tool, Metric::Run, samples.map(|s| ms(&s[plan.warmups..])));
+    let mut programs: Vec<&mut Job> = all.iter_mut().filter(|job| !job.tool.checks_only).map(|job| &mut **job).collect();
+    for (tool, samples) in rounds(&mut programs, count, |job, _| job.run(expected)) {
+        add(tool, Metric::Run, timed(samples));
     }
     // If one of these fails, for want of `strip` or `/usr/bin/time`, only its own row is missing.
     for job in &all {
         let mut sample = |metric, count, f: &dyn Fn() -> Result<f64, Gap>| {
-            add(job.index, metric, job.gap.clone().map_or_else(|| (0..count).map(|_| f()).collect(), Err));
+            add(job.index, metric, (job.gap.clone().map_or_else(|| (0..count).map(|_| f()).collect(), Err), None));
         };
-        sample(Metric::Size, 1, &|| file_size(&job.out));
-        sample(Metric::Stripped, 1, &|| job.stripped_size());
-        sample(Metric::RunMemory, MEMORY_RUNS, &|| job.memory(Metric::RunMemory));
+        if !job.tool.checks_only {
+            sample(Metric::Size, 1, &|| file_size(&job.out));
+            sample(Metric::Stripped, 1, &|| job.stripped_size());
+            sample(Metric::RunMemory, MEMORY_RUNS, &|| job.memory(Metric::RunMemory));
+        }
         sample(Metric::CompileMemory, MEMORY_RUNS, &|| job.memory(Metric::CompileMemory));
     }
     all.retain(|job| job.tool.incremental);
@@ -143,12 +185,13 @@ fn measure_program(plan: &Plan, program: &Program, jobs: &mut [Job], rows: &mut 
     let (mut keep, nothing): (Vec<&mut Job>, Vec<&mut Job>) =
         all.iter_mut().map(|job| &mut **job).partition(|job| job.gap.is_some() || job.kept());
     for job in nothing {
-        add(job.index, Metric::Warm, Err(Gap::NotYet("it keeps nothing between builds")));
+        add(job.index, Metric::Warm, (Err(Gap::NotYet("it keeps nothing between builds")), None));
     }
     for (tool, samples) in rounds(&mut keep, count, |job, _| Ok(job.build(&job.command())?.elapsed)) {
-        add(tool, Metric::Warm, samples.map(|s| ms(&s[plan.warmups..])));
+        add(tool, Metric::Warm, timed(samples));
     }
     let Some(edit) = &program.edit else { return };
+    let checkers: Vec<usize> = all.iter().filter(|job| job.tool.checks_only).map(|job| job.index).collect();
     let mut version = edit(0);
     let mut of = 0;
     let results = rounds(&mut all, count, |job, n| {
@@ -157,14 +200,14 @@ fn measure_program(plan: &Plan, program: &Program, jobs: &mut [Job], rows: &mut 
         }
         job.write(&version).map_err(|e| failed(format!("the source: {e}")))?;
         let build = job.build(&job.command())?.elapsed;
-        Ok((build, build + job.run(&version.output)?))
+        Ok((build, if job.tool.checks_only { build } else { build + job.run(&version.output)? }))
     });
     for (tool, samples) in results {
-        let of = |pick: fn(&(Duration, Duration)) -> Duration| {
-            samples.clone().map(|s| ms(&s[plan.warmups..].iter().map(pick).collect::<Vec<_>>()))
-        };
+        let of = |pick: fn(&(Duration, Duration)) -> Duration| timed(samples.clone().map(|s| s.iter().map(pick).collect()));
         add(tool, Metric::Edit, of(|s| s.0));
-        add(tool, Metric::EditToOutput, of(|s| s.1));
+        if !checkers.contains(&tool) {
+            add(tool, Metric::EditToOutput, of(|s| s.1));
+        }
     }
 }
 
@@ -227,6 +270,7 @@ impl<'t> Job<'t> {
         let src = dir.join(match tool.language {
             Language::Rust => "main.rs",
             Language::Rok => "main.rok",
+            Language::Blood => "main.blood",
         });
         let job = Self {
             tool,
@@ -238,7 +282,10 @@ impl<'t> Job<'t> {
             cache: dir.join("cache"),
             gap: tool.missing.clone(),
         };
-        job.write(base)?;
+        // A compiler that is missing gets no program, which may not exist in its language.
+        if job.gap.is_none() {
+            job.write(base)?;
+        }
         Ok(job)
     }
 
@@ -248,6 +295,7 @@ impl<'t> Job<'t> {
             match self.tool.language {
                 Language::Rust => &version.rust,
                 Language::Rok => &version.rok,
+                Language::Blood => return Err(io::Error::other("no program is written in Blood yet")),
             },
         )
     }
@@ -295,7 +343,7 @@ impl<'t> Job<'t> {
 
     fn build(&self, command: &[String]) -> Result<Done, Gap> {
         let done = self.start(command).map_err(|e| failed(format!("compile: {e}")))?;
-        if self.out.is_file() { Ok(done) } else { Err(failed("compile: it made no file")) }
+        if self.tool.checks_only || self.out.is_file() { Ok(done) } else { Err(failed("compile: it made no file")) }
     }
 
     fn run(&self, expected: &str) -> Result<Duration, Gap> {

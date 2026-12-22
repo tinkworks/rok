@@ -5,18 +5,23 @@ cargo bench --bench compare
 ```
 
 times the same programs with rustc and with rok, compares what they print with the right answer, prints a table for each
-metric and writes three files to `target/tmp/compare` (`--out` for another folder):
+metric and writes three files to `target/tmp/compare` (`--out` for another folder). It is the one command on macOS and on
+Linux: it times what the machine can do, and every row it can't says why ([On Linux](#on-linux)).
 
 - `results.md`: the tables;
-- `samples.json`: every sample, with the machine, load, versions, commands, commit and what a compiler could use;
+- `samples.json`: every sample and each first run apart, with the machine (processor, cores, memory, system, kernel, whether
+  it is virtual, the file system it compiles in), load, versions, commands, what each compiler does in that time, commit
+  and what a compiler could use;
 - `report.json`: the medians, as [perf-report](https://github.com/tinkworks/perf-report) reads them.
 
 After `--`, `--program 10k` and `--tool rok` take only the names that contain the text, `--runs`, `--warmups` and
-`--limit` change the method, and `--rok <path>` times another rok than the one cargo built.
+`--limit` change the method, and `--rok <path>` times another rok than the one cargo built. `--sources <dir>` only writes
+the programs there, `<name>.rs`, `<name>.rok` and `<name>.out`, to time them by hand.
 
 **What rok can't do yet, its rows say.** A warm cache: no command uses the cache ([docs/cache.md](../../docs/cache.md)), so an edit
 costs a whole build. A release build: `rok build` has no `--release`. Both rows fill themselves once rok can.
-Where rok has no back end (exit code 5, [docs/cli.md](../../docs/cli.md)), all its rows say so.
+Where rok has no back end (exit code 5, [docs/cli.md](../../docs/cli.md)), all the rows of `rok build` say so; `rok check`
+works on every system.
 
 Ctrl-C stops the compiler or program that is running and removes the work folder.
 
@@ -35,7 +40,7 @@ Ctrl-C stops the compiler or program that is running and removes the work folder
 | `fib` | [../fib.rs](../fib.rs) of 35, and the same in rok |
 | `sieve` | The primes up to 5×10⁷, with a check on every index |
 | `structs` | Structs passed and returned by value, and loops over fixed arrays |
-| `10k lines`, `100k lines` | Many small functions from one generator with a fixed seed ([programs.rs](programs.rs)) |
+| `1k lines`, `10k lines`, `100k lines` | Many small functions from one generator with a fixed seed ([programs.rs](programs.rs)) |
 
 - The rok texts are formatted, which a test checks.
 - `sieve` and `structs` are the same text in both languages, but for printing and getting memory, which a test checks. Both
@@ -52,19 +57,28 @@ Ctrl-C stops the compiler or program that is running and removes the work folder
 
 ## Is it the same work?
 
-`rok build` makes dev builds, whose fair partner is `-O0`. What differs:
+`rok build` makes dev builds, whose fair partner is `-O0`. `rok check` checks and makes nothing, whose fair partner is
+`rustc --emit=metadata`, what `cargo check` runs: it checks the same and writes the crate's metadata, with no code and no
+link. Each result file says in a sentence what each command does in its time. What differs:
 
 - **Checks in the program are the same**: both stop on overflow and on an index out of bounds. `-O3` checks bounds, but not overflow, as
   a rok release build will.
 - **Both check borrows,** so that work is in both compiles.
-- rustc loads its standard library, generates code from it and starts the system's linker or LLD. rok has only what it needs
-  built in, and links by itself.
+- **Linking.** rustc loads its standard library, generates code from it and starts `cc`, which starts a linker: on macOS the
+  system's, on x86-64 Linux rustc's own LLD, its default there (the harness reads which from `rustc --print link-args`, so the
+  file says, not this text). rok has only what it needs built in, and links by itself, in its own process, with no system
+  linker. Its link is in its time, as rustc's is in rustc's. The checkers link nothing.
 - rustc keeps a cache in "incremental", and rok nothing: rok's edits are whole builds.
 
 ## Method
 
-As in [design.md](../../docs/design.md): 3 runs to warm up, then 9, and the median. The compilers take turns, so a busy
-minute falls on all of them, in an order that changes each round: each comes about as often after each other one.
+3 runs to warm up, then 10, and the median, the fastest, the slowest and the range between them as a share of the median.
+[design.md](../../docs/design.md) names 9 runs; 10 are the default here so that no number rests on fewer than 10, even
+the short ones. The compilers take turns, so a busy minute falls on all of them, in an order that changes each round: each
+comes about as often after each other one.
+
+- **The first run** of all, the first to warm up, is kept apart in `samples.json` (`first`). The table shows it, as "first",
+  where it lies outside the range of the runs that count.
 
 - **What a compiler may use:** every core. Of the environment it sees `DEVELOPER_DIR`, `HOME`, `PATH` and `TMPDIR` only, and
   rok also `ROK_CACHE`, a folder that is emptied before each cold compile. A
@@ -83,7 +97,7 @@ minute falls on all of them, in an order that changes each round: each comes abo
   the pinned stable one says "not installed".
 - A 1-minute load over a quarter of the cores gives a warning in the results.
 
-## Baseline
+## Baseline on a Mac
 
 rok 0.1.0 at commit 7812295 (with changes to this harness, not committed yet) and rustc 1.100.1, on an Apple M3 Max (16 cores, 128 GiB),
 macOS 26.6.2: `cargo bench --bench compare -- --warmups 1 --runs 5`, run twice, 2026-12-22 at 10:37 and 10:39 UTC. **The load was high**, 10.2 to
@@ -115,22 +129,148 @@ macOS 26.6.2: `cargo bench --bench compare -- --warmups 1 --runs 5`, run twice, 
 less time here, since that table went through rustup's `rustc`, about 10 ms. It runs 3 to 7% slower here, and the load is
 the likely reason. The `sieve` there is another text, so the two can't be compared.
 
+## On Linux
+
+The same command. What this system can't compare, its rows say, and no number stands in for another:
+
+- **`rok build` and `rok run` have no back end on Linux yet** (exit code 5): every row of `rok` and `rok release` says
+  "not yet: no back end for this system". rok's ELF writer makes arm64 Linux programs, but no command does yet, and on an
+  x86-64 machine they would run only under qemu, whose run times are qemu's and not the program's: the harness never times
+  a program under an emulator. Release builds, for x86-64 Linux among others, are #115's.
+- **`rok check` works,** so on Linux rok's compile time is that of checking, beside `rustc check` (`--emit=metadata`), which
+  checks the same. rustc's builds are timed too, for scale: they do more.
+- Cranelift for rustc is "not installed" with the pinned stable toolchain, as on the Mac.
+
+### Linux baseline
+
+rok 0.1.0 at commit 850488c with this harness (not committed yet) and rustc 1.100.1, on an Intel Xeon at 2.20 GHz (4 cores,
+4 GiB, no SHA extensions), a virtual machine, Ubuntu 22.04, Linux 6.1.189, ext4: `cargo bench --bench compare`, 3 runs to warm
+up and 10, 2026-12-22, 14:53 to 15:15 UTC, 1-minute load 1.2 to 1.7, over the warning's 1.0 for 4 cores: nothing else was
+started, and this machine idles at about 1. Every sample: [baseline/xeon-linux-1.json](baseline/xeon-linux-1.json), the
+tables: [baseline/xeon-linux-1.md](baseline/xeon-linux-1.md). Medians, and the range as a share of the median:
+
+| | rok check | rustc check | rustc `-O0` | rustc `-O3` | rustc `-O0` incremental, LLD |
+|---|---|---|---|---|---|
+| Cold, `hello` | **3.47 ms** (18%) | 50.2 ms (30%) | 154 ms (16%) | 170 ms (16%) | 165 ms (32%) |
+| Cold, `fib` | **3.31 ms** (14%) | 62.0 ms (29%) | 178 ms (11%) | 261 ms (12%) | 208 ms (19%) |
+| Cold, 1k lines | **6.61 ms** (42%) | 98.3 ms (11%) | 230 ms (8%) | 392 ms (10%) | 240 ms (4%) |
+| Cold, 10k lines | **30.5 ms** (91%) | 438 ms (9%) | 675 ms (9%) | 1.59 s (12%) | 809 ms (19%) |
+| Cold, 100k lines | **192 ms** (37%) | 3.91 s (15%) | 4.76 s (11%) | 12.8 s (10%) | 6.47 s (18%) |
+| The same again, 100k lines | not yet: it keeps nothing | 1.01 s (24%) | | | 1.66 s (29%) |
+| After an edit of one function, 100k lines | **207 ms** (76%) | 1.37 s (30%) | | | 2.09 s (24%) |
+| Peak memory, cold, 100k lines | **101 MB** (0%) | 400 MB (0%) | 469 MB (1%) | 438 MB (0%) | 435 MB (0%) |
+
+- **rok checks 14 to 20 times faster than rustc checks**: 3.47 against 50.2 ms for `hello`, 192 ms against 3.91 s for 100k
+  lines. An edit costs rok a whole check, 207 ms, and rustc 1.37 s with its incremental cache.
+- **Checking is most of rustc's work here:** at 100k lines `rustc check` takes 82% of a `-O0` build's time.
+- **This machine is slower than the Mac** by 2 to 3 times for rustc (`hello` at `-O0`: 154 against 69.6 to 71.2 ms; 100k
+  lines: 4.76 against 1.84 to 1.85 s), and by more for rok, whose whole cold build of 100k lines took 33 ms there: see below.
+- **Times move much more here than on the Mac:** up to 91% between the fastest and slowest of 10 runs of a 30 ms check, on 4
+  shared cores of a virtual machine. Peak memory moves by 0 to 4%.
+
+### Where rok spends its time here
+
+`cargo bench --bench build` ([../README.md](../README.md#build)), on the machine above, 2026-12-22, 15:06 UTC, against the
+Mac's numbers there. The program is that benchmark's 100k lines, on one thread, and the build makes a macOS program on
+both, so the work is the same:
+
+| Phase | Mac | Share | Here | Share | Here against the Mac |
+|---|---|---|---|---|---|
+| Parse | 6.8 to 7.2 ms | 12% | 22.2 ms | 10% | 3.2x |
+| Check and lower | 29.8 to 31.9 ms | 54% | 122 ms | 57% | 4.0x |
+| Generate | 13.4 to 14.2 ms | 24% | 30.6 ms | 14% | 2.2x |
+| **Link** | 4.2 to 4.3 ms | 7% | **26.1 ms** | **12%** | **6.1x** |
+| **Write** | 0.5 to 0.6 ms | 1% | **10.4 ms** | **5%** | **19x** |
+| All | 55 to 58 ms | | 213 ms | | 3.8x |
+
+After an edit of one body the gap is wider: link 26.4 and write 7.5 ms of 54.4 here, against 4.1 to 4.2 and 0.4 to 0.5 of
+11.6 to 12.0 on the Mac. Two causes, neither in rok's own logic:
+
+- **Link: the code signature is hashed in software.** A macOS program is signed, with a SHA-256 hash of each page. Under
+  Valgrind's Callgrind, 70% of the instructions of three links here were in that hashing (`link::sign::hash_pages`), in the
+  `sha2` crate's portable code: this processor has no SHA extensions (no `sha_ni` in `/proc/cpuinfo`), and Apple's M3 has
+  them, which `sha2` uses. An ELF program for Linux has no signature, so this costs only builds for macOS made on such a
+  machine.
+- **Write: ext4 flushes a file that is renamed over another.** `link::write` writes a new file and renames it over the old
+  program (docs/link.md). ext4's `auto_da_alloc`, on by default, then allocates the new file's blocks and starts writing
+  them out at the rename. Writing 3,044,370 bytes and renaming them took 2.16 ms to a new name and 16.9 ms over an existing
+  file in ext4 here, and 0.96 and 1.32 ms in tmpfs (medians of 50, a Python script, 2026-12-22, 15:10 UTC). The benchmark
+  writes over its last output each time, as every rebuild does; a cold compile in this harness doesn't, as its output was
+  removed first.
+
+The rest is 2 to 4 times slower, about what separates this processor from the M3's. Nothing was changed in the compiler.
+
+## Blood
+
+[Blood](https://github.com/anomalyco/blood) has no compiler to time yet. On 2026-12-22 its repository had a README, a
+license and a security policy, no releases, and its last push on 2026-12-13; the README says "The full Blood compiler and
+standard library source drops next week." Its five command-line tools are released as programs; without the compiler the
+same programs can't be written in Blood and built. Its two columns, `blood --dev` and `blood release`, say "not yet: Blood's
+compiler is not released" (the Linux baseline above is from before they were added). The owner's decision of 2026-12-21 on #8 says how it is to be compared
+once it can: rok's dev builds against `blood --dev` for compile time, and rok's release builds against Blood's release for
+run time.
+
 ## In CI
 
-Not built. What it would take to fail a pull request that makes a metric more than 10% worse (#8):
+Not built, and no required check is added here: that is a decision for later. What #8 asks for is a check that fails when
+a target gets more than 10% worse. This is a proposal, with what it rests on.
 
-1. A job builds the harness at main and at the change, and runs them **in turn, 8 times
-   each**, on one runner: `--tool rok --warmups 1 --runs 3 --out <side>-<n>`. perf-report needs 8 runs of each side to decide
-   about 112 metrics, and a full run gives 153 now; fewer metrics need fewer.
-2. `perf-report compare --main main-*/report.json --change change-*/report.json` says which metrics are really slower.
-3. The job fails on one that is slower by more than 10%. **perf-report can't do that yet**: it calls a change from 2% on
-   and always exits 0. Limits for each metric are the last step of its plan, and the CI step waits for them.
+### How much the same build moves
 
-A committed baseline is no use there: it is from another kind of machine, which perf-report refuses to compare.
+[noise.sh](noise.sh) runs one command several times and gives the median, the lowest, the highest and the range between
+them as a share of the median, for three measures: the time of the whole process, the instructions it executes
+(Valgrind's Cachegrind) and the bytes it allocates (Valgrind's DHAT). On GitHub's runners and here, with one build of
+rok each, `rok check` of the generated programs: `bench/compare/noise.sh 10 rok check <program>.rok`, three times over (the
+programs from `--sources`). GitHub: four `ubuntu-latest` jobs at once (4 cores, 16 GiB, Ubuntu 26.04.1, Linux 7.0.0-1024-azure,
+ext4), 2026-12-22, 15:17 to 15:26 UTC, from a throwaway workflow on the branch `work/8-noise-probe` that is never merged.
+Here: the machine above, between 15:10 and 15:20 UTC, once. The largest range of 10 runs:
 
-**The noise on a GitHub runner is not measured for these programs.** Others' numbers, **claims**: 2.66% (coefficient of
-variation, 100 runs of each suite) on GitHub's runners, so that a limit needs to be 7% for 1% false alarms
-([CodSpeed](https://codspeed.io/blog/benchmarks-in-ci-without-noise), which sells quieter ones); and changes down to 4.41% can be
-found there, for work on one thread ([arXiv 2411.05491](https://arxiv.org/abs/2411.05491)). By those, 10% is within reach
-for compiles and long runs. Start-up times of 2 ms are likelier to be too noisy. Before the step is switched on, run it
-with the same commit on both sides, on several days: nothing may be called slower. Sizes don't depend on the runner's load.
+| | Time | Instructions | Allocated bytes |
+|---|---|---|---|
+| `hello`, GitHub | 4.4 to 38% | 0% | 0% |
+| `hello`, here | 84% | 0% | 0% |
+| 10k lines, GitHub | 4.0 to 71% | 0.09 to 0.30% | 0 to 0.42% |
+| 10k lines, here | 43% | 0.30% | 0% |
+| 100k lines, GitHub | 2.6 to 10% | 0.12 to 0.26% | 0.01 to 1.2% |
+| 100k lines, here | 46% | 0% | 0% |
+
+- **The four jobs got four processors:** AMD EPYC 9V45, 9V74 and 7763, and an Intel Xeon Platinum 8573C. The median time of
+  `rok check` of 100k lines was 64.6 to 99.4 ms between them, 54% apart; within one job the medians of the three rounds
+  were within 2.0%. `cargo bench --bench compare -- --tool check` on the same jobs gave 64.7 to 95.0 ms for it, and 1.75
+  to 2.93 s for `rustc check`.
+- **Instructions are the same on every runner** to 0.2% (100k lines: medians of 691.5 to 692.7 million), but not on every kind
+  of machine: 705.2 million here, 1.8% more, most likely because code picks its own path for the processor at run time. `hello` gave
+  541,843 instructions in all 120 runs on GitHub.
+- **Allocated bytes** move a little with how the threads take turns, by at most 1.2%; `hello` allocated 85,623 bytes in all
+  120 runs. Here `hello` allocated 85,150: another machine, with other paths and another environment, gives other counts.
+
+So a time can't be held to 10% from one run against a stored number: the runner alone moves it by half. Main and the
+change have to run in one job, in turn, which is what [perf-report](https://github.com/tinkworks/perf-report) `run` does,
+and even then 10 runs range over up to 38% for `hello` and 71% for 10k lines. Instructions move by 0.3% at most within one
+kind of machine and by 1.8% between kinds, allocated bytes by 1.2% at most: a limit of 10% stands about 30 times above the
+noise of instructions, and 8 times above that of allocations.
+
+### The proposal
+
+1. **A job that is not required**, on pull requests that change `src/**`, `Cargo.lock` or `bench/compare/**`, on `ubuntu-latest`:
+   build `rok` at the change and at the main it was merged into, and give each side the programs from `--sources`.
+2. **Instructions and allocated bytes are what it holds to 10%**, for `rok check` of `hello`, `fib`, 10k and 100k lines, both
+   sides in one job, 3 runs each (counts hardly move, so more say nothing new). The job fails when one is more than 10% above
+   main's. These are not time, and miss what Valgrind can't see: threads run one at a time there, and nothing of the disk
+   (the 15 ms that ext4 adds to a rewrite, above) or of caches counts. A change that makes rok do more work shows; one that
+   makes it wait more doesn't.
+3. **Time is reported beside them and limits nothing:** `perf-report run --wall --main <main> --change <change> -- {}/rok check
+   100k-lines.rok`, 8 runs of each side in turn. Its verdict, FASTER, SLOWER, NO REAL DIFFERENCE or CAN'T TELL, goes in the job's
+   summary. Once several weeks of the same commit on both sides have never given SLOWER, a time limit can be weighed.
+4. **`rok build`'s times on the Mac** are not in it: macOS runners have no Valgrind, and their noise is not measured. On
+   Linux, `rok build` has no back end yet. Once it has, the same counts cover it.
+5. **perf-report is the tool for it**, not a new one. It compares report files ([docs/report.md there](https://github.com/tinkworks/perf-report/blob/main/docs/report.md)),
+   and counts and limits for each metric are steps 5 and 6 of its plan: noise.sh's numbers would become such reports, and
+   the 10% limit a limit there. Until perf-report has limits, a step of a few lines can compare the two sides' counts.
+
+What others found, as **claims**: GitHub's runners vary by 2.66% (coefficient of variation, 100 runs of each suite), so that
+a limit of time needs to be 7% for 1% false alarms ([CodSpeed](https://codspeed.io/blog/benchmarks-in-ci-without-noise),
+which sells quieter runners and counts instructions under Valgrind for that reason); and changes down to 4.41% can be found
+there for work on one thread ([arXiv 2411.05491](https://arxiv.org/abs/2411.05491)). Those numbers are for runs in one job.
+The runners measured here give their processor by chance, which neither covers. Instruction counts for checks in CI are
+also what rustc's own [rustc-perf](https://github.com/rust-lang/rustc-perf) compares first, on a quiet machine of its own.
