@@ -3,10 +3,10 @@
 use super::End;
 use super::buffer::Change;
 use super::features::{FEATURES, Failure};
-use super::json::Json;
 use super::position::Encoding;
 use super::wire::{self, Cancel, Message};
 use super::workspace::Workspace;
+use crate::cli::json::Json;
 
 /// The server without its threads and streams: messages go in, and what to send comes out of `out`.
 pub(super) struct Server {

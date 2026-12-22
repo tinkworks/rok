@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 mod program;
 
 use program::program;
-use rok::lsp::json::{Json, parse};
+use rok::cli::json::{Json, parse};
 use rok::lsp::run;
 
 const RUNS: usize = 500;

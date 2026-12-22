@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
-use super::json::Json;
 use super::position::{Encoding, Lines, Locator, Position};
+use crate::cli::json::Json;
 
 /// The text of an open document, as the client has it.
 #[derive(Clone, Debug)]

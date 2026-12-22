@@ -4,8 +4,8 @@
 use std::io::{self, BufRead};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::json::Json;
 use super::wire::{self, Cancel, Message};
+use crate::cli::json::Json;
 
 pub(super) enum Incoming {
     Message(Message),
@@ -96,7 +96,7 @@ mod tests {
         let inbox = Inbox::default();
         let send = |body: &str| {
             let mut frame = Vec::new();
-            wire::write_frame(&mut frame, &super::super::json::parse(body).unwrap()).unwrap();
+            wire::write_frame(&mut frame, &crate::cli::json::parse(body).unwrap()).unwrap();
             inbox.fill(&*frame);
         };
         for id in ["1", "\"1\"", "2"] {

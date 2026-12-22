@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use super::buffer::{Buffer, Change};
 use super::features::{self, Document, Failure, Feature, Problem};
-use super::json::Json;
 use super::position::{Encoding, Lines, Locator};
 use super::wire::Cancel;
 use super::{uri, wire};
+use crate::cli::json::Json;
 use crate::query::Db;
 use crate::syntax::Span;
 

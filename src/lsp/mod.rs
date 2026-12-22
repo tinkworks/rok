@@ -10,9 +10,6 @@
 mod buffer;
 mod features;
 mod inbox;
-// A copy of the command table's src/cli/json.rs (#89), to be removed for that one when it is merged.
-#[expect(clippy::arithmetic_side_effects, reason = "the copy is unchanged but for one path")]
-pub mod json;
 mod position;
 mod server;
 #[cfg(test)]

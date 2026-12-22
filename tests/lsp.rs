@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::JoinHandle;
 
-use rok::lsp::json::{Json, parse};
+use rok::cli::json::{Json, parse};
 use rok::lsp::{End, run};
 
 /// A client of a server on a thread.

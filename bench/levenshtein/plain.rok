@@ -1,0 +1,151 @@
+// Levenshtein distance, the plain row: the usual table, keeping two rows. README.md defines the task.
+
+fn min(a: i32, b: i32) -> i32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// One row of the table: `byte` against the `columns` bytes of `text` from `short` on.
+fn next_row(text: &[u8], short: i64, columns: i64, byte: u8, prev: &[i32], cur: &mut [i32]) {
+    let mut j = 0;
+    while j < columns {
+        let replace = if text[short + j] == byte { prev[j] } else { prev[j] + 1 };
+        cur[j + 1] = min(min(replace, prev[j + 1] + 1), cur[j] + 1);
+        j += 1;
+    }
+}
+
+/// The distance between `m` bytes from `short` on and `n` from `long` on, with `m` at most `n`. The two rows are
+/// scratch space.
+fn distance(
+    text: &[u8],
+    short: i64,
+    m: i64,
+    long: i64,
+    n: i64,
+    even: &mut [i32],
+    odd: &mut [i32],
+) -> i64 {
+    let mut j = 0;
+    while j <= m {
+        even[j] = i32(j);
+        j += 1;
+    }
+    let mut i = 0;
+    while i < n {
+        // The rows take turns by name, because a `&mut` can't be kept in a variable and swapped.
+        if i % 2 == 0 {
+            odd[0] = i32(i + 1);
+            next_row(text, short, m, text[long + i], even, odd);
+        } else {
+            even[0] = i32(i + 1);
+            next_row(text, short, m, text[long + i], odd, even);
+        }
+        i += 1;
+    }
+    let last: i64 = if n % 2 == 0 { even[m] } else { odd[m] };
+    last
+}
+
+fn round(count: i64, text: &[u8], ends: &[i64], even: &mut [i32], odd: &mut [i32]) -> i64 {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < count {
+        let a = ends[2 * i];
+        let b = ends[2 * i + 1];
+        let end = ends[2 * i + 2];
+        let d = if b - a < end - b {
+            distance(text, a, b - a, b, end - b, even, odd)
+        } else {
+            distance(text, b, end - b, a, b - a, even, odd)
+        };
+        sum += (i + 1) * d;
+        i += 1;
+    }
+    sum
+}
+
+/// Park and Miller's generator. It never overflows 64 bits.
+fn below(random: &mut u64, n: u64) -> u64 {
+    *random = *random * 48271 % 2147483647;
+    *random % n
+}
+
+fn letter(random: &mut u64) -> u8 {
+    u8(97 + below(random, 26))
+}
+
+/// Writes letters from `at` on and gives the end: `least` to `most` of them.
+fn letters(random: &mut u64, least: u64, most: u64, text: &mut [u8], at: i64) -> i64 {
+    let end = at + i64(least + below(random, most - least + 1));
+    let mut k = at;
+    while k < end {
+        text[k] = letter(random);
+        k += 1;
+    }
+    end
+}
+
+/// Writes an edited copy of the letters before `at`, from `start` on, and gives the end.
+fn edited(random: &mut u64, text: &mut [u8], start: i64, at: i64) -> i64 {
+    let mut end = at;
+    let mut k = start;
+    while k < at {
+        // Of ten letters, one is replaced, one gets a new letter before it and one is left out.
+        let edit = below(random, 10);
+        if edit < 2 {
+            text[end] = letter(random);
+            end += 1;
+        }
+        if edit != 0 && edit != 2 {
+            text[end] = text[k];
+            end += 1;
+        }
+        k += 1;
+    }
+    end
+}
+
+/// Pair `i` is the bytes from `ends[2 * i]` to `ends[2 * i + 1]`, and from there to `ends[2 * i + 2]`.
+fn generate(count: i64, least: u64, most: u64, text: &mut [u8], ends: &mut [i64]) {
+    let mut random = 42u64;
+    let mut at = 0;
+    let mut i = 0;
+    while i < count {
+        let start = at;
+        at = letters(&mut random, least, most, text, start);
+        ends[2 * i + 1] = at;
+        if i % 2 == 0 {
+            at = letters(&mut random, least, most, text, at);
+        } else {
+            at = edited(&mut random, text, start, at);
+        }
+        ends[2 * i + 2] = at;
+        i += 1;
+    }
+}
+
+fn run(count: i64, least: u64, most: u64, rounds: i64) -> i64 {
+    // An edited copy has at most twice the letters.
+    let text: &mut [u8] = alloc_array(count * 3 * i64(most));
+    let ends: &mut [i64] = alloc_array(2 * count + 1);
+    generate(count, least, most, text, ends);
+    // The shorter string of a pair has at most `most` letters.
+    let even: &mut [i32] = alloc_array(i64(most) + 1);
+    let odd: &mut [i32] = alloc_array(i64(most) + 1);
+    let mut sum = 0;
+    let mut r = 0;
+    while r < rounds {
+        sum += round(count, text, ends, even, odd);
+        r += 1;
+    }
+    sum
+}
+
+/// The words. The long strings are `run(32, 1000, 4000, 3)`.
+fn main() {
+    print_i64(run(8192, 4, 64, 50));
+}

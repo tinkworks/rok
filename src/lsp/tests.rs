@@ -5,10 +5,10 @@ use std::io::Cursor;
 
 use super::End;
 use super::inbox::{Inbox, Incoming};
-use super::json::{Json, parse};
 use super::position::Encoding;
 use super::server::Server;
 use super::wire;
+use crate::cli::json::{Json, parse};
 use crate::testgen::{PIECES, Rng, damaged, program};
 
 /// A client that keeps what it was told.
@@ -391,7 +391,7 @@ fn random_messages_never_panic() {
     for _ in 0..300 {
         let mut c = if rng.chance(80) { Client::new(Encoding::Utf16) } else { Client::silent() };
         for _ in 0..30 {
-            let params = super::json::tests::random(&mut rng, &words, 5);
+            let params = crate::cli::json::tests::random(&mut rng, &words, 5);
             let id = if rng.chance(50) { r#""id":1,"# } else { "" };
             let method = rng.pick(METHODS);
             c.server.handle(wire::parse(format!(r#"{{"jsonrpc":"2.0",{id}"method":"{method}","params":{params}}}"#).as_bytes()));

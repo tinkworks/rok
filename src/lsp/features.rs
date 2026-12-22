@@ -3,10 +3,10 @@
 
 use std::borrow::Cow;
 
-use super::json::Json;
 use super::position::{Encoding, Lines, Locator};
 use super::wire::Cancel;
 use super::{buffer, wire};
+use crate::cli::json::Json;
 use crate::fmt;
 use crate::query::{FileId, View};
 use crate::syntax::{Span, TooLarge};

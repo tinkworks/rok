@@ -3,7 +3,7 @@
 //! A line ends in `\n`, `\r\n` or a `\r` alone, as the protocol says. The compiler's own messages count only
 //! `\n`, so a line number here is not always theirs; the byte offset both are made from is.
 
-use super::json::Json;
+use crate::cli::json::Json;
 
 /// What a column counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn only_a_uinteger_is_a_line_or_a_column() {
-        let read = |n: &str| Position::from_json(&super::super::json::parse(&format!(r#"{{"line":{n},"character":0}}"#)).unwrap());
+        let read = |n: &str| Position::from_json(&crate::cli::json::parse(&format!(r#"{{"line":{n},"character":0}}"#)).unwrap());
         assert_eq!(read("2147483647"), Some(Position { line: 0x7FFF_FFFF, column: 0 }));
         for bad in ["-1", "1.0", "1e3", "2147483648", "99999999999999999999999", "\"1\"", "null"] {
             assert_eq!(read(bad), None, "{bad}");
