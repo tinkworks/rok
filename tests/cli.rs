@@ -835,8 +835,8 @@ fn main() {
         for (text, says) in [
             ("fn main() { f(1); }", "a.rok:1:13: error[R0101]: unknown function `f`"),
             ("fn main() -> bool { true }", "error[R0219]: "),
-            ("fn main() { let x: i64; print_i64(x); }", "a.rok:1:35: error: this variable may have no value yet\n"),
-            ("fn f(x: &i64) { *x = 1; }", "error: this is behind a `&`"),
+            ("fn main() { let x: i64; print_i64(x); }", "a.rok:1:35: error[R0303]: `x` has no value yet"),
+            ("fn f(x: &i64) { *x = 1; }", "error[R0302]: this is behind a `&`"),
             ("fn f() {}\nfn f() {}", "a.rok:2:4: error[R0103]: "),
             ("fn g(x: u64) {}\nfn f() { let a = 1; g(a); }", "\nfix: write `1u64`\n"),
         ] {
@@ -847,6 +847,40 @@ fn main() {
         let mut program = Program::new();
         program.add(Path::new("a.rok"), "fn f() {}".into());
         assert!(matches!(link(program.view(), "a"), Err(NoProgram::NoMain)));
+    }
+
+    /// Wrong uses of values and references. Nothing is lowered, built or run.
+    #[test]
+    fn what_borrow_checking_refuses_stops_every_command() {
+        for (name, text, says) in [
+            (
+                "mut",
+                "fn main() { let x = 1; x = 2; print_i64(x); }",
+                &["a.rok:1:24: error[R0301]: `x` isn't `mut`", "\nfix: write `mut x`\n"][..],
+            ),
+            (
+                "moved",
+                "struct Big { a: [i64; 9] }\nfn eat(b: Big) { print_i64(b.a[0]); }\nfn main() { let b = Big { a: [1; 9] }; eat(b); eat(b); }",
+                &["a.rok:3:52: error[R0304]: `b` was moved", "it is moved here", "\nfix: write `b.copy()`\n"],
+            ),
+            (
+                "twice",
+                "fn f(a: &mut i64, b: &mut i64) { *a = *b; }\nfn main() { let mut x = 1; f(&mut x, &mut x); }",
+                &["a.rok:2:38: error[R0306]: `x` is borrowed as `&mut`", "the reference is made here"],
+            ),
+        ] {
+            let d = dir(&format!("programs-borrows-{name}"), &[("a.rok", text)]);
+            for command in ["check", "build", "run"] {
+                let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
+                assert_eq!(stderr.matches("error[").count(), 1, "{stderr}");
+                for part in says {
+                    assert!(stderr.contains(part), "{command} {name}, {part}: {stderr}");
+                }
+            }
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
     }
 
     /// A text-direction character makes code look other than it is. In a comment it is no part of any definition, so only the
