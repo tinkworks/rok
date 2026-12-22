@@ -349,7 +349,7 @@ impl Server<'_> {
         };
         let (exit, json) = answer_json(run, command, &args, cancelled);
         // Finding errors in the code is an answer; not being able to look is an error.
-        let failed = matches!(exit, Exit::Usage | Exit::Input | Exit::NotBuilt);
+        let failed = matches!(exit, Exit::Usage | Exit::Input | Exit::Unsupported);
         Ok(vec![text(json.to_string()), ("structuredContent", json), ("isError", failed.into())])
     }
 

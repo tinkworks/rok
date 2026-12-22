@@ -9,6 +9,11 @@ repository = "https://github.com/tinkworks/rok"
 publish = false
 
 [[bench]]
+name = "build"
+path = "bench/build.rs"
+harness = false
+
+[[bench]]
 name = "check"
 path = "bench/check.rs"
 harness = false
@@ -24,6 +29,11 @@ path = "bench/link.rs"
 harness = false
 
 [[bench]]
+name = "lower"
+path = "bench/lower.rs"
+harness = false
+
+[[bench]]
 name = "mir"
 path = "bench/mir.rs"
 harness = false
@@ -36,6 +46,11 @@ harness = false
 [[bench]]
 name = "query"
 path = "bench/query.rs"
+harness = false
+
+[[bench]]
+name = "quick"
+path = "bench/quick.rs"
 harness = false
 
 [dependencies]
@@ -90,6 +105,6 @@ codegen-units = 1
 lto = "thin"
 strip = true
 
-# bench/fib.rs and bench/sieve.rs are programs the benchmark harness runs (bench/README.md), not targets.
+# Programs that benchmarks compile and run (bench/README.md), not targets.
 [package.metadata.cargo-shear]
-ignored-paths = ["bench/fib.rs", "bench/sieve.rs"]
+ignored-paths = ["bench/fib.rs", "bench/levenshtein/*.rs", "bench/sieve.rs"]

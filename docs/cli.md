@@ -6,16 +6,21 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 
 | Command | What it does | Its own JSON fields |
 |---|---|---|
-| `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Not built yet: an executable from rok files, in `build/` | `output` |
-| `rok run [--all-errors] <PATHS>... [-- <ARGS>...]` | Not built yet: builds a program and runs it | `program_exit` |
-| `rok check [--all-errors] <PATHS>...` | Lists errors: syntax only, until the type checker (#5) is there | `file_count` |
+| `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
+| `rok run [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted` |
+| `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)) | `file_count` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
 | `rok mcp [--root <PATH>]` | Serves the other commands to an agent | |
 | `rok help [<NAME>]` | What the commands do and take | `commands` |
 | `rok version` | The version | `version` |
 
 A path is a file, or a directory to search for `.rok` files, by the rules in [fmt.md](fmt.md). A file
-named or found twice counts once. The files given to `build` or `run` make one program.
+named or found twice counts once. The files given to `build`, `run` or `check` make one program, with one set of names, so
+two programs in one folder are to be checked one by one: each has a `main`. If one of the files can't be read, only the syntax of
+the others is checked, since a name may be missing for that reason. `check` finds what `build` would, but needs no `main`.
+
+`build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
+then say that this system has no back end yet.
 
 ## Exit codes
 
@@ -28,17 +33,44 @@ The same for every command (the owner's decision, 2026-12-21). With several reas
 | 2 | The command line is wrong. Nothing was done |
 | 3 | The rok code has errors |
 | 4 | No input, or something that can't be read or written |
-| 5 | Temporary: the command isn't built yet. It goes away once `rok build` works |
+| 5 | Temporary: rok can't build programs on this system yet. It goes away once it can on each |
 
 `rok run` exits with the program's own code (the owner's decision, 2026-12-21). When rok itself fails, so that the
 program didn't run, it prints a message and exits with a code from the table. With `--json`, `program_exit` tells the
 two apart: it is there only if the program ran. A program killed by a signal counts as exiting with 128 plus the
-signal's number, as in a shell.
+signal's number, as in a shell. A program's code has 8 bits, as the system gives it: a `main` that returns 256 exits with 0, and
+one that returns -1 with 255.
+
+## Running a program
+
+`rok run` writes the program to a new folder in the system's temporary one, which nobody else may enter, starts it, and removes both
+at once: a program that runs doesn't need its file. So nothing is left, however rok ends, unless it is killed in the
+millisecond between.
+
+The program has the terminal: its input and output are rok's own, and rok only passes on its error output. Ctrl-C ends both.
+
+**When the program stops itself,** at an overflow or an index out of bounds, `rok run` looks the place up in the source it has just
+built (the owner's decision, 2026-12-21: "Look the line up when needed") and exits with 133, 128 and `SIGTRAP`'s 5:
+
+```text
+sum.rok:3:5: error: the program stopped in `at`: index out of bounds
+3 |     items[n]
+  |     ^^^^^^^^
+```
+
+The same program run by itself holds no line, and prints
+
+```text
+panic: index out of bounds at node 13 of at
+```
+
+13 is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), and only rok can turn it into a line, from
+the same source. A function whose name starts with `_` has `rok.` in front there, as in a debugger, so that it can't be taken for one
+of the system's. If a program is ended by another signal, rok says which.
 
 ## Where a program goes
 
-The owner's decision, 2026-12-21. Neither command builds anything yet; the function that finds the place is there
-(`src/cli/output.rs`).
+The owner's decision, 2026-12-21 (`src/cli/output.rs`).
 
 - `rok build` puts the program in `build/`, in the folder it runs in, until there is a project file. It has the name of
   the first path: `hello` for `src/hello.rok`, `src` for the directory `src`. `-o` puts it anywhere else, and then
@@ -47,12 +79,19 @@ The owner's decision, 2026-12-21. Neither command builds anything yet; the funct
   already gets none: it may hold someone's own files, and git would silently ignore them.
 - Only finished programs go there, never the cache, and `rok run` leaves nothing in it.
 - If `build` is a symlink or a file, that is an error: a program never lands somewhere else unasked.
+- A program is always a new file, renamed to its place ([link.md](link.md)). So a symlink of that name is replaced, whatever it leads
+  to, a program that is running goes on, and after any error the one that was there is still whole. If the file holds the same
+  program already, it is left alone, and macOS doesn't check it again when it starts.
+- A path without a name for a program, such as `..rok`, needs `-o`. An output that is one of the program's own files is refused. Both
+  are exit code 2.
 - The name and the place may change. `BUILD_FOLDER` is the one constant that holds them.
 
 ## JSON
 
 With `--json` a command prints one JSON object on one line to stdout, and nothing to stderr. A command line that
-doesn't parse is the exception: it is reported as text on stderr, with exit code 2. `rok help --json` has the
+doesn't parse is the exception: it is reported as text on stderr, with exit code 2. A program that `rok run --json` runs reads
+nothing, and what it writes is in `stdout` and `stderr`: the first 65,536 bytes of each, with the rest counted in `output_omitted`. If
+it stopped itself, a diagnostic has the place. `rok help --json` has the
 JSON Schema of each command's input and output. A later rok may add fields. A field that has no value is left
 out, never null.
 
@@ -72,7 +111,8 @@ Every output has `exit`, the exit code, `omitted` (below) and `diagnostics`, a l
 }
 ```
 
-- `code` is there if the diagnostic has a stable one. Syntax errors have none yet (#29).
+- `code` is there if the diagnostic has a stable one, such as `R0201` for a type that doesn't fit (`src/check/code.rs`). Syntax errors
+  have none yet (#29), nor has what borrow checking will report.
 - `severity` is `error` or `warning`. A later rok may add words: take one you don't know for a warning.
 - `place` is left out if it is about no file in particular, and its `start` and `end` if it is about a whole file, such
   as one that can't be read. `offset` is in bytes from 0; `line` and `column` count from 1, and `column` in characters
@@ -110,7 +150,7 @@ handshake of 2025-11-25.
 - **Limits:** a message has at most 1 MiB and nests at most 64 deep, an object may not use a name twice, and a
   path has at most 4,096 characters. A message that breaks a rule gets an error, and the next one is read.
 - **Cancelling** a request drops it if it is waiting. If it is running it stops before its next file, and it is
-  not answered. A file that `fmt` has rewritten stays so. While it still searches
+  not answered. A program that `run` started is killed. A file that `fmt` has rewritten stays so. While it still searches
   folders for files, it doesn't look: that is finished first.
 - **When its input ends,** the server answers the calls it has read before it exits.
 

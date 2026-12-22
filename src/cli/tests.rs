@@ -133,6 +133,8 @@ fn wrong_arguments_are_a_result_that_says_so() {
         ("fmt", r#"{"paths":["a"],"json":true}"#, "no argument `json`"),
         ("build", r#"{"paths":["a"],"output":"../x"}"#, "outside"),
         ("build", r#"{"paths":["a"],"output":""}"#, "of 1 to 4096 characters"),
+        ("run", r#"{"paths":["a"],"args":[1]}"#, "an array of strings"),
+        ("run", r#"{"paths":["../a"]}"#, "outside"),
         ("check", &format!(r#"{{"paths":["{}"]}}"#, "a/".repeat(480_000)), "each of 1 to 4096 characters"),
     ] {
         let answer = &session(call(1, tool, arguments))[0];
@@ -221,6 +223,7 @@ fn a_cancelled_command_stops_before_the_next_file() {
     }
 }
 
+/// Neither `build` nor `run`: with a random path for the output they could replace any file here.
 const WORDS: &[&str] = &[
     "jsonrpc",
     "2.0",
@@ -240,8 +243,6 @@ const WORDS: &[&str] = &[
     "check",
     "fmt",
     "help",
-    "run",
-    "build",
     "version",
     "mcp",
     "paths",

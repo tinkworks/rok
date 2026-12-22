@@ -79,6 +79,13 @@ impl Args {
         }
     }
 
+    pub(super) fn rest(&self, name: &str) -> &[OsString] {
+        match self.get(name) {
+            Some(Value::Rest(words)) => words,
+            _ => &[],
+        }
+    }
+
     /// Every path among them, whatever it is for.
     pub(super) fn all_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.values.iter().filter_map(|(_, value)| value.as_ref()).flat_map(|value| match value {
