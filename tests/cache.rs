@@ -82,6 +82,40 @@ fn a_second_worktree_makes_no_result_again_and_no_path_is_stored() {
     }
 }
 
+/// A worktree whose functions are in other files finds what the first one made, on one thread or several, and shows an
+/// error where it is there.
+#[test]
+fn a_worktree_with_other_files_makes_no_result_again() {
+    let dir = scratch("layouts");
+    let root = dir.join("cache");
+    let functions: Vec<String> = (0..60).map(|i| format!("fn f{i}(a: i64) -> i64 {{ f{}(a) + {i} }}\n", (i + 7) % 60)).collect();
+    let wrong = "fn wrong() -> i64 {\n    f1(true)\n}\n".to_string();
+    let mut made = Vec::new();
+    // How many files, and on how many threads.
+    for (n, threads) in [(1, 1), (7, 1), (7, 8), (3, 8), (1, 8)] {
+        let cache = Arc::new(open(&root));
+        let mut db = Db::new();
+        db.set_threads(threads);
+        db.set_store(cache.clone());
+        for file in 0..n {
+            let own = functions.iter().skip(file).step_by(n).cloned().collect::<String>();
+            let last = if file == n - 1 { wrong.as_str() } else { "" };
+            db.set_source(&format!("{n}/{file}.rok"), own + last).unwrap();
+        }
+        let view = db.sync();
+        view.check();
+        let file = *view.files().last().unwrap();
+        let def = *view.items(file).defs.last().unwrap();
+        let shown = view.show(def, &view.type_check(def).unwrap().diagnostics[0]).unwrap();
+        let start = shown.main.span.start as usize;
+        assert_eq!((shown.main.file, &view.parse_file(file).unwrap().text[start..start + 4]), (file, "true"));
+        cache.flush().unwrap();
+        let stats = [QueryKind::Resolve, QueryKind::TypeCheck].map(|k| view.stats().get(k));
+        made.push((stats.iter().map(|s| s.executed).sum::<u64>(), stats.iter().map(|s| s.loaded).sum::<u64>()));
+    }
+    assert_eq!(made, [(122, 0), (0, 122), (0, 122), (0, 122), (0, 122)]);
+}
+
 #[test]
 fn runs_at_once_find_right_results_and_lose_none() {
     let root = scratch("at-once");
