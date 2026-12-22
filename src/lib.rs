@@ -1,13 +1,16 @@
 //! A new Rust-like language and its compiler, built for compile and run speed: query-based and incremental, with its own back end and linker.
 
 pub mod artifact;
+pub mod cache;
 pub mod check;
 pub mod cli;
 pub mod codegen;
+pub mod debug;
 pub mod files;
 pub mod fmt;
 pub mod link;
 pub mod lower;
+pub mod lsp;
 pub mod mir;
 pub mod monitor;
 pub mod query;

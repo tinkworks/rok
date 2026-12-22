@@ -35,6 +35,7 @@ fn said(why: Why) -> &'static str {
     match why {
         Why::Overflow => "integer overflow",
         Why::DivideByZero => "division by zero",
+        Why::DivideOverflow => "smallest number divided by -1",
         Why::Shift => "shift by too many bits",
         Why::Conversion => "number doesn't fit the type it is converted to",
         Why::Bounds { .. } => "index out of bounds",

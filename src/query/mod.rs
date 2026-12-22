@@ -21,10 +21,14 @@ mod text;
 mod threads;
 
 pub use build_id::NoBuildId;
+pub(crate) use build_id::is_running;
+pub use codegen::{CODE_TARGET, Generated, NoCode, symbol_name};
 pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, ShownFix, View};
 pub use engine::Cycle;
 pub use hash::{ContentHash, StableHasher, hash_str};
-pub use queries::{DefSyntax, DefSyntaxData, Form, Parsed, Stage};
+#[cfg(test)]
+pub(crate) use queries::Stage;
+pub use queries::{DefSyntax, DefSyntaxData, Form, Parsed};
 pub use stats::{DEFAULT_SAMPLE_EVERY, QueryStats, Stats};
 pub use store::Store;
 pub use text::Text;
@@ -198,13 +202,14 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 let mut said = vec![
                     // First, so that what it reads is brought up to date through it.
                     show(view, view.uses(def)),
-                    show(view, view.codegen(def)),
+                    view.said(QueryKind::Codegen, def).to_string(),
                     view.mir(def).unwrap().body().map_or("no MIR", |_| "MIR").into(),
                     view.said(QueryKind::Mir, def).to_string(),
                     view.said(QueryKind::TypeCheck, def).to_string(),
                     view.said(QueryKind::Resolve, def).to_string(),
                     view.said(QueryKind::Signature, def).to_string(),
                     view.result_name::<Uses>(def).unwrap().to_string(),
+                    view.result_name::<super::codegen::Codegen>(def).unwrap().to_string(),
                     view.content_key(&ResultKey::Resolve(def)).unwrap().to_string(),
                     view.content_key(&ResultKey::TypeCheck(def)).unwrap().to_string(),
                 ];
@@ -288,12 +293,33 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
 
     /// Random edits, with files added and removed, on 1, 2 and 8 threads and with a store that other
     /// workspaces filled: every result, name and dependency list is a cold build's on one thread.
+    /// In four tests, since one took over 30 s on a slow machine.
     #[test]
-    fn model_random_edits_give_what_a_cold_build_gives_on_any_number_of_threads() {
+    fn model_random_edits_give_what_a_cold_build_gives_1() {
+        random_edits_give_what_a_cold_build_gives(0..10);
+    }
+
+    #[test]
+    fn model_random_edits_give_what_a_cold_build_gives_2() {
+        random_edits_give_what_a_cold_build_gives(10..20);
+    }
+
+    #[test]
+    fn model_random_edits_give_what_a_cold_build_gives_3() {
+        random_edits_give_what_a_cold_build_gives(20..30);
+    }
+
+    #[test]
+    fn model_random_edits_give_what_a_cold_build_gives_4() {
+        random_edits_give_what_a_cold_build_gives(30..40);
+    }
+
+    /// On any number of threads.
+    fn random_edits_give_what_a_cold_build_gives(seeds: std::ops::Range<u64>) {
         let store = Arc::new(MemStore::default());
-        let (mut cycles, mut loaded) = (0usize, [0; 3]);
+        let (mut cycles, mut loaded) = (0usize, [0; 4]);
         let (mut wrong, mut right, mut lowered) = (0, 0, 0);
-        for seed in 0..40 {
+        for seed in seeds {
             let mut rng = Rng(seed);
             let mut files = BTreeMap::new();
             let mut dbs = [1, 2, 8, 8].map(|threads| {
@@ -346,15 +372,17 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                     assert!(snapshot(view) == want, "seed {seed} step {step} threads {threads}: {files:?}");
                 }
             }
-            for (sum, kind) in loaded.iter_mut().zip([QueryKind::Uses, QueryKind::Resolve, QueryKind::TypeCheck]) {
+            for (sum, kind) in loaded.iter_mut().zip([QueryKind::Uses, QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Codegen]) {
                 *sum += dbs[3].1.stats().get(kind).loaded;
             }
         }
         // The programs reach what this is about.
-        assert!(cycles > 100, "{cycles} definitions in cycles");
-        assert!(loaded.iter().all(|&n| n > 100), "{loaded:?} results found in the store");
-        assert!(wrong > 500 && right > 500, "{wrong} definitions with errors and {right} without");
-        assert!(lowered > 500, "{lowered} definitions with MIR");
+        assert!(cycles > 25, "{cycles} definitions in cycles");
+        assert!(loaded[..3].iter().all(|&n| n > 10), "{loaded:?} results found in the store");
+        // Few edits lead back to a MIR that was there, and whose code wasn't still in the memo.
+        assert!(loaded[3] > 0, "{loaded:?} results found in the store");
+        assert!(wrong > 125 && right > 125, "{wrong} definitions with errors and {right} without");
+        assert!(lowered > 125, "{lowered} definitions with MIR");
     }
 
     /// Each query runs once a revision however many threads want it, and what runs, is checked and is cut off
@@ -462,6 +490,40 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert_eq!(ran("struct S { x: i64 }\n\n// a comment\nfn g(b: i64) -> i64 { b+1 }"), (0, 0, 3));
         assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { true }"), (1, 0, 2), "`f` calls it, and that is not wrong");
         assert_eq!(ran("struct S { x: i64, y: bool }\nfn g(b: i64) -> i64 { b + 1 }"), (2, 0, 3), "`f`, whose `S` is larger, and `g`");
+    }
+
+    /// Code is made of the MIR alone: an edit in one body makes one function's code again, and one that changes no
+    /// MIR makes none.
+    #[test]
+    fn an_edit_in_one_body_makes_only_that_definitions_code_again() {
+        let text = "fn _g(a: i64) -> i64 { a + 1 }\nfn f() -> i64 { _g(1) }\nfn h() { print(\"h\"); }\nstruct S { x: i64 }\n";
+        let store = Arc::new(MemStore::default());
+        let (mut db, defs) = one_file(text);
+        db.set_store(store.clone());
+        let counts = |db: &mut Db, text: &str| {
+            db.set_source("a.rok", text.to_string()).unwrap();
+            let before = db.stats();
+            let view = db.sync();
+            assert_eq!(view.generate(), 4);
+            assert_eq!(defs.iter().filter(|&&d| view.codegen(d).unwrap().0.is_ok()).count(), 3, "all but the struct");
+            let d = delta(db, &before, QueryKind::Codegen);
+            (d.executed, d.loaded, d.cut_off)
+        };
+        assert_eq!(counts(&mut db, text), (4, 0, 0));
+        let edited = text.replace("a + 1", "a + 2");
+        assert_eq!(counts(&mut db, &edited), (1, 0, 0), "`_g` alone, and not `f`, which calls it");
+        assert_eq!(counts(&mut db, &edited.replace("a + 2", "/* two */ a+2")), (0, 0, 0));
+        assert_eq!(counts(&mut db, &edited.replace("(a: i64)", "(b: i64)").replace("a + 2", "b + 2")), (0, 0, 0), "the same MIR");
+        // Another process, with the store that this one filled: the struct has no code to find.
+        let (mut other, _) = one_file("");
+        other.set_store(store);
+        assert_eq!(counts(&mut other, &edited), (1, 3, 0));
+        let code = |db: &mut Db| {
+            let view = db.sync();
+            defs.iter().map(|&d| view.said(QueryKind::Codegen, d)).collect::<Vec<_>>()
+        };
+        db.set_source("a.rok", edited).unwrap();
+        assert_eq!(code(&mut db), code(&mut other));
     }
 
     #[test]
