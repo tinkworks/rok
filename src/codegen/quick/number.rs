@@ -106,12 +106,13 @@ impl Emit<'_, '_> {
         if let super::Shape::One(n) = self.shape(ty) { n } else { Num::ADDRESS }
     }
 
-    /// Stops the program unless `n`, which has more bits than the type, is a number of the type; `d` is the number.
-    fn narrow(&mut self, num: Num, d: Reg, n: Reg, overflow: Overflow) {
+    /// Stops the program with `trap` unless `n`, which has more bits than the type, is a number of the type; `d` is the
+    /// number.
+    fn narrow(&mut self, num: Num, d: Reg, n: Reg, overflow: Overflow, trap: Trap) {
         self.a.put(num.widened(d, n));
         if overflow == Overflow::Stops {
             self.a.put(cmp(W64, d, n));
-            self.a.trap_if(Cond::Ne, Trap::Overflow);
+            self.a.trap_if(Cond::Ne, trap);
         }
     }
 
@@ -149,7 +150,7 @@ impl Emit<'_, '_> {
                     BinOp::Sub => sub(W64, X17, n, m),
                     _ => mul(W64, X17, n, m),
                 });
-                self.narrow(num, goal.reg, X17, overflow);
+                self.narrow(num, goal.reg, X17, overflow, Trap::Overflow);
                 self.reached(id, goal);
             }
         }
@@ -193,12 +194,12 @@ impl Emit<'_, '_> {
                 if op == BinOp::Rem {
                     self.a.put(quotient(X17));
                     if stops {
-                        self.narrow(num, X16, X17, overflow);
+                        self.narrow(num, X16, X17, overflow, Trap::DivideOverflow);
                     }
                     self.a.put(msub(W64, d, X17, m, n));
                 } else if num.signed && !fine && num.bits < 64 {
                     self.a.put(quotient(X17));
-                    self.narrow(num, d, X17, overflow);
+                    self.narrow(num, d, X17, overflow, Trap::DivideOverflow);
                 } else {
                     self.a.put(quotient(d));
                 }
@@ -272,7 +273,7 @@ impl Emit<'_, '_> {
             (64, Overflow::Wraps, _) => self.a.put(neg(W64, d, n)),
             _ => {
                 self.a.put(neg(W64, X17, n));
-                self.narrow(num, d, X17, overflow);
+                self.narrow(num, d, X17, overflow, Trap::Overflow);
             }
         }
         self.reached(id, goal);

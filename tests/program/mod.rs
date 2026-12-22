@@ -43,7 +43,7 @@ pub(crate) struct Program {
 }
 
 /// A function's code as it is written.
-struct Code {
+pub(crate) struct Code {
     bytes: Vec<u8>,
     relocs: Vec<Reloc>,
     prologue: Prologue,
@@ -53,7 +53,7 @@ struct Code {
 
 impl Code {
     /// A function that has set up its frame.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let prologue = Prologue { frame_at: 0, end: 0, saved: 0 };
         let mut code = Self { bytes: Vec::new(), relocs: Vec::new(), prologue, epilogues: Vec::new(), frame: 0 };
         code.prologue();
@@ -64,20 +64,20 @@ impl Code {
         u32::try_from(self.bytes.len()).unwrap()
     }
 
-    fn word(&mut self, w: u32) {
+    pub(crate) fn word(&mut self, w: u32) {
         self.bytes.extend_from_slice(&w.to_le_bytes());
     }
 
-    fn words(&mut self, words: &[u32]) {
+    pub(crate) fn words(&mut self, words: &[u32]) {
         self.bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
     }
 
-    fn reloc(&mut self, w: u32, kind: RelocKind, target: SymbolId) {
+    pub(crate) fn reloc(&mut self, w: u32, kind: RelocKind, target: SymbolId) {
         self.relocs.push(Reloc { offset: self.at(), kind, target, addend: 0 });
         self.word(w);
     }
 
-    fn call(&mut self, target: SymbolId) {
+    pub(crate) fn call(&mut self, target: SymbolId) {
         self.reloc(0x9400_0000, RelocKind::Call, target);
     }
 
@@ -89,7 +89,7 @@ impl Code {
     }
 
     /// `sub sp, sp, #16`: room for a local. Right after `prologue`.
-    fn local(&mut self) {
+    pub(crate) fn local(&mut self) {
         self.word(0xd100_43ff);
         self.prologue.end = 16;
         self.frame = 48;
@@ -103,7 +103,7 @@ impl Code {
         self.epilogues.push(Epilogue { start, end: self.at() });
     }
 
-    fn push(&self, to: &mut Artifacts, symbol: SymbolId) -> ArtifactId {
+    pub(crate) fn push(&self, to: &mut Artifacts, symbol: SymbolId) -> ArtifactId {
         to.push(Artifact {
             symbol,
             kind: ArtifactKind::Code,
@@ -122,7 +122,7 @@ impl Code {
 }
 
 /// `movz x<register>, #value`
-fn movz(register: u32, value: u16) -> u32 {
+pub(crate) fn movz(register: u32, value: u16) -> u32 {
     0xd280_0000 | (u32::from(value) << 5) | register
 }
 
@@ -137,7 +137,7 @@ pub(crate) fn data_name(i: usize) -> String {
     format!("rok.program.data{i}")
 }
 
-fn rok(store: &mut Artifacts, name: &str) -> SymbolId {
+pub(crate) fn rok(store: &mut Artifacts, name: &str) -> SymbolId {
     store.intern(name, Origin::Rok).unwrap()
 }
 

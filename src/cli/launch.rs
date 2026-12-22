@@ -1,0 +1,357 @@
+//! Running a program that was just made: from a file that is gone as soon as it has started.
+
+use std::io::{self, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError::Disconnected};
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+use super::json::Json;
+use super::program::{PANIC, Program, Stop};
+use super::{Context, Exit, process};
+use crate::link::{Image, write};
+
+/// How much of what a program writes to each of its outputs goes into the JSON answer, in bytes: the first of it.
+const KEPT: usize = 64 << 10;
+
+/// How long a program may run if its output is kept and the caller doesn't say. An agent's program that never ends must end, and
+/// before the agent's own patience does: a minute in common clients.
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn limit_of(asked: Option<Duration>, text: bool) -> Option<Duration> {
+    asked.or((!text).then_some(LIMIT))
+}
+
+/// How often rok looks whether anyone still waits for a program that runs.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Why rok ended a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    Limit(Duration),
+    /// The client closed the server's input.
+    Gone,
+    Cancelled,
+}
+
+/// How a program ended.
+pub(super) struct Ended {
+    /// Its own exit code, or 128 and the signal's number.
+    pub(super) code: u8,
+    signal: Option<i32>,
+    stopped: Option<Stopped>,
+    /// The line about why it stopped, if that was the last thing it wrote to its error output. Not printed yet.
+    last: Vec<u8>,
+    stdout: Kept,
+    stderr: Kept,
+}
+
+impl Ended {
+    /// Its fields of the JSON answer.
+    pub(super) fn fields(&self, context: &Context) -> Vec<(&'static str, Json)> {
+        let mut fields = vec![("program_exit", usize::from(self.code).into())];
+        if !context.text {
+            let text = |kept: &Kept| Json::from(&*String::from_utf8_lossy(&kept.first));
+            fields.extend([("stdout", text(&self.stdout)), ("stderr", text(&self.stderr))]);
+            fields.push(("output_omitted", self.stdout.omitted.saturating_add(self.stderr.omitted).into()));
+        }
+        fields.push(("timed_out", matches!(self.stopped, Some(Stopped::Limit(_))).into()));
+        fields
+    }
+}
+
+/// Runs the image in the current folder and waits for its end. As text it has the terminal: rok only reads its error
+/// output on the way. Else nobody could tell its output from rok's, so both are kept, and it reads nothing.
+pub(super) fn launch(
+    image: &Image,
+    name: &Path,
+    args: &[std::ffi::OsString],
+    limit: Option<Duration>,
+    context: &mut Context,
+) -> Result<Ended, Exit> {
+    if context.cancelled() || context.caller.gone() {
+        return Err(context.failed_at_all("the client has gone, so the program isn't started".into(), Exit::Input));
+    }
+    let limit = limit_of(limit, context.text);
+    let folder = folder().map_err(|e| context.failed_at_all(format!("no folder for the program: {e}"), Exit::Input))?;
+    let path = folder.join(name);
+    let mut command = Command::new(&path);
+    command.args(args).stderr(Stdio::piped());
+    if !context.text {
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+    }
+    // Once this returns, the program has started and doesn't need the file. So whatever ends rok, nothing is left.
+    let child = write(&path, image).and_then(|()| process::start(&mut command, !context.text));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&folder);
+    let ended = child.and_then(|child| watch(child, limit, context));
+    ended.map_err(|e| context.failed_at_all(format!("the program can't be run: {e}"), Exit::Input))
+}
+
+/// A new folder that nobody else may enter, so nobody can put another program in its place.
+fn folder() -> io::Result<PathBuf> {
+    #[expect(clippy::disallowed_methods, reason = "no test's file: `rok run` leaves nothing in the user's folders")]
+    let all = env::temp_dir();
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    // One rok serves several calls, and a killed one may have left its folder.
+    for n in 0..1000 {
+        let folder = all.join(format!("rok-run-{}-{n}", std::process::id()));
+        match builder.create(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|()| folder).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", all.display()))),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: every name is taken", all.display())))
+}
+
+fn ended(status: ExitStatus, last: Vec<u8>, stdout: Kept, stderr: Kept) -> Ended {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None;
+    let code = signal.map_or_else(|| status.code().unwrap_or(1), |signal| 128 + signal);
+    // As the system does: the low 8 bits.
+    Ended { code: code.to_le_bytes()[0], signal, stopped: None, last, stdout, stderr }
+}
+
+/// Passes on what the program writes to its error output, at once, but for a last line that says why it stopped.
+fn relay(mut from: impl Read) -> Vec<u8> {
+    let mut held = Held::default();
+    let mut bytes = [0; 4096];
+    loop {
+        match from.read(&mut bytes) {
+            Ok(0) => return held.line,
+            Ok(n) => print(held.pass(&bytes[..n])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return held.line,
+        }
+    }
+}
+
+/// To the error output. If that is closed, there is nobody to tell.
+fn print(bytes: Vec<u8>) {
+    let _ = io::stderr().lock().write_all(&bytes);
+}
+
+/// The longest line that is held back, in bytes.
+const LONGEST: usize = 4096;
+
+/// Holds back a line that says why a program stopped, for as long as nothing comes after it.
+#[derive(Default)]
+struct Held {
+    line: Vec<u8>,
+    /// In the middle of another line.
+    passing: bool,
+}
+
+impl Held {
+    /// What of all that came so far can be passed on now.
+    fn pass(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = std::mem::take(&mut self.line);
+        rest.extend_from_slice(bytes);
+        while !rest.is_empty() {
+            let end = rest.iter().position(|&b| b == b'\n').map(|i| i + 1);
+            let start = &rest[..rest.len().min(PANIC.len())];
+            let stop = !self.passing && PANIC.as_bytes().starts_with(start) && end.unwrap_or(rest.len()) <= LONGEST;
+            if stop && end.is_none_or(|end| end == rest.len()) {
+                self.line = rest;
+                break;
+            }
+            let after = rest.split_off(end.unwrap_or(rest.len()));
+            out.append(&mut rest);
+            self.passing = end.is_none();
+            rest = after;
+        }
+        out
+    }
+}
+
+/// The first bytes of an output, and how many more there were.
+#[derive(Default)]
+struct Kept {
+    first: Vec<u8>,
+    omitted: usize,
+}
+
+impl Kept {
+    /// Reads to the end, so that the program never waits for a reader. An error ends it too: what came is kept.
+    fn read(mut from: impl Read) -> Kept {
+        let mut kept = Kept::default();
+        let mut bytes = [0; 4096];
+        loop {
+            match from.read(&mut bytes) {
+                Ok(0) => return kept,
+                Ok(n) => {
+                    let room = n.min(KEPT - kept.first.len());
+                    kept.first.extend_from_slice(&bytes[..room]);
+                    kept.omitted = kept.omitted.saturating_add(n - room);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return kept,
+            }
+        }
+    }
+}
+
+/// Reads what the program writes until it ends, or until it is to be stopped.
+fn watch(mut child: Child, limit: Option<Duration>, context: &Context) -> io::Result<Ended> {
+    let until = limit.map(|limit| Instant::now() + limit);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (done, wait) = mpsc::channel::<()>();
+    let mut stopped = None;
+    let text = context.text;
+    let (stdout, stderr, line) = std::thread::scope(|scope| {
+        let also = done.clone();
+        let stdout = scope.spawn(move || {
+            let kept = stdout.map(Kept::read);
+            drop(also);
+            kept.unwrap_or_default()
+        });
+        let stderr = scope.spawn(move || {
+            let (mut kept, mut line) = (Kept::default(), Vec::new());
+            match stderr {
+                Some(stderr) if text => line = relay(stderr),
+                Some(stderr) => kept = Kept::read(stderr),
+                None => {}
+            }
+            drop(done);
+            (kept, line)
+        });
+        // Until both have dropped their ends.
+        while stopped.is_none() {
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            // As text nobody can go or cancel, so without a limit nothing wakes up.
+            let next = if text { left } else { Some(left.map_or(LOOK, |left| left.min(LOOK))) };
+            let ended = next.map_or_else(|| wait.recv().map_err(|_| Disconnected), |next| wait.recv_timeout(next));
+            if ended == Err(Disconnected) {
+                break;
+            }
+            stopped = if context.cancelled() {
+                Some(Stopped::Cancelled)
+            } else if context.caller.gone() {
+                Some(Stopped::Gone)
+            } else {
+                limit.filter(|_| left.is_some_and(|left| left.is_zero())).map(Stopped::Limit)
+            };
+        }
+        if stopped.is_some() {
+            process::kill(&mut child, !text);
+        }
+        let (stderr, line) = stderr.join().unwrap_or_default();
+        (stdout.join().unwrap_or_default(), stderr, line)
+    });
+    let last = if text { line } else { stderr.first.split_inclusive(|&b| b == b'\n').next_back().unwrap_or_default().to_vec() };
+    Ok(Ended { stopped, ..ended(process::end(&mut child)?, last, stdout, stderr) })
+}
+
+/// Says why a program was stopped, unless whoever stopped it knows: at which line, if it stopped itself.
+pub(super) fn explain(ended: &Ended, program: &mut Program, context: &mut Context) {
+    if ended.signal.is_some() && Stop::read(&ended.last).is_some_and(|stop| program.stopped(&stop, context)) {
+        return;
+    }
+    if context.text {
+        print(ended.last.clone());
+    }
+    match ended.stopped {
+        Some(Stopped::Limit(limit)) => {
+            let seconds = limit.as_secs();
+            let message = format!("the program was stopped, as it still ran after {seconds} s: `timeout` gives it longer");
+            context.failed_at_all(message, Exit::Done);
+            return;
+        }
+        Some(Stopped::Gone) => {
+            context.failed_at_all("the program was stopped, as the client has gone".into(), Exit::Done);
+            return;
+        }
+        // Nobody reads the answer.
+        Some(Stopped::Cancelled) => return,
+        None => {}
+    }
+    // The user's own Ctrl-C, and a reader that has gone, as in `rok run a.rok | head`.
+    let known = [2, 13];
+    if let Some(signal) = ended.signal.filter(|signal| !known.contains(signal)) {
+        let name = match signal {
+            4 => " (SIGILL)",
+            5 => " (SIGTRAP)",
+            6 => " (SIGABRT)",
+            9 => " (SIGKILL)",
+            10 | 11 => {
+                " (it ran out of stack, most likely: calls that nest too deep do that, and so does a value too large for it, such as a long array)"
+            }
+            15 => " (SIGTERM)",
+            _ => "",
+        };
+        context.failed_at_all(format!("the program was ended by signal {signal}{name}"), Exit::Done);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However the bytes are cut, all come out in order, and only a last line that says why is held.
+    #[test]
+    fn only_a_last_line_that_says_why_is_held_back() {
+        let long = format!("panic: {}\n", "x".repeat(LONGEST));
+        for (all, held) in [
+            ("a\npanic: x\n", "panic: x\n"),
+            ("panic: x\nb\n", ""),
+            ("panic: x\npanic: y\n", "panic: y\n"),
+            ("a panic: x\n", ""),
+            ("a\npan", "pan"),
+            ("\n\npanic: ", "panic: "),
+            ("pants\n", ""),
+            (&long, ""),
+            ("", ""),
+        ] {
+            for cut in 1..=all.len().clamp(1, 20) {
+                let mut state = Held::default();
+                let passed: Vec<u8> = all.as_bytes().chunks(cut).flat_map(|part| state.pass(part)).collect();
+                assert_eq!(
+                    (passed.as_slice(), state.line.as_slice()),
+                    (&all.as_bytes()[..all.len() - held.len()], held.as_bytes()),
+                    "{cut}"
+                );
+            }
+        }
+    }
+
+    /// Rok programs can't start others yet, so this is a shell's. The other one holds the outputs open until it is killed too.
+    #[cfg(unix)]
+    #[test]
+    fn whatever_the_program_started_is_stopped_with_it() {
+        let caller = super::super::Caller::default();
+        let context = Context::new("run", false, &caller);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 & wait"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Time for the shell to start the other one. If it takes longer, this only sees less.
+        let limit = Duration::from_millis(500);
+        let start = Instant::now();
+        let ended = watch(process::start(&mut command, true).unwrap(), Some(limit), &context).unwrap();
+        assert_eq!((ended.code, ended.stopped), (128 + 9, Some(Stopped::Limit(limit))));
+        assert!(start.elapsed() < Duration::from_secs(20), "it waited for the other one");
+    }
+
+    #[test]
+    fn where_nobody_can_press_ctrl_c_there_is_a_time_limit() {
+        let asked = Some(Duration::from_secs(5));
+        assert_eq!([limit_of(None, true), limit_of(None, false)], [None, Some(LIMIT)]);
+        assert_eq!([limit_of(asked, true), limit_of(asked, false)], [asked; 2]);
+        assert!(super::super::build::RUN.args.iter().any(|a| a.help.contains(&format!("By default {} with `--json`", LIMIT.as_secs()))));
+    }
+
+    #[test]
+    fn a_long_output_is_cut_and_counted() {
+        let kept = Kept::read(io::repeat(b'x').take(KEPT as u64 + 5000));
+        assert_eq!((kept.first.len(), kept.omitted), (KEPT, 5000));
+    }
+}
