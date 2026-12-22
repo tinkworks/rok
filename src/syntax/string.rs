@@ -5,27 +5,54 @@
 use std::borrow::Cow;
 
 use super::code::{Code, Problem};
-use super::lexer::{at, span, utf8_len};
+use super::lexer::{IDENT, at, class, span, utf8_len, work};
 use super::{Diagnostic, Kind, Span};
 
 /// The end of the string whose opening quote is at `i`: after its closing quote or, unfinished, at the
 /// end of its line. Records an error for each bad escape and each text-direction character, in order, and
 /// last one for a string without its closing quote.
 pub(super) fn scan(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
-    let mut end = i.saturating_add(1);
+    let (end, stop) = text(b, i.saturating_add(1), false, errors);
+    if stop != Stop::Quote {
+        errors.push(Diagnostic::new(span(i, end), Problem::OpenString));
+    }
+    end
+}
+
+/// What ends a piece of a string's text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stop {
+    Quote,
+    /// The `{` before a value.
+    Brace,
+    /// The end of the line, or of the file.
+    Line,
+}
+
+/// The end of the piece of text that starts at `end`, past what ends it but for a line break. In a string that
+/// has `values`, `{{` and `}}` are braces and one `{` starts a value. Records errors as `scan` does.
+pub(super) fn text(b: &[u8], mut end: usize, values: bool, errors: &mut Vec<Diagnostic>) -> (usize, Stop) {
     loop {
         let rest = b.get(end..).unwrap_or_default();
         let from = end;
-        end = end.saturating_add(rest.iter().position(|&c| matches!(c, b'"' | b'\\' | b'\n' | b'\r')).unwrap_or(rest.len()));
+        let stops = |&c: &u8| matches!(c, b'"' | b'\\' | b'\n' | b'\r') || values && matches!(c, b'{' | b'}');
+        end = end.saturating_add(rest.iter().position(stops).unwrap_or(rest.len()));
         directions(b, from, end, Problem::DirectionInString, errors);
         let next = end.saturating_add(1);
         match b.get(end) {
-            Some(b'"') => return next,
-            Some(b'\\') if matches!(b.get(next), None | Some(b'\n' | b'\r')) => {
-                // Nothing to escape on this line: only the string is unfinished.
-                end = next;
-                break;
+            Some(b'"') => return (next, Stop::Quote),
+            Some(&c @ (b'{' | b'}')) => {
+                let double = b.get(next) == Some(&c);
+                if !double && c == b'{' {
+                    return (next, Stop::Brace);
+                }
+                if !double {
+                    errors.push(Diagnostic::new(span(end, next), Problem::LoneBrace));
+                }
+                end = if double { next.saturating_add(1) } else { next };
             }
+            // Nothing to escape on this line: only the string is unfinished.
+            Some(b'\\') if matches!(b.get(next), None | Some(b'\n' | b'\r')) => return (next, Stop::Line),
             Some(b'\\') => {
                 let (after, read) = escape(b, end);
                 if let Err(problem) = read {
@@ -34,10 +61,59 @@ pub(super) fn scan(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
                 }
                 end = after;
             }
-            _ => break,
+            _ => return (end, Stop::Line),
         }
     }
-    errors.push(Diagnostic::new(span(i, end), Problem::OpenString));
+}
+
+/// The end of the character literal whose opening quote is at `i`. Records its errors: what is wrong with its
+/// escape or its text-direction character, or else that it doesn't hold one character.
+///
+/// `'some text'` is one token with one error: other languages write a string that way. Without a closing quote on
+/// the line, it ends after its first character or word, so that a quote alone, as in `don't`, takes little with it.
+pub(super) fn character(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usize {
+    let known = errors.len();
+    let first = i.saturating_add(1);
+    let next = first.saturating_add(1);
+    let after = match b.get(first) {
+        None | Some(b'\n' | b'\r') => first,
+        Some(b'\'') => {
+            // `'''` is a quote that needs its `\`.
+            let end = if at(b, next) == b'\'' { next.saturating_add(1) } else { next };
+            errors.push(Diagnostic::new(span(i, end), Problem::EmptyCharacter));
+            return end;
+        }
+        Some(b'\\') if at(b, next) == b'\'' => next.saturating_add(1),
+        Some(b'\\') if matches!(b.get(next), None | Some(b'\n' | b'\r')) => next,
+        Some(b'\\') => {
+            let (after, read) = escape(b, first);
+            if let Err(problem) = read {
+                errors.push(Diagnostic::new(span(first, after), problem));
+            }
+            after
+        }
+        Some(&c) => first.saturating_add(utf8_len(c)).min(b.len()),
+    };
+    if after > first && at(b, after) == b'\'' {
+        directions(b, first, after, Problem::DirectionInString, errors);
+        return after.saturating_add(1);
+    }
+    errors.truncate(known);
+    // Finds no quote at most once a line: any other quote before the line's end would be found.
+    let rest = b.get(after..).unwrap_or_default();
+    let stop = rest.iter().position(|c| matches!(c, b'\'' | b'\n' | b'\r'));
+    work(stop.unwrap_or(rest.len()));
+    let stop = stop.filter(|&n| rest.get(n) == Some(&b'\''));
+    let (end, problem) = match stop {
+        Some(n) => (after.saturating_add(n).saturating_add(1), Problem::ManyCharacters),
+        None if b.get(first..after).and_then(<[u8]>::last).is_some_and(|&c| class(c) & IDENT != 0) => {
+            let word = rest.iter().take_while(|&&c| class(c) & IDENT != 0).count();
+            (after.saturating_add(word), Problem::OpenCharacter)
+        }
+        None => (after, Problem::OpenCharacter),
+    };
+    directions(b, first, end, Problem::DirectionInString, errors);
+    errors.push(Diagnostic::new(span(i, end), problem));
     end
 }
 
@@ -325,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_name_touching_a_quote_is_a_reserved_prefix() {
-        for prefix in ["f", "r", "b", "foo", "_", "f1", "returned"] {
+        for prefix in ["F", "r", "b", "foo", "_", "f1", "ff", "returned"] {
             // One token, and one error, over the prefix; its escapes are not judged.
             for body in [r#""a {name}""#, r#""\d \u""#, "\"\""] {
                 let s = format!("{prefix}{body}");
@@ -355,10 +431,121 @@ mod tests {
         for (text, run) in [("r#a", "#"), ("r# \"a\"", "#"), ("r##", "##"), ("### a", "###")] {
             assert_eq!(read(text).1, [(run, "unexpected character")], "{text}");
         }
-        assert_eq!(read("1.f\"\"").1, [("f", RESERVED_PREFIX)]);
+        assert_eq!(read("1.r\"\"").1, [("r", RESERVED_PREFIX)]);
         // Not a name, or not touching.
         for text in ["f \"a\"", "f/**/\"a\"", "return\"a\"", "1\"a\"", "0f\"a\"", "1.5f\"a\"", "\"a\"\"b\"", "\"f\""] {
             assert_eq!(read(text).1, [], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_string_with_values_is_its_pieces_and_the_tokens_between_them() {
+        use Kind::{Comma, Dot, FStr, FStrEnd, FStrMid, FStrStart, Ident, LBrace, LParen, RBrace, RParen, Semi, Str};
+        let (start, mid, end) = (FStrStart, FStrMid, FStrEnd);
+        for (text, tokens) in [
+            (r#"f"";"#, vec![(FStr, r#"f"""#), (Semi, ";")]),
+            (r#"f"a {{b}} \n // c" d"#, vec![(FStr, r#"f"a {{b}} \n // c""#), (Ident, "d")]),
+            (r#"f"{a}""#, vec![(start, r#"f"{"#), (Ident, "a"), (end, r#"}""#)]),
+            (r#"f"x{ a }y{b}z")"#, vec![(start, r#"f"x{"#), (Ident, "a"), (mid, "}y{"), (Ident, "b"), (end, r#"}z""#), (RParen, ")")]),
+            (r#"f"{{{a}}}""#, vec![(start, r#"f"{{{"#), (Ident, "a"), (end, r#"}}}""#)]),
+            (r#"f"{ {a} }""#, vec![(start, r#"f"{"#), (LBrace, "{"), (Ident, "a"), (RBrace, "}"), (end, r#"}""#)]),
+            (r#"f"{f"{a}b"}c""#, vec![(start, r#"f"{"#), (start, r#"f"{"#), (Ident, "a"), (end, r#"}b""#), (end, r#"}c""#)]),
+            (
+                r#"f"{a.b("}, {", 'c')}";"#,
+                vec![
+                    (start, r#"f"{"#),
+                    (Ident, "a"),
+                    (Dot, "."),
+                    (Ident, "b"),
+                    (LParen, "("),
+                    (Str, r#""}, {""#),
+                    (Comma, ","),
+                    (Kind::Char, "'c'"),
+                    (RParen, ")"),
+                    (end, r#"}""#),
+                    (Semi, ";"),
+                ],
+            ),
+        ] {
+            assert_eq!(lexed(text), (tokens, vec![]), "{text}");
+        }
+    }
+
+    /// The tokens but `Eof`, and the errors, from the lexer alone.
+    fn lexed(text: &str) -> (Pieces<'_>, Errors<'_>) {
+        let tokens = lex(text).unwrap();
+        let of = |s: Span| &text[s.start as usize..s.end as usize];
+        let kinds = (0..tokens.len().saturating_sub(1)).map(|t| (tokens.kind(t), of(tokens.span(t)))).collect();
+        (kinds, tokens.errors.iter().map(|d| (of(d.span), d.message)).collect())
+    }
+
+    #[test]
+    fn a_mistake_in_a_string_with_values_is_one_error_and_ends_with_the_line() {
+        let (lone, comment, deep) = (Problem::LoneBrace.message(), Problem::CommentInBraces.message(), Problem::TooDeep.message());
+        for (text, bad, message) in [
+            (r#"f"a"#, r#"f"a"#, UNTERMINATED),
+            (r#"f"a{"#, r#"f"a{"#, UNTERMINATED),
+            (r#"f"a{b"#, r#"f"a{b"#, UNTERMINATED),
+            (r#"f"a{b;  "#, r#"f"a{b;"#, UNTERMINATED),
+            (r#"f"a{b} c"#, r#"f"a{b} c"#, UNTERMINATED),
+            // Without its `}`: the closing quote starts a string.
+            (r#"f"a{b");"#, r#"f"a{b");"#, UNTERMINATED),
+            (r#"f"a{f"b{c"#, r#"f"a{f"b{c"#, UNTERMINATED),
+            (r#"f"a } b""#, "}", lone),
+            (r#"f"{a}}""#, "}", lone),
+            (r#"f"\q{a}""#, r"\q", "unknown escape"),
+            (r#"f"{a // b}""#, r#"// b}""#, comment),
+            (r#"f"{a /* b */}""#, "/* b */", comment),
+            (r#"f"{a /* b}""#, r#"/* b}""#, comment),
+            (r#"f"{r"a"}""#, "r", RESERVED_PREFIX),
+        ] {
+            for end in ["", "\n", "\r\n"] {
+                let text = format!("{text}{end}x \"y\"");
+                if end.is_empty() {
+                    assert!(!lexed(&text).1.is_empty(), "{text}");
+                    continue;
+                }
+                let (tokens, errors) = lexed(&text);
+                assert_eq!(errors, [(bad, message)], "{text}");
+                assert_eq!(tokens[tokens.len() - 2..], [(Kind::Ident, "x"), (Kind::Str, "\"y\"")], "{text}");
+            }
+        }
+        for (open, limit) in [(" {", 256), ("f\"{", 256)] {
+            let deep_at = |n: usize| format!("f\"{{{}a\nb", open.repeat(n));
+            assert_eq!(lexed(&deep_at(limit - 1)).1.first().map(|e| e.1), Some(UNTERMINATED));
+            assert_eq!(lexed(&deep_at(limit)).1, [("a", deep)]);
+            assert_eq!(lexed(&deep_at(100_000)).1.iter().map(|e| e.1).collect::<Vec<_>>(), [deep]);
+        }
+    }
+
+    #[test]
+    fn a_character_is_one_token_between_quotes() {
+        for s in ["'a'", "'é'", "'😀'", "'\"'", "' '", "'{'", r"'\n'", r"'\''", r"'\\'", r#"'\"'"#, r"'\x41'", r"'\u{1F600}'"] {
+            for text in [s.to_string(), format!("x{s}y"), format!("{s}{s}")] {
+                let (tokens, errors) = lexed(&text);
+                assert_eq!(errors, [], "{text}");
+                assert!(tokens.contains(&(Kind::Char, s)), "{text}: {tokens:?}");
+            }
+        }
+        let (empty, many, open) = (Problem::EmptyCharacter.message(), Problem::ManyCharacters.message(), Problem::OpenCharacter.message());
+        for (text, token, bad, message) in [
+            ("'' x", "''", "''", empty),
+            ("''' x", "'''", "'''", empty),
+            ("'ab' x", "'ab'", "'ab'", many),
+            ("'Hello, world!');", "'Hello, world!'", "'Hello, world!'", many),
+            (r"'\qa' x", r"'\qa'", r"'\qa'", many),
+            (r"'\q' x", r"'\q'", r"\q", "unknown escape"),
+            ("'\u{202E}' x", "'\u{202E}'", "\u{202E}", DIRECTION),
+            // Not closed: only a word goes with the quote.
+            ("'a", "'a", "'a", open),
+            ("'abc + 1", "'abc", "'abc", open),
+            ("'; x", "';", "';", open),
+            ("'\nx'y'", "'", "'", open),
+            ("'\\\n", "'\\", "'\\", open),
+            (r"'\nmore x", r"'\nmore", r"'\nmore", open),
+        ] {
+            let (tokens, errors) = lexed(text);
+            assert_eq!((tokens[0], errors), ((Kind::Char, token), vec![(bad, message)]), "{text:?}");
         }
     }
 
@@ -367,7 +554,9 @@ mod tests {
         for c in ('\u{2000}'..='\u{2100}').chain(['é', '😀', '\u{61C}']) {
             let refused = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
             let c = c.to_string();
-            for text in [format!("\"é{c}a\""), format!("\"{c}"), format!("f\"{c}\"")] {
+            for text in
+                [format!("\"é{c}a\""), format!("\"{c}"), format!("f\"{c}\""), format!("f\"{{a}}{c}"), format!("'{c}'"), format!("'{c}")]
+            {
                 assert_eq!(read(&text).1.contains(&(c.as_str(), DIRECTION)), refused, "{text:?}");
             }
             for text in [format!("// é{c}\nx"), format!("/* {c} */ x"), format!("//{c}")] {

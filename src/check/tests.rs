@@ -591,13 +591,13 @@ fn a_fix_makes_the_error_go_away() {
         // What it does stays, and so does what that needs.
         ("fn f(c: bool) { let y = !c; let mut x = f(y); let _ = c; x = {}; }", "fn f(c: bool) { let y = !c; let _ = f(y); let _ = c;  }"),
         (
-            "fn f(p: i64, c: bool) { let y = p * 2; let mut z = 0; z += y; let x = [z; 2]; if c { let _ = c; } else { z = 1 } }",
-            "fn f(_p: i64, c: bool) {     if c { let _ = c; } else {  } }",
+            "fn f(p: i64, c: bool) { let y = p ^ 2; let mut z = 0; z |= y; let x = [z; 2]; if c { let _ = p; } else { z = 1 } }",
+            "fn f(p: i64, c: bool) {     if c { let _ = p; } else {  } }",
         ),
         ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x = g(); }", "fn g() -> i64 { 1 } fn f() {  let _ = g(); }"),
         // `n` is still read, though what is taken out reads it, and is in something else that is.
         (
-            "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; last = if n > 1 { let d = last - n; n } else { 0 }; n }",
+            "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; last = if n > 1 { let d = last ^ n; n } else { 0 }; n }",
             "fn f(n: i64) -> i64 { let n = n * 2;   n }",
         ),
         // The type that the variable said stays.
@@ -618,6 +618,25 @@ fn a_fix_makes_the_error_go_away() {
         ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x += g(); }", "fn g() -> i64 { 1 } fn f() { let mut _x = 0; _x += g(); }"),
         ("fn f() { let mut x = 0; let _ = { let _a = x = 1; }; }", "fn f() { let mut _x = 0; let _ = { let _a = _x = 1; }; }"),
         ("fn f() { let x = { let mut y = 1; let z = y; y = z; 2 }; }", "fn f() {  }"),
+        // So does what may stop the program.
+        ("fn f(xs: &[i64], i: i64) { let x = xs[i]; }", "fn f(xs: &[i64], i: i64) { let _ = xs[i]; }"),
+        ("fn f(xs: [i64; 2]) { let x = xs[2]; }", "fn f(xs: [i64; 2]) { let _ = xs[2]; }"),
+        ("fn f(n: i64) { let mut x = 0u64; x = u64(n); }", "fn f(n: i64) {  let _: u64 = u64(n); }"),
+        ("fn f(n: i64) { let x = [-n, 1 << n]; }", "fn f(n: i64) { let _ = [-n, 1 << n]; }"),
+        ("fn f(n: i64) { let x = 1 / n; }", "fn f(n: i64) { let _ = 1 / n; }"),
+        ("fn f(n: i64) { let x = n % -1; }", "fn f(n: i64) { let _ = n % -1; }"),
+        ("fn f(n: i64) { let x = n > 1 && n + 1 > 2; }", "fn f(n: i64) { let _ = n > 1 && n + 1 > 2; }"),
+        ("fn f() { let x = alloc_array(1); }", "fn f() { let _ = alloc_array(1); }"),
+        ("fn f() { let x = 9223372036854775807 + 1; }", "fn f() { let _ = 9223372036854775807 + 1; }"),
+        ("fn f() { let x = 0u64 - 1; }", "fn f() { let _ = 0u64 - 1; }"),
+        ("fn f() { let mut x = 0; x += 1; }", "fn f() { let mut _x = 0; _x += 1; }"),
+        ("fn f(i: i64) { let mut xs = [0; 2]; xs[i] = 1; }", "fn f(i: i64) { let mut _xs = [0; 2]; _xs[i] = 1; }"),
+        // This can't.
+        ("fn f(xs: [i64; 2]) { let x = xs[1] / 2 % -3 >> 63 & 1 << 5; let _ = xs; }", "fn f(xs: [i64; 2]) {  let _ = xs; }"),
+        ("fn f() { let x = u64(60 * 60 * 24 - 1) / 7; }", "fn f() {  }"),
+        ("fn f(n: u64) { let x = u64(n); let _ = n; }", "fn f(n: u64) {  let _ = n; }"),
+        ("fn f() { let x = 18446744073709551615u64 - 1; }", "fn f() {  }"),
+        ("fn f() { let mut xs = [0; 2]; xs[1] = 1; }", "fn f() {   }"),
         ("fn f(xs: [i64; 2]) { let _ = xs.copy; }", "fn f(xs: [i64; 2]) { let _ = xs.copy(); }"),
         ("fn f(xs: &[i64]) -> i64 { xs.len }", "fn f(xs: &[i64]) -> i64 { xs.len() }"),
     ] {
@@ -630,6 +649,30 @@ fn a_fix_makes_the_error_go_away() {
         assert_eq!(after, fixed);
         db.set_source("m0.rok", after).unwrap();
         assert_eq!(errors(db.sync()), []);
+    }
+}
+
+/// What only an unused variable used has an error of its own then, if it can't go with it: a parameter, and a variable whose value
+/// has to be kept but can't be without it.
+#[test]
+fn a_fix_leaves_what_it_cannot_take_out() {
+    for (text, fixed, left) in [
+        ("fn f(n: i64) { let a = n; }", "fn f(n: i64) {  }", "name it `_n`"),
+        ("fn f(mut n: i64) { n = 2; let a = n; }", "fn f(mut n: i64) { n = 2;  }", "name it `_n`"),
+        ("fn f() { let mut y = 0; y += 1; let a = [y; 2]; }", "fn f() { let mut y = 0; y += 1;  }", "name it `_y`"),
+    ] {
+        let mut db = db(&[text]);
+        for (text, message) in [(text, "remove `a`"), (fixed, left)] {
+            db.set_source("m0.rok", text.into()).unwrap();
+            let view = db.sync();
+            let def = defs(view).next().unwrap();
+            let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error in {text}") };
+            let fix = view.show(def, d).unwrap().fix.unwrap();
+            assert_eq!((fix.message.as_str(), d.suggestion().unwrap().is_safe()), (message, text != fixed));
+            if text != fixed {
+                assert_eq!(apply(text, &fix), fixed);
+            }
+        }
     }
 }
 
@@ -762,7 +805,7 @@ fn many_unused_variables_are_one_error_for_each_cause() {
     let view = db.sync();
     let def = defs(view).next().unwrap();
     let [d] = &view.type_check(def).unwrap().diagnostics[..] else { panic!("one error") };
-    assert_eq!((d.related.len(), d.fix.as_ref().unwrap().edits.len()), (8, n + 1));
+    assert_eq!((d.related.len(), d.fix.as_ref().unwrap().edits.len()), (8, n));
     let mut text = String::from("fn f(x: i64) { let mut y = x; ");
     for i in 0..n {
         write!(text, "let v{i} = y; y = 1; ").unwrap();

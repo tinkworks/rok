@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 pub use code::Code;
 pub use files::{Files, Module, Program, Separate, Why};
-pub use settings::{Settings, Text};
+pub use settings::{Settings, Text, word};
 
 use crate::fixes::Fix;
 use crate::syntax::{Kind, Span, decode, lex};
@@ -132,7 +132,7 @@ impl Project {
         project
     }
 
-    /// What the project's program is called: its `name`, or its folder's, which differs between worktrees. `None` without either:
+    /// What the project's program is called, with every `-`: its `name`, or its folder's, which differs between worktrees. `None` without either:
     /// the folder is the root of the file system, or its name isn't UTF-8.
     pub fn name(&self) -> Option<&str> {
         self.settings.name.as_ref().map(|name| name.text.as_str()).or_else(|| self.folder.file_name()?.to_str())
@@ -150,8 +150,12 @@ fn is_name(text: &str) -> bool {
     text != "_" && lex(text).is_ok_and(|t| t.len() == 2 && t.kind(0) == Kind::Ident && whole(t.span(0)))
 }
 
-/// Why this can't be the name of a folder with code, or of a project.
+/// Whether this has the characters of a name. If it is none, the language has it as a word.
+fn is_word(text: &str) -> bool {
+    text.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Why this can't be the name of a folder with code.
 fn not_a_name(text: &str) -> Cow<'static, str> {
-    let word = text.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if word { "it is a word of the language".into() } else { "a name has letters, digits and `_`, and no digit first".into() }
+    if is_word(text) { "it is a word of the language".into() } else { "a name has letters, digits and `_`, and no digit first".into() }
 }

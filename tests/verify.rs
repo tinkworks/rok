@@ -1,15 +1,17 @@
 //! rok programs exported to Lean (src/verify/), and Lean's verdict on them: it accepts the models, runs them on many
 //! inputs and gets what the interpreter gets, and checks a proof about one. The tests that need Lean are skipped with
-//! a message when the `lean` of the version docs/verify.md names isn't installed, as in CI.
+//! a message when the `lean` of the version docs/verify.md names isn't installed. With `ROK_LEAN_RUNS=all` in the
+//! environment, as in CI when the change needs Lean (ci-verdict.toml), a missing one is a failure.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rok::mir::{Code, Limits, Stop, Why, run, validate};
+use rok::mir::{Code, Limits, LocalId, Stop, Why, run, validate};
 use rok::query::{Db, DefId, Namespace, View};
 use rok::target::Target;
-use rok::verify::{LEAN_VERSION, PRELUDE, SourceNames, export};
+use rok::verify::{LEAN_VERSION, Names, PRELUDE, SourceNames, export};
 
 /// Functions of each kind the export covers: integers and `bool`, structs, `if`, `loop`, calls and recursion, every
 /// way to stop, `&mut` parameters, arrays and slices.
@@ -194,6 +196,10 @@ fn functions(view: View<'_>) -> Vec<(String, DefId)> {
 
 /// The Lean text of every function of a program, which has to have no error.
 fn model(view: View<'_>) -> String {
+    model_with(view, &SourceNames { view })
+}
+
+fn model_with(view: View<'_>, names: &dyn Names) -> String {
     let mut bodies = Vec::new();
     for (name, d) in functions(view) {
         let checked = view.type_check(d).unwrap();
@@ -202,30 +208,36 @@ fn model(view: View<'_>) -> String {
         assert_eq!(validate(body), Ok(()));
         bodies.push((d, body));
     }
-    export(&bodies, &SourceNames { view }).unwrap()
+    export(&bodies, names).unwrap()
 }
 
-/// The `lean` to run, if one of the version the export is written for is installed. A toolchain that elan installed
-/// is looked for first, and a `lean` on `PATH` only if it isn't elan's: elan's `lean` may download a toolchain, which
-/// a test never does.
+/// The `lean` to run, if one of the version the export is written for is installed: the one that `ROK_LEAN` names, which
+/// has to be right; else a toolchain that elan installed; else a `lean` on `PATH`, but not elan's, which may download a
+/// toolchain. A test never does.
 fn lean() -> Option<PathBuf> {
-    let toolchain = std::env::var_os("ELAN_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".elan")))
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let named = set("ROK_LEAN");
+    let must = named.is_some() || std::env::var_os("ROK_LEAN_RUNS").is_some_and(|v| v == "all");
+    let toolchain = set("ELAN_HOME")
+        .or_else(|| set("HOME").map(|h| h.join(".elan")))
         .map(|elan| elan.join(format!("toolchains/leanprover--lean4---v{LEAN_VERSION}/bin/lean")));
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("lean"));
     let elans = |p: &PathBuf| p.parent().and_then(|d| std::fs::metadata(d.join("elan")).ok()).is_some();
-    let found = toolchain.into_iter().filter(|p| p.is_file()).chain(on_path.filter(|p| p.is_file() && !elans(p))).next();
-    let Some(lean) = found else {
-        eprintln!("skipped: no Lean {LEAN_VERSION} in ~/.elan/toolchains or on PATH; docs/verify.md says how to install it");
-        return None;
+    let installed = || toolchain.into_iter().filter(|p| p.is_file()).chain(on_path.filter(|p| p.is_file() && !elans(p))).next();
+    let why = match named.or_else(installed) {
+        None => format!("no Lean {LEAN_VERSION} in ~/.elan/toolchains or on PATH; docs/verify.md says how to install it"),
+        Some(lean) => {
+            let out = Command::new(&lean).arg("--version").output().unwrap_or_else(|e| panic!("{}: {e}", lean.display()));
+            let version = String::from_utf8_lossy(&out.stdout).into_owned();
+            if version.contains(&format!("version {LEAN_VERSION},")) {
+                return Some(lean);
+            }
+            format!("the export is written for Lean {LEAN_VERSION}, and `{}` is {version}", lean.display())
+        }
     };
-    let version = String::from_utf8_lossy(&Command::new(&lean).arg("--version").output().unwrap().stdout).into_owned();
-    if !version.contains(&format!("version {LEAN_VERSION}")) {
-        eprintln!("skipped: the export is written for Lean {LEAN_VERSION}, and `{}` is {version}", lean.display());
-        return None;
-    }
-    Some(lean)
+    assert!(!must, "{why}; ROK_LEAN or ROK_LEAN_RUNS asks to run every test with Lean");
+    eprintln!("skipped: {why}");
+    None
 }
 
 /// Writes the prelude and `files` to a folder of their own and runs Lean on the last one; its output.
@@ -371,6 +383,137 @@ fn names_that_lean_has_already_are_the_models_own() {
         "let «macro_rules»",
     ] {
         assert!(text.contains(want), "{want}\n\n{text}");
+    }
+}
+
+/// A local without a name in the source is called `«_2»` in the model, by its number: a variable of that name is another.
+#[test]
+fn a_variable_called_like_a_local_without_a_name_is_its_own() {
+    let program = "
+struct S { x: i64 }
+fn take(s: S) -> i64 { s.x }
+fn f(a: i64) -> i64 {
+    let _2 = S { x: a };
+    let r = take(S { x: 5 });
+    r + _2.x
+}
+";
+    let mut db = database(program);
+    let text = model(db.sync());
+    assert!(text.contains("let «_2» : S := { x := 5 }"), "the program has no such clash any more:\n{text}");
+    let Some(lean) = lean() else { return };
+    let runs = "import Model\nopen Rok\n\n#eval IO.println (report (Model.f 100))\n";
+    assert_eq!(check(&lean, "numbered", &[("Model", &text), ("Runs", runs)]), "ok 105\n", "{text}");
+}
+
+/// Prints each word that Lean reads as a keyword in a file that imports the prelude, as an exported one does.
+const TOKENS: &str = r"
+import Lean
+open Lean
+
+unsafe def main : IO Unit := do
+  enableInitializersExecution
+  initSearchPath (← findSysroot (← IO.appPath).toString)
+  let env ← importModules #[{module := `Rok}] {} (loadExts := true)
+  for t in (Parser.getTokenTable env).values do
+    if t.all fun c => c.isAlphanum || c == '_' then IO.println t
+
+#eval main
+";
+
+/// Lean's words: those that are always keywords, by its own table, and those that are only in some places, which are in no
+/// table but in the source of its parser, which each toolchain has.
+fn leans_words(lean: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let printed = check(lean, "tokens", &[("Tokens", TOKENS)]);
+    // `_` is no name in rok either.
+    let always: BTreeSet<String> = printed.lines().filter(|w| *w != "_").map(str::to_owned).collect();
+    let prefix = Command::new(lean).arg("--print-prefix").output().unwrap().stdout;
+    let parser = Path::new(String::from_utf8(prefix).unwrap().trim()).join("src/lean/Lean/Parser");
+    let mut sometimes = BTreeSet::new();
+    for file in std::fs::read_dir(&parser).unwrap_or_else(|e| panic!("{}: {e}", parser.display())) {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| e == "lean") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let after = text.split("nonReservedSymbol \"").skip(1);
+            sometimes.extend(after.filter_map(|rest| rest.split('"').next()).map(|word| word.trim().to_owned()));
+        }
+    }
+    for (words, some) in [(&always, ["if", "dbg_trace", "nat_lit"]), (&sometimes, ["assert", "rec", "erased"])] {
+        assert!(some.iter().all(|w| words.contains(*w)), "not all of Lean's words were found: {words:?}");
+    }
+    (always, sometimes)
+}
+
+/// Names from the source, but `w3` is the word 3.
+struct Words<'a> {
+    source: SourceNames<'a>,
+    words: Vec<&'a String>,
+}
+
+impl Words<'_> {
+    fn word(&self, name: String) -> String {
+        let nth = name.strip_prefix('w').and_then(|n| n.parse::<usize>().ok());
+        nth.map_or(name, |n| self.words[n].clone())
+    }
+}
+
+impl Names for Words<'_> {
+    fn def(&self, def: DefId) -> String {
+        self.word(self.source.def(def))
+    }
+
+    fn field(&self, of: DefId, i: u32) -> Option<String> {
+        self.source.field(of, i).map(|name| self.word(name))
+    }
+
+    fn local(&self, def: DefId, local: LocalId) -> Option<String> {
+        self.source.local(def, local).map(|name| self.word(name))
+    }
+}
+
+/// A word `W` in each place where the export writes a name: a function, called as a statement, with a loop, and a field;
+/// a struct; a parameter, and variables that are set once and more often.
+const PLACES: [(&str, &str); 3] = [
+    (
+        "Functions",
+        "
+struct SN { W: i64 }
+fn W(a: i64) { let mut i = a; while i < 3 { i += 1; } }
+fn setN(s: &mut SN) { s.W += 1; }
+fn callN(a: i64) -> i64 { W(a); let mut s = SN { W: a }; setN(&mut s); s.W + a }
+",
+    ),
+    ("Structs", "struct W { x: i64 }\nfn getN(s: W) -> i64 { let mut t = s; t.x += 1; t.x }\nfn madeN(a: i64) -> W { W { x: a } }\n"),
+    (
+        "Locals",
+        "
+fn paramN(W: i64) -> i64 { W * W }
+fn onceN(a: i64) -> i64 { let W = a + 1; W * W }
+fn oftenN(a: i64) -> i64 { let mut W = a; while W < 9 { W += 1; } W = W * a; W }
+",
+    ),
+];
+
+/// Whichever words the next version of Lean adds, this fails and names them.
+#[test]
+fn a_word_of_leans_can_be_any_name() {
+    let Some(lean) = lean() else { return };
+    let (always, sometimes) = leans_words(&lean);
+    // Lean reads a keyword in `«»` as a name, so of those a few are enough to run it on; it is slow with all of them.
+    let words: Vec<&String> = sometimes.iter().chain(always.difference(&sometimes)).collect();
+    let few = sometimes.len() + 10;
+    for (file, program) in PLACES {
+        let text_of = |count: usize| {
+            let all: String = (0..count).map(|n| program.replace('W', &format!("w{n}")).replace('N', &n.to_string())).collect();
+            let mut db = database(&all);
+            let view = db.sync();
+            model_with(view, &Words { source: SourceNames { view }, words: words.clone() })
+        };
+        let text = text_of(words.len());
+        let plain: Vec<&String> = always.iter().filter(|w| !text.contains(&format!("«{w}»"))).collect();
+        assert!(plain.is_empty(), "Lean's keywords that KEYWORDS in src/verify/lean.rs doesn't have: {plain:?}");
+        // If Lean refuses one of the others, it belongs in SOMETIMES there.
+        check(&lean, "words", &[(file, &text_of(few))]);
     }
 }
 

@@ -79,6 +79,9 @@ jobs:
     if: ${{ !cancelled() && inputs.job != 'macos' && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # which push to main was last green
     steps:
       # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
       # warns and the job goes on. The last steps save what it didn't find.
@@ -86,6 +89,7 @@ jobs:
         id: setup
         with:
           sha: ${{ inputs.ref }}
+          fetch-depth: "2" # a pull request's merge commit, and the main it was merged into
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
@@ -93,13 +97,48 @@ jobs:
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
-      # Runs the arm64 Linux programs of tests/elf.rs. ROK_ELF_RUNS makes a missing emulator an error there, not a skip.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends qemu-user
+      # An emulator runs the arm64 Linux programs of tests/elf.rs. A pull request goes without if ci-verdict.toml says that it
+      # can't change an ELF program; without an answer, on main and in a dispatch it is installed.
+      - continue-on-error: true
+        uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+      # ci-verdict writes the output itself, and only once it has an answer.
+      - id: plan
+        if: github.event_name == 'pull_request'
+        run: ci-verdict plan --base HEAD^1 --check elf || echo "::warning::could not tell what changed, so the emulator is installed"
+      # A server that doesn't answer in time gets a second try. The download is apart, so that no installation is cut short.
+      - if: steps.plan.outputs.elf != 'false'
+        timeout-minutes: 4
+        run: |
+          twice() {
+            sudo timeout --kill-after=5 45 "$@" && return
+            echo "::warning::$1 $2 failed or took over 45 s, so it runs again"
+            sudo timeout --kill-after=5 45 "$@"
+          }
+          twice apt-get update -qq
+          twice apt-get install -y -qq --no-install-recommends --download-only qemu-user
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+      # Lean, for the tests of `rok verify`'s export (docs/verify.md), if the change needs them: the paths are in
+      # ci-verdict.toml. Not in `target`, which main saves. ROK_LEAN_RUNS makes a missing Lean an error there, not a skip.
+      # A run that someone started always has it, unless its commit is older than the script.
+      - id: needs
+        if: github.event_name != 'workflow_dispatch'
+        run: scripts/needs-check.sh lean
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: lean
+        if: steps.needs.outputs.lean != 'false' && hashFiles('scripts/pinned-lean.sh') != ''
+        run: |
+          bin=$(scripts/pinned-lean.sh)
+          echo "bin=$bin" >>"$GITHUB_OUTPUT"
+        env:
+          PINNED_DIR: ${{ runner.temp }}/tools
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
-          ROK_ELF_RUNS: all
+          ROK_ELF_RUNS: ${{ steps.plan.outputs.elf != 'false' && 'all' || '' }}
+          ROK_LEAN: ${{ steps.lean.outputs.bin }}
+          ROK_LEAN_RUNS: ${{ steps.needs.outputs.lean != 'false' && 'all' || '' }}
       # The repository's rok files are formatted (docs/fmt.md), but for those in tests/check/err: their comments point at
       # columns, and some have syntax errors on purpose. The tests built the binary.
       - if: ${{ !inputs.test }}
@@ -136,24 +175,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
       - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
-      # A push is compared with the last push whose run was green, not with the one before: after a red `macos`,
-      # a change to a doc must not turn main green, and a push replaced while waiting was never judged.
-      # ci-verdict writes the output itself, and only once it has an answer.
       - id: plan
+        run: scripts/needs-check.sh macos
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          base=HEAD^1
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            green="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
-            base=$(gh api "$green" --jq '.workflow_runs[0].head_sha // empty') || base=
-            if [[ -n "$base" ]]; then git fetch --quiet --depth=1 origin "$base" || base=; fi
-            echo "last green push: ${base:-not found}"
-          fi
-          if [[ -z "$base" ]] || ! ci-verdict plan --base "$base" --check macos; then
-            echo "::warning::could not tell what changed, so the macos job runs"
-            echo "macos=true" >>"$GITHUB_OUTPUT"
-          fi
 
   # Clippy, and the tests that run a linked file and ask `codesign` (docs/link.md), on Apple silicon. Only a clear "not
   # needed" from `changes` skips it: without an answer, as in a dispatch or when `changes` failed, it runs.
@@ -186,7 +211,7 @@ jobs:
           echo "$ran of at least $want _on_macos tests ran"
           ((ran >= want))
         env:
-          MIN: 32
+          MIN: 33
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
