@@ -1,0 +1,23 @@
+fn ends() -> i64 {
+    while break {};
+//        ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+}
+
+fn block(c: bool) {
+    let x: i64 = { while break {}; };
+//                       ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    while { break; true } {};
+//          ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    while { if c { break; } else { break; } } {};
+//                 ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+//                                 ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    while { continue; true } {};
+//          ^^^^^^^^ R0217 `continue` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    while 1 == break {};
+//             ^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    loop {
+        while { break 1; true } {};
+//              ^^^^^^^ R0217 `break` in the condition of a `while`: use `loop`, with an `if` that leaves it
+    }
+    while { loop { break; } while c { break; } c } {};
+}

@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-use super::db::{Db, DefId, Dep, FileId, Items, KeyName, QueryKind, Revision, View, lock};
+use super::db::{Db, DefId, Dep, FileId, Items, KeyName, Namespace, QueryKind, Revision, View, lock};
 use super::hash::{ContentHash, StableHasher};
 #[cfg(test)]
-use super::probe::{Names, Uses};
+use super::probe::{FileNames, Uses};
 use super::queries::{Codegen, DefForm, DefParse, Resolve, Signature, TypeCheck};
 use super::stats::Stats;
 use super::store::{self, Codec};
@@ -98,7 +98,7 @@ macro_rules! with_query {
             QueryKind::TypeCheck => { type $Q = TypeCheck; $e }
             QueryKind::Codegen => { type $Q = Codegen; $e }
             #[cfg(test)]
-            QueryKind::Names => { type $Q = Names; $e }
+            QueryKind::Names => { type $Q = FileNames; $e }
             #[cfg(test)]
             QueryKind::Uses => { type $Q = Uses; $e }
         }
@@ -132,12 +132,12 @@ macro_rules! memos {
 memos! {
     def_parse: DefParse -> super::queries::DefSyntax,
     def_form: DefForm -> super::queries::Form,
-    signature: Signature -> super::queries::Sig,
-    resolve: Resolve -> super::queries::Stage,
-    type_check: TypeCheck -> super::queries::Stage,
+    signature: Signature -> crate::check::Sig,
+    resolve: Resolve -> crate::check::Resolved,
+    type_check: TypeCheck -> crate::check::Checked,
     codegen: Codegen -> super::queries::Stage,
     #[cfg(test)]
-    names: Names -> super::probe::NameList,
+    names: FileNames -> super::probe::NameList,
     #[cfg(test)]
     uses: Uses -> super::queries::Stage,
 }
@@ -155,7 +155,7 @@ impl Memos {
                 let n = if <Q as Query>::Key::IS_FILE { files } else { defs };
                 Q::table_mut(self).slots.resize_with(n, Slot::default);
             };
-                QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => {},
+                QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => {},
             );
         }
     }
@@ -170,7 +170,7 @@ impl Memos {
                     *slot = Slot::default();
                 }
             };
-                QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => {},
+                QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => {},
             );
         }
     }
@@ -182,13 +182,13 @@ impl Memos {
                 slot.memo = Some(new);
             }
         };
-            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => {},
+            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => {},
         );
     }
 
     fn state(&self, dep: Dep) -> &State {
         with_query!(dep.kind, Q => &Q::table(self).slots[dep.index as usize].state;
-            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => unreachable!("nothing waits for an input"),
+            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => unreachable!("nothing waits for an input"),
         )
     }
 
@@ -206,7 +206,7 @@ impl Memos {
                 let slot = &Q::table(self).slots[key.index() as usize];
                 slot.memo.is_some() || slot.new.get().is_some()
             };
-                QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => false,
+                QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => false,
             )
         };
         QueryKind::ALL.iter().filter(has).count()
@@ -445,14 +445,14 @@ impl<'db> Cx<'db> {
     }
 
     /// The files that are there, by path.
-    #[cfg_attr(not(test), expect(dead_code, reason = "name resolution (#5) looks in every file"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "for what lists the workspace, such as documentation"))]
     pub(super) fn files(&mut self) -> &'db [FileId] {
         self.read(QueryKind::Files, 0);
         self.db.present()
     }
 
     /// A file's definitions; none when it is gone.
-    #[cfg_attr(not(test), expect(dead_code, reason = "name resolution (#5) reads the names in scope"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "for what lists a file, such as an outline"))]
     pub(super) fn items(&mut self, file: FileId) -> &'db Items {
         self.read(QueryKind::Items, file.0);
         self.db.file_items(file)
@@ -462,6 +462,26 @@ impl<'db> Cx<'db> {
     pub(super) fn def_source(&mut self, def: DefId) -> Option<&'db Text> {
         self.read(QueryKind::DefEntry, def.0);
         self.db.def_text(def)
+    }
+
+    /// The definition a name means: the first by path and then by order. An edit that leaves the definitions of
+    /// this name as they are changes no answer, found or not.
+    pub(super) fn defined(&mut self, ns: Namespace, name: &str) -> Option<DefId> {
+        let id = self.db.names.id(name);
+        self.read(QueryKind::Name, id);
+        self.db.defined(ns, id)
+    }
+
+    /// The same for a definition's own name.
+    pub(super) fn first_named_as(&mut self, def: DefId) -> Option<DefId> {
+        let (ns, id) = self.db.def_name_id(def);
+        self.read(QueryKind::Name, id);
+        self.db.defined(ns, id)
+    }
+
+    /// A definition's name. No dependency: a [`DefId`] has one for ever.
+    pub(super) fn def_name(&self, def: DefId) -> &'db str {
+        self.db.def_name(def)
     }
 
     /// The database, for what is the same in every revision: the names of keys.
@@ -621,7 +641,7 @@ impl<'db> Cx<'db> {
             return at;
         }
         with_query!(dep.kind, Q => self.fresh::<Q>(Key::at(dep.index)).map_or(self.db.revision, |m| m.changed_at);
-            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry => self.db.revision,
+            QueryKind::Files | QueryKind::ParseFile | QueryKind::Items | QueryKind::DefEntry | QueryKind::Name => self.db.revision,
         )
     }
 
