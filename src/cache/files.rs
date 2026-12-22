@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::{VERSION, private, size};
+use super::{VERSION, private};
 
 /// Something in a folder.
 pub(super) struct Found {
@@ -131,10 +131,6 @@ impl Files for Disk {
     }
 
     fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        // Beyond it the system would end the process (SIGXFSZ), not fail the write.
-        if size(bytes) > largest_file() {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

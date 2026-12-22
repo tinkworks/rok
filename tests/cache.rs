@@ -245,8 +245,9 @@ mod processes {
 
     /// In the folder that holds a cache of these tests, so that a worker is never pointed at a real one.
     const MADE_HERE: &str = "made-by-rok-cache-tests";
-    /// How long a worker may say nothing: generous, as a loaded machine is slow.
-    const LIMIT: Duration = Duration::from_mins(1);
+    /// How long a worker may say nothing: generous, as a loaded machine is slow, but less than the 30 s after which nextest
+    /// ends a test (.config/nextest.toml).
+    const LIMIT: Duration = Duration::from_secs(20);
     const HOUR: Duration = Duration::from_hours(1);
 
     /// `SplitMix64`.
@@ -320,15 +321,21 @@ mod processes {
         let root = PathBuf::from(var("ROK_TEST_CACHE").expect("ROK_TEST_CACHE: this is started by another test"));
         assert!(root.parent().is_some_and(|p| p.join(MADE_HERE).is_file()), "{} isn't a folder of these tests", root.display());
         let (seed, worktree) = (number("ROK_TEST_SEED").unwrap_or(0), number("ROK_TEST_WORKTREE").unwrap_or(0));
-        #[cfg(unix)]
-        if let Some(limit) = number("ROK_TEST_FILE_LIMIT") {
-            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-            setrlimit(Resource::Fsize, Rlimit { current: Some(limit), maximum: getrlimit(Resource::Fsize).maximum }).unwrap();
-        }
+        let limit_files = |var: &str| {
+            #[cfg(unix)]
+            if let Some(limit) = number(var) {
+                use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+                setrlimit(Resource::Fsize, Rlimit { current: Some(limit), maximum: getrlimit(Resource::Fsize).maximum }).unwrap();
+            }
+            #[cfg(not(unix))]
+            assert!(number(var).is_none(), "{var}: this system has no such limit");
+        };
+        limit_files("ROK_TEST_FILE_LIMIT");
         let say = |what: &str| println!("rok-worker: {what}");
         let cache = Arc::new(Cache::open(&root, Compiler::named("test"), number("ROK_TEST_CAP").unwrap_or(DEFAULT_CAP)).unwrap());
         say("ready");
         std::io::stdin().read_line(&mut String::new()).unwrap();
+        limit_files("ROK_TEST_LATER_FILE_LIMIT");
 
         let mut rng = Rng(seed);
         let from = worktree * 100;
@@ -390,7 +397,7 @@ mod processes {
         flushed: Option<Vec<u64>>,
         /// Why its flush failed.
         failed: Option<String>,
-        /// That it ended well, and wasn't killed.
+        /// That it ended well. If not, it was killed: `finish` fails for one that failed by itself.
         ok: bool,
     }
 
@@ -475,7 +482,14 @@ mod processes {
                 }
             }
             // Its output ended: it is ending, or was killed.
-            done.ok = self.child.wait().unwrap().success();
+            let status = self.child.wait().unwrap();
+            done.ok = status.success();
+            #[cfg(unix)]
+            let killed = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+            #[cfg(not(unix))]
+            let killed = status.code() == Some(1);
+            // A worker says that a result is wrong by failing, which must not pass for the kill that was to come.
+            assert!(done.ok || (kill_after.is_some() && killed), "a worker failed by itself: {status}, {done:?}");
             done
         }
     }
@@ -546,7 +560,7 @@ mod processes {
         let mut written = BTreeSet::new();
         let mut killed = 0;
         for r in 0..4 {
-            // Lines: ready is read at the start; then 9 steps, flushing and flushed.
+            // Lines: ready is read at the start; then 8 steps, flushing and flushed.
             let jobs = (0..6).map(|i| (job(r * 6 + i, i % 4), (i % 3 != 0).then(|| 1 + usize::try_from(rng.below(11)).unwrap())));
             for done in round(&root, jobs.collect()) {
                 killed += usize::from(!done.ok);
@@ -581,6 +595,28 @@ mod processes {
         let written = done[0].flushed.clone().unwrap().into_iter().collect();
         assert_eq!(missing(&root, &written), [0; 0]);
         assert!(files(&root).iter().all(|f| fs::metadata(f).unwrap().len() <= limit));
+    }
+
+    /// The limit is lowered once the cache is open, so its packs are too large: the flush says so, and the run goes on. A
+    /// temporary file with this process's number may be that of one in another container, and stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_limit_lowered_later_fails_the_flush_and_removes_nothing() {
+        let (_dir, root) = folder("later-file-limit");
+        let first = round(&root, vec![(job(1, 0), None)]);
+        assert!(first[0].flushed.is_some(), "{first:?}");
+        let folder = fs::read_dir(root.join("v1")).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+        let before = files(&folder);
+
+        let mut worker = Running::start(&root, &[job(2, 5), vec![("ROK_TEST_LATER_FILE_LIMIT", "4096".into())]].concat());
+        let other = folder.join(format!("{}-0.tmp", worker.child.id()));
+        fs::write(&other, "half").unwrap();
+        worker.go();
+        let done = worker.finish(None, Duration::ZERO);
+        assert!(done.failed.as_ref().is_some_and(|f| f.contains("too large")), "{done:?}");
+        assert_eq!(fs::read(&other).unwrap(), b"half");
+        fs::remove_file(&other).unwrap();
+        assert_eq!(files(&folder), before);
     }
 
     /// The cache's folder is removed while workers run, as a cleaner may: they make it again, and what they wrote is found.

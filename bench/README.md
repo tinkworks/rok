@@ -116,7 +116,8 @@ Medians of 7, two runs, the same machine and day, 15:03 to 15:05 UTC, 1-minute l
 
 The time is until the last is done. With 16 on 4 cores each takes four times as long, with a cache or without. Writers
 of the same results at once each write all of them, under the same name, so the cache ends as one pack of 17 MB, not 16.
-A process alone takes 50 to 90 ms more than a check in the benchmark itself: a new process starts cold.
+A process alone takes longer than a check in the benchmark itself, 50 to 90 ms more without a cache, and 100 to 145 ms more
+with one: a new process starts cold.
 
 ## Parse
 

@@ -90,8 +90,10 @@ disk is full: the standard library can't say how much is free, and asking the sy
 dependency (rustix's `fs`). Until then a disk that is nearly full needs a lower `ROK_CACHE_SIZE`.
 
 **A limit on the size of files** (`ulimit -f`) ends a process that writes past it, with `SIGXFSZ`, rather than failing the
-write. So no pack is larger than half the limit, and a file larger than the limit is refused before it is written: the run's
-results that don't fit are lost, and the build goes on (`a_limit_on_the_size_of_files_ends_no_run`).
+write. So a pack's results and rows take no more than half the limit, which leaves room for its header and index, and a file
+larger than the limit is refused before it is written: the results that don't fit are lost, and the run goes on
+(`a_limit_on_the_size_of_files_ends_no_run`). This is about the cache alone: `rok build` still ends when its own executable
+is over the limit.
 
 ## Which compiler
 
@@ -159,7 +161,7 @@ and without it and fails if they differ, and says what its flush wrote. In secon
 - 8 at once, three times, lose nothing that a flush wrote and leave no temporary file;
 - workers killed (`SIGKILL`) after any of their steps harm nothing, and a sweep removes a temporary file an hour old but not
   one being written;
-- under `ulimit -f` a run goes on, and writes no file over the limit;
+- under `ulimit -f` a run goes on, and writes no file over the limit, also if the limit is lowered once the cache is open;
 - a cache whose folder is removed while they run is made again; one in a folder they can't write in gives right results and
   an error from the flush, and stays as it was (as root, who can write there, only the results are checked).
 
@@ -189,10 +191,14 @@ three seeds (101 to 103) of 100 rounds of 16 processes on each file system, 1-mi
 | overlayfs, on tmpfs | 4,800 | 1,286 | 3,544 | 7,236 | 0 | 73 |
 | tmpfs of 3 MiB | 4,800 | 1,390 | 2,061 | 978 | 1,378 | 364 |
 
-No result was wrong or lost, and after the last run no temporary file stayed. Kills landed in a write mostly where writes
+These runs counted a worker that failed by itself as killed, so they show that nothing was lost, not that no worker read a
+wrong result. The test tells the two apart since. No result was lost, and after the last run no temporary file stayed. Kills landed in a write mostly where writes
 are slow, on overlayfs and on the full disk. On the small file system, workers that found the disk full went on with right
 results. One run of seed 103 on overlayfs once failed at the end with one temporary file left: its last run had nothing new
 to write, so it didn't sweep, as above. The last run now writes.
+
+With that told apart, the same three seeds on a Mac, 2026-12-22, 16:39 to 16:40 UTC, Apple M3 Max, APFS, 1-minute load 15 to 18:
+4,800 runs, of which 1,365 were killed and 3,543 wrote. No result was wrong or lost, and no temporary file was seen.
 
 By hand: the tests above as `nobody` too, so that a folder that can't be written is really refused; and as root, folders
 `rok` and `v1` of another user and a `v1` open to others, which are refused with the reasons under "Whose". Not tried: a

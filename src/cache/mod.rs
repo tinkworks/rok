@@ -240,6 +240,11 @@ impl Cache {
 
     /// Writes a file under another name and renames it, so that nobody sees half of one.
     fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        // Beyond it the system would end the process (SIGXFSZ), not fail the write. The limit may be lower than when the
+        // cache was opened. Refused before a temporary name is tried: one that is there is another process's.
+        if size(bytes) > files::largest_file() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let write = || {
             // Not only this process's names: another container may have the same process number.
             let mut names = (0..100u32).map(|n| self.dir.join(pack::temporary_name(std::process::id(), n)));
