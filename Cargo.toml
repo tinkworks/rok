@@ -34,6 +34,11 @@ path = "bench/compare/main.rs"
 harness = false
 
 [[bench]]
+name = "comptime"
+path = "bench/comptime.rs"
+harness = false
+
+[[bench]]
 name = "cranelift"
 path = "bench/cranelift.rs"
 harness = false
@@ -59,6 +64,11 @@ path = "bench/lsp.rs"
 harness = false
 
 [[bench]]
+name = "macros"
+path = "bench/macros.rs"
+harness = false
+
+[[bench]]
 name = "mir"
 path = "bench/mir.rs"
 harness = false
@@ -71,6 +81,11 @@ harness = false
 [[bench]]
 name = "parse"
 path = "bench/parse.rs"
+harness = false
+
+[[bench]]
+name = "project"
+path = "bench/project.rs"
 harness = false
 
 [[bench]]

@@ -122,7 +122,7 @@ def bump (p : Point) («by» : i64) : M Point := do
   | .brk 0 (p', i') =>
     p := p'
     i := i'
-  | .ret r => return r
+  | .ret r' => return r'
   | _ => unreachable
   p := { p with y := (← p.y.add 1) }
   return p

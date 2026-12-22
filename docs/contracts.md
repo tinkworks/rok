@@ -49,8 +49,8 @@ cond     = expr, without a struct literal outside parentheses, and not starting 
 - **A `{` opens the body,** as after an `if`: a struct literal or a block in a condition needs parentheses.
 - **`requires` and `ensures` stay usable as names.** They are clause words only where a clause can start: after
   the parameters, the return type or another clause. No name can follow any of these, so nothing is ambiguous
-  and no program changes its meaning. `fn requires(ensures: i64) requires ensures > 0 {}` is valid. The two are to be
-  reserved with others before milestone 1 ends ([design.md](design.md)); the parser doesn't need it.
+  and no program changes its meaning. `fn requires(ensures: i64) requires ensures > 0 {}` is valid. The two stay
+  that way: they are among the words that are special only in their place ([syntax.md](syntax.md), "Words").
 - **In the tree** each clause is a `Requires` or `Ensures` node of the `Fn`, between the signature and the
   `Block`. The word is an `Ident` token, so the lexer knows nothing about contracts.
 - **Pieces** ([syntax.md](syntax.md), "In pieces") are unaffected: no clause contains `fn` or `struct`, and one

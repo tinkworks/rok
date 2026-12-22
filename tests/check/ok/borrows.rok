@@ -178,3 +178,24 @@ fn give_back(n: i64) {
     b = c;
     a[0] = b[0];
 }
+
+fn change(p: &mut Pair, by: i64, n: i64) -> i64 {
+    p.a += by;
+    p.b[n - 1] = by;
+    p.a
+}
+
+// The arguments read what the call changes: before it does, whatever the order they are written in.
+fn reads_in_a_call(p: &mut Pair, xs: &mut [i64], stop: bool) {
+    let mut x = 1;
+    set(&mut x, x + 1);
+    set(&mut p.a, p.a + p.b[0]);
+    set(&mut xs[xs.len() - 1], xs[0] + xs.len());
+    let _ = change(p, p.a, p.b.len());
+    let q = &*p;
+    let _ = change(p, change(&mut p.copy(), q.a, 1), if stop { return } else { 1 });
+    let first = &mut xs[0];
+    while xs.len() > *first {
+        *first += 1;
+    }
+}

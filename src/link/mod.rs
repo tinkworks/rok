@@ -29,8 +29,9 @@ pub const DEFAULT_SPARE: u32 = 128 << 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
-    /// The function the program starts in: C's `main`, with its arguments. Returning exits. Any store's id of it
-    /// does.
+    /// The function the program starts in, by any store's id of it. On macOS it is C's `main`: it gets the arguments,
+    /// and returning ends the program. In an ELF file it is where Linux jumps, with the arguments on the stack:
+    /// it has no caller, so it must not return.
     pub entry: SymbolId,
     /// The name in the code signature, such as the program's. No path: it goes into the output.
     pub identifier: &'a str,
@@ -78,7 +79,7 @@ impl Image {
     /// Links the artifacts in `ids`, in that order, out of one store or several, such as one of each back-end thread.
     /// The bytes depend only on those artifacts, their order, their target and the options: not on which store
     /// holds what, on other artifacts and names, or on the order things were made in. So a caller gives the
-    /// definitions' order, whatever order they were compiled in. A constant that comes up again is left out.
+    /// functions in the order of their definitions' keys, whatever order they were compiled in and whichever files they are in. A constant that comes up again is left out.
     pub fn link(stores: &[&Artifacts], ids: &[ArtifactId], options: &Options<'_>) -> Result<(Self, Times), LinkError> {
         Self::link_with(stores, ids, options, &System::default())
     }

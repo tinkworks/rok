@@ -1,6 +1,7 @@
 # rok: modules, projects and calls by name
 
-A design; nothing of it is built. It covers folders as modules, `pub` and `rok.toml` (#108), named arguments and default values (#118), and the parts of a
+A design. Built so far: step C1 of [the order](#the-order-to-build-it-in), `src/project/`, which reads `rok.toml` and finds a project's files. No command
+uses it yet. It covers folders as modules, `pub` and `rok.toml` (#108), named arguments and default values (#118), and the parts of a
 dev build that are optimized (#122).
 
 Each rule is marked: **owner** (decided 2026-12-21 and 22), or **ours** (we chose; easy to change, or it only refuses something that can be allowed later).
@@ -53,7 +54,7 @@ pub fn get(port: i64) -> Response {
 8. **Folders may use each other in a circle.** Only what has no meaning is an error: a struct that contains itself, through however many folders. rok can
    show the circles. *Owner.* Projects may not use each other in a circle. *Ours.*
 9. **No re-exports.** `pub use` is refused with a message of its own. *Ours; can be added.*
-10. **A folder's name has to be a rok name:** `use` can't name `my-tool`. Upper and lower case count, even on a disk that ignores them. Hidden folders
+10. **A folder's name has to be a rok name:** `use` can't name `my-tool`, though a project may be called so ([below](#roktoml)). Upper and lower case count, even on a disk that ignores them. Hidden folders
     and symbolic links are never modules. *Ours.*
 11. **Between items there are only definitions:** a file has no values at its top, and none that change. Constants come with #31. *Ours.*
 
@@ -98,6 +99,8 @@ native = ["json"]                 # a library that may call code that isn't rok
 
 - **Every key can be left out,** and an empty file is right: it marks the project folder. The program is then named after the folder, which differs between
   worktrees, so `rok` suggests a `name`. *Owner: small, with a name and a version. The rest: ours.*
+- **A project may be named `my-tool`,** and code imports it as `my_tool`, as in Rust. *Owner, 2026-12-22.* Wherever the name is a file or a command, and in
+  messages, it stays `my-tool`: the program is `build/my-tool`. *Ours.*
 - **An unknown key is an error** with "did you mean": a typo in `optimize` must not just make a program slow. *Ours.*
 - **`native` names the libraries that may call code that isn't rok.** The project's own code always may (capabilities.md, #113). *Owner; its name: ours.*
 - **It is found** by going up from the path given, or from where rok runs, to the first folder that has one, but not past a folder with `.git`. A folder
@@ -105,14 +108,44 @@ native = ["json"]                 # a library that may call code that isn't rok
 - **No code, no commands and no conditions** in it, ever. It is TOML with strings, lists of strings and one level of tables; the rest is refused. *Ours.*
 - With it, `build/` is in the project folder, wherever `rok build` runs. *The owner left the place open until there is a project file.*
 
+What the reader of the file adds to this. *All of it ours:*
+
+- **Values:** `name` is a rok name of at most 100 characters and not `std`, but it may have `-` in it, one at a time and neither first nor last. So with `_`
+  for each `-` it is what a `use` can write. `native` has libraries by their own `name`, with the `-`, and no two that a `use` would write the same way, such
+  as `my-json` and `my_json`. `version` is three numbers, `0.1.0`, with nothing after them. A folder in `optimize` has to have code, in
+  it or below it. The files directly in `src/` can't be named there, and neither can `bin` or `std`. `native` may not name the project itself, with `-` or `_`. That a library
+  in it exists can't be checked before there are dependencies.
+- **A key given twice, or an entry twice in one list,** is an error.
+- **Writing:** a text is in `"`, on one line and without escapes. Quoted and dotted keys, texts in `'` or `"""`, control characters, and
+  those that change the direction of text are refused. Others that nobody can see, such as U+200B, can stand only in a comment.
+  There are no tables until `[dependencies]` comes.
+- **The file itself** has to be a file, not a symbolic link, of at most 64 KiB. If anything called `rok.toml` is wrong, that is an error: rok doesn't go on
+  to a folder above.
+
+**Which files belong to a project.** *Ours, but for the rules above:*
+
+- **Where a path really is** decides its project: a link to a file or a folder is followed first, and then rok goes up. Below `src/` no link is followed, so
+  there are no circles, and `src` itself may not be one.
+- **A folder below `src/` with its own `.git`** is left out, as one with a `rok.toml` is: going up from there wouldn't reach this project. Projects elsewhere
+  below the folder, outside `src/`, aren't looked for, since they can't have files of this one.
+- **Hidden files** are left out like hidden folders: `._get.rok` is what macOS writes beside `get.rok` on some disks. `rok fmt` and `rok check` do take them
+  when they search a folder.
+- **A folder whose name isn't a rok name** is an error if there is a rok file in it or below it, and may be there otherwise. So is `src/std`, a folder in
+  `src/bin/`, and a project without `src/`.
+- **Two rok files or two folders in one place whose names differ only in letter case** are an error, since macOS and Windows take them for one. So are
+  `Rok.toml` and `Src` where the disk finds them under the right names. `src/Main.rok` isn't `src/main.rok`, on any disk.
+- **The project has a program of its own only if there is a `src/main.rok`.** With `src/bin/main.rok` beside it there are two, `notes` and `main`. They
+  clash only if the names are equal, letter case aside: `my-tool` and `my_tool` are two files on every disk, and nothing can `use` a program.
+- **A folder that can't be read,** or a rok file whose name isn't UTF-8, is an error, and the rest is still listed.
+
 ### Other projects
 
 A package registry is not planned ([design.md](design.md)). What has to be right **now**, because names, keys and symbols depend on it:
 
-- **The first part of a `use` is a folder of this project or the name of another project:** `use json.reader;`. If both exist, the `use` is an error. `std`
+- **The first part of a `use` is a folder of this project or the name of another project,** with `_` for each `-`: `use json.reader;`. If both exist, the `use` is an error. `std`
   is always the standard library ([library.md](library.md)).
 - **A project's identity is the `name` in its own `rok.toml`,** the same whoever uses it, so two users of `json` have the same `json.Value`. Two different
-  projects of one name in one program are an error.
+  projects of one name in one program are an error. So are two whose names differ only in `-` and `_`: a `use` couldn't tell them apart. *Ours.*
 - **A definition's key has room for the project** (below).
 
 **Later,** without changing a program: a table `[dependencies]` with paths, versions, a lock file, a store to fetch from, and `exports`, a list of the
@@ -194,7 +227,7 @@ pattern    = ident ('.' ident)* …                    at most three parts: `pay
 literal    = ident ('.' ident)* '{' … '}'          still not in a condition: `if a.b {` opens the body
 ```
 
-- **`use` has to be reserved** before milestone 1 ends, in the one pull request that reserves all words. `as` is special only in a `use`. `http.get(80)`
+- **`use` is reserved.** `as` is special only in a `use`. `http.get(80)`
   parses as today, as a field that is called; the names decide.
 - **Pieces:** a line that begins with `pub fn`, `pub struct` and so on becomes a cut, but not one with `pub` and a field's name. `use` is no cut. An item
   then starts at its `pub`. An `fn` or `pub fn` at the start of a line inside an `impl` or `trait` is a bad cut, and needs the check that
@@ -204,7 +237,8 @@ literal    = ident ('.' ident)* '{' … '}'          still not in a condition: `
 
 ### The keys of definitions
 
-Today a definition is named by its file, so moving it makes everything again. The key becomes
+A definition is named by its folder and not by its file (built in #161, with all files as one folder), so moving it makes nothing again. With folders and
+methods the key becomes
 
 ```text
 project, folder, type, trait, namespace, name, nth, part
@@ -360,8 +394,8 @@ document and what they wait for. Inside a lane, steps go one after the other.
 | A3 | `use`, `pub`, and the items of the other designs; cuts | `syntax/parser/items.rs`, `syntax/pieces.rs`, `fmt/items.rs` | A2 |
 | A4, A5, A6 | Defaults on the first line; dotted types; named arguments | `syntax/parser/{first_line,types,exprs}.rs`, `fmt/` | A2 |
 | C1 | A reader for `rok.toml`; finding the project, `src/` and `src/bin/` | `project.rs` (new) | |
-| C2 | Keys without files and with the trait, all in one folder for now: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
-| B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `query/{db,names,queries}.rs` | A3, A5, C2, B2 (the checker split) |
+| C2 | Keys with the trait. Without files, and all in one folder for now, they are built: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
+| B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `check/checker/fields.rs`, `query/{db,names,queries}.rs` | A3, A5, C2 |
 | C4 | The commands: programs, reading by `use`, `build/` in the project | `cli/{program,input,output}.rs` | B3, C1 |
 | C5 | Symbols with folders, and code that doesn't hold its own name | `query/codegen.rs`, `codegen/quick/object.rs` | C3 (methods as definitions) |
 | F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
@@ -384,6 +418,13 @@ renamed folder's functions are found.
 - **Error codes:** names in `R01`, calls in `R02`. The other designs have ranges of their own.
 - **#30, macros:** a name in a macro means what it means in the macro's folder, private ones too. The list of modules trusted with assembly is a key like
   `optimize`.
+
+**Error codes** of `rok.toml` and a project's folders are `R11`, listed in [reference/errors.md](reference/errors.md).
+
+**Why rok reads `rok.toml` itself.** The file allows so little of TOML that a library would mostly read what has to be refused. The crate `toml` 1.2 (features
+`parse` and `std`) brings five crates more, adds 102 KB to a small program of 340 KB, and 0.55 s to its build from nothing in the dev profile (0.21 to 0.76 s).
+`toml_edit` 0.25 brings seven, 137 KB and 1.07 s (Apple M3 Max, 2026-12-22 11:31 UTC, load 13, two jobs, one build each). For a list without its `]`,
+`toml` reports one error in the line below, a missing comma. rok points at the `[` and goes on with the next key.
 
 ## What the owner answered
 

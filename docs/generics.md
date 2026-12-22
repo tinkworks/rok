@@ -146,9 +146,9 @@ ann.birthday();
    do, it is an error, and the fix writes `Show.f(&x)`. References are read through first; nothing else is tried. For a `T`, only its bounds count, and a
    private trait of another folder never does. A trait needs no `use` for this (*owner's*).
 4. **One name once for each type,** whatever the bounds, and only in the folder that defines the type. (*Ours.*)
-5. **`items.push(items.len())` is right** (*ours*). A receiver that is a variable, or a field of one, is borrowed when the call begins, after the arguments.
-   With an index in it, as in `rows[i].push(rows.len())`, it is borrowed first and this is an error: the index was checked before the arguments ran. This is
-   the one exception to rule 6 of borrow.md.
+5. **`items.push(items.len())` is right** (*owner's*, 2026-12-22). A receiver is an argument like any other: its place is found first, and it excludes other uses
+   from when the call begins (rule 6 of [borrow.md](borrow.md#what-arguments-may-do)). So `rows[i].push(rows.len())` is right too (*ours*): the index was checked before
+   the arguments ran, and they can't change `rows`.
 
 ## Closures
 
@@ -174,8 +174,9 @@ fn first_adult(users: &[User]) -> i64? {
    twice(|give| { buf = Vec.new(); buf.push(1); give(&buf[0]); });     // else: frees what `a` refers to
    ```
 
-   It can be passed on and kept in a view, never stored elsewhere. What is stored or given to a task is an owned closure, `Box<fn(i64) -> i64>`: it takes what
-   it uses with it, and can't leave the function around it (*the last is settled in design.md*). It comes after #111.
+   It can be passed on and kept in a view, never stored elsewhere. What is stored is an owned closure, `Box<fn(i64) -> i64>`: it takes what
+   it uses with it, and can't leave the function around it (*the last is settled in design.md*). It comes after #111. A task's closure may borrow until its
+   scope ends ([tasks.md](tasks.md)).
 4. **What a closure uses is borrowed,** `&` if it reads and `&mut` if it changes, from where it is made to its last use. A reference it uses is lent on: what
    it refers to is borrowed, not the variable. It may run any number of times, so it is checked as the body of a loop is. It can't move a variable out. **A
    reference that it is given ends with its call** if the `fn` type writes the `&`, as in `fn(&T)`. A `T` it may keep, as `find` does, so a closure that calls
@@ -385,11 +386,11 @@ The milestone's common order: a letter is a lane with files of its own (cases.md
 | A1, A3, A5, A6 | Words; then `trait` and `impl`, with the cuts; types; closures, type arguments, `for` and `a..b` | `src/syntax`, `src/fmt` | |
 | E1 | MIR: type arguments, filling in the tables, `copy` and `make` of any type | `src/mir`, `src/check/types.rs` | |
 | H1 | MIR: fusing a call, by hand-written MIR against the interpreter | `src/mir/fuse.rs` | E1 |
-| C3 | Methods as definitions, the `methods` row, receivers | `src/query/{db,names}.rs`, `src/check/methods.rs` | A3, folders |
-| B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `checker/calls.rs` | E1, `throws` and `T?` |
-| B9 | Traits and bounds, `Copy`, `Number`; what types can do by themselves; trait bodies, `type Item` | `src/check/traits.rs`, `src/query/names.rs` | B7, C3 |
+| C3 | Methods as definitions, the `methods` row, receivers | `src/query/{db,names}.rs`, `src/check/checker/methods.rs` | A3, folders |
+| B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `src/check/checker/calls.rs` | E1, `throws` and `T?` |
+| B9 | Traits and bounds, `Copy`, `Number`; what types can do by themselves; trait bodies, `type Item` | `src/check/traits.rs`, `src/check/checker/methods.rs`, `src/query/names.rs` | B7, C3 |
 | C6 | Instances and shapes | `src/query/{instances,codegen}.rs` | B9, drops |
-| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1 |
+| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/checker/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1 |
 | E5, F4 | Closures that aren't fused | `src/mir`, `src/codegen/quick/call.rs` | the exit number leaves x8 |
 | J3 | `Seq`, `Sequence`, then `Iterator`, `Items`, merging | `std/{seq,iter}.rok` | views, H1 |
 

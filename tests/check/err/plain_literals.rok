@@ -31,8 +31,8 @@ fn f(n: u64, _xs: &[i64]) {
     m += n;
 //  ^^^^^^ R0201 both sides of `+=` must have one type, found `i64` and `u64`
     let _ = m;
-    let none = -1;
-    n + none;
+    let less = -1;
+    n + less;
 //  - both sides must have one type
 //      ^^^^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
     let said = 0i64;

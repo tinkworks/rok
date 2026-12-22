@@ -124,7 +124,35 @@ pub(crate) fn tables(b: &[u8]) -> Tables {
         }
     }
     check_symbols(b, &out);
+    check_last_segment(b);
     out
+}
+
+/// The parts of `__LINKEDIT`, the file's last segment, each start where the one before ends, in the order that Apple's `strip` asks for:
+/// the fixups, the symbols, the indirect symbols, the names and, on the next multiple of 16, the signature, which ends the file.
+/// Gives the place of the names.
+pub(crate) fn check_last_segment(b: &[u8]) -> u64 {
+    let (symtab, dysymtab) = (command(b, 2), command(b, 0xb));
+    let word = |at| u64::from(u32_at(b, at));
+    let range = |id| (word(command(b, id) + 8), word(command(b, id) + 12));
+    let (segment, _) = commands(b).into_iter().rfind(|(id, _)| *id == 0x19).map(|(_, at)| (u64_at(b, at + 40), at)).unwrap();
+    let (fixups, signature) = (range(0x8000_0034), range(0x1d));
+    let mut end = segment;
+    for (part, start, size) in [
+        ("fixups", fixups.0, fixups.1),
+        ("symbols", word(symtab + 8), 16 * word(symtab + 12)),
+        ("indirect symbols", word(dysymtab + 56), 4 * word(dysymtab + 60)),
+        ("names", word(symtab + 16), word(symtab + 20)),
+        ("signature", signature.0, signature.1),
+    ] {
+        let expected = if part == "signature" { end.next_multiple_of(16) } else { end };
+        assert_eq!(start, expected, "where the {part} start");
+        end = start + size;
+    }
+    assert_eq!(end, b.len() as u64);
+    // The symbols' and the fixups' fields are of 8 and 4 bytes.
+    assert!(word(symtab + 8).is_multiple_of(8) && word(dysymtab + 56).is_multiple_of(4));
+    word(symtab + 16)
 }
 
 /// The symbol table and the indirect one say the same of each import as the fixups.

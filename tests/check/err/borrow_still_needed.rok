@@ -86,6 +86,8 @@ fn nested_calls(p: &mut P) {
 //                   ^ R0306 `p` is borrowed as `&mut` while a `&mut` reference to it is still needed: work `add(p, 1) * 2` out before the call, into a variable
 //            - the reference is made here
 //        --------------------- it is still needed here
+//  + let value = add(p, 1) * 2;
+//               +++++++++++++ value
 }
 
 // No loop: the place is found first, and used last.
@@ -97,11 +99,43 @@ fn once_the_value_is_there(p: &mut P, xs: &mut [i64]) {
 //  -- it is still needed here, once the new value is worked out
     let r = &mut xs[0];
 //          ---------- the reference is made here
-    while xs.len() > p.y {
-//        ^^ R0306 `xs` is borrowed while a `&mut` reference to it is still needed: make this borrow after the last use of the other, or keep the element's index and not a reference to it
+    while xs[1] > p.y {
+//        ^^^^^ R0306 `xs[1]` is read while a `&mut` reference to it is still needed: read it into a variable before the reference is made
         *r += 1;
 //      -- it is still needed here
     }
+}
+
+// Whoever may change all of it might change its length, too.
+fn lengths(xs: &mut [i64]) {
+    let first = &mut xs[0];
+    *first = xs.len();
+    *first += 1;
+    let all = &mut *xs;
+//            -------- the reference is made here
+    let n = xs.len();
+//          ^^ R0306 `xs` is read while a `&mut` reference to it is still needed: take its length before the reference is made
+    all[0] = n;
+//  ------ it is still needed here
+}
+
+// A call's arguments may read what it changes, if that isn't changed before.
+fn read_first(p: &mut P) {
+    let n = 2;
+    both(&mut p.x, &n);
+    let _ = add(p, p.x + p.y);
+    let _ = add(p, { p.x = 1; p.x });
+//                   ^^^ R0306 `p.x` is changed while a `&mut` reference to it is still needed: work `{ p.x = 1; p.x }` out before the call, into a variable
+//              - the reference is made here
+//          ------------------------ it is still needed here
+//  + let value = { p.x = 1; p.x };
+//                 ++++++++++++++++ value
+    let k = &p.y;
+//          ---- the reference is made here
+    let _ = add(p, 1);
+//              ^ R0306 `p` is borrowed as `&mut` while a reference to it is still needed: make this borrow after the last use of the other
+    print_i64(*k);
+//            -- it is still needed here
 }
 
 fn given_another(a: &mut [i64], b: &mut [i64]) {

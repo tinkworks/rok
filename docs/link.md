@@ -29,7 +29,8 @@ crash tables. Locals for the debugger have no place yet.
 
 **Several stores make one program.** Each back-end thread fills its own, without locks, and `Image::link` and
 `Image::patch` take them all, uncopied. A name means the same definition in every store. The ids to link come in
-the definitions' order, so neither the number of threads nor who made what changes the output.
+the order of the definitions' keys (folder, namespace, name; docs/query.md), so neither the number of threads, nor who made
+what, nor the files the definitions are in change the output.
 
 **An id belongs to one store,** and says which. Any other store refuses it, so code can't call what another store
 has under the same number.
@@ -48,7 +49,7 @@ format is #13's work.
 1. Each thread makes one `Artifacts::new(target)`. For each function, `intern` its own name and those it uses, then
    `push`. Buffers are copied, so reuse them.
 2. **Names.** A name is one definition and instance, and the same in every build, because a patch finds the old
-   code by it. Make it from the definition's stable key (path, namespace, name, `nth`; docs/query.md) and, once
+   code by it. Make it from the definition's stable key (folder, namespace, name, `nth`; docs/query.md) and, once
    there are generics, a hash of the instance's arguments. A C function has its own name, with `_` in front.
 3. **Constants.** `constant(bytes, align)` names them by content and alignment, so equal strings are in the file
    once, whichever threads made them. Use `align` 1 for a string, and at least the load's size for what is loaded.
@@ -74,7 +75,7 @@ format is #13's work.
 11. **System libraries** other than libSystem's functions: see "Imports" below. `Artifacts::import` gives the id for a library's path and a name. Call
     a function with `Call`. Load any import's address with `adrp` and `PointerPage`, then an 8-byte `ldr` and
     `PointerPageOffset`: the only way to data, and to learn whether a weak import is there.
-12. `Image::link` all ids, in the definitions' order. After an edit, `Image::patch` with the changed ids and `write`; on
+12. `Image::link` all ids, in the order of the definitions' keys. After an edit, `Image::patch` with the changed ids and `write`; on
     `Relink`, link all.
 
 **The runtime** is a few functions the compiler adds as artifacts of its own, only those a program uses, linked after the
@@ -87,7 +88,7 @@ change to the linker.
 |---|---|
 | `__TEXT` | the headers; the functions in the order they are listed, each on 16 bytes; the spare room, zeros; a stub for each imported function; constants; `__rok_link` |
 | `__DATA_CONST` | a pointer for each import, which the system fills in (chained fixups) |
-| `__LINKEDIT` | the fixups, the symbol table, the names, the signature |
+| `__LINKEDIT` | the fixups, the symbol table, the indirect symbols, the names, the signature |
 
 - Everything is at the same offset in the file and in memory.
 - Imports are functions of libSystem, unless the caller's table says otherwise. One that the system doesn't have
@@ -98,6 +99,31 @@ change to the linker.
   instructions and has portable code without them. The UUID is a hash of those hashes.
 - The same artifacts in the same order give the same bytes, with any number of threads and stores. Only the names of what is
   linked or used are written, so names from earlier edits, and the order names came up in, change nothing.
+
+### Apple's tools
+
+`strip` and `install_name_tool` refuse a file ("not in an order that can be processed") unless the parts of `__LINKEDIT` come in the order of
+the table above, each starting where the one before ends, with the signature on the next multiple of 16 and at the file's end. The rule
+is in `checkout.c` of Apple's [cctools](https://github.com/apple-oss-distributions/cctools). So the fixups end with zeros up to a multiple of 8,
+which the symbols need (#157). Without them it depended on the length of the imports' names whether `strip` took a program.
+
+Tried on 2026-12-22 on macOS 26.6.2 with the Command Line Tools, on `hello` of `bench/compare`; plain `strip` also on its other programs:
+
+| Tool | Result |
+|---|---|
+| `strip`, `strip -x`, `strip -S` | Accepted. It signs the result anew, ad hoc, and that runs |
+| `codesign`: verify, `--force --sign -`, `--remove-signature` and sign again | Accepted, and the result runs |
+| `nm`, `otool -l`, `otool -tV`, `dyld_info`, `size`, `vtool -show-build` | Accepted |
+| `lipo -info`, `-create`, `-thin` | Accepted. The fat file runs, and what `-thin` takes out again is the same bytes |
+| `lldb` | Stops at `main` by name, shows the stack and disassembles |
+| `dsymutil` | Accepted, with the warning that there are no debug symbols |
+| `install_name_tool -change` | Accepted for a shorter path. It signs the result anew, and that runs |
+| `install_name_tool -add_rpath` | Refused: rok leaves no room after the load commands |
+
+- **A stripped program can't be patched:** a patch finds functions by name, so `Image::parse` refuses what `strip` or `strip -x` made.
+  `strip -S` leaves the names in.
+- **With entitlements** `strip` only warns, and leaves a signature that no longer matches, which `codesign --verify` refuses. Sign it again:
+  `codesign --force --sign - --preserve-metadata=entitlements FILE`.
 
 ### Imports (`src/link/libraries.rs`)
 
@@ -174,7 +200,7 @@ system's is `Undefined`. `Image` is the Mach-O writer's, so nothing patches, par
 |---|---|---|
 | first | R | the ELF header, the program headers, the build ID's note |
 | second | R E | the functions in the order they are listed, each on 16 bytes; the spare room. Between functions and in the spare room, `int3` (0xcc) on x86-64 and zeros (`udf`) on arm64, so code that runs off its end stops: on x86-64 zeros are `add [rax], al`, which writes to memory |
-| third | R | constants, left out when no constant has a byte |
+| third | R | constants, left out when all of them are empty and none asks for an alignment over 16 |
 
 The file ends with `.symtab`, `.strtab` and the section headers, which aren't loaded.
 
@@ -186,6 +212,8 @@ The file ends with `.symtab`, `.strtab` and the section headers, which aren't lo
   and 263 KB on arm64, 128 KiB of which is the spare room.
 - **Code is never writable, and the stack isn't executable:** `PT_GNU_STACK` asks for read and write. No segment
   is writable, as artifacts have no data that is written to.
+- **An empty constant** that asks for an alignment over 16 takes 16 bytes, so that its address is inside the segment. Any other
+  empty one takes none: its address can be the end of a segment.
 - **The entry** is where the system jumps, with the stack pointer at the argument count and the arguments above it.
   Nothing calls it, so it must not return: a runtime's start function calls `main` and ends the program with the
   system call `exit_group`. The tests write their own (`tests/elf.rs`).
@@ -228,9 +256,11 @@ grows with the functions.
 debug information; a `Target` for Linux in `src/target.rs` (`link::elf::X86_64_LINUX` and `AARCH64_LINUX` stand in
 for them); and an x86-64 back end, whose code this writer has only seen hand-assembled.
 
-**Not checked in CI:** no CI job runs the arm64 programs, as CI has no qemu: `tests/elf.rs` runs them under
-`qemu-aarch64` or on an arm64 Linux machine, and where there is neither it skips them and says so on stderr. The x86-64
-programs run in CI's `rust` job.
+**In CI** the `rust` job runs the programs of `tests/elf.rs` for both processors: x86-64 by itself, arm64 under
+`qemu-aarch64`, from Ubuntu's package `qemu-user`. That is an emulator of the processor and of Linux's system calls, with a loader of its own, so no
+arm64 kernel has loaded these files there. With `ROK_ELF_RUNS=all`, which CI sets when it installs the emulator, a program that can't be run is
+a failure. Elsewhere it is skipped, which the test says on stderr. A pull request that changes no path of `[check.elf]` in `ci-verdict.toml` goes
+without the emulator, and so without the arm64 runs; every run on main has it.
 
 ## Patching (`src/link/patch.rs`)
 
@@ -286,6 +316,10 @@ against a full link. A pinned hash says the bytes are those of a program that ra
 file and ask `codesign --verify --strict` end in `_on_macos`; elsewhere they are ignored: CI's log lists
 them as `SKIP`, and `cargo test` prints why. CI's `macos` job runs them on Apple silicon when a path in
 `ci-verdict.toml` or a file with such a test changes, and fails if fewer ran than there are. They must pass on a Mac before the pinned hash changes.
+
+**`strip`:** `tests/strip/` links 500 random programs, about half with an odd number of imported variables, and checks on any host that the
+parts of `__LINKEDIT` are where `strip` looks for them. On a Mac it strips 30 others and three made from rok sources, two of them from
+`bench/compare`, which must then pass `codesign` and run.
 
 **Imports and entitlements:** `tests/macho/` reads the tables without the linker's code. What it reads is compared with
 `tests/fixtures/imports.txt`, which `otool` and `dyld_info` printed on a Mac, and the two forms of the entitlements with the hashes of

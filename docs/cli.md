@@ -19,7 +19,8 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 A path is a file, or a directory to search for `.rok` files, by the rules in [fmt.md](fmt.md). A file
 named or found twice counts once. The files given to `build`, `run`, `check` or `fix` make one program, with one set of names, so
 two programs in one folder are to be checked one by one: each has a `main`. If one of the files can't be read, only the syntax of
-the others is checked, since a name may be missing for that reason. `check` finds what `build` would, but needs no `main`.
+the others is checked, since a name may be missing for that reason. The same if one has a part of rok that isn't built yet
+(`R0060`), and as text it says so at the end. `check` finds what `build` would, but needs no `main`.
 
 `build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
 then say that this system has no back end yet.
@@ -45,7 +46,7 @@ signal's number, as in a shell.
 ## Fixing errors
 
 `rok fix` finds what `rok check` does and makes the changes that the errors suggest, but only those that can be nothing but
-what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the owner's:*
+what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, but for the removal of an unused variable, which the owner decided:*
 
 | Suggestion | Made by `rok fix` | Why |
 |---|---|---|
@@ -55,12 +56,18 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
 | `mut` on a parameter, or on a `let` that holds a `&mut` (`R0301`) | no | The change may be lost: `&mut` in the parameter's type, or `*x = …`, may be what was meant |
 | `let _ = ` before a value that nothing uses (`R0220`) | no | The value may have been meant for something, as in `x == 1;` for `x = 1;` |
 | Take out a `;` that drops a block's value (`R0201`, `R0202`) | no | What should be returned may be missing instead |
-| Remove an unused variable with what is only for it, or name it `_x` (`R0223`) | no | What reads it may not be written yet |
+| Remove an unused variable, with the values that only it used (`R0223`) | yes | The owner's decision, 2026-12-22: "Remove it at once". The program does what it did (below) |
+| Name an unused variable or parameter `_x`, where it can't be removed (`R0223`) | no | It removes nothing, and the error was all that told of it |
 | `.copy()` (`R0304`, `R0305`) | no | It takes time and memory, and `&x` is often better |
+| Work an argument out on a line before the call (`R0306`) | no | It makes up a name, and two in one function would make up the same one |
 
 - **It works in rounds** (`src/fixes`). After each the code is checked again, so an error that only shows once another is gone is
   fixed too. A fix is refused if it would bring a syntax error, remove a comment, cut one from outside, or change anything but its own
   place.
+- **An unused variable goes, and what it does stays.** `let x = f();` becomes `let _ = f();`: calls stay (the owner's rule), in their order, and so does
+  what can stop the program, such as `xs[i]`, `a / b`, `n + 1` and `u64(n)` (ours). It goes if the numbers written there show that it can't, as in
+  `60 * 60`. A variable with an `x += 1` can't be removed so: the suggestion `_x` is only shown. A parameter stays too: if only the removed variable
+  used it, its own error is what is left ([types.md](types.md), rule 9). A line with nothing else on it goes whole.
 - **It says what it did,** a line for each fix on stdout, ``a.rok:2:17: fixed[R0201]: write `0u64` ``. Then it reports the errors that are
   left as `rok check` does. One with a suggestion says why that wasn't made, as text and in `not_applied` of its `fix`. All places are those in
   the files as the fixes make them.
@@ -68,8 +75,10 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
   Both exit with 1 if there is something to fix, unless errors would be left, which is 3, the higher one.
 - **Each file is replaced whole or not at all,** and one that was edited after it was read is left alone, by the rules and with the
   limits in [fmt.md](fmt.md), "Writing a file". If one can't be replaced, the others still are.
-- **Nothing is changed** if a file can't be read, or if a function or struct is defined more than once, `main` aside: what a name means
-  isn't sure then. A file with syntax errors is left alone, and so is a function that would only have another error instead.
+- **Nothing is changed** if a file can't be read, if one has a part of rok that isn't built yet (`R0060`) or more
+  syntax errors than rok keeps, or if a function or struct is defined more than once, `main` aside: what a name
+  means isn't sure then. A file with syntax errors is left alone, and so is a function that would only
+  have another error instead, other than one about an unused variable.
 
 ## Running a program
 

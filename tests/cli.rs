@@ -86,7 +86,7 @@ fn fmt_leaves_a_file_with_syntax_errors_alone() {
 
 #[test]
 fn fmt_leaves_a_file_with_a_reserved_string_prefix_alone() {
-    let text = "fn  f(){ g( f\"a {b}\" ) }";
+    let text = "fn  f(){ g( r\"a {b}\" ) }";
     let d = dir("fmt-prefix", &[("bad.rok", text)]);
     let (code, out, err) = rok(&["fmt", d.to_str().unwrap()]);
     assert_eq!((code, out.as_str()), (Some(3), ""));
@@ -407,18 +407,64 @@ mod fixing {
 
     #[test]
     fn what_needs_a_person_is_shown_and_left() {
-        let text = "fn f() -> i64 { let x = 1; g(); g() }\nfn g() -> i64 { 1; }\n";
+        let text = "fn f(x: i64) -> i64 { g(); g() }\nfn g() -> i64 { 1; }\n";
         let d = dir("fix-left", &[("a.rok", text)]);
         let file = d.join("a.rok");
         let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str(), read(&file).as_str()), (Some(3), "", text));
-        for fix in ["remove `x`", "write `let _ = ` before it", "remove the `;`"] {
+        for fix in ["name it `_x`", "write `let _ = ` before it", "remove the `;`"] {
             assert!(stderr.contains(&format!("\nfix: {fix} (not applied: it may not be what you mean)\n")), "{fix}: {stderr}");
         }
         let found = json(&["fix", "--json", file.to_str().unwrap()]);
         let why = array(&found, "diagnostics").iter().map(|d| string(d.get("fix").unwrap(), "not_applied"));
         assert_eq!(why.collect::<Vec<_>>(), ["it may not be what you mean"; 3]);
-        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: remove `x`\n"), "only `fix` says why");
+        assert!(rok(&["check", file.to_str().unwrap()]).2.contains("\nfix: name it `_x`\n"), "only `fix` says why");
+    }
+
+    /// With its line, and in rounds: `d` is in what `a` is given. Calls, comments and what may stop the program stay, and so does a
+    /// parameter, which is shown.
+    #[test]
+    fn an_unused_variable_is_removed_at_once() {
+        let text = "fn f(xs: &[i64], i: i64, n: i64) {
+    // the total
+    let total = g();
+    let a = { let d = 1; d };
+    let b = 2; // why
+    let c = /* how */ 3;
+    let first = xs[i];
+    let e =
+        n;
+\tlet h = e | 1;\t
+}
+fn g() -> i64 { let mut n = 0; n += 1; 1 }
+";
+        let left = "fn f(xs: &[i64], i: i64, n: i64) {
+    // the total
+    let _ = g();
+     // why
+    let c = /* how */ 3;
+    let _ = xs[i];
+}
+fn g() -> i64 { let mut n = 0; n += 1; 1 }
+";
+        for (name, text, left) in
+            [("lf", text.to_string(), left.to_string()), ("crlf", text.replace('\n', "\r\n"), left.replace('\n', "\r\n"))]
+        {
+            let d = dir(&format!("fix-unused-{name}"), &[("a.rok", &text)]);
+            let file = d.join("a.rok");
+            let (code, stdout, stderr) = rok(&["fix", file.to_str().unwrap()]);
+            assert_eq!((code, read(&file)), (Some(3), left), "{stderr}");
+            assert_eq!(stdout.matches(": fixed[R0223]: remove `").count(), 5, "{stdout}");
+            assert_eq!(stderr.matches("fix: name it `_n` (not applied: it may not be what you mean)\n").count(), 2, "{stderr}");
+            assert_eq!(stderr.matches("fix: remove `c` (not applied: it would remove a comment)\n").count(), 1, "{stderr}");
+            assert_eq!(stderr.matches(": error").count(), 3, "{stderr}");
+            assert_eq!(rok(&["fix", file.to_str().unwrap()]).1, "", "a second run has nothing to do");
+        }
+        // One error goes, and two that it hid come.
+        let d = dir("fix-unused-two", &[("a.rok", "fn f(n: i64, m: i64) {\n    let a = n | m;\n}\n")]);
+        let (code, _, stderr) = rok(&["fix", d.to_str().unwrap()]);
+        assert_eq!((code, stderr.matches(": error").count()), (Some(3), 2), "{stderr}");
+        assert_eq!(read(&d.join("a.rok")), "fn f(n: i64, m: i64) {\n}\n");
     }
 
     /// `i` is compared with a `u64`, and later needed as an `i64`: `0u64` may be the wrong way out.
@@ -455,6 +501,8 @@ mod fixing {
             // `*low = *high` was meant.
             "fn raise(low: &mut i64, high: &mut i64) { if *low < *high { low = high; } }\nfn main() { let mut a = 1; let mut b = 5; raise(&mut a, &mut b); print_i64(a); }\n",
             "fn main() { let mut a = 1; let mut b = 5; let low = &mut a; let high = &mut b; if *low < *high { low = high; } print_i64(*low); }\n",
+            // Both arguments would go into a variable of the same made-up name.
+            "fn add(to: &mut i64, n: i64) -> i64 { *to += n; *to }\nfn main() { let mut a = 1; let _ = add(&mut a, add(&mut a, 2) * 3); let _ = add(&mut a, add(&mut a, 4) * 5); }\n",
             // And `.copy()`, which only costs time and memory.
             "fn first(xs: [i64; 99]) { print_i64(xs[0]); }\nfn main() { let xs = [7; 99]; first(xs); first(xs); }\n",
         ];
@@ -579,10 +627,15 @@ mod fixing {
             let made = array(&found, "fixes").len();
             count += made;
             let after = json(&["check", "--all-errors", "--json", folder]);
+            let mut new = 0;
             for (error, n) in errors(&after) {
-                assert!(n <= before.get(&error).copied().unwrap_or(0), "{name}: {error:?} is new");
+                let more = n.saturating_sub(before.get(&error).copied().unwrap_or(0));
+                // What only something unused used, if that alone can't be removed.
+                assert!(more == 0 || error.0 == "R0223", "{name}: {error:?} is new");
+                new += more;
             }
-            assert_eq!(before.values().sum::<usize>() - errors(&after).values().sum::<usize>(), made, "{name}: one error for each fix");
+            let gone = before.values().sum::<usize>() + new - errors(&after).values().sum::<usize>();
+            assert_eq!(gone, made, "{name}: one error for each fix");
             assert_eq!(array(&json(&["fix", "--check", "--json", folder]), "fixes"), [], "{name}: a second run has nothing to do");
             // What is left has its reason, and none is that the engine refused.
             for d in array(&found, "diagnostics").iter().filter_map(|d| d.get("fix")) {
@@ -688,7 +741,7 @@ mod table {
             // A code, a second place and a fix.
             ("wrong.rok", "fn g(x: u64) {}\nfn h() { let a = 1; g(a); }\n"),
             ("fixable.rok", FIXABLE),
-            ("unused.rok", "fn f() { let x = 1; }\n"),
+            ("unused.rok", "fn f(x: i64) {}\n"),
         ];
         let d = dir("table-json", &files);
         std::fs::write(d.join("latin1.txt"), b"\xe9").unwrap();
@@ -1167,6 +1220,37 @@ fn main() {
         assert_ne!(linked(&[a, ("b.rok", "fn b() { print(\"c\"); }")]), bytes);
     }
 
+    /// Neither the functions' order nor that of their texts, which are in the file in the order they are first used, comes from
+    /// the files.
+    #[test]
+    fn moving_a_definition_changes_no_byte_of_the_program() {
+        let items = [
+            "struct Pair { a: i64, b: i64 }",
+            "fn main() -> i64 { print(\"main\"); zero(); _write(Pair { a: 1, b: 2 }) + last(3) }",
+            "fn zero() { print(\"shared\"); print(\"zero\"); }",
+            "fn _write(p: Pair) -> i64 { print(\"write\"); p.a + middle(p.b) }",
+            "fn last(n: i64) -> i64 { print(\"last\"); print(\"shared\"); n }",
+            "fn middle(n: i64) -> i64 { print(\"middle\"); n * 10 }",
+        ];
+        // The numbers of the items in each file.
+        let program = |files: &[(&str, &[usize])]| {
+            let texts = files.iter().map(|(path, of)| (*path, of.iter().map(|&i| items[i]).collect::<Vec<_>>().join("\n")));
+            let texts: Vec<_> = texts.collect();
+            linked(&texts.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>())
+        };
+        let bytes = program(&[("a.rok", &[0, 1, 2, 3, 4, 5])]);
+        assert_eq!(execute(&bytes, Writes::ALL, |_, _| ()), ended("main\nshared\nzero\nwrite\nmiddle\nlast\nshared\n", "", How::Exit(24)));
+        for files in [
+            &[("a.rok", &[5, 4, 3, 2, 1, 0][..])][..],
+            &[("renamed/z.rok", &[0, 1, 2, 3, 4, 5])],
+            &[("a.rok", &[0, 1, 2, 3, 4]), ("b.rok", &[5])],
+            &[("a.rok", &[5]), ("b.rok", &[0, 1, 2, 3, 4])],
+            &[("a.rok", &[4]), ("b/c.rok", &[2, 0]), ("d.rok", &[]), ("e.rok", &[3, 1, 5])],
+        ] {
+            assert!(program(files) == bytes, "{files:?}");
+        }
+    }
+
     #[test]
     fn what_cannot_be_built_is_said_at_its_place() {
         let of = |text: &str| {
@@ -1222,6 +1306,39 @@ fn main() {
                 }
             }
             assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
+    }
+
+    /// What isn't built yet is one error, and what it may define isn't called unknown.
+    #[test]
+    fn a_form_that_is_not_built_yet_is_the_only_error() {
+        let program = "enum  Color { Red }\nfn paint(c: Color) -> i64 { 1 }\nfn main() { paint(Color.Red); }\n";
+        for (name, text, at) in [("item", program, "1:1"), ("text", "fn  main() { let a = 1; print(f\"{a}\"); }\n", "1:31")] {
+            let d = dir(&format!("programs-not-built-{name}"), &[("a.rok", text)]);
+            let file = d.join("a.rok");
+            for command in ["check", "fmt", "build", "run"] {
+                let (code, out, stderr) = rok(&[command, file.to_str().unwrap()]);
+                assert_eq!((code, out.as_str()), (Some(3), ""), "{command}: {stderr}");
+                assert!(stderr.starts_with(&format!("{}:{at}: error[R0060]: not built yet", file.display())), "{command}: {stderr}");
+                assert_eq!(stderr.matches("error[").count(), 1, "{command}: {stderr}");
+                // And it says that this isn't all that may be wrong. `rok fmt` never looks at names.
+                let last = format!("rok {command}: names and types were not checked: a part of the program isn't built yet\n");
+                assert_eq!(stderr.ends_with(&last), command != "fmt", "{command}: {stderr}");
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+
+    /// In no file: what a name means there may change once the form is built.
+    #[test]
+    fn nothing_is_fixed_while_a_form_is_not_built_yet() {
+        let wrong = "fn main() {\n    let a = 1;\n    a = 2;\n    print_i64(a);\n}\n";
+        for (name, other, exit, after) in
+            [("yes", "enum E { A }\n", 3, wrong.to_string()), ("no", "struct E { a: i64 }\n", 0, wrong.replace("let a", "let mut a"))]
+        {
+            let d = dir(&format!("programs-not-built-fix-{name}"), &[("a.rok", wrong), ("b.rok", other)]);
+            let (code, _, stderr) = rok(&["fix", d.to_str().unwrap()]);
+            assert_eq!((code, fs::read_to_string(d.join("a.rok")).unwrap()), (Some(exit), after), "{stderr}");
         }
     }
 

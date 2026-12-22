@@ -17,12 +17,15 @@ A code keeps its meaning for ever.
 | [R0012](../errors/R0012.md) | a `\` with something after it that is no escape |
 | [R0013](../errors/R0013.md) | an escape by number isn't written as rok reads it |
 | [R0014](../errors/R0014.md) | an escape's number is no character it can stand for |
+| [R0015](../errors/R0015.md) | a character literal doesn't hold one character |
+| [R0016](../errors/R0016.md) | something in an f-string that can't be there |
 | [R0020](../errors/R0020.md) | something between items that isn't one |
 | [R0021](../errors/R0021.md) | a name is missing |
 | [R0022](../errors/R0022.md) | a type is missing |
 | [R0023](../errors/R0023.md) | something in a block that starts no statement |
 | [R0024](../errors/R0024.md) | an expression is missing |
 | [R0025](../errors/R0025.md) | something in a list that can't be in it |
+| [R0026](../errors/R0026.md) | a reserved word is used as a name |
 | [R0030](../errors/R0030.md) | a statement doesn't end with `;` |
 | [R0031](../errors/R0031.md) | no `,` between two elements of a list |
 | [R0032](../errors/R0032.md) | no `:` between a name and its type |
@@ -33,6 +36,7 @@ A code keeps its meaning for ever.
 | [R0050](../errors/R0050.md) | a `requires` or `ensures` that isn't between a function's signature and its body |
 | [R0051](../errors/R0051.md) | the return type, `requires` and `ensures` are in another order |
 | [R0052](../errors/R0052.md) | something in a contract that belongs to no clause |
+| [R0060](../errors/R0060.md) | a part of rok that isn't built yet |
 
 ## Names
 
@@ -93,3 +97,18 @@ A code keeps its meaning for ever.
 | Code | What is wrong |
 |---|---|
 | [R0901](../errors/R0901.md) | a mistake in the compiler, not in the program |
+
+## Projects
+
+| Code | What is wrong |
+|---|---|
+| [R1101](../errors/R1101.md) | `rok.toml` isn't written as rok reads it |
+| [R1102](../errors/R1102.md) | `rok.toml` has no such key |
+| [R1103](../errors/R1103.md) | a key or an entry is given twice |
+| [R1104](../errors/R1104.md) | a value that its key can't have |
+| [R1105](../errors/R1105.md) | `optimize` names no folder with code |
+| [R1106](../errors/R1106.md) | a folder's name can't be written in a `use` |
+| [R1107](../errors/R1107.md) | names differ only in upper and lower case |
+| [R1108](../errors/R1108.md) | two programs have one name |
+| [R1109](../errors/R1109.md) | a folder with code in `src/bin` |
+| [R1110](../errors/R1110.md) | a project has no folder `src` |
