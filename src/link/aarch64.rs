@@ -22,32 +22,49 @@ pub(super) enum Refused {
 /// Why a relocation can't be filled in, or the symbol that has no address.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failed {
-    Undefined(SymbolId),
+    /// The symbol that the relocation at this offset names has no address.
+    Undefined(u32, SymbolId),
+    /// It has no pointer.
+    NoPointer(u32, SymbolId),
     At(u32, Refused),
 }
 
 /// Fills in the relocations of an artifact that will be at `at`. Addresses from `data` on are constants; those
-/// before are functions, and what follows a function's address may not be its code.
+/// before are functions, and what follows a function's address may not be its code. `pointer` says where the pointer
+/// to an import is.
 pub(super) fn relocate(
     code: &mut [u8],
     at: u32,
     relocs: &[Reloc],
     data: u32,
     address: impl Fn(SymbolId) -> Option<u32>,
+    pointer: impl Fn(SymbolId) -> Option<u32>,
 ) -> Result<(), Failed> {
     for r in relocs {
-        let target = address(r.target).ok_or(Failed::Undefined(r.target))?;
         let bad = |why| Failed::At(r.offset, Refused::Wrong(why));
-        if r.addend != 0 && target < data {
-            return Err(bad("only data takes an addend, not a function"));
-        }
         let place = at.checked_add(r.offset).filter(|p| p.is_multiple_of(INSTRUCTION)).ok_or(bad("it is not on an instruction"))?;
-        let target = target.checked_add_signed(r.addend).ok_or(bad("its target is outside the image"))?;
         let old = le32(code, r.offset).ok_or(bad("it is outside the code"))?;
+        let target = || {
+            let target = address(r.target).ok_or(Failed::Undefined(r.offset, r.target))?;
+            if r.addend != 0 && target < data {
+                return Err(bad("only data takes an addend, not a function"));
+            }
+            target.checked_add_signed(r.addend).ok_or(bad("its target is outside the image"))
+        };
+        let pointer = || {
+            let pointer = pointer(r.target).ok_or(Failed::NoPointer(r.offset, r.target))?;
+            if r.addend == 0 { Ok(pointer) } else { Err(bad("an import's pointer takes no addend")) }
+        };
+        // One match, as a program has very many of these.
         let new = match r.kind {
-            RelocKind::Call => call(old, place, target),
-            RelocKind::Page => page(old, place, target),
-            RelocKind::PageOffset => page_offset(old, target),
+            RelocKind::Call => call(old, place, target()?),
+            RelocKind::Page => page(old, place, target()?),
+            RelocKind::PageOffset => page_offset(old, target()?),
+            RelocKind::PointerPage => page(old, place, pointer()?),
+            RelocKind::PointerPageOffset if old & 0xffc0_0000 != 0xf940_0000 => {
+                Err(Refused::Wrong("a pointer's page offset must be an `ldr` of 8 bytes"))
+            }
+            RelocKind::PointerPageOffset => page_offset(old, pointer()?),
         };
         let new = new.map_err(|why| Failed::At(r.offset, why))?;
         put(code, r.offset, &new.to_le_bytes()).ok_or(bad("it is outside the code"))?;
@@ -147,14 +164,14 @@ mod tests {
         let mut symbols = crate::artifact::Artifacts::new(crate::target::Target::AARCH64_MACOS);
         let target = symbols.intern("f", crate::artifact::Origin::Rok).unwrap();
         let r = Reloc { offset: 0, kind: RelocKind::Call, target, addend: 0 };
-        let relocated = |r: Reloc, at, data, to| relocate(&mut 0x9400_0000u32.to_le_bytes(), at, &[r], data, |_| to);
+        let relocated = |r: Reloc, at, data, to| relocate(&mut 0x9400_0000u32.to_le_bytes(), at, &[r], data, |_| to, |_| None);
         // As constants, which take addends.
         let run = |r, at, to| relocated(r, at, 0, to);
         assert_eq!(run(r, 0, Some(8)), Ok(()));
         assert_eq!(run(Reloc { addend: 4, ..r }, 0, Some(8)), Ok(()));
         assert_eq!(relocated(r, 0, 12, Some(8)), Ok(()));
         assert!(matches!(relocated(Reloc { addend: 4, ..r }, 0, 12, Some(8)), Err(Failed::At(0, Refused::Wrong(_)))));
-        assert_eq!(run(r, 0, None), Err(Failed::Undefined(target)));
+        assert_eq!(run(r, 0, None), Err(Failed::Undefined(0, target)));
         for (r, at, to) in [
             (Reloc { offset: 2, ..r }, 0, 8),
             (Reloc { offset: 4, ..r }, 0, 8),

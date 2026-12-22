@@ -9,7 +9,7 @@ mod function;
 mod scan;
 mod storage;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod uses;
 
 use crate::check::{self, Sig};
@@ -20,21 +20,17 @@ use crate::syntax::NodeId;
 /// Why a definition has no MIR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// It is no function with a body, or it or something it uses has an error.
+    /// It is no function with a body, or it or something it uses has an error, of types or of borrows.
     NoBody,
     /// A type is deeper than [`MAX_NESTING`]: this struct's, or one that this definition writes.
     TooDeep(DefId),
     /// So is the type that this expression or variable has.
     TooDeepHere(NodeId),
-    /// The body has more in it than a debug build can check.
+    /// The body has more in it than a debug build can check. Only debug builds say so.
     TooLarge,
-    /// A variable is read here and may have no value yet. Borrow checking will report it.
-    Unset(NodeId),
-    /// What is behind a `&` is written to here, or borrowed as `&mut`. Borrow checking will report it.
-    Shared(NodeId),
-    /// This reference is kept where it may outlive what it refers to, as in `r = &5`. Borrow checking will report it,
-    /// and only if it is used after that.
-    Outlives(NodeId),
+    /// A variable is read here that may have no value, or something behind a `&` is written to, and borrow checking
+    /// didn't say so: a mistake in the compiler, not in the program (`R0901`). Debug builds stop there.
+    Mistake(NodeId),
 }
 
 /// How deep a type may be, counting arrays, references and the structs in structs, so that a later stage may recurse
@@ -51,7 +47,8 @@ impl Lowered {
     }
 }
 
-/// Lowers a function that has no error. `sig` is its own signature, and `signature` gives another's.
+/// Lowers a function that neither type checking nor borrow checking found anything wrong with. `signature` gives a
+/// definition's, its own too.
 pub(crate) fn lower<'a>(
     body: &check::Body,
     def: DefId,

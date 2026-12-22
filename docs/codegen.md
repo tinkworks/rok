@@ -61,8 +61,9 @@ and its address passed, and a larger result is written where x8 points. What rok
   because MIR has no functions as values.
 - **Where a local lives** is known without a cost, but not between which two bytes of the code: `Asm` doesn't say where it is.
 - **A function's code** follows from its body, the target, and the names of the function and of what it calls. A definition's own name is in it, for
-  the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes. `Object::used` says which of the
-  runtime's functions a program made of stored code needs.
+  the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes. The query
+  `codegen` makes one for each function ([query.md](query.md)), and `src/cli/program.rs` puts them into one store and links them.
+  `Object::used` says which of the runtime's functions a program made of stored code needs.
 - **The build kind, dev or release, will be a field of an artifact's key,** beside the back end and the `Target` ([query.md](query.md)): checks
   for overflow are only in dev builds (the owner's decision), so the same definition has other code. `quick` makes dev builds and always checks,
   so nothing has the field yet. If lowering makes other operations for a release, the MIR's key needs it too.
@@ -143,8 +144,9 @@ caller's sp ->  +------------------------+
 
 ## Checks
 
-A check that fails stops the program. Overflow and wide shifts are checked in dev builds only, the rest in every
-build ([design.md](design.md)). `Asm` has one function for each:
+A check that fails stops the program ([design.md](design.md)). Overflow, in `add`, `sub`, `mul`, `neg` and shifts, is checked only
+in dev builds, which are all that `quick` makes; a division by zero or of the least number by -1, a conversion, an index and an
+array's memory in every build. `Asm` has one function for each:
 
 | Function | Stops at |
 |---|---|
@@ -190,7 +192,7 @@ half a cycle, since a cycle has room for only so many branches.
 
 | Symbol | Given | Does |
 |---|---|---|
-| `rok.rt.start` | | the entry: calls the program's `main`, returns 0. Made for each program, since it names `main` |
+| `rok.rt.start` | | the entry: calls the program's `main`, returns 0, or the number that `main` returns, which stops the program if it isn't from 0 to 255. Made for each program, since it names `main` |
 | `rok.rt.print` | x0, x1: a string's address and length | writes it and a newline to the output |
 | `rok.rt.print_i64` | x0: a number | writes it in decimal and a newline |
 | `rok.rt.alloc_array` | x0, x1: a count and an element's size | gives the address of that many zeros, or 0 without memory. Call it through `Asm::alloc_array`, which checks |
@@ -210,7 +212,7 @@ half a cycle, since a cycle has room for only so many branches.
 ## Tests
 
 - `tests/quick.rs` runs MIR three ways that have to end the same, stops with their message and place included: in the interpreter, in the
-  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and 300 on the Mac.
+  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and of the first 400 most on the Mac.
   `tests/trouble` makes them: more values and locals than registers, values that wait across calls and regions, up to 14
   arguments, structs of 0 to 328 bytes, and exits. It makes a program that fails small. `src/codegen/quick/tests.rs` does it in the emulator with the 3,000
   of the MIR's own generator.
@@ -219,6 +221,9 @@ half a cycle, since a cycle has room for only so many branches.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
 - `tests/codegen.rs` runs programs made with the assembler in `tests/emulator`, checks the frame at every instruction, and
   that no write to the stack skips a page. On a Mac the same programs run on the processor and must end the same.
+- **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at
+  most five such programs there, and leaves the others to the emulator. `ROK_CRASHES=500 cargo test --test quick --test codegen on_macos`
+  runs more.
 
 ## Not yet
 
