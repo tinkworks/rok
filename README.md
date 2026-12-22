@@ -17,5 +17,6 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [The shared cache](docs/cache.md)
 - [The arm64 machine layer](docs/codegen.md)
 - [The linker](docs/link.md)
+- [The debugger](docs/debug.md)
 - [Monitoring](docs/monitor.md)
 - [Benchmarks and the rustc baseline](bench/README.md)

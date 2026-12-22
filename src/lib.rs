@@ -5,6 +5,7 @@ pub mod cache;
 pub mod check;
 pub mod cli;
 pub mod codegen;
+pub mod debug;
 pub mod files;
 pub mod fmt;
 pub mod link;
