@@ -105,6 +105,6 @@ codegen-units = 1
 lto = "thin"
 strip = true
 
-# bench/fib.rs and bench/sieve.rs are programs the benchmark harness runs (bench/README.md), not targets.
+# Programs that benchmarks compile and run (bench/README.md), not targets.
 [package.metadata.cargo-shear]
-ignored-paths = ["bench/fib.rs", "bench/sieve.rs"]
+ignored-paths = ["bench/fib.rs", "bench/levenshtein/*.rs", "bench/sieve.rs"]

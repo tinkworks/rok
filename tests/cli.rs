@@ -808,7 +808,7 @@ fn main() {
         assert_eq!(emulated(BOUNDS).how, How::Trap(1));
         let overflow = emulated(OVERFLOW);
         assert_eq!((overflow.output.as_slice(), overflow.how), ("é\n".as_bytes(), How::Trap(1)));
-        assert!(overflow.errors.starts_with(b"panic: integer overflow at byte "), "{overflow:?}");
+        assert!(overflow.errors.starts_with(b"panic: integer overflow at node "), "{overflow:?}");
     }
 
     #[test]
@@ -843,6 +843,23 @@ fn main() {
         let mut program = Program::new();
         program.add(Path::new("a.rok"), "fn f() {}".into());
         assert!(matches!(link(program.view(), "a"), Err(NoProgram::NoMain)));
+    }
+
+    /// A text-direction character makes code look other than it is. In a comment it is no part of any definition, so only the
+    /// file's own parse knows of it.
+    #[test]
+    fn a_syntax_error_in_a_comment_stops_every_command() {
+        let inside = "fn main() {\n    print(\"a\"); // \u{202e}\n}\n";
+        for (name, text) in [("inside", inside), ("between", "/* \u{2066} */\nfn main() {}\n")] {
+            let d = dir(&format!("programs-comment-{name}"), &[("a.rok", text)]);
+            for command in ["check", "build", "run"] {
+                let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
+                assert!(stderr.starts_with("a.rok:") && stderr.contains(": error: "), "{stderr}");
+            }
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
     }
 
     /// The files are one program: a name of one is there in the other, but only if both could be read.
@@ -977,7 +994,7 @@ fn main() {
             let alone = d.command(d.built("bounds")).output().unwrap();
             assert_eq!(alone.status.signal(), Some(5));
             let stderr = String::from_utf8(alone.stderr).unwrap();
-            assert!(stderr.starts_with("panic: index out of bounds at byte ") && stderr.ends_with(" of at\n"), "{stderr}");
+            assert!(stderr.starts_with("panic: index out of bounds at node ") && stderr.ends_with(" of at\n"), "{stderr}");
         }
 
         #[test]

@@ -7,9 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use super::{Context, Diagnostic, Edit, Exit, Fix, Related, Source};
 use crate::artifact::{ArtifactId, Artifacts, Origin};
 use crate::check::{Place, SigKind, Ty};
-use crate::codegen::arm64::asm::Asm;
 use crate::codegen::arm64::runtime::{self, Rt, Used};
-use crate::codegen::quick::Refers;
 use crate::link::{Image, Options};
 use crate::lower::Refused;
 use crate::query::{CODE_TARGET, Db, DefId, FileId, Namespace, NoCode, Note, Shown, View, symbol_name};
@@ -140,7 +138,7 @@ fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
 }
 
 /// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
-/// [`Program::report`].
+/// [`Program::report`]. A syntax error in a comment is only here, not in what the queries say of a definition.
 pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
     let mut found = Vec::new();
     for &file in view.files() {
@@ -280,7 +278,7 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     }
     let mut ids: Vec<ArtifactId> = store.ids().collect();
     let main_symbol = view.symbol(&mut store, main).map_err(|e| broken(&e))?;
-    let used = used(objects.iter().flat_map(|o| o.refers())).map_err(|e| broken(&e))?;
+    let used = objects.iter().fold(Used::default(), |all, object| all.and(object.used()));
     let runtime = runtime::add_to(&mut store, main_symbol, used).map_err(|e| broken(&e))?;
     let start = store.intern(Rt::Start.name(), Origin::Rok).map_err(|e| broken(&e))?;
     // The runtime's entry drops what `main` returns and gives 0. A `main` that returns a number is an entry itself: the
@@ -296,25 +294,8 @@ pub fn link(view: View<'_>, name: &str) -> Result<Image, NoProgram> {
     Image::link(&[&store], &ids, &options).map(|(image, _)| image).map_err(|e| broken(&e))
 }
 
-/// The runtime's functions among these, as a set. Only an assembler can make one, by calling them.
-fn used(refers: impl Iterator<Item = Refers>) -> Result<Used, crate::codegen::arm64::asm::AsmError> {
-    let mut called: Vec<Rt> = Vec::new();
-    for r in refers {
-        if let Refers::Runtime(rt) = r
-            && !called.contains(&rt)
-        {
-            called.push(rt);
-        }
-    }
-    let mut scratch = Artifacts::new(CODE_TARGET);
-    let mut asm = Asm::new(&mut scratch)?;
-    let symbol = scratch.intern("calls", Origin::Rok)?;
-    asm.function(&mut scratch, symbol, |a, _| called.iter().for_each(|&rt| a.call_runtime(rt)))?;
-    Ok(asm.used())
-}
-
-/// What a program that stopped itself wrote last: `panic: WHY at byte NODE of SYMBOL`. The runtime says "byte", but the
-/// number is a node of the function's tree (docs/codegen.md).
+/// What a program that stopped itself wrote last: `panic: WHY at node NODE of SYMBOL`, a node of the function's tree
+/// (docs/codegen.md).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Stop<'a> {
     why: &'a str,
@@ -330,7 +311,7 @@ impl<'a> Stop<'a> {
         let line = std::str::from_utf8(line).ok()?.strip_prefix(PANIC)?.strip_suffix('\n')?;
         // From the end: a message may hold any words.
         let (rest, symbol) = line.rsplit_once(" of ")?;
-        let (why, node) = rest.rsplit_once(" at byte ")?;
+        let (why, node) = rest.rsplit_once(" at node ")?;
         Some(Stop { why, node: node.parse().ok()?, symbol })
     }
 }
@@ -366,9 +347,9 @@ mod tests {
     #[test]
     fn the_last_words_of_a_program_are_read_from_their_end() {
         let stop = |why, node, symbol| Some(Stop { why, node, symbol });
-        assert_eq!(Stop::read(b"panic: integer overflow at byte 57 of f\n"), stop("integer overflow", 57, "f"));
-        assert_eq!(Stop::read(b"panic: 3 of 4 at byte 1 of x at byte 2 of rok._g\n"), stop("3 of 4 at byte 1 of x", 2, "rok._g"));
-        for no in ["", "panic: \n", "panic: x at byte 1 of f", "panic: x at byte -1 of f\n", "Panic: x at byte 1 of f\n"] {
+        assert_eq!(Stop::read(b"panic: integer overflow at node 57 of f\n"), stop("integer overflow", 57, "f"));
+        assert_eq!(Stop::read(b"panic: 3 of 4 at node 1 of x at node 2 of rok._g\n"), stop("3 of 4 at node 1 of x", 2, "rok._g"));
+        for no in ["", "panic: \n", "panic: x at node 1 of f", "panic: x at node -1 of f\n", "Panic: x at node 1 of f\n"] {
             assert_eq!(Stop::read(no.as_bytes()), None, "{no}");
         }
     }

@@ -61,10 +61,10 @@ sum.rok:3:5: error: the program stopped in `at`: index out of bounds
 The same program run by itself holds no line, and prints
 
 ```text
-panic: index out of bounds at byte 13 of at
+panic: index out of bounds at node 13 of at
 ```
 
-13 is no byte: it is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), and only rok can turn it into a line, from
+13 is the number of a node in the syntax tree of `at` ([codegen.md](codegen.md)), and only rok can turn it into a line, from
 the same source. A function whose name starts with `_` has `rok.` in front there, as in a debugger, so that it can't be taken for one
 of the system's. If a program is ended by another signal, rok says which.
 
