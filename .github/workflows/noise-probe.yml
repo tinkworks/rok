@@ -1,0 +1,33 @@
+# Throwaway: measures how much the same build's numbers move on GitHub's runners (tinkworks/rok#8). Never merged.
+name: noise probe
+on:
+  push:
+    branches: [work/8-noise-probe]
+permissions:
+  contents: read
+jobs:
+  noise:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends valgrind time
+          grep -m1 "model name" /proc/cpuinfo; nproc; grep -m1 -o -w sha_ni /proc/cpuinfo || echo "no sha_ni"
+          uname -sr; findmnt -n -o FSTYPE -T "$RUNNER_TEMP"; uptime
+      - run: cargo bench --locked --bench compare -- --sources "$RUNNER_TEMP/src"
+      - run: |
+          for round in 1 2 3; do
+            for p in hello 10k-lines 100k-lines; do
+              echo "== round $round $p"
+              bench/compare/noise.sh 10 target/release/rok check "$RUNNER_TEMP/src/$p.rok" | tail -4
+            done
+          done
+      - run: cargo bench --locked --bench compare -- --tool check --out "$RUNNER_TEMP/out"
+      - run: cat "$RUNNER_TEMP/out/samples.json"
