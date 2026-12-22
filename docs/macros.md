@@ -20,8 +20,9 @@ macro assert(cond: expr) -> stmts {
 assert!(total == 10);
 ```
 
-The owner chose this form: typed parts, and a call with `!`. What follows from here on is a proposal, unless it says
-decided.
+The owner chose this form: typed parts, and a call with `!`. Decided too, on 2026-12-22: a `$` before a piece in the body; only ordinary rok code in a
+call; a macro defines only names that are written in its call; and a `break` or `continue` that a call and a template would share is an error for now.
+What follows from here on is a proposal, unless it says decided.
 
 ### The two others
 
@@ -85,7 +86,7 @@ struct Point { x: i64, y: i64 }
 let p = build!(Point, { x = 1; y = 2; });
 ```
 
-- **`$` before a piece in the body.** Without it, whether `cond` is a piece or a variable depends on the signature.
+- **`$` before a piece in the body** (decided). Without it, whether `cond` is a piece or a variable depends on the signature.
 - **`$( … )*` for a list,** with its separator before the `*`, as in Rust.
 - **A pattern as a parameter,** where a piece has a shape: a struct, or a block of assignments.
 - **`#[derive(…)]`,** or another way to give an item to a macro.
@@ -109,13 +110,13 @@ Zig, compile-time functions for what isn't a pattern. What it leaves out: tokens
 
 ## To settle early
 
-These touch the parser, the query core and the checker. The `!` is decided; the rest is **open** until the owner
+These touch the parser, the query core and the checker. What isn't marked as decided is **open** until the owner
 decides. The engine takes the strict answer to 1 and 3, because it can be relaxed later without breaking a program. It
 doesn't have 2 yet: there, a call looks like a function's.
 
 ### 1. When macros expand, and which names they may define
 
-**Proposed: a macro defines only names that are written in its call.** Then a file's names are known from its text and
+**Decided: a macro defines only names that are written in its call.** Then a file's names are known from its text and
 the macros' signatures, and no body has to be expanded to resolve a name in another definition.
 
 - *In a body.* A call in a function is expanded by a query of that function, between parsing it and resolving it. It
@@ -141,10 +142,10 @@ Any name at all, Rust's way, makes every lookup that fails wait for every macro 
 The parser may use nothing but the text: it runs on several threads, on pieces cut at lines that start with `fn` or
 `struct` ([syntax.md](syntax.md)). Two rules keep that:
 
-- **What is in a call parses as ordinary rok.** The arguments are expressions, blocks, types or items, in rok's own
+- **What is in a call parses as ordinary rok** (decided). The arguments are expressions, blocks, types or items, in rok's own
   grammar, before anyone knows which macro it is. So the tree is complete without the macro, `rok fmt` formats
   a call like any other code, and a missing bracket is one error in one item. This gives up languages inside macros,
-  such as SQL or HTML without quotes.
+  such as SQL or HTML without quotes. Those come from libraries that read an `f"…"` ([text-libraries.md](text-libraries.md)).
 - **A call has a mark of its own**, the `!` of `name!( … )` (decided). Without one, `assert(x)` is a macro or a function
   depending on names in other files. The parser would still work, but each body would need the names of all
   macros before resolution starts, and adding a macro named `max` would change what every `max(a, b)` means.
@@ -177,8 +178,8 @@ names mean what they mean where the macro is written.**
   nodes, with places of their own, and the text around it tokens of a kind that isn't `Str`. The lexer doesn't have such
   strings yet (#103).
 
-**`break`, `continue` and `return`, open:** a template's `return` leaves the caller's function, which an assert or `?`
-wants. A `break` or `continue` that a call and a template would share is an error in the engine: a caller's in a loop the
+**`break`, `continue` and `return`:** a template's `return` leaves the caller's function, which an assert or `?`
+wants. A `break` or `continue` that a call and a template would share is an error for now (decided), as in the engine: a caller's in a loop the
 template wrote, or a template's in the caller's loop. Rust lets the caller's leave the template's loop, and
 `repeat!(3, { if done { break; } })` may be what people want. It can be allowed later, not taken back.
 
