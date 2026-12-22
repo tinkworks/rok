@@ -9,7 +9,7 @@ use super::{buffer, wire};
 use crate::cli::json::Json;
 use crate::fmt;
 use crate::query::{FileId, View};
-use crate::syntax::{Span, TooLarge};
+use crate::syntax::{self, MAX_DIAGNOSTICS, Span, TooLarge};
 
 /// The requests answered, each about one document.
 pub(super) static FEATURES: &[Feature] = &[FORMATTING];
@@ -57,8 +57,23 @@ impl Failure {
 /// Something wrong with a file, as the compiler says it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Problem {
+    /// As `rok check` prints it. What is about no place in the code has none.
+    pub(super) code: Option<&'static str>,
     pub(super) span: Span,
     pub(super) message: Cow<'static, str>,
+}
+
+impl Problem {
+    /// About the whole file, and shown at its start.
+    pub(super) fn whole(message: impl Into<Cow<'static, str>>) -> Problem {
+        Problem { code: None, span: Span::default(), message: message.into() }
+    }
+}
+
+impl From<&syntax::Diagnostic> for Problem {
+    fn from(d: &syntax::Diagnostic) -> Problem {
+        Problem { code: Some(d.code.as_str()), span: d.span, message: d.message.into() }
+    }
 }
 
 /// Everything wrong with a file.
@@ -72,9 +87,17 @@ pub(super) fn problems(view: View<'_>, file: FileId) -> Vec<Problem> {
 
 fn syntax_errors(view: View<'_>, file: FileId, out: &mut Vec<Problem>) {
     let Some(parsed) = view.parse_file(file) else { return };
-    match &parsed.tree {
-        Some(tree) => out.extend(tree.diagnostics().iter().map(|d| Problem { span: d.span, message: d.message.into() })),
-        None => out.push(Problem { span: Span::default(), message: TooLarge.to_string().into() }),
+    let Some(tree) = &parsed.tree else {
+        out.push(Problem::whole(TooLarge.to_string()));
+        return;
+    };
+    out.extend(tree.diagnostics().iter().map(Problem::from));
+    // By place, as `rok check` lists them.
+    out.sort_by_key(|p| p.span.start);
+    if tree.omitted() > 0 {
+        let message = format!("{} more not shown: rok keeps only the first {MAX_DIAGNOSTICS} syntax errors of a file", tree.omitted());
+        let span = out.last().map_or(Span::default(), |p| p.span);
+        out.push(Problem { code: None, span, message: message.into() });
     }
 }
 
@@ -88,7 +111,7 @@ fn format(document: &Document<'_>, _: &Json) -> Result<Json, Failure> {
     let new = match fmt::format_tree(tree, document.text) {
         Ok(new) => new,
         // No edits, and no message at every save while the user is typing: the errors are already shown.
-        Err(fmt::Error::Syntax(_)) => return Ok(Json::Null),
+        Err(fmt::Error::Syntax { .. }) => return Ok(Json::Null),
         Err(e @ fmt::Error::TooLarge) => return Err(Failure::new(wire::REQUEST_FAILED, e.to_string())),
     };
     if document.cancel.cancelled() {

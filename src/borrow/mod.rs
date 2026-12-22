@@ -1046,7 +1046,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             let Some(refs) = self.use_ref(s, e) else { continue };
             // What a function returns comes from a reference it was given, and a `&mut` only from a `&mut`.
             if returns && (refs.mutable || !mutable) {
-                self.spend(refs.weight());
+                self.spend(refs.weight() + out.as_ref().map_or(0, Refs::weight));
                 let refs = Refs { mutable, ..Refs::clone(&refs) };
                 out = Some(match out {
                     Some(o) => o.join(&refs),

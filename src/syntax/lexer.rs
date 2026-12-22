@@ -1,6 +1,7 @@
 //! Text to tokens. Trivia (whitespace and comments) is not a token: it is the gap between one token's
 //! end and the next one's start, so the tokens and their gaps give back every byte of the text.
 
+use super::code::Problem;
 use super::{Diagnostic, Kind, Span, TooLarge, string};
 
 /// The tokens of one text: a kind and a span per token.
@@ -378,7 +379,7 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             // Before the error of an open comment, which is always the last (`pieces.rs`).
             string::comment_directions(b, i, end, errors);
             if !closed {
-                errors.push(Diagnostic { span: span(i, end), message: UNTERMINATED });
+                errors.push(Diagnostic::new(span(i, end), Problem::OpenComment));
             }
             (Kind::BlockComment, end)
         }
@@ -401,9 +402,12 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             let (bare, with_eq) = operator(c);
             if next == b'=' { (with_eq, two) } else { (bare, one) }
         }
+        b'#' => string::hashes(b, i, errors),
+        // Only at the start of a file: a part of one that is read alone starts at an item's keyword.
+        _ if i == 0 && b.starts_with(BYTE_ORDER_MARK.as_bytes()) => (Kind::Whitespace, skip(b, BYTE_ORDER_MARK.len(), WS)),
         _ => {
             let end = i.saturating_add(utf8_len(c)).min(b.len());
-            errors.push(Diagnostic { span: span(i, end), message: "unexpected character" });
+            errors.push(Diagnostic::new(span(i, end), Problem::UnexpectedCharacter));
             (Kind::ErrorToken, end)
         }
     }
@@ -553,8 +557,8 @@ fn number(b: &[u8], i: usize) -> (Kind, usize) {
     (kind, skip(b, end, IDENT))
 }
 
-/// The error for a block comment that runs to the end of the text.
-pub(super) const UNTERMINATED: &str = "unterminated block comment";
+/// U+FEFF, which some editors write at the start of a UTF-8 file. There it is whitespace.
+pub const BYTE_ORDER_MARK: &str = "\u{FEFF}";
 
 /// Where the block comment that starts at `i` ends.
 pub(super) fn comment_end(b: &[u8], i: usize) -> usize {
@@ -685,6 +689,10 @@ mod tests {
             "\"a\\q\" ",
             "f\"",
             "f\"a\" ",
+            "#",
+            "# ",
+            "#\"",
+            "##\"#",
             "r#",
             "r#\"",
             "r##\"#\"#",

@@ -20,6 +20,10 @@ pub(super) struct Node {
     pub(super) first: u32,
 }
 
+/// The most diagnostics about code that a tree keeps, and as many about comments, so that a file that isn't rok at all can't fill the memory with them.
+/// How many are shown is for whoever shows them, and is less.
+pub const MAX_DIAGNOSTICS: usize = 10_000;
+
 /// A parsed text: its tokens, its nodes and what was wrong with it.
 ///
 /// The tree holds no text, so it can be kept and compared without the text it came from; the methods
@@ -29,6 +33,8 @@ pub struct Tree {
     pub(super) tokens: Tokens,
     pub(super) nodes: Vec<Node>,
     pub(super) diagnostics: Vec<Diagnostic>,
+    /// How many more there were.
+    pub(super) omitted: usize,
 }
 
 /// A step of a walk over the tree in source order.
@@ -59,9 +65,15 @@ impl Tree {
         &self.tokens
     }
 
-    /// The lexer's and the parser's errors, in the order found.
+    /// The lexer's and the parser's errors, in the order of where they start: the first
+    /// [`MAX_DIAGNOSTICS`], and [`Tree::omitted`] counts the rest. Empty only if there was none.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    /// How many errors there were after those in [`Tree::diagnostics`].
+    pub fn omitted(&self) -> usize {
+        self.omitted
     }
 
     fn node(&self, id: NodeId) -> Node {

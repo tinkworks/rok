@@ -3,7 +3,7 @@
 
 use super::state::{How, Lost, Root};
 use super::{COPIED_BYTES, Env, Found, Moves, moves};
-use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, LocalId, Place};
+use crate::check::{Ast, Body, Code, Diagnostic, ExprId, ExprKind, Fix, LocalId, Place, TypeKind};
 use crate::query::Cycle;
 
 struct Words<'r, 'a> {
@@ -42,11 +42,6 @@ pub(super) fn diagnostics<'a>(body: &Body, env: &mut impl Env<'a>, found: &[Foun
     Ok(out)
 }
 
-/// What is said of a second place, which may come round only with the next turn of a loop.
-fn later(first: ExprId, then: ExprId, say: &str) -> String {
-    if then < first { format!("{say} here, the next time round the loop") } else { format!("{say} here") }
-}
-
 impl Words<'_, '_> {
     fn at(&self, e: ExprId) -> Place {
         Place::whole(self.body.expr(e).node)
@@ -58,6 +53,49 @@ impl Words<'_, '_> {
 
     fn name(&self, local: LocalId) -> &str {
         self.ast.name(self.body.locals[local.0 as usize].node).unwrap_or_default()
+    }
+
+    /// Whether `inner` is written in `outer`, or is it.
+    fn within(&self, inner: ExprId, outer: ExprId) -> bool {
+        let (inner, outer) = (self.ast.span(self.at(inner)), self.ast.span(self.at(outer)));
+        outer.start <= inner.start && inner.end <= outer.end
+    }
+
+    /// What is said of a second place. One that comes before the first is needed again: once the value that goes into it, or the index
+    /// of it, was worked out, or else the next time round a loop.
+    fn later(&self, first: ExprId, then: ExprId, say: &str) -> String {
+        if then >= first {
+            return format!("{say} here");
+        }
+        let when = self.body.exprs().iter().find_map(|e| {
+            let (place, after, when) = match e.kind {
+                ExprKind::Assign { to, value } | ExprKind::AssignOp { to, value, .. } => (to, value, "once the new value is worked out"),
+                ExprKind::Index { base, index } => (base, index, "once the index is worked out"),
+                _ => return None,
+            };
+            (self.within(then, place) && self.within(first, after)).then_some(when)
+        });
+        format!("{say} here, {}", when.unwrap_or("the next time round the loop"))
+    }
+
+    /// What to write instead of a call that needs the reference made at `made` and the one that `lost` tells of, if one call does.
+    fn in_one_call(&self, lost: Lost, made: ExprId, call: ExprId) -> Option<String> {
+        let (ExprKind::Call { args, .. } | ExprKind::CallBuiltin { args, .. }) = self.body.expr(call).kind else { return None };
+        let How::Borrowed { mutable } = lost.how else { return None };
+        let args = self.body.list(args);
+        let arg = *args.iter().find(|&&a| self.within(lost.at, a))?;
+        if !args.iter().any(|&a| self.within(made, a)) {
+            return None;
+        }
+        Some(if !matches!(self.body.types.kind(self.body.expr(arg).ty), TypeKind::Ref { .. }) {
+            format!("work {} out before the call, into a variable", self.text(arg))
+        } else if self.is_element(lost.at) && self.is_element(made) {
+            "two indexes may be equal, so one call can't be given both: pass it the array and the indexes".into()
+        } else if mutable {
+            "one call can't be given both: pass it one reference to the whole".into()
+        } else {
+            "one call can't be given both: copy what it reads into a variable before the call, and lend that".into()
+        })
     }
 
     /// A place as it is written, without the `&` before it; what is long isn't repeated.
@@ -185,24 +223,31 @@ impl Words<'_, '_> {
             }
             How::Read => ("read", "read it into a variable before the reference is made"),
             How::Borrowed { .. } if elements && self.is_element(lost.at) => {
-                ("borrowed", "two indexes may be equal, so use one element's reference up before the next is made")
+                ("borrowed", "two indexes may be equal, so use one element's reference up before the next is made, or keep its index")
             }
-            How::Borrowed { mutable: true } => ("borrowed as `&mut`", "make this borrow after the last use of the other"),
-            How::Borrowed { mutable: false } => ("borrowed", "make this borrow after the last use of the other"),
+            How::Borrowed { mutable } => (
+                if mutable { "borrowed as `&mut`" } else { "borrowed" },
+                if self.is_element(made) {
+                    "make this borrow after the last use of the other, or keep the element's index and not a reference to it"
+                } else {
+                    "make this borrow after the last use of the other"
+                },
+            ),
             How::Moved => ("moved", "move it after the last use of the reference"),
             How::Updated | How::Changed if mutable => ("changed", "change it through the reference, or after its last use"),
             How::Updated | How::Changed => ("changed", "change it after the last use of the reference"),
         };
+        let instead = self.in_one_call(lost, made, at).unwrap_or_else(|| instead.into());
         let message = format!("{what} is {done} while a {kind} to it is still needed: {instead}");
         Diagnostic::new(Code::StillBorrowed, self.at(lost.at), message).with(None, self.at(made), "the reference is made here").with(
             None,
             self.at(at),
-            later(lost.at, at, "it is still needed"),
+            self.later(lost.at, at, "it is still needed"),
         )
     }
 
     fn outlived(&self, made: ExprId, at: ExprId, message: String) -> Diagnostic {
-        Diagnostic::new(Code::Outlived, self.at(made), message).with(None, self.at(at), later(made, at, "the reference is used"))
+        Diagnostic::new(Code::Outlived, self.at(made), message).with(None, self.at(at), self.later(made, at, "the reference is used"))
     }
 
     /// Whether an expression refers to an element or a part of one.

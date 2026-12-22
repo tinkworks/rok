@@ -147,6 +147,23 @@ under 1% at the median.
 Tried and dropped: joining on every thread instead of the caller's, which took 0.24 to 0.29 ms instead of 0.43 to
 0.50 for arrays of this size, but needs memory filled with zeros first, and so nodes and spans stored as bare numbers.
 
+### After an edit
+
+`Tree::update` makes the tree of a text the tree of the edited text ([../docs/syntax.md](../docs/syntax.md), "One item
+again"), which the benchmark compares with a full parse. The edit is in one function of the same program: the 2nd
+item, the 5,001st or the 10,001st of about 10,500. 2026-12-22, 00:27 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS,
+1-minute load 5.6 to 5.8, rustc 1.100.1, `cargo bench --bench parse`, three runs, medians of 200 updates:
+
+| Edit | Near the start | In the middle | Near the end |
+|---|---|---|---|
+| A digit for another | 49 to 53 µs | 47 to 51 µs | 43 to 50 µs |
+| A digit more: every span after it moves | 145 to 158 µs | 98 to 111 µs | 50 to 59 µs |
+| Two tokens more: tokens and nodes move too | 618 to 678 µs | 344 to 383 µs | 73 to 81 µs |
+
+A full parse took 4.40 to 4.43 ms in the same runs. What is left when nothing moves is mostly comparing the two
+texts, 2.2 MB each, to find the edit. An edit that opens a block comment and doesn't close it still parses the rest
+of the file.
+
 ## Debug
 
 `debug.rs` measures what the debugger's controller (#14, [../docs/debug.md](../docs/debug.md)) adds to a step, without the
@@ -275,20 +292,23 @@ a check of every one of the 10,526 definitions, on 1, 4 and 16 threads: its pars
 asserts first that an edit parses one definition again, then takes 200 edits after 10 to warm up, and 30 cold
 checks after 3.
 
-2026-12-21, 23:29 to 23:32 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.9 to 10.6 (other
-builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs:
+2026-12-22, 02:48 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 9.5 to 11.2 (other
+builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs, in turn
+with the version before, which parsed the whole file again after an edit:
 
 | | 1 thread | 4 threads | 16 threads |
 |---|---|---|---|
-| Edit and check | 5.74 to 6.30 ms | 5.57 to 6.17 ms | 5.81 to 6.17 ms |
-| Of it the check | 0.78 to 0.86 ms | 0.73 to 0.94 ms | 0.71 to 0.90 ms |
-| Cold check: set the text, then every query | 26.7 to 28.1 ms | 15.1 to 15.4 ms | 11.2 to 12.4 ms |
+| Edit and check, before | 6.00 to 6.22 ms | 6.07 to 6.54 ms | 6.22 to 6.57 ms |
+| Edit and check | 1.27 to 1.59 ms | 1.21 to 1.54 ms | 1.18 to 1.57 ms |
+| Of it the check | 0.68 to 0.69 ms | 0.68 to 0.70 ms | 0.66 to 0.69 ms |
+| Cold check: set the text, then every query | 30.5 to 32.2 ms | 17.3 to 18.9 ms | 12.1 to 15.0 ms |
 
-**The 20 ms goal for an edit is met** for the stages that exist, on one thread. Parsing the file takes most of an
-edit (4.2 to 4.4 ms); the one definition's own queries, type check included, take a few microseconds, and the
-rest of the check finds that nothing else changed. An edit starts no thread, so more of them don't help it or cost it.
+**The 20 ms goal for an edit is met** for these stages, on one thread. Bringing the file's tree up to date takes
+0.11 ms of an edit, from 4.4 ms for a full parse; cutting it into items takes 0.56 to 0.70 ms, and the check, which finds that
+nothing else changed, about as much. Both grow with the number of definitions. An edit starts no thread, so more of them
+don't help it or cost it.
 
-With placeholders in place of names and types, and an idler machine (load 4.3 to 6.2, the same day), an edit took
+With placeholders in place of names and types, a full parse after an edit and an idler machine (2026-12-21, load 4.3 to 6.2), an edit took
 5.13 to 5.34 ms and a cold check on one thread 22.4 to 22.6 ms.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
@@ -456,6 +476,22 @@ program that took them in turn, 300 times to compile and 25 times to run, the sa
 The 100k-line program's code grew because it divides by 2 and 4 in every function: a remainder takes four instructions instead of three.
 
 Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
+
+### Release builds through Cranelift
+
+`cranelift.rs` links `fib` and `sieve` of `tests/mir`, with the numbers above, through the Cranelift back end (#115,
+[../docs/cranelift.md](../docs/cranelift.md)), with the system's `cc` and a runtime in C, and times them beside the same
+functions in Rust at `-O3`: the fastest and the median of ten runs, after one. It needs x86-64 Linux, rustc and `cc`; elsewhere it says so and exits with 2.
+
+2026-12-22, 04:17 to 04:20 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
+load 0.8 to 1.0, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
+
+| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+|---|---|---|---|
+| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
+| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+
+docs/cranelift.md says why `fib` is slower, and what Cranelift costs the build of rok.
 
 ## Levenshtein
 
