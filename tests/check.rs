@@ -1,4 +1,4 @@
-//! Type checks the small programs in tests/check/: those in `ok` have no error, and each in `err` says in
+//! Type checks and borrow checks the small programs in tests/check/: those in `ok` have no error, and each in `err` says in
 //! comments what is wrong with it.
 //!
 //! ```text
@@ -76,9 +76,9 @@ fn found(view: View<'_>) -> BTreeSet<Said> {
     };
     let mut out = BTreeSet::new();
     for &def in view.files().iter().flat_map(|&f| view.items(f).defs.iter()) {
-        let checked = view.type_check(def).unwrap();
-        assert!(checked.broken || checked.diagnostics.is_empty());
-        for d in &checked.diagnostics {
+        let (checked, borrows) = (view.type_check(def).unwrap(), view.borrow_check(def).unwrap());
+        assert!(borrows.broken || checked.diagnostics.is_empty() && borrows.diagnostics.is_empty());
+        for d in checked.diagnostics.iter().chain(&borrows.diagnostics) {
             let shown = view.show(def, d).unwrap();
             assert_eq!(shown.related.len(), d.related.len());
             out.insert(said(&shown.main, &format!("^ {}", shown.code.as_str())));
@@ -114,7 +114,7 @@ fn right_programs_have_no_error() {
         assert_eq!(found(view), BTreeSet::new(), "{}", path.display());
         for &def in view.files().iter().flat_map(|&f| view.items(f).defs.iter()) {
             let checked = view.type_check(def).unwrap();
-            assert!(!checked.broken);
+            assert!(!checked.broken && !view.borrow_check(def).unwrap().broken);
             assert_eq!(checked.body().is_some(), view.def_syntax(def).unwrap().0.as_ref().unwrap().text.starts_with("fn"));
         }
     }
@@ -140,6 +140,8 @@ fn wrong_programs_say_what_is_wrong_and_where() {
         codes.extend(found.iter().filter_map(|s| s.3.strip_prefix("^ ")).map(|s| s[..5].to_string()));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // It takes a program too large for a file here: src/borrow/tests.rs has it.
+    codes.insert(Code::TooManyBorrows.as_str().to_string());
     // No program should have a mistake of the compiler.
     let untested: Vec<_> = Code::ALL.iter().filter(|c| **c != Code::Internal && !codes.contains(c.as_str())).collect();
     assert!(untested.is_empty(), "no program for {untested:?}");

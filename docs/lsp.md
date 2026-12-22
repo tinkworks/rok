@@ -66,7 +66,7 @@ its version if the client takes one. Other files get one only when they have pro
 
 ## Formatting
 
-The answer is edits, not the whole text, and they touch only spaces, line breaks, commas and semicolons: the
+The answer is edits, not the whole text, and they touch only spaces, line breaks, commas, semicolons and a byte-order mark: the
 formatter changes nothing else, so a cursor or a breakpoint stays on its code. One pass over both texts finds them.
 The client's options (a tab's width, spaces) change nothing, since rok has one layout.
 

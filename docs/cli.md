@@ -22,14 +22,6 @@ the others is checked, since a name may be missing for that reason. `check` find
 `build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
 then say that this system has no back end yet.
 
-## Not checked yet
-
-Borrow checking isn't there yet (#123). Until it is, `check`, `build` and `run` accept these wrong programs without a word, and they run:
-
-- a variable without `mut` that is changed: `let x = 1; x = 2;`
-- a value that is used after it was moved;
-- two references to one variable, one of them `&mut`, in use at once: `f(&mut x, &mut x)`.
-
 ## Exit codes
 
 The same for every command (the owner's decision, 2026-12-21). With several reasons, the highest.
@@ -140,7 +132,7 @@ Every output has `exit`, the exit code, `omitted` (below) and `diagnostics`, a l
 ```
 
 - `code` is there if the diagnostic has a stable one, such as `R0021` for a name that is missing (`src/syntax/code.rs`) or
-  `R0201` for a type that doesn't fit (`src/check/code.rs`). What borrow checking will report has none yet.
+  `R0201` for a type that doesn't fit (`src/check/code.rs`).
 - `severity` is `error` or `warning`. A later rok may add words: take one you don't know for a warning.
 - `place` is left out if it is about no file in particular, and its `start` and `end` if it is about a whole file, such
   as one that can't be read. `offset` is in bytes from 0; `line` and `column` count from 1, and `column` in characters

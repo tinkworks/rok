@@ -22,7 +22,7 @@ use super::hash::{ContentHash, StableHasher};
 use super::mir::Mir;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{DefForm, DefParse, Resolve, Signature, TypeCheck};
+use super::queries::{BorrowCheck, DefForm, DefParse, Resolve, Signature, TypeCheck};
 use super::stats::Stats;
 use super::store::{self, Codec};
 use super::text::Text;
@@ -98,6 +98,7 @@ macro_rules! with_query {
             QueryKind::Signature => { type $Q = Signature; $e }
             QueryKind::Resolve => { type $Q = Resolve; $e }
             QueryKind::TypeCheck => { type $Q = TypeCheck; $e }
+            QueryKind::BorrowCheck => { type $Q = BorrowCheck; $e }
             QueryKind::Mir => { type $Q = Mir; $e }
             QueryKind::Codegen => { type $Q = Codegen; $e }
             #[cfg(test)]
@@ -138,6 +139,7 @@ memos! {
     signature: Signature -> crate::check::Sig,
     resolve: Resolve -> crate::check::Resolved,
     type_check: TypeCheck -> crate::check::Checked,
+    borrow_check: BorrowCheck -> crate::check::Checked,
     mir: Mir -> crate::lower::Lowered,
     codegen: Codegen -> super::codegen::Generated,
     #[cfg(test)]

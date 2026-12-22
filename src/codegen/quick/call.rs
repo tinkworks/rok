@@ -20,10 +20,10 @@ pub(super) enum Argument {
 }
 
 impl Emit<'_, '_> {
-    /// The place of the next argument, and its size.
-    fn pass(&mut self, places: &mut Places, ty: Ty) -> (Pass, u64) {
-        let size = self.size(ty);
-        (places.next(size, matches!(self.shape(ty), Shape::One(_))), size)
+    /// The place of the next argument, how it is kept, and its size.
+    fn pass(&mut self, places: &mut Places, ty: Ty) -> (Pass, Shape, u64) {
+        let (shape, size) = self.shape_and_size(ty);
+        (places.next(size, matches!(shape, Shape::One(_))), shape, size)
     }
 
     /// The start of the function: its parameters go where their locals are.
@@ -46,7 +46,7 @@ impl Emit<'_, '_> {
         }
         let mut places = Places::default();
         for (i, p) in (0..).zip(params) {
-            let (pass, size) = self.pass(&mut places, p.ty);
+            let (pass, shape, size) = self.pass(&mut places, p.ty);
             // What comes in one of these registers stays in it, or goes to memory or a register for longer: so none is
             // written to before it was read.
             if let Pass::Registers(r) | Pass::Address(r) = pass {
@@ -55,13 +55,12 @@ impl Emit<'_, '_> {
                     self.s.occupy(ARGUMENTS[r + 1]);
                 }
             }
-            self.parameter(LocalId(i), p, pass, size);
+            self.parameter(LocalId(i), p, (pass, shape, size));
         }
         self.done();
     }
 
-    fn parameter(&mut self, l: LocalId, p: &Local, pass: Pass, size: u64) {
-        let shape = self.shape(p.ty);
+    fn parameter(&mut self, l: LocalId, p: &Local, (pass, shape, size): (Pass, Shape, u64)) {
         let mut slot = None;
         let home = match pass {
             Pass::Nothing => {
@@ -151,10 +150,11 @@ impl Emit<'_, '_> {
         let mut all = std::mem::take(&mut self.s.arguments);
         all.clear();
         for (&a, &ty) in args.iter().zip(params) {
-            let (pass, size) = self.pass(&mut places, ty);
-            all.push((self.taken(a), pass, size));
+            let (pass, shape, size) = self.pass(&mut places, ty);
+            all.push((self.taken(a, shape), pass, size));
         }
         self.spill_all(c.exits.len > 0);
+        self.s.forget_elements(|_, _| true);
         // First what goes to the stack from registers, then to registers, which frees the others for the copies.
         for (a, pass, size) in &all {
             if let (Pass::Stack(at), a) = (*pass, a) {
@@ -226,12 +226,12 @@ impl Emit<'_, '_> {
         }
     }
 
-    fn taken(&mut self, a: Operand) -> Argument {
-        if let Some(l) = self.whole(a) {
-            return Argument::Whole(l);
+    /// An argument whose type is kept like this.
+    fn taken(&mut self, a: Operand, shape: Shape) -> Argument {
+        match (shape, a.get()) {
+            (Shape::Memory, Use::Copy(l) | Use::Move(l)) => Argument::Whole(l),
+            _ => Argument::Value(self.take(a), shape),
         }
-        let shape = self.shape(self.ty_of(a));
-        Argument::Value(self.take(a), shape)
     }
 
     /// An argument on the stack. No register for values has to be free for it.
@@ -282,6 +282,8 @@ impl Emit<'_, '_> {
             Op::CallInto { to, .. } => self.receive(to, result),
             Op::Call { callee, .. } if self.body.callees[callee.index()].ret != Ty::UNIT => {
                 match self.shape(self.body.callees[callee.index()].ret) {
+                    // The next operation reads it before anything else is in that register.
+                    Shape::One(_) if self.read_next(id) => self.give(id, Word::Shared(X0), None),
                     Shape::One(_) => {
                         let goal = self.goal(id);
                         self.put_in(goal.reg, Word::Shared(X0));
@@ -295,6 +297,15 @@ impl Emit<'_, '_> {
         }
         if let Some(slot) = result {
             self.a.release(slot);
+        }
+    }
+
+    /// Whether the next operation is arithmetic on this value, or compares it.
+    fn read_next(&self, id: InstId) -> bool {
+        let mine = |o: Operand| o.get() == Use::Value(id);
+        match self.body.insts.get(self.s.next).map(|i| i.op) {
+            Some(Op::Binary { left, right, .. } | Op::Compare { left, right, .. }) => mine(left) || mine(right),
+            _ => false,
         }
     }
 
@@ -328,6 +339,7 @@ impl Emit<'_, '_> {
         let from = self.shape(self.ty_of(arg));
         let v = self.take(arg);
         self.spill_all(false);
+        self.s.forget_elements(|_, _| true);
         match which {
             Builtin::Print => {
                 self.put_both((X0, X1), v);

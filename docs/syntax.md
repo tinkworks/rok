@@ -16,10 +16,10 @@ gives a token's gap and `trivia` splits it into whitespace and comments.
 
 A file that isn't UTF-8 never reaches the lexer: `decode` takes its bytes and gives the text, or one error,
 `R0001`, with the line, the column and the bytes that are no character. Every command reads files through it, and
-the language server is to.
+so does the language server.
 
-A byte-order mark (U+FEFF) at the start of a file is whitespace, since some editors on Windows write it, and `rok fmt` is to
-remove it (the owner's decision, 2026-12-22), so that there is still one way to write a file. It is no column in an error's
+A byte-order mark (U+FEFF) at the start of a file is whitespace, since some editors on Windows write it, and `rok fmt`
+removes it (the owner's decision, 2026-12-21), so that there is still one way to write a file. It is no column in an error's
 place. Anywhere else it is a character that no token has.
 
 ```text

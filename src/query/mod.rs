@@ -171,12 +171,13 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
     type DefRow = (String, Option<String>, Vec<String>);
     type Snapshot = BTreeMap<String, (Option<Tree>, Vec<DefRow>)>;
 
-    const PER_DEF: [QueryKind; 8] = [
+    const PER_DEF: [QueryKind; 9] = [
         QueryKind::DefForm,
         QueryKind::DefParse,
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::BorrowCheck,
         QueryKind::Mir,
         QueryKind::Codegen,
         QueryKind::Uses,
@@ -203,6 +204,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                     // First, so that what it reads is brought up to date through it.
                     show(view, view.uses(def)),
                     view.said(QueryKind::Codegen, def).to_string(),
+                    view.said(QueryKind::BorrowCheck, def).to_string(),
                     view.mir(def).unwrap().body().map_or("no MIR", |_| "MIR").into(),
                     view.said(QueryKind::Mir, def).to_string(),
                     view.said(QueryKind::TypeCheck, def).to_string(),
@@ -213,7 +215,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                     view.content_key(&ResultKey::Resolve(def)).unwrap().to_string(),
                     view.content_key(&ResultKey::TypeCheck(def)).unwrap().to_string(),
                 ];
-                for d in &view.type_check(def).unwrap().diagnostics {
+                for d in view.type_check(def).unwrap().diagnostics.iter().chain(&view.borrow_check(def).unwrap().diagnostics) {
                     let shown = view.show(def, d).unwrap();
                     let place = |n: &Note| format!("{} {:?} {}", view.path(n.file), n.span, n.message);
                     said.push(format!(
@@ -453,6 +455,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 (QueryKind::Signature, 1),
                 (QueryKind::Resolve, 1),
                 (QueryKind::TypeCheck, 1),
+                (QueryKind::BorrowCheck, 1),
             ] {
                 assert_eq!(delta(&db, &before, kind).executed, ran, "{}", kind.name());
             }
@@ -461,6 +464,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
             assert_eq!(delta(&db, &before, QueryKind::Signature).cut_off, 1);
             // Every other definition was checked, and not run.
             assert_eq!(delta(&db, &before, QueryKind::TypeCheck).verified, 99);
+            assert_eq!(delta(&db, &before, QueryKind::BorrowCheck).verified, 99);
             assert_eq!(delta(&db, &before, QueryKind::DefForm).verified, 99);
             let view = db.sync();
             assert_eq!(view.def_key(defs[50]).name, "f50");
@@ -515,6 +519,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { b + 1 }"), (1, 0, 3), "`g` alone");
         assert_eq!(ran("struct S { x: i64 }\n\n// a comment\nfn g(b: i64) -> i64 { b+1 }"), (0, 0, 3));
         assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { true }"), (1, 0, 2), "`f` calls it, and that is not wrong");
+        assert_eq!(ran("struct S { x: i64 }\nfn g(b: i64) -> i64 { b = 1; b }"), (1, 1, 2), "borrow checking refuses it, too");
         assert_eq!(ran("struct S { x: i64, y: bool }\nfn g(b: i64) -> i64 { b + 1 }"), (2, 0, 3), "`f`, whose `S` is larger, and `g`");
     }
 
@@ -907,7 +912,7 @@ fn {b}() -> i64 {{ 1 }}
         let (mut db, first) = one_file("fn a() {}\nfn b() { 1 }\n");
         db.sync().check();
         db.sync().names(FileId(0)).unwrap();
-        assert_eq!((db.memos.count(first[1]), db.memos.count(FileId(0))), (4, 1));
+        assert_eq!((db.memos.count(first[1]), db.memos.count(FileId(0))), (5, 1));
         // Another name in the same place, with the same text otherwise.
         check(&mut db, "fn a() {}\nfn c() { 1 }\n");
         assert_eq!(db.memos.count(first[1]), 0);
@@ -1231,7 +1236,7 @@ fn {b}() -> i64 {{ 1 }}
         check(&mut db, &program(3));
         assert_eq!(db.revision(), rev);
         assert_eq!(delta(&db, &before, QueryKind::ParseFile).executed, 0);
-        assert_eq!(delta(&db, &before, QueryKind::TypeCheck).hits, 6);
+        assert_eq!(delta(&db, &before, QueryKind::BorrowCheck).hits, 6);
         // Two edits before a look are one.
         db.set_source("a.rok", program(4)).unwrap();
         check(&mut db, &program(5));
