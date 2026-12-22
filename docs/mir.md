@@ -196,7 +196,7 @@ declared (`fn f(i64) -> i64;`), in any order.
 ## The interpreter
 
 `run(code, target, limits, def, args)` runs a function on arguments given as the bytes they have on the target, and returns
-the result's bytes, what was printed and the number of steps. A back end is right if it does the same.
+the result's bytes, what was printed and the number of steps. A back end is right if it does the same, in a dev build; a release build wraps on overflow instead of stopping.
 
 - **Values are bytes in the target's layout.** What is between fields is zero, in an argument too, whatever was given there;
   one with a `bool` that is neither 0 nor 1 is refused. A pointer is a buffer and an offset, so
