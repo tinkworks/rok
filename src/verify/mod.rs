@@ -22,6 +22,10 @@ pub use names::{Names, SourceNames};
 /// The Lean module `Rok`, which every exported file imports: write it as `Rok.lean` beside them.
 pub const PRELUDE: &str = include_str!("Rok.lean");
 
+/// The namespace that holds every definition of an exported file, so that none is taken for one that Lean has: a
+/// proof opens it, or writes `Model.fib`.
+pub const NAMESPACE: &str = "Model";
+
 /// The one Lean release the export is written for and tested with (docs/verify.md).
 pub const LEAN_VERSION: &str = "4.37.1";
 

@@ -114,6 +114,7 @@ references and algebraic effects, not anomalyco's.
 | O13 | Lean Language Reference, "Recursive Definitions", partial fixpoints, https://lean-lang.org/doc/reference/latest/Definitions/Recursive-Definitions/, read 2026-12-22 | Apache-2.0 (leanprover/reference-manual) | `partial_fixpoint` for loops and recursion in the Lean export |
 | O14 | Son Ho and Jonathan Protzenko, "Aeneas: Rust Verification by Functional Translation", ICFP 2022, https://arxiv.org/abs/2206.07185, read 2026-12-22 | Paper | A `&mut` modeled by the values given back, stops as results, integers as bounded numbers |
 | O15 | lean4 issue 16987, https://github.com/leanprover/lean4/issues/16987, read 2026-12-22 | GitHub terms | No `partial_correctness` theorem for monads built on `Option` |
+| O16 | Aeneas at commit 6aaefc2 (2026-12-20): backends/lean/Aeneas/Std/Scalar/Core.lean and tests/lean/Demo/Demo.lean, https://github.com/AeneasVerif/aeneas, read 2026-12-22 | Apache-2.0 | How Aeneas models integers and borrows today: a `BitVec` in each scalar; a `&mut` parameter given back as a value, a returned borrow as a backward continuation. Compared, no code copied |
 
 ### Targets rok designs for
 

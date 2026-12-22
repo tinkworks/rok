@@ -23,16 +23,53 @@ def fib («_0» : i64) : M i64 := do
     return «_0»
   return (← (← fib (← «_0».sub 1)).add (← fib (← «_0».sub 2)))
 partial_fixpoint
+
+end Model
 ";
     assert!(text.ends_with(want), "{text}");
     assert!(text.starts_with("-- A model of rok functions"), "{text}");
     assert!(text.contains("\nimport Rok\nopen Rok\n"), "{text}");
+    assert!(text.contains("\nnamespace Model\n"), "{text}");
 }
 
 #[test]
 fn a_function_that_calls_nothing_is_a_plain_definition() {
     let text = lean("fn id(_0: i64) -> i64 {\n  return _0\n}\n", &[]).unwrap();
-    assert!(text.ends_with("def id («_0» : i64) : M i64 := do\n  return «_0»\n"), "{text}");
+    assert!(text.ends_with("def id («_0» : i64) : M i64 := do\n  return «_0»\n\nend Model\n"), "{text}");
+}
+
+#[test]
+fn a_result_and_a_mut_parameter_are_one_type_in_parentheses() {
+    let text = lean(
+        "fn bump(_0: &mut i64, _1: i64) -> i64 {
+  %0 = load _0.*
+  %1 = checked_add %0, _1
+  _0.* = %1
+  %2 = load _0.*
+  return %2
+}
+",
+        &[],
+    )
+    .unwrap();
+    assert!(text.contains("def bump («_0» «_1» : i64) : M (i64 × i64) := do\n"), "{text}");
+}
+
+#[test]
+fn a_constant_length_says_its_type() {
+    let text = lean(
+        "fn zeros() -> u64 {
+  live _0: &mut [i64]
+  %0 = alloc_array 10i64 to &mut [i64]
+  _0 = %0
+  %1 = len _0
+  return %1
+}
+",
+        &[],
+    )
+    .unwrap();
+    assert!(text.contains("let «_0» : Array i64 ← alloc 8 (10 : i64)\n"), "{text}");
 }
 
 #[test]
@@ -70,6 +107,8 @@ fn what_the_export_doesnt_cover_is_an_error_that_names_it() {
 }
 ";
     assert_eq!(refused(element, &[]).what, "a reference to an element, kept in a variable");
+    let discarded = "fn d(_0: i64) {\n  %0 = ref _0\n  discard %0\n  return\n}\n";
+    assert_eq!(refused(discarded, &[]).what, "a reference that is made and never used");
 }
 
 #[test]
@@ -107,4 +146,9 @@ fn a_name_that_lean_keeps_for_itself_is_quoted_or_numbered() {
     assert_eq!(give("loop0"), "loop0₁");
     assert_eq!(give("x"), "x");
     assert_eq!(give("x"), "x₁");
+    for word in
+        ["repeat", "matches", "using", "meta", "public", "until", "elab", "initialize", "suffices", "nonrec", "macro_rules", "simproc"]
+    {
+        assert_eq!(give(word), format!("«{word}»"));
+    }
 }

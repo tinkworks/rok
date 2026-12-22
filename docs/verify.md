@@ -3,7 +3,8 @@
 `rok verify` (#19, design point 8) is to turn a rok program into a pure model in [Lean 4](https://lean-lang.org), so that
 people can prove things about it, as Aeneas does for safe Rust [O11, O14]. This is its first part, a library in
 `src/verify/`: from complete MIR bodies (docs/mir.md) to the text of one Lean file. The command, contracts, and the cache
-by definition hash come later.
+by definition hash come later; so do contracts: the parser reads `requires` and `ensures` (contracts.md), lowering
+drops them, and the export leaves them out.
 
 ```lean
 def fib (n : i64) : M i64 := do
@@ -16,8 +17,9 @@ partial_fixpoint
 `verify::export(bodies, names)` writes the file; every function that one of the bodies calls has to be among them.
 `verify::SourceNames` takes the names from the source through the queries, and the MIR text form's `Program` gives the
 names of definitions alone. `verify::PRELUDE` is the Lean module `Rok`, which every exported file imports: write it as
-`Rok.lean` beside them. Something the export doesn't cover is an `Unsupported` that names it and the function, never a
-model that does something else.
+`Rok.lean` beside them. The file's definitions are in the namespace `Model` (`verify::NAMESPACE`), so that a function
+called `id` or `main`, or a struct called `List`, is the model's own; a proof opens it, or writes `Model.fib`. Something
+the export doesn't cover is an `Unsupported` that names it and the function, never a model that does something else.
 
 ## Lean
 
@@ -31,8 +33,11 @@ sh elan-init.sh -y --default-toolchain leanprover/lean4:v4.37.1 --no-modify-path
 
 To check a model by hand: `lean -o Rok.olean Rok.lean`, then `LEAN_PATH=. lean Model.lean`.
 
-Lean isn't part of rok's CI. `tests/verify.rs` looks for `lean` on `PATH` and in `~/.elan/bin`, and skips each test that
-needs it with a message when that isn't 4.37.1. The rest of each test, the export and the interpreter, still runs.
+Lean isn't part of rok's CI. `tests/verify.rs` looks for Lean 4.37.1 in `~/.elan/toolchains` (or `$ELAN_HOME`), then for
+a `lean` on `PATH` that isn't elan's, which could download a toolchain: a test never does. Without one it skips the part
+of each test that needs Lean with a message; the export and the interpreter still run. So that CI sees a change to the
+export, `tests/verify/model.lean` holds the whole model of the test program, and a test compares the export with it:
+check a new text with Lean before storing it.
 
 ## The model
 
@@ -50,12 +55,13 @@ needs it with a message when that isn't 4.37.1. The rest of each test, the expor
 
 **A stop is a result.** `M α` is `ExceptT Stop Option α`: a run gives a value, `pure v`; stops for a reason,
 `throw .overflow`; or never ends, `none`. `Stop` has one case for each of the interpreter's `Why`, with the same numbers:
-`overflow`, `divideByZero`, `shift`, `conversion`, `bounds index len` and `arrayLength`. `Rok.report` writes a run in one
+`overflow`, `divideByZero`, `divideOverflow`, `shift`, `conversion`, `bounds index len` and `arrayLength`. `Rok.report` writes a run in one
 line, which is how the tests compare it with the interpreter.
 
 **The integers follow a dev build,** where overflow stops (docs/mir.md, the owner's rule of 2026-12-21). `n.add 1` is
 `checked_add`, and `n.wrappingAdd 1` the `wrapping_` form. Dividing by zero stops in both forms; the smallest number divided
-by -1 overflows, for `rem` as for `div`; a checked shift by an amount outside `0` to `bits - 1` stops with `shift`, and
+by -1 stops with `divideOverflow` in the checked form, in every build, for `rem` as for `div`, and wraps in the
+`wrapping_` form; a checked shift by an amount outside `0` to `bits - 1` stops with `shift`, and
 otherwise keeps the low bits; `x.convert` stops for a value that doesn't fit, and `x.wrapTo` and `x.clampTo` don't. An index
 is checked by `i.bounds (len a)`, as by the MIR's `bounds`. `alloc` stops for a negative length, or one whose elements take
 2^63 bytes or more. A release build's model, where `checked_` wraps, is not made yet.
@@ -65,11 +71,18 @@ is `x.val < y.val` (`Word.lt_def`).
 
 **A `&mut` is modeled by what the function gives back.** `fn bump(p: &mut Point, by: i64)` is
 `def bump (p : Point) («by» : i64) : M Point`, and the call `bump(&mut q, 2)` is `let q' ← bump q 2` and `q := q'`. A
-function's result is a tuple of what it returns, if not `()`, and then the last value of each `&mut` parameter, in order.
-Aeneas does this with a backward function for each region [O14]. In rok a reference is never returned, nor stored past
-the function that made it (design.md, "Data"), so the values at the end of the call are the whole of it: one function
-gives both. A `&T` is the value: while it lives nothing may write what it refers to. A reference kept in a local is a
-name for its place. `alloc_array`'s slice belongs to the local alone.
+function's result is a tuple of what it returns, if not `()`, and then the last value of each `&mut` parameter, in order:
+`fn add_to(a: &mut i64, by: i64) -> i64` is `: M (i64 × i64)`. Aeneas gives a `&mut` parameter's value back the same way;
+a borrow that a function returns is a backward continuation there, a function from the new value of what it refers to
+[O16]. The 2022 paper had a backward function for each region [O14]. In rok a reference is never returned, nor stored
+past the function that made it (design.md, "Data"), so the values at the end of the call are the whole of it: one
+function gives both. A `&T` is the value, which the callee can't write. A reference kept in a local is a name for its
+place. `alloc_array`'s slice belongs to the local alone.
+
+A call is given no two references that may reach the same place when one of them is `&mut`: `two(&mut y, &y)`, or
+`&mut p.x` with `&p`, is an `Unsupported`, since the callee's writes through one would be missed through the other. Two
+places may overlap when they are of the same local and no field tells them apart; two indexes count as the same
+element. rok's borrow rules forbid such a call, but aren't checked yet (#5).
 
 **A loop** is `def f.loop0`, numbered as the MIR text numbers loops. It takes the locals the loop uses that began
 before it, and the `&mut` parameters if it may return, and runs one turn. It gives a `Flow`: `.brk n s` to leave loop
@@ -99,8 +112,10 @@ Integers of every width, `bool`, structs, fixed arrays and slices; `if`, `loop`,
 loop around them, `return`; calls, recursion and mutual recursion; `&` and `&mut` parameters, references to locals,
 fields and elements passed to calls; `alloc_array` of numbers or `bool`s; exits and `on_exit`; every way the interpreter can
 stop. `tests/verify.rs` exports `fib`, `sieve`, `clamp`, a struct with a `&mut` parameter, arrays, slices, nested loops,
-mutual recursion and the exits of `tests/mir/exits.mir`, has Lean accept them, runs 551 calls on both sides with the
-same answers, stops included, and checks a proof that `clamp`'s result lies between its bounds.
+mutual recursion, a result with a `&mut` parameter, two `&mut` to fields that are apart, and the exits of
+`tests/mir/exits.mir`, has Lean accept them, runs 853 calls on both sides with the same answers, stops included, and
+checks a proof that `clamp`'s result lies between its bounds. It has Lean accept names that Lean has already, such as
+`main`, `id`, `List` and `repeat`.
 
 ## What isn't yet
 
@@ -109,26 +124,28 @@ Each is an `Unsupported` that says so:
 - printing, and strings: the model has no output;
 - vectors of numbers, generic functions and structs;
 - a reference that is returned, held in a struct or an array, set more than once, or kept in a local and referring to
-  an element; an array passed as a `&mut` slice; `alloc_array` of structs, whose size depends on the target;
+  an element; a reference that is made and never used; an array passed as a `&mut` slice; `alloc_array` of structs,
+  whose size depends on the target;
+- two references given to one call that may reach the same place, one of them `&mut`;
 - `if`s and loops more than 64 deep in each other.
 
 Not in the model, by design: running out of time or memory. The interpreter stops at its limits; the model runs on, or
 never ends. A program that the interpreter stops with `Steps` or `Memory` has no counterpart.
 
-Next: the `rok verify` command (cli.md), contracts as theorems to prove once the parser has `requires` and `ensures` (#18), a
-cache by definition hash, a release-build model, and induction theorems for loops.
+Next: the `rok verify` command (cli.md), contracts as theorems to prove (#18; lowering drops them today, so the export
+has none), a cache by definition hash, a release-build model, and induction theorems for loops.
 
 ## What is trusted
 
 A proof about a model says something about the program only as far as these hold:
 
-- **The prelude** (`src/verify/Rok.lean`, 190 lines) says what rok's operations do. `tests/verify.rs` runs it against the
+- **The prelude** (`src/verify/Rok.lean`, 192 lines) says what rok's operations do. `tests/verify.rs` runs it against the
   interpreter, on chosen and random inputs, and that is all that ties them.
 - **The export** writes what the MIR does. The same comparison checks it, for the programs in the tests.
 - **The MIR** is what the program means: lowering and the interpreter agree with `src/lower/eval.rs` (mir.md).
-- **Borrows are as rok's rules say:** while a `&` lives nothing writes its place, and nothing but a `&mut` reaches its
-  place while it lives. Borrow checking isn't built yet (#5): until it is, a body that breaks this has a model that is
-  wrong, and nothing finds it.
+- **No borrow rule.** Borrow checking isn't built yet (#5), and the export doesn't count on it: a reference kept in a
+  local is the name of its place, a callee can't write through a `&`, and a call given two references that may reach
+  one place, one of them `&mut`, is refused.
 - **An index that the MIR uses without `bounds`** is in bounds: `load` and `store` check it again and stop with `bounds`,
   which a right MIR never does.
 - **No array has 2^64 elements** or more, so `len` is exact; each comes from `alloc`, which stops before that, or has a
@@ -143,12 +160,16 @@ How the main questions were decided, and what was compared. *Open* marks what th
   needs a proof of termination for every loop, which the export can't make; a fuel argument would make every theorem
   carry it, and confuse running out of fuel with never ending. `partial_fixpoint` [O13] accepts any definition in a monad
   built on `Option` and gives its equation.
-- **Integers: an `Int` with bounds,** as Aeneas does, rather than Lean's `Int64` and `UInt64` or `BitVec`: `omega` proves
-  linear facts about `Int` at once. Bit operations are defined on the two's complement bits.
+- **Integers: an `Int` with bounds,** as the Aeneas paper did [O14], rather than Lean's `Int64` and `UInt64` or `BitVec`:
+  `omega` proves linear facts about `Int` at once. Bit operations are defined on the two's complement bits. Aeneas today
+  holds a `BitVec` of the type's width, `bv : BitVec ty.numBits`, and reads its value from it as a `Nat` or an `Int`
+  (`UScalar.val`, `IScalar.val`) [O16].
 - **Loops as definitions of their own,** `f.loop0`, rather than a loop combinator in the prelude: each has its own
   equation, and recursion through a combinator would need monotonicity proofs of our own. *Open*: the brief asks for one
   definition for each function; this is one for each function and one for each loop.
 - **A file and a prelude module.** *Open*: `Rok.lean` is a module of its own that each file imports, so a proof imports both;
   the other way is one file with the prelude inside.
+- **A namespace, `Model`.** *Open*: it keeps the file's names apart from Lean's, so that `main`, `id` or a struct `List`
+  is accepted. Its name could instead be the program's or the package's once `rok verify` writes files.
 - **Names.** *Open*: a name that is a Lean keyword is quoted, one that the prelude uses gets a number, a value without a
   name is `«%3»`, a loop is `f.loop0` and an exit `.exit2`. All of these are what a person writing proofs types.

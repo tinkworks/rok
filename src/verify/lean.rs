@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::{Names, Unsupported};
+use super::{NAMESPACE, Names, Unsupported};
 use crate::check::{ScalarKind, Ty, TypeKind};
 use crate::mir::{BinOp, Body, Builtin, CmpOp, Fit, InstId, LocalId, Op, Operand, Overflow, PlaceId, Step, Use};
 use crate::query::DefId;
@@ -22,15 +22,19 @@ type Res<T> = Result<T, Unsupported>;
 const DEEPEST: usize = 64;
 
 /// Lean's keywords: a name that is one is written `«if»`.
-const KEYWORDS: &str = "abbrev at attribute axiom break by calc catch class continue decreasing_by def deriving do else end example \
-    exists export extends finally for forall from fun have if import in include inductive infix infixl infixr instance let local \
-    macro match mut mutual namespace nofun nomatch noncomputable notation omit opaque open partial partial_fixpoint postfix prefix \
-    private protected return scoped section set_option show sorry structure syntax termination_by then theorem this try unless \
-    universe unsafe variable where with Prop Sort Type";
+const KEYWORDS: &str = "abbrev at attribute axiom break by calc catch class continue decreasing_by def deriving do elab else end \
+    example exists export extends finally for forall from fun have if import in include inductive infix infixl infixr initialize \
+    instance let local macro macro_rules match matches meta mut mutual namespace nofun nomatch noncomputable nonrec notation omit \
+    opaque open partial partial_fixpoint postfix prefix private protected public repeat return scoped section set_option show \
+    simproc sorry structure suffices syntax termination_by then theorem this try unless universe unsafe until using variable where \
+    with Prop Sort Type";
 
 /// Names that the prelude, Lean or the export itself use, which a rok name would hide: such a name gets a number.
-const TAKEN: &str = "Array Bool Elems Flow Int M Nat Rok Stop Unit Vector Word alloc decide default false i8 i16 i32 i64 len load \
-    pure report store true u8 u16 u32 u64 unreachable xor";
+const TAKEN: &str = "Array Bool DecidableEq Elems Flow Inhabited Int M Nat Repr Rok Stop Unit Vector Word alloc decide default \
+    false i8 i16 i32 i64 len load pure report store true u8 u16 u32 u64 unreachable xor";
+
+/// What a print is refused with.
+const PRINTING: &str = "printing: the model has no output yet";
 
 /// What Lean makes of each structure, which a field can't be called.
 const STRUCTURE: &str = "below brecOn casesOn ctorIdx mk noConfusion noConfusionType rec recOn";
@@ -118,7 +122,7 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
         fields.insert(d, given.collect());
     }
 
-    let mut out = String::from(HEADER);
+    let mut out = format!("{HEADER}\nnamespace {NAMESPACE}\n");
     for &(d, body, i) in &structs {
         let s = &body.structs[i];
         let no = |what: &str| Unsupported { function: names.def(d), node: NodeId(0), what: what.to_string() };
@@ -161,6 +165,7 @@ pub(super) fn export(bodies: &[(DefId, &Body)], names: &dyn Names) -> Res<String
             out.push_str("\nend\n");
         }
     }
+    out.push_str(&format!("\nend {NAMESPACE}\n"));
     Ok(out)
 }
 
@@ -710,7 +715,7 @@ impl<'a> Fun<'a> {
 
     fn translate(&mut self) -> Res<()> {
         let params: Vec<LocalId> = (0..self.body.params).map(LocalId).collect();
-        let mut text = format!("def {}{} : M {} := do\n", self.name, self.binders(&params)?, self.result_ty);
+        let mut text = format!("def {}{} : M {} := do\n", self.name, self.binders(&params)?, paren(&self.result_ty));
         self.calls.push(BTreeSet::new());
         self.live.clone_from(&params);
         for &p in &params {
@@ -868,7 +873,7 @@ impl<'a> Fun<'a> {
             | Op::Call { .. }
             | Op::CallBuiltin { .. } => {
                 if let Op::CallBuiltin { which: Builtin::Print | Builtin::PrintI64, .. } = self.op(id) {
-                    return self.no(id, "printing: the model has no output yet");
+                    return self.no(id, PRINTING);
                 }
                 if !self.inline[i] {
                     let (e, monadic) = self.op_expr(id)?;
@@ -1182,9 +1187,11 @@ impl<'a> Fun<'a> {
                 let n = self.body.args(args, 1).and_then(|a| a.first().copied());
                 let Some(n) = n else { return self.no(id, "`alloc_array` without a length") };
                 let n = self.operand(n)?;
-                action(format!("alloc {size} {}", n.arg()))
+                action(format!("alloc {size} {}", n.recv()))
             }
-            _ => self.no(id, "an operation that gives no value"),
+            Op::CallBuiltin { .. } => self.no(id, PRINTING),
+            Op::Ref { .. } | Op::Coerce { .. } => self.no(id, "a reference that is made and never used"),
+            _ => self.no(id, "a value of an operation that gives none, which no valid MIR has"),
         }
     }
 
@@ -1211,10 +1218,17 @@ impl<'a> Fun<'a> {
         }
         let mut text = name;
         let mut muts = Vec::new();
+        let mut refs: Vec<(Path, bool)> = Vec::new();
         for (o, t) in self.call_args(callee, args) {
             let arg = match self.kind(t) {
                 TypeKind::Ref { mutable, to, .. } => {
                     let path = self.ref_target(at, o)?;
+                    // The callee's writes through one would be missed through the other: rok's borrow rules forbid
+                    // this, and until they are checked (#5) the export refuses it.
+                    if refs.iter().any(|(p, m)| (mutable || *m) && overlap(p, &path)) {
+                        return self.no(at, "two references to one place in one call, one of them `&mut`");
+                    }
+                    refs.push((path.clone(), mutable));
                     let mut arg = self.read(&path)?.arg();
                     if matches!(self.kind(to), TypeKind::Slice { .. }) && matches!(self.kind(path.ty), TypeKind::Array { .. }) {
                         if mutable {
@@ -1434,6 +1448,16 @@ enum Target {
     /// It is a value, if it gives one.
     Value(Option<InstId>),
     Local(LocalId),
+}
+
+/// Whether two places may be the same or one inside the other: the same local, and no field where their paths part.
+/// Two indexes count as the same element, whatever they are.
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.local == b.local
+        && a.steps.iter().zip(&b.steps).all(|pair| match pair {
+            (PathStep::Field(x), PathStep::Field(y)) => x == y,
+            _ => true,
+        })
 }
 
 /// A step of a place, as text.

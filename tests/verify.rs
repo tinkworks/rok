@@ -9,7 +9,7 @@ use std::process::Command;
 use rok::mir::{Code, Limits, Stop, Why, run, validate};
 use rok::query::{Db, DefId, Namespace, View};
 use rok::target::Target;
-use rok::verify::{LEAN_VERSION, PRELUDE, SourceNames, export};
+use rok::verify::{LEAN_VERSION, PRELUDE, SourceNames, Unsupported, export};
 
 /// Functions of each kind the export covers: integers and `bool`, structs, `if`, `loop`, calls and recursion, every
 /// way to stop, `&mut` parameters, arrays and slices.
@@ -127,6 +127,38 @@ fn odd(n: i64) -> bool {
     even(n - 1)
 }
 
+// A result and a `&mut` parameter.
+fn add_to(a: &mut i64, by: i64) -> i64 {
+    *a += by;
+    *a
+}
+
+fn added(x: i64, by: i64) -> i64 {
+    let mut y = x;
+    let r = add_to(&mut y, by);
+    r * 3 + y
+}
+
+// A length that is a constant.
+fn zeros(i: i64) -> i64 {
+    let xs: &mut [i64] = alloc_array(10);
+    xs[i] = i;
+    xs[i] + 1
+}
+
+fn two(a: &mut i64, b: &mut i64) -> i64 {
+    *a = 1;
+    *b = 2;
+    *a
+}
+
+// Two `&mut` to fields that are apart.
+fn apart(x: i64) -> i64 {
+    let mut p = Point { x: x, y: 5 };
+    let r = two(&mut p.x, &mut p.y);
+    r * 100 + p.x * 10 + p.y
+}
+
 fn first_over(limit: i64) -> i64 {
     let mut i = 0;
     let mut found = 0 - 1;
@@ -162,6 +194,11 @@ fn functions(view: View<'_>) -> Vec<(String, DefId)> {
 
 /// The Lean text of every function of a program, which has to have no error.
 fn model(view: View<'_>) -> String {
+    exported(view).unwrap()
+}
+
+/// The export of every function of a program, which has to have no error until the export.
+fn exported(view: View<'_>) -> Result<String, Unsupported> {
     let mut bodies = Vec::new();
     for (name, d) in functions(view) {
         let checked = view.type_check(d).unwrap();
@@ -170,15 +207,22 @@ fn model(view: View<'_>) -> String {
         assert_eq!(validate(body), Ok(()));
         bodies.push((d, body));
     }
-    export(&bodies, &SourceNames { view }).unwrap()
+    export(&bodies, &SourceNames { view })
 }
 
-/// The `lean` to run, if it is the version the export is written for.
+/// The `lean` to run, if one of the version the export is written for is installed. A toolchain that elan installed
+/// is looked for first, and a `lean` on `PATH` only if it isn't elan's: elan's `lean` may download a toolchain, which
+/// a test never does.
 fn lean() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(|h| Path::new(&h).join(".elan/bin/lean"));
-    let found = ["lean".into()].into_iter().chain(home).find(|p: &PathBuf| Command::new(p).arg("--version").output().is_ok());
+    let toolchain = std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".elan")))
+        .map(|elan| elan.join(format!("toolchains/leanprover--lean4---v{LEAN_VERSION}/bin/lean")));
+    let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("lean"));
+    let elans = |p: &PathBuf| p.parent().and_then(|d| std::fs::metadata(d.join("elan")).ok()).is_some();
+    let found = toolchain.into_iter().filter(|p| p.is_file()).chain(on_path.filter(|p| p.is_file() && !elans(p))).next();
     let Some(lean) = found else {
-        eprintln!("skipped: no `lean` on PATH or in ~/.elan/bin; docs/verify.md says how to install Lean {LEAN_VERSION}");
+        eprintln!("skipped: no Lean {LEAN_VERSION} in ~/.elan/toolchains or on PATH; docs/verify.md says how to install it");
         return None;
     };
     let version = String::from_utf8_lossy(&Command::new(&lean).arg("--version").output().unwrap().stdout).into_owned();
@@ -222,6 +266,8 @@ fn the_export_is_the_same_each_time_and_names_what_the_source_names() {
         "def fib (n : i64) : M i64 := do",
         "def clamp (x low high : i64) : M i64 := do",
         "def bump (p : Point) («by» : i64) : M Point := do",
+        "def add_to (a «by» : i64) : M (i64 × i64) := do",
+        "alloc 8 (10 : i64)",
         "def sieve.loop0 (n : i64) (composite : Array Bool) (count i : i64) : M (Flow (Array Bool × i64 × i64) i64) := do",
         "structure Point where\n  x : i64\n  y : i64\n",
     ] {
@@ -238,6 +284,153 @@ fn lean_accepts_the_model_of_each_function() {
     check(&lean, "accepts", &[("Model", &text)]);
 }
 
+/// The whole text of the model of `PROGRAM`, which CI, without Lean, compares: a change to the export shows here, and
+/// the tests above check the new text with Lean where it is installed.
+#[test]
+fn the_model_of_the_test_program_is_the_stored_one() {
+    let mut db = database(PROGRAM);
+    let text = model(db.sync());
+    if text != include_str!("verify/model.lean") {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.lean"), &text).unwrap();
+        panic!("the model isn't tests/verify/model.lean: if the change is right, copy {} there", dir.join("model.lean").display());
+    }
+}
+
+/// Names that Lean or its keywords already have, for functions, structs, fields and locals.
+const NAMES: &str = r"
+struct List {
+    repeat: i64,
+}
+
+struct Option {
+    matches: i64,
+}
+
+struct String {
+    using: i64,
+}
+
+struct Task {
+    meta: i64,
+}
+
+struct Stream {
+    public: i64,
+}
+
+struct Repr {
+    x: i64,
+}
+
+fn id(until: i64) -> i64 {
+    let elab = until;
+    let initialize = elab;
+    let suffices = initialize;
+    let nonrec = suffices;
+    let macro_rules = nonrec;
+    let simproc = macro_rules;
+    simproc
+}
+
+fn cast(l: List, o: Option, s: String, t: Task, st: Stream, r: Repr) -> i64 {
+    l.repeat + o.matches + s.using + t.meta + st.public + r.x
+}
+
+fn flip(x: i64) -> i64 {
+    id(x) * 2
+}
+
+fn guard(x: i64) -> bool {
+    x > 0
+}
+
+fn modify(x: i64) -> i64 {
+    if guard(x) {
+        return flip(x);
+    }
+    cast(List { repeat: x }, Option { matches: 1 }, String { using: 2 }, Task { meta: 3 }, Stream { public: 4 }, Repr { x: 6 })
+}
+
+fn main() -> i64 {
+    modify(3) + modify(0 - 5)
+}
+";
+
+#[test]
+fn names_that_lean_has_already_are_the_models_own() {
+    let mut db = database(NAMES);
+    let text = model(db.sync());
+    if let Some(lean) = lean() {
+        let runs = "import Model\nopen Rok\n\n#eval IO.println (report Model.main)\n";
+        let got = check(&lean, "names", &[("Model", &text), ("Runs", runs)]);
+        assert_eq!(got, "ok 17\n");
+    }
+    for want in [
+        "\nnamespace Model\n",
+        "\nend Model\n",
+        "structure List where\n  «repeat» : i64\n",
+        "structure Repr₁ where\n",
+        "def main : M i64 := do",
+        "let «macro_rules»",
+    ] {
+        assert!(text.contains(want), "{want}\n\n{text}");
+    }
+}
+
+/// Two references to one place given to one call, one of them `&mut`, would make a model that does something else:
+/// the callee's writes through one aren't seen through the other. Borrow checking isn't built yet, so rok accepts them.
+#[test]
+fn two_references_to_one_place_in_one_call_are_refused() {
+    let functions = "
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn two(a: &mut i64, b: &mut i64) -> i64 {
+    *a = 1;
+    *b = 2;
+    *a
+}
+
+fn one(a: &mut i64, b: &i64) -> i64 {
+    *a = 1;
+    *b
+}
+
+fn whole(a: &mut i64, p: &Point) -> i64 {
+    *a = 1;
+    p.x
+}
+
+fn read(a: &i64, b: &i64) -> i64 {
+    *a + *b
+}
+";
+    let refused = |body: &str| {
+        let mut db = database(&format!("{functions}\nfn f(x: i64, p: &mut Point) -> i64 {{\n{body} + p.y + x\n}}\n"));
+        let e = exported(db.sync()).expect_err(body);
+        assert_eq!((e.function.as_str(), e.what.as_str()), ("f", "two references to one place in one call, one of them `&mut`"), "{body}");
+    };
+    refused("let mut y = x;\ntwo(&mut y, &mut y)");
+    refused("let mut y = x;\none(&mut y, &y)");
+    // A reference kept in a local is its place.
+    refused("let mut y = x;\nlet r = &mut y;\none(r, &y)");
+    refused("let mut y = x;\nlet r = &y;\none(&mut y, r)");
+    refused("two(&mut p.x, &mut p.x)");
+    refused("one(&mut p.y, &p.y)");
+    refused("whole(&mut p.x, p)");
+    // Two indexes count as the same place, whatever they are.
+    refused("let mut xs = [x, 2];\ntwo(&mut xs[0], &mut xs[1])");
+    // Apart, or neither `&mut`: the model is right.
+    let mut db =
+        database(&format!("{functions}\nfn f(x: i64, p: &mut Point) -> i64 {{\nlet y = x;\nread(&y, &y) + two(&mut p.x, &mut p.y)\n}}\n"));
+    let text = model(db.sync());
+    assert!(text.contains("← two p.x p.y\n"), "{text}");
+}
+
 /// What the interpreter says a call gives, as the prelude's `report` writes it.
 fn interpreted(code: &dyn Code, def: DefId, args: &[i64]) -> String {
     let bytes: Vec<[u8; 8]> = args.iter().map(|a| a.to_le_bytes()).collect();
@@ -252,6 +445,7 @@ fn interpreted(code: &dyn Code, def: DefId, args: &[i64]) -> String {
             match why {
                 Why::Overflow => "overflow".into(),
                 Why::DivideByZero => "divideByZero".into(),
+                Why::DivideOverflow => "divideOverflow".into(),
                 Why::Shift => "shift".into(),
                 Why::Conversion => "conversion".into(),
                 Why::Bounds { index, len } => format!("bounds {index} {len}"),
@@ -301,6 +495,7 @@ fn the_model_runs_as_the_interpreter_does_stops_included() {
         cases.extend([("clamp", vec![a, b, c]), ("arith", vec![a, b]), ("narrow", vec![a]), ("shift", vec![a, b % 70])]);
         cases.push(("pick", vec![a, b % 6]));
         cases.extend([("sum3", vec![a, b]), ("moved", vec![a, b % 8]), ("first_over", vec![b % 90])]);
+        cases.extend([("added", vec![a, b]), ("zeros", vec![c % 12]), ("apart", vec![a])]);
     }
     cases.extend([("arith", vec![i64::MIN, -1]), ("arith", vec![5, 0]), ("arith", vec![1, 64]), ("even", vec![7])]);
     // Each function's inputs as one list of `Int`s, which Lean reads much faster than as many `#eval`s.
@@ -312,7 +507,7 @@ fn the_model_runs_as_the_interpreter_does_stops_included() {
         }
     }
     let defs = functions(view);
-    let mut checks = String::from("import Model\nopen Rok\n\n#eval do\n");
+    let mut checks = String::from("import Model\nopen Rok Model\n\n#eval do\n");
     let mut want = Vec::new();
     for (f, all) in &groups {
         let def = defs.iter().find(|(n, _)| n == f).unwrap().1;
@@ -327,7 +522,7 @@ fn the_model_runs_as_the_interpreter_does_stops_included() {
     let got: Vec<&str> = got.lines().collect();
     assert_eq!(got.len(), want.len(), "{}", got.join("\n"));
     // Every way to stop is among them.
-    for stop in ["overflow", "divideByZero", "shift", "conversion", "bounds", "arrayLength"] {
+    for stop in ["overflow", "divideByZero", "divideOverflow", "shift", "conversion", "bounds", "arrayLength"] {
         assert!(want.iter().any(|w| w.contains(&format!("stop Rok.Stop.{stop}"))), "no case stops for {stop}");
     }
     for (g, w) in got.iter().zip(&want) {
@@ -341,7 +536,7 @@ fn a_proof_that_clamp_gives_a_number_between_its_bounds_checks() {
     let text = model(db.sync());
     let proof = "\
 import Model
-open Rok
+open Rok Model
 
 /-- Whenever `clamp` gives a result, and `low ≤ high`, the result is between them. It never stops, either. -/
 theorem clamp_between (x low high : i64) (h : low ≤ high) :
@@ -401,7 +596,7 @@ fn exits_and_structs_from_the_mir_text_run_in_lean_as_in_the_interpreter() {
     let bodies: Vec<_> = program.bodies.iter().map(|(d, b)| (*d, b)).collect();
     let lean_text = export(&bodies, &program).unwrap();
     let mut rng = Rng(12);
-    let mut checks = String::from("import Model\nopen Rok\n\n#eval do\n");
+    let mut checks = String::from("import Model\nopen Rok Model\n\n#eval do\n");
     let mut want = Vec::new();
     for (f, arity) in [("find_in", 5), ("moved_x", 2), ("pair_sum", 2)] {
         let def = program.def(f).unwrap();

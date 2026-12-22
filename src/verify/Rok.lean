@@ -11,6 +11,8 @@ namespace Rok
 inductive Stop where
   | overflow
   | divideByZero
+  /-- The smallest number of a signed type divided by -1, by `div` or `rem`: it stops in every build. -/
+  | divideOverflow
   /-- A shift by less than nothing, or by as many bits as there are or more. -/
   | shift
   | conversion
@@ -103,15 +105,15 @@ def sub (x y : Word s b) : M (Word s b) := check .overflow (x.val - y.val)
 def mul (x y : Word s b) : M (Word s b) := check .overflow (x.val * y.val)
 def neg (x : Word s b) : M (Word s b) := check .overflow (-x.val)
 
-/-- Towards zero. By zero stops in every build; the least number by -1 overflows. -/
+/-- Towards zero. By zero stops, and so does the least number by -1, with `divideOverflow`. -/
 def div (x y : Word s b) : M (Word s b) :=
-  if y.val = 0 then throw .divideByZero else check .overflow (x.val.tdiv y.val)
+  if y.val = 0 then throw .divideByZero else check .divideOverflow (x.val.tdiv y.val)
 
 /-- With the sign of `x`. It overflows where `div` does. -/
 def rem (x y : Word s b) : M (Word s b) :=
   if y.val = 0 then throw .divideByZero
   else if lo s b ≤ x.val.tdiv y.val ∧ x.val.tdiv y.val < hi s b then pure (wrap (x.val.tmod y.val))
-  else throw .overflow
+  else throw .divideOverflow
 
 /-- The low bits of `x` shifted up. An amount outside `0` to `bits - 1` stops. -/
 def wrappingShl (x : Word s b) (y : Word s' b') : Word s b := wrap (x.val * 2 ^ (y.val % b).toNat)
