@@ -1348,11 +1348,14 @@ impl<'t> Parser<'t> {
         let m = self.start();
         self.eat(Kind::MoveKw);
         if !self.eat(Kind::PipePipe) {
+            // A node of its own: `starts_item` in `edit.rs` finds an `fn (` in it by the first node that ends behind it.
+            let parameters = self.start();
             self.bump();
             while !matches!(self.current(), Kind::Pipe | Kind::Semi | Kind::LBrace | Kind::RBrace | Kind::Eof) && !self.at_item() {
                 self.skip();
             }
             self.eat(Kind::Pipe);
+            self.finish(parameters, Kind::Error);
         }
         if self.at(Kind::Arrow) {
             self.ret_type();

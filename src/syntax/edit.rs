@@ -308,6 +308,26 @@ mod tests {
         assert_eq!(same(&text, &text), 0);
     }
 
+    /// An `fn (` in a closure's parameters is a type, and an item once it begins a line.
+    #[test]
+    fn a_function_type_in_a_closure_that_comes_to_begin_a_line_starts_an_item() {
+        for text in [
+            "fn f() { g(|h: fn(i64)| 1); }",
+            "fn f() { g(|h: fn(i64) -> i64| { h(1) }); }\nfn g() {}",
+            "fn{|fn({",
+            "impl A { fn f(g: i64) { 1 } }",
+            "fn f() -> fn(i64) -> i64 { g(1) }",
+        ] {
+            let at = text.rfind("fn(").or(text.rfind("fn f")).unwrap();
+            for gap in ["\n", "\n    "] {
+                let new = format!("{}{gap}{}", &text[..at], &text[at..]);
+                same(text, &new);
+                same(&new, text);
+            }
+            same(&format!("{}\n    {}", &text[..at], &text[at..]), &format!("{}\n{}", &text[..at], &text[at..]));
+        }
+    }
+
     #[test]
     fn a_text_of_another_length_than_the_trees_is_parsed_whole() {
         let mut tree = parse("fn f() {}").unwrap();
