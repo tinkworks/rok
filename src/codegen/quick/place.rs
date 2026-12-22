@@ -4,11 +4,11 @@
 //! each step gives back what the one before it needed. An address takes one register, two with an index or a length, and
 //! up to four on the way. The most is six of the seven: a store of a value of two words, on the way to its place.
 
-use super::words::{Base, Home, Val, Word};
+use super::words::{Base, Element, Home, Val, Word, stays};
 use super::{Emit, Error, Shape};
 use crate::check::{Ty, TypeKind};
 use crate::codegen::arm64::asm::{Int, Operand as By, Trap};
-use crate::codegen::arm64::encode::{Cond, Extend, Load, Mem, Store, W64, add_extended, cmp, ldp, load, lsl, mul, store, stp};
+use crate::codegen::arm64::encode::{Cond, Extend, Load, Mem, Shift, Store, W64, add, add_extended, cmp, ldp, load, madd, mul, store, stp};
 use crate::codegen::arm64::reg::{Reg, RegZr, X16, X17};
 use crate::mir::{ArgsId, InstId, LocalId, Operand, PlaceId, Step};
 
@@ -92,7 +92,7 @@ impl Emit<'_, '_> {
                     Spot::Memory(Way { at: At { base: Base::In(r), offset: 0 }, index: None }, len)
                 }
                 Step::Field(i) => {
-                    let by = self.layouts.field(self.body, ty, i).unwrap_or(0);
+                    let by = self.field(ty, i);
                     ty = self.body.fields(ty).and_then(|f| f.get(i as usize)).copied().unwrap_or(Ty::ERROR);
                     Spot::Memory(self.further(from, by), None)
                 }
@@ -140,17 +140,29 @@ impl Emit<'_, '_> {
     fn flat(&mut self, way: Way) -> At {
         let Some((index, size)) = way.index else { return way.at };
         let base = way.at.base;
+        let element = Element { base, index, size };
+        let lasts = stays(index) && !matches!(base, Base::In(r) if !stays(r));
+        if lasts && let Some(d) = self.s.found(element) {
+            return At { base: Base::In(d), offset: way.at.offset };
+        }
         let d = self.temp();
-        if size.is_power_of_two() && size <= 16 {
-            self.a.put_fitting(add_extended(W64, d, base, index, Extend::Uxtx, size.trailing_zeros()));
-        } else {
-            if size.is_power_of_two() {
-                self.a.put_fitting(lsl(W64, d, index, size.trailing_zeros()));
-            } else {
+        let power = size.is_power_of_two().then(|| size.trailing_zeros());
+        match (base, power) {
+            (_, Some(k @ 0..=4)) => self.a.put_fitting(add_extended(W64, d, base, index, Extend::Uxtx, k)),
+            (Base::In(base), Some(k)) => self.a.put_fitting(add(W64, d, base, index).shifted(Shift::Lsl, k)),
+            (Base::In(base), None) => {
+                self.a.constant(d, size);
+                self.a.put(madd(W64, d, index, d, base));
+            }
+            // The stack pointer can only be added to what is there.
+            (Base::Stack, _) => {
                 self.a.constant(d, size);
                 self.a.put(mul(W64, d, index, d));
+                self.a.put_fitting(add_extended(W64, d, base, d, Extend::Uxtx, 0));
             }
-            self.a.put_fitting(add_extended(W64, d, base, d, Extend::Uxtx, 0));
+        }
+        if lasts {
+            self.s.remember(element, d);
         }
         self.s.release(index);
         self.drop_base(way.at);
@@ -325,7 +337,7 @@ impl Emit<'_, '_> {
             TypeKind::Struct(_) => {
                 let n = self.body.fields(ty).map_or(0, <[Ty]>::len);
                 for (i, &p) in (0..).zip(self.body.args(parts, n).unwrap_or_default()) {
-                    let by = self.layouts.field(self.body, ty, i).unwrap_or(0).cast_signed();
+                    let by = self.field(ty, i).cast_signed();
                     let size = self.size(self.ty_of(p));
                     self.part(At { offset: at.offset + by, ..at }, p, size);
                 }
@@ -446,7 +458,9 @@ impl Emit<'_, '_> {
             (i, n) => {
                 let r = self.reg(i);
                 let by = self.by(n);
-                self.a.check_bounds(r, by);
+                if !self.s.known.check(r, by) {
+                    self.a.check_bounds(r, by);
+                }
                 self.keep_reg(i, r)
             }
         };
