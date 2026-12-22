@@ -1,7 +1,6 @@
 //! The language server over pipes, with files on disk, and against the built binary.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -159,53 +158,98 @@ const WRONG: &[&str] = &[
     "fn f() {\n    print(\"abc);\n    let y = 1 2 3 4;\n}\nstruct { }\nfn g() -> { }\n",
 ];
 
-/// The place of a protocol position in the compiler's terms: the line and the column in characters, from 1.
-fn compilers(text: &str, at: &Json, utf8: bool) -> (usize, usize) {
+/// A protocol position in the compiler's terms, as its JSON says it, after `mark` bytes that are no column.
+fn compilers(text: &str, at: &Json, utf8: bool, mark: usize) -> String {
     let n = |name: &str| at.get(name).unwrap().to_string().parse::<usize>().unwrap();
     // None of the texts has a `\r` alone, so the lines are the same.
     let line = text.split('\n').nth(n("line")).unwrap();
-    let (mut units, mut chars) = (0, 0);
+    let (mut units, mut chars, mut bytes) = (0, 0, 0);
     for c in line.chars() {
         if units == n("character") {
             break;
         }
         units += if utf8 { c.len_utf8() } else { c.len_utf16() };
         chars += 1;
+        bytes += c.len_utf8();
     }
     assert_eq!(units, n("character"), "a column in the middle of a character");
-    (n("line") + 1, chars + 1)
+    let before: usize = text.split_inclusive('\n').take(n("line")).map(str::len).sum();
+    format!(r#"{{"offset":{},"line":{},"column":{}}}"#, mark + before + bytes, n("line") + 1, chars + 1)
+}
+
+/// The syntax errors that `rok check` finds in a file, each as its code, place and message. The server doesn't show
+/// what else `rok check` finds yet.
+fn checked(path: &Path) -> Vec<[String; 4]> {
+    let out = Command::new(env!("CARGO_BIN_EXE_rok")).args(["check", "--json", "--all-errors"]).arg(path).output().unwrap();
+    let answer = parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(answer.get("omitted").unwrap().to_string(), "0");
+    let mut found = Vec::new();
+    for d in answer.get("diagnostics").unwrap().as_array().unwrap() {
+        let code = d.get("code").and_then(Json::as_str).unwrap_or_default();
+        if code >= "R0100" {
+            continue;
+        }
+        // The server has no way to show these yet: a syntax error that gets one needs it.
+        assert_eq!((d.get("fix"), d.get("related").unwrap().to_string().as_str()), (None, "[]"));
+        let place = |end: &str| d.get("place").unwrap().get(end).unwrap().to_string();
+        found.push([code.into(), place("start"), place("end"), d.get("message").unwrap().as_str().unwrap().into()]);
+    }
+    found
+}
+
+/// The same of what the server told. `text` is as the client has it.
+fn told(client: &Client, path: &Path, text: &str, utf8: bool, mark: usize) -> Vec<[String; 4]> {
+    let told = parse(&client.diagnostics[&uri(path)].1).unwrap();
+    let error = |d: &Json| {
+        let place = |end: &str| compilers(text, d.get("range").unwrap().get(end).unwrap(), utf8, mark);
+        let said = |field: &str| d.get(field).unwrap().as_str().unwrap().to_string();
+        [said("code"), place("start"), place("end"), said("message")]
+    };
+    told.as_array().unwrap().iter().map(error).collect()
 }
 
 #[test]
 fn diagnostics_are_the_compilers_byte_for_byte() {
     let dir = dir("lsp-same", &[]);
     for (i, text) in WRONG.iter().enumerate() {
-        let path = dir.join(format!("{i}.rok"));
-        fs::write(&path, text).unwrap();
-        // Until there is `rok build`, what prints a file's errors is `rok fmt`.
-        let out = Command::new(env!("CARGO_BIN_EXE_rok")).arg("fmt").arg(&path).output().unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        let printed = String::from_utf8(out.stderr).unwrap();
-        let (expected, _) = printed.split_once("rok fmt: ").unwrap();
-        assert!(!expected.is_empty(), "{printed}");
-        for utf8 in [true, false] {
-            // Once as it is on disk, once open in the editor.
-            for open in [false, true] {
-                let mut client = Client::new(&[&dir], utf8);
-                if open {
-                    client.open(&uri(&path), text);
+        for mark in ["", "\u{FEFF}"] {
+            let path = dir.join(format!("{i}.rok"));
+            fs::write(&path, format!("{mark}{text}")).unwrap();
+            let expected = checked(&path);
+            assert!(!expected.is_empty(), "{text}");
+            for utf8 in [true, false] {
+                // Once as it is on disk, once open in the editor, which takes a byte-order mark away.
+                for open in [false, true] {
+                    let mut client = Client::new(&[&dir], utf8);
+                    if open {
+                        client.open(&uri(&path), text);
+                    }
+                    client.settle();
+                    assert_eq!(told(&client, &path, text, utf8, mark.len()), expected, "{text}");
+                    assert_eq!(client.leave().unwrap(), End::Gone);
                 }
-                client.settle();
-                let told = parse(&client.diagnostics[&uri(&path)].1).unwrap();
-                let mut shown = String::new();
-                for d in told.as_array().unwrap() {
-                    let (line, column) = compilers(text, d.get("range").unwrap().get("start").unwrap(), utf8);
-                    let message = d.get("message").unwrap().as_str().unwrap();
-                    writeln!(shown, "{}:{line}:{column}: {message}", path.display()).unwrap();
-                }
-                assert_eq!(shown, expected);
-                assert_eq!(client.leave().unwrap(), End::Gone);
             }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_is_not_utf_8_has_its_error_where_the_compiler_says() {
+    let before = "fn f() {}\n/* 😀é";
+    for mark in ["", "\u{FEFF}"] {
+        let dir = dir("lsp-not-utf8", &[("a.rok", &[mark.as_bytes(), before.as_bytes(), b"\xE9 */\n"].concat())]);
+        let path = dir.join("a.rok");
+        let expected = checked(&path);
+        for utf8 in [true, false] {
+            let mut client = Client::new(&[&dir], utf8);
+            client.settle();
+            let told = told(&client, &path, before, utf8, mark.len());
+            assert_eq!((told.len(), expected.len()), (1, 1));
+            // All but the end: what is there is no character, so the server's range is empty.
+            for part in [0, 1, 3] {
+                assert_eq!(told[0][part], expected[0][part]);
+            }
+            assert_eq!(client.leave().unwrap(), End::Gone);
         }
     }
 }
@@ -225,7 +269,7 @@ fn files_that_are_not_open_are_those_on_disk() {
     c.settle();
     assert!(c.watched);
     assert_eq!(c.wrong().into_keys().collect::<Vec<_>>(), [at("a.rok"), at("latin.rok"), at("sub/deep/b.rok")]);
-    assert!(c.diagnostics[&at("latin.rok")].1.contains(r#""message":"not UTF-8""#));
+    assert!(c.diagnostics[&at("latin.rok")].1.contains(r#""message":"not UTF-8 text""#));
     assert_eq!(c.diagnostics.len(), 3, "nothing is said about files without problems");
 
     // What the editor has counts, not the disk; and the disk again once it is closed.

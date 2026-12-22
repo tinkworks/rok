@@ -11,7 +11,7 @@ use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::link::{Image, Options};
 use crate::lower::Refused;
 use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, ShownFix, View, symbol_name};
-use crate::syntax::{NodeId, Span, TooLarge};
+use crate::syntax::{self, NodeId, Span, TooLarge};
 
 /// Room for a patch to put larger functions in. `rok build` always links everything, so it would only make each program
 /// 128 KiB larger.
@@ -43,6 +43,7 @@ pub struct Fault {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum What {
     Said(String),
+    Syntax(syntax::Diagnostic),
     /// A mistake in the compiler, not in the program.
     Mistake,
     /// Number `nth` of what type checking says of a definition, whose message takes a search of all names: it is made when it is
@@ -88,6 +89,8 @@ impl Program {
             if view.parse_file(file).is_some_and(|p| p.tree.is_none()) {
                 exit = context.failed(&self.paths[file.0 as usize], &TooLarge);
             }
+            let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
+            context.unkept(tree.map_or(0, |tree| tree.omitted()));
         }
         let faults = faults(view, whole && exit == Exit::Done);
         exit.max(show(view, &self.paths, &faults, context))
@@ -155,13 +158,13 @@ fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
 }
 
 /// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
-/// [`Program::report`]. A syntax error in a comment is only here, not in what the queries say of a definition.
+/// [`Program::report`]. Of a file's syntax errors, those its tree keeps. A syntax error in a comment is only here, not in what the queries say of a definition.
 pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
     let mut found = Vec::new();
     for &file in view.files() {
         let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
         let errors = tree.iter().flat_map(|t| t.diagnostics());
-        found.extend(errors.map(|e| Fault { file, span: e.span, what: What::Said(e.message.into()) }));
+        found.extend(errors.map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
     }
     if whole {
         view.check();
@@ -223,6 +226,7 @@ fn show(view: View<'_>, paths: &[PathBuf], faults: &[Fault], context: &mut Conte
         for fault in &of_file[..context.room(of_file.len())] {
             let diagnostic = match &fault.what {
                 What::Said(message) => sources.of(fault.file).error(fault.span, message),
+                What::Syntax(error) => sources.of(fault.file).syntax(error),
                 What::Mistake => sources.mistake(fault),
                 What::Checked(def, nth) | What::Borrowed(def, nth) => {
                     let types = matches!(fault.what, What::Checked(..));

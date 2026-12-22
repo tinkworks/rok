@@ -147,6 +147,23 @@ under 1% at the median.
 Tried and dropped: joining on every thread instead of the caller's, which took 0.24 to 0.29 ms instead of 0.43 to
 0.50 for arrays of this size, but needs memory filled with zeros first, and so nodes and spans stored as bare numbers.
 
+### After an edit
+
+`Tree::update` makes the tree of a text the tree of the edited text ([../docs/syntax.md](../docs/syntax.md), "One item
+again"), which the benchmark compares with a full parse. The edit is in one function of the same program: the 2nd
+item, the 5,001st or the 10,001st of about 10,500. 2026-12-22, 00:27 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS,
+1-minute load 5.6 to 5.8, rustc 1.100.1, `cargo bench --bench parse`, three runs, medians of 200 updates:
+
+| Edit | Near the start | In the middle | Near the end |
+|---|---|---|---|
+| A digit for another | 49 to 53 µs | 47 to 51 µs | 43 to 50 µs |
+| A digit more: every span after it moves | 145 to 158 µs | 98 to 111 µs | 50 to 59 µs |
+| Two tokens more: tokens and nodes move too | 618 to 678 µs | 344 to 383 µs | 73 to 81 µs |
+
+A full parse took 4.40 to 4.43 ms in the same runs. What is left when nothing moves is mostly comparing the two
+texts, 2.2 MB each, to find the edit. An edit that opens a block comment and doesn't close it still parses the rest
+of the file.
+
 ## Debug
 
 `debug.rs` measures what the debugger's controller (#14, [../docs/debug.md](../docs/debug.md)) adds to a step, without the
@@ -270,20 +287,23 @@ a check of every one of the 10,526 definitions, on 1, 4 and 16 threads: its pars
 asserts first that an edit parses one definition again, then takes 200 edits after 10 to warm up, and 30 cold
 checks after 3.
 
-2026-12-21, 23:29 to 23:32 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.9 to 10.6 (other
-builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs:
+2026-12-22, 02:48 to 02:50 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 9.5 to 11.2 (other
+builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs, in turn
+with the version before, which parsed the whole file again after an edit:
 
 | | 1 thread | 4 threads | 16 threads |
 |---|---|---|---|
-| Edit and check | 5.74 to 6.30 ms | 5.57 to 6.17 ms | 5.81 to 6.17 ms |
-| Of it the check | 0.78 to 0.86 ms | 0.73 to 0.94 ms | 0.71 to 0.90 ms |
-| Cold check: set the text, then every query | 26.7 to 28.1 ms | 15.1 to 15.4 ms | 11.2 to 12.4 ms |
+| Edit and check, before | 6.00 to 6.22 ms | 6.07 to 6.54 ms | 6.22 to 6.57 ms |
+| Edit and check | 1.27 to 1.59 ms | 1.21 to 1.54 ms | 1.18 to 1.57 ms |
+| Of it the check | 0.68 to 0.69 ms | 0.68 to 0.70 ms | 0.66 to 0.69 ms |
+| Cold check: set the text, then every query | 30.5 to 32.2 ms | 17.3 to 18.9 ms | 12.1 to 15.0 ms |
 
-**The 20 ms goal for an edit is met** for the stages that exist, on one thread. Parsing the file takes most of an
-edit (4.2 to 4.4 ms); the one definition's own queries, type check included, take a few microseconds, and the
-rest of the check finds that nothing else changed. An edit starts no thread, so more of them don't help it or cost it.
+**The 20 ms goal for an edit is met** for these stages, on one thread. Bringing the file's tree up to date takes
+0.11 ms of an edit, from 4.4 ms for a full parse; cutting it into items takes 0.56 to 0.70 ms, and the check, which finds that
+nothing else changed, about as much. Both grow with the number of definitions. An edit starts no thread, so more of them
+don't help it or cost it.
 
-With placeholders in place of names and types, and an idler machine (load 4.3 to 6.2, the same day), an edit took
+With placeholders in place of names and types, a full parse after an edit and an idler machine (2026-12-21, load 4.3 to 6.2), an edit took
 5.13 to 5.34 ms and a cold check on one thread 22.4 to 22.6 ms.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
@@ -411,29 +431,62 @@ plain divisions at 2.85.
 ### The quick back end
 
 `quick.rs` times `quick` (#6), from MIR to artifacts: the 9,211 functions of the 100k-line program, 248,697 operations, which become
-2,300,780 bytes of code, 1,825,808 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
+2,374,468 bytes of code, 1,899,496 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
 empty at the start of each of 200 runs; starting the threads is in the time.
 
-2026-12-22, 02:17 to 02:18 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.6 to 7.6 (other builds running),
-rustc 1.100.1, `cargo bench --bench quick` (the release profile), three runs:
+2026-12-22, 05:14 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 16 to 17 (other builds on every core, so more threads
+than four show little), rustc 1.100.1, `cargo bench --bench quick` (the release profile), one run:
 
 | Threads | 1 | 2 | 4 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|
-| Median, ms | 7.2 to 7.5 | 3.9 to 4.0 | 2.1 to 2.3 | 1.3 | 1.2 to 1.3 | 1.1 to 1.2 |
-| Fastest, ms | 7.0 to 7.2 | 3.8 to 3.9 | 2.0 | 1.1 | 1.0 to 1.2 | 1.0 to 1.1 |
+| Median, ms | 6.9 | 3.8 | 2.7 | 2.1 | 1.9 | 3.9 |
+| Fastest, ms | 6.6 | 3.4 | 1.9 | 1.7 | 1.3 | 1.4 |
 
-**The goal of 3 ms for 100k lines is met on four threads, and not on one.** The machine layer alone would take more than a third of the time on one,
-at the speed above. One function alone takes 2.1 to 2.3 µs, with a new store.
+**The goal of 3 ms for 100k lines is met on four threads, and not on one.** One function alone takes 2.0 to 2.2 µs, with a new store.
 
-Then it links and runs programs, the best of ten runs. `fib` and `sieve` are those of `tests/mir` with larger numbers, and the same functions
-in Rust. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only with `-C overflow-checks=on`; rok's release builds won't:
+Then it links and runs programs, the best and the median of ten runs. They are those of `tests/mir` with larger numbers, and the same functions
+in Rust: `bodies` is structs in an array, `collatz` divisions by 2. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only
+with `-C overflow-checks=on`; rok's release builds won't. The same run:
 
 | | quick | `rustc -O0` | `rustc -O3`, with checks | `rustc -O3` |
 |---|---|---|---|---|
-| `fib(35)` | 38 to 39 ms | 58 to 59 ms | 32 to 33 ms | 26 to 27 ms |
-| `sieve(50000000)` | 174 to 184 ms | 554 to 573 ms | 157 to 171 ms | 157 to 166 ms |
+| `fib(35)` | 41 to 44 ms | 63 to 68 ms | 34 to 37 ms | 28 to 30 ms |
+| `sieve(50000000)` | 196 to 222 ms | 612 to 632 ms | 173 to 190 ms | 183 to 200 ms |
+| `bodies`, 200,000 turns | 34 to 35 ms | 156 to 157 ms | 28 ms | 13 to 14 ms |
+| `collatz(1000000)` | 230 to 232 ms | 467 to 475 ms | 182 ms | 116 to 117 ms |
+
+**Checks and addresses that aren't done twice, and no `sdiv` by a power of two (docs/codegen.md), against c8239d6 before them.** Both in one
+program that took them in turn, 300 times to compile and 25 times to run, the same day at 05:10 UTC, 1-minute load 12 to 16, medians:
+
+| | Before | After |
+|---|---|---|
+| Compile the 100k-line program, one thread | 7.66 ms | 6.85 ms |
+| The same, four threads | 2.73 ms | 2.49 ms |
+| Its code, without failed checks | 1,825,808 bytes | 1,899,496 bytes |
+| `fib(35)` | 39.7 ms, 136 bytes | 39.4 ms, 132 bytes |
+| `sieve(50000000)` | 205 ms, 228 bytes | 203 ms, 228 bytes |
+| `bodies` | 55.4 ms, 1,484 bytes | 34.5 ms, 1,092 bytes |
+| `collatz(1000000)` | 372 ms, 148 bytes | 230 ms, 156 bytes |
+
+The 100k-line program's code grew because it divides by 2 and 4 in every function: a remainder takes four instructions instead of three.
 
 Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
+
+### Release builds through Cranelift
+
+`cranelift.rs` links `fib` and `sieve` of `tests/mir`, with the numbers above, through the Cranelift back end (#115,
+[../docs/cranelift.md](../docs/cranelift.md)), with the system's `cc` and a runtime in C, and times them beside the same
+functions in Rust at `-O3`: the fastest and the median of ten runs, after one. It needs x86-64 Linux, rustc and `cc`; elsewhere it says so and exits with 2.
+
+2026-12-22, 04:17 to 04:20 UTC, a cloud VM with 4 vCPUs of an Intel Xeon at 2.20 GHz and 3.8 GiB, Ubuntu 22.04, 1-minute
+load 0.8 to 1.0, rustc 1.100.1, `cargo bench --bench cranelift` (the release profile), three runs:
+
+| | Cranelift, median | `rustc -O3`, median | Ratio of medians |
+|---|---|---|---|
+| `fib(35)` | 119.7 to 121.5 ms | 77.7 to 80.7 ms | 1.51 to 1.54 |
+| `sieve(50000000)` | 764.9 to 895.2 ms | 757.6 to 764.2 ms | 1.00 to 1.18 |
+
+docs/cranelift.md says why `fib` is slower, and what Cranelift costs the build of rok.
 
 ## Levenshtein
 
@@ -633,3 +686,18 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 | Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
 | Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
 | Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |
+
+`rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
+case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).
+
+## Memory and text
+
+`memory/map.rs` times, in Rust, a map that keeps the order of its entries beside `HashMap`, each with SipHash and with a fast keyed
+hash, and what keys that were made to collide cost. `memory/text.rs` times ways to put values into a text, the check for UTF-8,
+cutting, and growing a list by 1.5 and by 2. [docs/memory.md](../docs/memory.md) has the results and what was chosen from them.
+The allocators compared there are in `spike/memory`, a workspace of its own.
+
+```bash
+rustc -C opt-level=3 --edition 2024 -o /tmp/map bench/memory/map.rs && /tmp/map
+rustc -C opt-level=3 --edition 2024 -o /tmp/text bench/memory/text.rs && /tmp/text
+```

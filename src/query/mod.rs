@@ -410,6 +410,32 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         }
     }
 
+    /// Brought up to date in place, or in a copy if someone holds the tree: theirs stays what it was.
+    #[test]
+    fn an_edit_updates_the_files_tree_and_no_one_elses() {
+        let texts = ["fn a() {}\nfn b() { 1 }\n", "fn a() {}\nfn b() { 1 + 2 }\n", "fn a() { /* }\nfn b() { 1 + 2 }\n", "fn b() {}"];
+        for held in [false, true] {
+            let mut db = Db::new();
+            let mut at = None;
+            for text in texts.iter().chain(texts.iter().rev()) {
+                db.set_source("a.rok", (*text).into()).unwrap();
+                let file = db.sync().parse_file(FileId(0)).unwrap();
+                let tree = file.tree.as_ref().unwrap();
+                assert_eq!(**tree, parse(text).unwrap(), "{text:?}");
+                let now = std::sync::Arc::as_ptr(tree);
+                if let Some((before, old)) = at.replace((now, held.then(|| file.clone()))) {
+                    let old: Option<Parsed> = old;
+                    // The last text comes twice in a row, which is no edit.
+                    let same = old.as_ref().is_some_and(|old| *old.text == **text);
+                    assert_eq!(before == now, !held || same, "{text:?}");
+                    if let Some(old) = old {
+                        assert_eq!(**old.tree.as_ref().unwrap(), parse(&old.text).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_edit_in_one_body_runs_only_that_definitions_queries() {
         for threads in [1, 8] {

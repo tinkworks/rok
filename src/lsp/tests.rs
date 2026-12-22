@@ -9,6 +9,7 @@ use super::position::Encoding;
 use super::server::Server;
 use super::wire;
 use crate::cli::json::{Json, parse};
+use crate::syntax::MAX_DIAGNOSTICS;
 use crate::testgen::{PIECES, Rng, damaged, program};
 
 /// A client that keeps what it was told.
@@ -148,9 +149,8 @@ fn a_session_from_start_to_end() {
     assert_eq!(c.told(URI), "- []");
     c.change(URI, 2, &[change((0, 8), (0, 8), "\r\n\"😀\" é ")]);
     let place = range((1, 5), (1, 6));
-    let error = |message: &str| format!(r#"{{"range":{place},"severity":1,"source":"rok","message":"{message}"}}"#);
-    let expected = format!("- [{}]", ["unexpected character", "expected `;`", "expected a statement"].map(error).join(","));
-    assert_eq!(c.told(URI), expected);
+    let error = r#""severity":1,"source":"rok","message":"unexpected character","code":"R0003""#;
+    assert_eq!(c.told(URI), format!(r#"- [{{"range":{place},{error}}}]"#));
     c.tell("textDocument/didClose", &format!(r#"{{"textDocument":{{"uri":"{URI}"}}}}"#));
     assert_eq!(c.told(URI), "- []");
     assert_eq!(c.log, Vec::<String>::new());
@@ -201,6 +201,32 @@ fn a_bad_message_is_an_error_and_the_next_one_is_answered() {
     assert_eq!(c.log, Vec::<String>::new());
     let edit = format!(r#"[{{"range":{},"newText":""}}]"#, range((0, 3), (0, 4)));
     assert_eq!(c.format(URI).unwrap().to_string(), edit);
+}
+
+/// Most editors take the mark away before they send the text. One that doesn't counts it.
+#[test]
+fn a_byte_order_mark_that_the_client_sends_is_counted_as_its_text_has_it() {
+    for (encoding, width) in [(Encoding::Utf8, 3), (Encoding::Utf16, 1)] {
+        let mut c = Client::new(encoding);
+        c.open(URI, "\u{FEFF}fn  f() {}\n");
+        assert_eq!(c.told(URI), "1 []");
+        let mark = format!(r#"{{"range":{},"newText":""}}"#, range((0, 0), (0, width)));
+        let space = format!(r#"{{"range":{},"newText":""}}"#, range((0, width + 3), (0, width + 4)));
+        assert_eq!(c.format(URI).unwrap().to_string(), format!("[{mark},{space}]"));
+        c.change(URI, 2, &[change((0, width + 4), (0, width + 5), "\u{FEFF}")]);
+        assert!(c.told(URI).contains(&range((0, width + 4), (0, 2 * width + 4))), "{}", c.told(URI));
+    }
+}
+
+#[test]
+fn errors_past_the_limit_are_counted() {
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, &"\nfn f() { é }".repeat(MAX_DIAGNOSTICS + 7));
+    c.settle();
+    let told = c.diagnostics[URI].1.as_array().unwrap();
+    let last = told.last().unwrap();
+    assert_eq!((told.len(), last.get("code")), (MAX_DIAGNOSTICS + 1, None));
+    assert_eq!(last.get("message").unwrap().as_str(), Some("7 more not shown: rok keeps only the first 10000 syntax errors of a file"));
 }
 
 #[test]

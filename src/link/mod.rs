@@ -1,9 +1,10 @@
 //! rok's own linker (#7): artifacts in, a signed executable out, without the system linker, and one
-//! function patched into an existing executable. `macho` is the only writer so far; `aarch64` fills in
-//! addresses and knows no file format. See docs/link.md.
+//! function patched into an existing executable. `macho` writes arm64 macOS and `elf` x86-64 and arm64
+//! Linux; `aarch64` fills in addresses and knows no file format. See docs/link.md.
 
 mod aarch64;
 mod bytes;
+pub mod elf;
 mod entitlements;
 mod file;
 mod libraries;
