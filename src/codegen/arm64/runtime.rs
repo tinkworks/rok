@@ -29,6 +29,7 @@ pub enum Rt {
     PanicBounds,
     PanicOverflow,
     PanicDivide,
+    PanicDivideOverflow,
     PanicShift,
     PanicConvert,
     PanicMemory,
@@ -44,7 +45,7 @@ pub enum Rt {
 }
 
 impl Rt {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Start,
         Self::PrintI64,
         Self::Print,
@@ -52,6 +53,7 @@ impl Rt {
         Self::PanicBounds,
         Self::PanicOverflow,
         Self::PanicDivide,
+        Self::PanicDivideOverflow,
         Self::PanicShift,
         Self::PanicConvert,
         Self::PanicMemory,
@@ -71,6 +73,7 @@ impl Rt {
             Self::PanicBounds => "rok.rt.panic.bounds",
             Self::PanicOverflow => "rok.rt.panic.overflow",
             Self::PanicDivide => "rok.rt.panic.divide",
+            Self::PanicDivideOverflow => "rok.rt.panic.divide_overflow",
             Self::PanicShift => "rok.rt.panic.shift",
             Self::PanicConvert => "rok.rt.panic.convert",
             Self::PanicMemory => "rok.rt.panic.memory",
@@ -132,6 +135,7 @@ pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<A
                 Rt::PanicBounds => a.function(store, symbol, |a, _| panic_with(a, "index out of bounds")),
                 Rt::PanicOverflow => a.function(store, symbol, |a, _| panic_with(a, "integer overflow")),
                 Rt::PanicDivide => a.function(store, symbol, |a, _| panic_with(a, "division by zero")),
+                Rt::PanicDivideOverflow => a.function(store, symbol, |a, _| panic_with(a, "smallest number divided by -1")),
                 Rt::PanicShift => a.function(store, symbol, |a, _| panic_with(a, "shift by too many bits")),
                 Rt::PanicConvert => a.function(store, symbol, |a, _| panic_with(a, "number doesn't fit the type it is converted to")),
                 Rt::PanicMemory => a.function(store, symbol, |a, _| panic_with(a, "no memory for an array this large")),

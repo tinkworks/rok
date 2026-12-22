@@ -27,6 +27,7 @@ fn said(why: Why) -> &'static str {
     match why {
         Why::Overflow => "integer overflow",
         Why::DivideByZero => "division by zero",
+        Why::DivideOverflow => "smallest number divided by -1",
         Why::Shift => "shift by too many bits",
         Why::Conversion => "number doesn't fit the type it is converted to",
         Why::Bounds { .. } => "index out of bounds",
@@ -153,6 +154,42 @@ fn len_and_copy_do_the_same_in_the_emulator() {
         let expected = Ended { output: output.into(), errors: Vec::new(), how: How::Exit(0) };
         assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
     }
+}
+
+/// The smallest number of each signed width divided by -1: checked, it stops with a reason of its own, not as an
+/// overflow, both when the -1 is an argument and when it is written in the operation; wrapping, it gives the bits.
+#[test]
+fn the_smallest_number_divided_by_minus_one_stops_in_the_emulator() {
+    let mut stops = 0;
+    for bits in [8, 16, 32, 64] {
+        let least = -(1i128 << (bits - 1));
+        for (how, op, right) in ["checked", "wrapping"]
+            .into_iter()
+            .flat_map(|how| ["div", "rem"].map(|op| (how, op)))
+            .flat_map(|(how, op)| [(how, op, "_1".to_owned()), (how, op, format!("-1i{bits}"))])
+        {
+            let (widen, result) = if bits < 64 { ("%1 = wrapping_convert %0 to i64\n", "%1") } else { ("", "%0") };
+            let text = format!(
+                "fn f(_0: i{bits}, _1: i{bits}) -> i64 {{\n%0 = {how}_{op} _0, {right} @5\n{widen}return {result}\n}}\n\
+                 fn main() {{\n%0 = call f({least}i{bits}, -1i{bits}) @3\nprint_i64 %0\nreturn\n}}\n"
+            );
+            let p = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            let ended = interpreted(&p).unwrap();
+            let expected = if how == "checked" {
+                stops += 1;
+                Ended { output: Vec::new(), errors: b"panic: smallest number divided by -1 at node 5 of f\n".to_vec(), how: How::Trap(1) }
+            } else {
+                let wrapped = if op == "div" { least } else { 0 };
+                Ended { output: format!("{wrapped}\n").into(), errors: Vec::new(), how: How::Exit(0) }
+            };
+            assert_eq!((&ended, &emulated(&built(&p))), (&expected, &expected), "{text}");
+        }
+    }
+    assert_eq!(stops, 16);
+    // An overflow still says so.
+    let p = parse("fn main() {\n%0 = checked_add 9223372036854775807i64, 1i64 @4\ndiscard %0\nreturn\n}\n").unwrap();
+    let expected = Ended { output: Vec::new(), errors: b"panic: integer overflow at node 4 of main\n".to_vec(), how: How::Trap(1) };
+    assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
 }
 
 #[test]
