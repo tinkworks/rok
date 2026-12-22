@@ -94,7 +94,9 @@ impl Cache {
     /// another user could read or change what is in it. A sweep keeps all packs together under `cap` bytes.
     pub fn open(root: &Path, compiler: Compiler, cap: u64) -> Result<Self, Refused> {
         let all = private::prepare(root, VERSION)?;
-        let limits = Limits { cap, small: 64 << 10, pack: 64 << 20, pending: 16 << 20, held: 64 };
+        // Half the largest file the process may write leaves room for a pack's index, which grows with its rows.
+        let pack = (64 << 20).min(files::largest_file() / 2);
+        let limits = Limits { cap, small: 64 << 10, pack, pending: 16 << 20, held: 64 };
         let disk = Disk { root: root.into(), all: all.clone() };
         Ok(Self::with(Arc::new(disk), all, compiler, limits))
     }
@@ -238,6 +240,11 @@ impl Cache {
 
     /// Writes a file under another name and renames it, so that nobody sees half of one.
     fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        // Beyond it the system would end the process (SIGXFSZ), not fail the write. The limit may be lower than when the
+        // cache was opened. Refused before a temporary name is tried: one that is there is another process's.
+        if size(bytes) > files::largest_file() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let write = || {
             // Not only this process's names: another container may have the same process number.
             let mut names = (0..100u32).map(|n| self.dir.join(pack::temporary_name(std::process::id(), n)));
