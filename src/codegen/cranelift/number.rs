@@ -84,7 +84,8 @@ impl Emit<'_, '_, '_> {
             BinOp::Shl => ins.ishl(a, b),
             BinOp::Shr if int.signed => ins.sshr(a, b),
             BinOp::Shr => ins.ushr(a, b),
-            BinOp::Div | BinOp::Rem => return Words::One(self.divide(op, overflow, int, a, b)),
+            // The release rule keeps them checked: the smallest number by -1 stops in every build.
+            BinOp::Div | BinOp::Rem => return Words::One(self.divide(op, op.in_release(overflow), int, a, b)),
         };
         Words::One(v)
     }
@@ -99,7 +100,7 @@ impl Emit<'_, '_, '_> {
         if overflow == Overflow::Stops {
             let least = self.is(IntCC::Equal, a, int.least());
             let both = self.b.ins().band(least, minus_one);
-            self.stop_if(both, Fail::Overflow);
+            self.stop_if(both, Fail::DivideOverflow);
             return if op == BinOp::Div { self.b.ins().sdiv(a, b) } else { self.b.ins().srem(a, b) };
         }
         // Wrapping: by -1 is the negation, and the remainder 0. The divisor becomes 1 there, so the instruction can't trap.

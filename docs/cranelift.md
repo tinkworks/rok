@@ -71,9 +71,9 @@ This is the back end of release builds, so it follows the owner's rules for them
 - **Overflow wraps:** `checked_` and `wrapping_` `add`, `sub`, `mul` and `neg` are the same instruction.
 - **A shift takes its count modulo the type's width**, which is what Cranelift's shifts do, for a count of any type.
 - **What has no answer stops in every build:** dividing by zero (both forms), the smallest number divided by -1 in the
-  `checked_` form (`div` and `rem`), `bounds`, and `checked_convert`. In the `wrapping_` form, the smallest number by -1
-  gives itself and a remainder of 0, and the divisor is made 1 there so that the instruction can't trap. docs/mir.md
-  still says that this division wraps in a release build; the owner's rule is that it stops.
+  `checked_` form (`div` and `rem`), with a reason of its own, `bounds`, and `checked_convert`. `BinOp::in_release`
+  says which operations stay checked, and this back end asks it. In the `wrapping_` form, the smallest number by -1
+  gives itself and a remainder of 0, and the divisor is made 1 there so that the instruction can't trap.
 - `alloc_array` stops for a length below 0 or one whose bytes don't fit in an `i64`, and when the runtime has no
   memory.
 - No float operation exists in MIR yet. When one does, Cranelift keeps its order: it doesn't reassociate floats.
@@ -85,7 +85,7 @@ A check that fails branches to a cold block after the function, one for each kin
 
 ### The runtime
 
-It calls `rok.rt.print`, `rok.rt.print_i64`, `rok.rt.alloc_array` and the six `rok.rt.panic.*`, with the arguments
+It calls `rok.rt.print`, `rok.rt.print_i64`, `rok.rt.alloc_array` and five of the `rok.rt.panic.*`: `bounds`, `divide`, `divide_overflow`, `convert` and `memory`. With the arguments
 of [codegen.md](codegen.md#the-runtime) in the System V registers. **There is no x86-64 runtime in rok yet:** the
 tests and the benchmark link one written in C (`tests/cranelift/harness.rs`).
 
@@ -184,4 +184,3 @@ matter. It isn't added here, because nothing in `rok` uses the back end yet and 
   rok's linker writes ELF with an x86-64 runtime.
 - arm64: Cranelift writes it too, so macOS can have release builds; `RelocKind` already has arm64's kinds.
 - Inlining small functions, and a loop's invariant length hoisted out of its `bounds`: Cranelift does neither.
-- Its own stop reason for the smallest number divided by -1, when the MIR has one.

@@ -64,6 +64,7 @@ static void panic(const char *why, const uint8_t *name, int64_t node) {
 PANIC(bounds, "index out of bounds")
 PANIC(overflow, "integer overflow")
 PANIC(divide, "division by zero")
+PANIC(divide_overflow, "smallest number divided by -1")
 PANIC(shift, "shift by too many bits")
 PANIC(convert, "number doesn't fit the type it is converted to")
 PANIC(memory, "no memory for an array this large")
@@ -74,6 +75,7 @@ fn said(why: Why) -> &'static str {
     match why {
         Why::Overflow => "integer overflow",
         Why::DivideByZero => "division by zero",
+        Why::DivideOverflow => "smallest number divided by -1",
         Why::Shift => "shift by too many bits",
         Why::Conversion => "number doesn't fit the type it is converted to",
         Why::Bounds { .. } => "index out of bounds",

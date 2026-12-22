@@ -101,8 +101,9 @@ struct Pending {
 /// A failed check: the runtime's function that says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Fail {
-    Overflow,
     Divide,
+    /// The smallest number divided by -1.
+    DivideOverflow,
     Bounds,
     Convert,
     Memory,
@@ -111,8 +112,8 @@ pub(super) enum Fail {
 impl Fail {
     fn rt(self) -> Rt {
         match self {
-            Fail::Overflow => Rt::PanicOverflow,
             Fail::Divide => Rt::PanicDivide,
+            Fail::DivideOverflow => Rt::PanicDivideOverflow,
             Fail::Bounds => Rt::PanicBounds,
             Fail::Convert => Rt::PanicConvert,
             Fail::Memory => Rt::PanicMemory,
