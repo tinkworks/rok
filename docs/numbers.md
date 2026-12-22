@@ -19,7 +19,8 @@ Each rule below is marked:
 | dividing by zero, with `/` or `%` | stops | stops | owner |
 | `i64::MIN / -1`, and so for each signed type | stops | stops | owner |
 | `i64::MIN % -1` | stops | stops | ours: as `/` |
-| a shift by a negative amount, or by the type's width or more | stops | uses the count's low bits | owner; the release build's rule is ours |
+| a shift by the type's width or more | stops | uses the count's low bits | owner; the release build's rule is ours |
+| a shift by a negative amount | stops | uses the count's low bits | ours: as too wide a shift |
 
 - **Owner:** `+%` wraps in every build. Which other operators have such a form is **open**; recommended: `+%`, `-%`,
   `*%`, and no more until a program needs one.
@@ -73,13 +74,14 @@ end is tested against.
    as many, until one is left: the block's sum.
 4. **Blocks in pairs.** The first block's sum is added to the second's, the third's to the fourth's, and so on. One
    left over moves up as it is. This repeats until one is left.
-5. **The end.** 0.0 is added, and for `f16` and `bf16` the result is rounded to that type.
+5. **The end.** For `f16` and `bf16` the result is rounded to that type. Then, for every type, 0.0 is added to it.
 
 What follows from it:
 
 - **The rest** needs no rule of its own. A last group shorter than W goes into the first running sums. The others stay
   zero, so a vector loop can fill it up with zeros.
-- **-0.0 is never the answer,** because of the last step: for no elements, or only `-0.0`, it is `0.0`. As
+- **-0.0 is never the answer,** because of the last step: for no elements, or only `-0.0`, it is `0.0`, and so
+  it is for a negative `dot` that rounds to zero in `f16` or `bf16`. As
   `x + 0.0` is `x` for all other numbers, no zero's sign on the way can matter, so a back end may start from either
   zero and skip the running sums that a short list never fills.
 - **NaN:** if an element or a product is one, or if both infinities meet, the answer is NaN; which one is not

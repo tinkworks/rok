@@ -538,6 +538,8 @@ fn sums_of_zeros_infinities_and_nans() {
         // Far past where a running sum of ones in `bf16` stops.
         assert_eq!(t.sum(&vec![one; 5_000]), t.from_int(5_000));
     }
+    // The negative product is a number in `f32` and rounds to zero in the small type.
+    assert_eq!((F16.dot(&[0x0001], &[0x8001]), Bf16.dot(&[0x1c80], &[0x9c80])), (Some(0), Some(0)));
     // With few elements the first and third meet before the second.
     assert_eq!(F64.sum(&[1e16, 1.0, -1e16].map(f64::to_bits)), 1f64.to_bits());
     // Two ones are lost one at a time in 1e16's running sum. A block after it adds them to each other first.

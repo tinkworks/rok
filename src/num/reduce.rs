@@ -51,8 +51,8 @@ impl FloatType {
         while sums.len() > 1 {
             sums = sums.chunks(2).map(|pair| pair.iter().copied().reduce(add).unwrap_or(0)).collect();
         }
-        // Makes -0.0 into 0.0, so no zero's sign on the way can matter.
-        let sum = add(sums.first().copied().unwrap_or(0), 0);
-        wide.to_float(sum, self)
+        // Last, because rounding can give -0.0 too: 0.0 is added, so that no zero's sign on the way can matter.
+        let sum = wide.to_float(sums.first().copied().unwrap_or(0), self);
+        self.binary(FloatOp::Add, sum, 0)
     }
 }
