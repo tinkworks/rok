@@ -365,6 +365,11 @@ These are from before borrow checking ([../docs/borrow.md](../docs/borrow.md)), 
   one thread, and 7.8 to 8.2 ms with numbers in their place.
 - **Many references in one function**, all needed to its end: 100 take 31 µs, 1,000 1.0 ms and 4,000 16 ms, since each access
   looks at all of them. 30,000 that come one after the other take 5.5 ms.
+- **Arguments that read what the call changes** (docs/borrow.md, "What arguments may do"). Before and after they were allowed, eight runs of
+  each in turn, one thread, medians, 2026-12-22, load 10 to 14: the program as it is takes 6.81 and 6.80 ms. If all of its 9,211 calls have a `&mut` that waits
+  while a later argument uses another reference, it is 8.64 and 9.12 ms: 5.1% more, 50 ns a call. Reading through it in the call,
+  `f(b, b[0] / 2)`, takes 7.56 ms, and the two lines needed before 7.35 ms. The first is measured by `cargo bench --bench check`, as is the
+  reading; the others need the compiler from before, or were a program changed for this.
 - **References passed round in a loop**, each to the next, are the worst found: 100 take 7.5 ms and 300 154 ms. 600 are refused
   (`R0309`) after 0.57 s; before there was a limit they took two minutes.
 
