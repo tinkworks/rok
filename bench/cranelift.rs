@@ -40,8 +40,13 @@ fn main() { println!(\"{}\", sieve(std::hint::black_box(50_000_000))); }";
 
 const HELLO: &str = "fn main() { println!(\"Hello, world!\"); }";
 
-/// What `rok build` of the 100,000 lines starts with, as bench/build.rs has it.
-const MAIN: &str = "fn main() {\n    let mut b = [1, 2, 3, 4];\n    print_i64(f0(5, &mut b));\n}\n";
+/// The last function of the 100,000 lines, which calls the one before it, and so on: so every function is reached, and
+/// rustc can't leave any out.
+fn last(program: &str) -> String {
+    let at = program.rfind("fn f").unwrap() + 3;
+    let len = program[at + 1..].find('(').unwrap() + 1;
+    program[at..at + len].to_string()
+}
 
 /// The fastest and the median of `runs` runs, after one, and what the first printed.
 fn timed(runs: usize, mut command: impl FnMut() -> Command) -> (Duration, Duration, String) {
@@ -60,10 +65,11 @@ fn timed(runs: usize, mut command: impl FnMut() -> Command) -> (Duration, Durati
     (times[0], times[runs / 2], String::from_utf8(first.stdout).unwrap())
 }
 
-/// rustc at `-O3`, which wraps on overflow as a release build of rok does.
+/// rustc at `-O3`, which wraps on overflow as a release build of rok does. The chain of 9,000 calls of the 100,000 lines
+/// overflows its stack of 8 MiB (rustc 1.100.1 ends by `SIGSEGV`), so it gets 1 GiB.
 fn rustc(source: &Path, out: &Path) -> Command {
     let mut c = Command::new("rustc");
-    c.args(["--edition=2024", "-C", "opt-level=3", "-o"]).args([out, source]);
+    c.args(["--edition=2024", "-C", "opt-level=3", "-o"]).args([out, source]).env("RUST_MIN_STACK", (1u64 << 30).to_string());
     c
 }
 
@@ -84,12 +90,15 @@ fn main() {
     for name in ["hello", "fib", "sieve"] {
         fs::copy(fixtures.join(format!("{name}.rok")), dir.join(format!("{name}.rok"))).unwrap();
     }
-    fs::write(dir.join("large.rok"), program::program()).unwrap();
-    fs::write(dir.join("main.rok"), MAIN).unwrap();
+    let large = program::program();
+    let last = last(&large);
+    fs::write(dir.join("large.rok"), &large).unwrap();
+    fs::write(dir.join("main.rok"), format!("fn main() {{\n    let mut b = [1, 2, 3, 4];\n    print_i64({last}(5, &mut b));\n}}\n"))
+        .unwrap();
     // The same in Rust: an index is a `usize` there.
     let rust = format!(
-        "#![allow(dead_code)]\n{}\nfn main() {{ let mut b = [1i64, 2, 3, 4]; println!(\"{{}}\", f0(5, &mut b)); }}\n",
-        program::program().replace("b[x % 4]", "b[(x % 4) as usize]")
+        "#![allow(dead_code)]\n{}\nfn main() {{ let mut b = [1i64, 2, 3, 4]; println!(\"{{}}\", {last}(5, &mut b)); }}\n",
+        large.replace("b[x % 4]", "b[(x % 4) as usize]")
     );
     for (name, source) in [("fib", FIB), ("sieve", SIEVE), ("hello", HELLO), ("large", rust.as_str())] {
         fs::write(dir.join(format!("{name}.rs")), source).unwrap();
@@ -99,7 +108,7 @@ fn main() {
     println!("| Program | rok --release: fastest | median | rustc -O3: fastest | median | rok / rustc, medians |");
     println!("|---|---|---|---|---|---|");
     for (what, name) in [("fib(35)", "fib"), ("sieve(50000000)", "sieve")] {
-        assert!(rok(&dir, &[&format!("{name}.rok")]).status().unwrap().success());
+        assert!(rok(&dir, &[&format!("{name}.rok")]).output().unwrap().status.success());
         let ours = dir.join("build").join(name);
         let theirs = dir.join(format!("{name}-rustc-O3"));
         assert!(rustc(&dir.join(format!("{name}.rs")), &theirs).status().unwrap().success());
