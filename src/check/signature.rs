@@ -1,7 +1,7 @@
 //! What a definition's users see of it: the types of a function's parameters and result, or of a struct's
 //! fields. Also how a written type becomes a [`Ty`], in signatures and bodies alike.
 
-use super::ast::{Ast, is_type};
+use super::ast::{Ast, NO_NAME, is_type};
 use super::code::{Code, Diagnostic, Place};
 use super::types::{BUILTIN_TYPES, Space, Ty, TypeKind, Types, builtin_type};
 use super::{Env, literal};
@@ -162,6 +162,9 @@ pub(super) fn unknown_type(node: NodeId, name: &str) -> Diagnostic {
         let has = BUILTIN_TYPES.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ");
         return Diagnostic::new(Code::UnknownType, at, format!("there is no type `{name}` yet: the built-in types are {has}"));
     }
+    if name == NO_NAME {
+        return Diagnostic::new(Code::NoName, at, "`_` isn't a type: write the type, or leave it out if this is a `let`".into());
+    }
     Diagnostic::new(Code::UnknownType, at, format!("unknown type `{name}`")).unknown(Namespace::Type, name, None)
 }
 
@@ -171,7 +174,7 @@ pub(crate) fn signature<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, wrong: &mut Ve
     let before = wrong.len();
     let mut unknown: Vec<(NodeId, &str)> = Vec::new();
     let mut named = |node, name: &'a str| {
-        let def = env.lookup(Namespace::Type, name);
+        let def = if name == NO_NAME { None } else { env.lookup(Namespace::Type, name) };
         if def.is_none() && !unknown.iter().any(|u| u.1 == name) {
             unknown.push((node, name));
         }
