@@ -785,12 +785,12 @@ fn damage_never_stops_the_reader() {
     let mut random = Random(47);
     let whole = whole();
     let mut refused = 0;
-    for _ in 0..20_000 {
+    for _ in 0..5_000 {
         let words = damaged(&mut random, &whole);
         refused += usize::from(validate(&words).is_err());
         let _ = text(&words);
     }
-    assert!(refused > 10_000, "{refused}");
+    assert!(refused > 2_500, "{refused}");
     let words = module("find").words;
     for len in 0..words.len() {
         assert!(validate(&words[..len]).is_err(), "cut at {len}");

@@ -147,7 +147,8 @@ row says where it stands:
 
 What happens is in gpu.md's rules 16 to 19. The owner's part of it, of 2026-12-21 and 2026-12-22: a dev build
 checks everything the CPU does. A release build checks positions, and the program stops and names the line when it next waits; overflow
-wraps; dividing by zero and conversions aren't checked, "for maximum throughput". Which numbers come out instead is our choice, made there.
+wraps; dividing by zero and conversions aren't checked, "for maximum throughput". Which numbers come out instead is our choice, made there. gpu.md doesn't
+name an int that doesn't fit another int type yet; the nearest one is this page's proposal.
 
 **Unchecked mustn't mean undefined.** In SPIR-V one undefined operation makes the whole run undefined, and each of these
 is undefined, or not what rok says, if it is written as one instruction. So a back end writes, in both builds:
