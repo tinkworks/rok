@@ -13,7 +13,9 @@ the current stable version (read on 2026-12-21; 3.19 is under development), over
 | Syntax errors, in every `.rok` file of the workspace | `textDocument/publishDiagnostics` |
 | Format a file, as `rok fmt` does | `textDocument/formatting` |
 
-Types, hover, definitions and rename need the type checker (#5).
+**The server shows syntax errors only, and `rok check` shows more:** names, types and, soon, borrow checking. So a file
+that looks clean in an editor can still fail `rok check`. Those errors come to the server next (#27), and then hover,
+definitions and rename.
 
 ## Threads and edits
 
@@ -88,7 +90,7 @@ A message has at most 1 GiB. The client's process isn't watched (`processId`): w
    gets a `Document`: the `View`, the file, its text and lines, and the client's encoding.
 2. Add it to `FEATURES` in `src/lsp/features.rs`. `initialize` offers it from there.
 
-Another source of diagnostics is a function in `CHECKS`. Until types exist an edit changes the diagnostics of its own
+Another source of diagnostics is a function in `CHECKS`. Until the server shows names and types, an edit changes the diagnostics of its own
 file only. The type checker's can change in others, so then `Workspace::news` has to look at every file, and send
 those that differ.
 
