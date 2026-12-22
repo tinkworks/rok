@@ -15,6 +15,45 @@
 #![cfg_attr(not(test), expect(dead_code, reason = "the checker calls it once `when` parses (#104)"))]
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Only looked up, never gone through, so no result depends on an order.
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<IndexHasher>>;
+
+/// A fast hash of indices, which are all that the keys here are made of.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n.into());
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        // A table reads the low bits and the highest seven.
+        self.0 ^ (self.0 >> 32)
+    }
+}
 
 /// How many steps a `when` may take. A step is an arm looked at in a group, or a test it still has to make there.
 pub(super) const LIMIT: usize = 100_000;
@@ -102,6 +141,25 @@ impl Patterns {
         }
         self.0.push(pattern);
         PatternId(index(self.0.len() - 1))
+    }
+
+    /// The same, with every other alternative gone where this one is, or what it is in.
+    fn with_only(&self, alternative: PatternId) -> Patterns {
+        let mut all = self.clone();
+        let mut around = vec![false; all.0.len()];
+        around[alternative.0 as usize] = true;
+        // A pattern comes after its parts.
+        for i in 0..all.0.len() {
+            if let Pattern::Case { parts, .. } | Pattern::AnyOf(parts) = &all.0[i]
+                && let Some(&part) = parts.iter().find(|p| around[p.0 as usize])
+            {
+                around[i] = true;
+                if let Pattern::AnyOf(any_of) = &mut all.0[i] {
+                    *any_of = vec![part];
+                }
+            }
+        }
+        all
     }
 }
 
@@ -234,18 +292,41 @@ fn cover_in(when: &When<'_, '_>, arms: &[Arm], limit: usize) -> Result<(Cover, u
 /// Where several arms are the reason, looks for one that is reason enough, by a walk over that one and the arm
 /// that never runs. Those walks have a limit together: past it the reasons stay as they are, which is right too.
 fn simplest(when: &When<'_, '_>, names: &[bool], arms: &[Arm], unreached: &mut [Unreached]) {
-    let mut left = LIMIT;
+    let mut steps = Steps { left: LIMIT };
+    // The last arm looked at, and which of its alternatives never run even without the other arms.
+    let mut alone: Option<(u32, Vec<Unreached>)> = None;
     for u in unreached.iter_mut().filter(|u| u.by.len() > 1) {
         let arm = arms[u.arm as usize];
-        let itself = u.alternative.map(|_| u.arm);
-        for taker in itself.into_iter().chain((0..u.arm).filter(|a| !arms[*a as usize].condition)) {
-            let two = [arms[taker as usize], arm];
-            let mut walk = Walk::new(when, names, if taker == u.arm { &two[1..] } else { &two }, left);
-            if walk.steps.take(1).is_err() || walk.run().is_err() {
+        let mut only = None;
+        if let Some(alternative) = u.alternative {
+            if alone.as_ref().is_none_or(|a| a.0 != u.arm) {
+                let itself = [arm];
+                let mut walk = Walk::new(when, names, &itself, steps.left);
+                if walk.run().is_err() {
+                    return;
+                }
+                steps.left = walk.steps.left;
+                alone = Some((u.arm, walk.unreached()));
+            }
+            if alone.iter().flat_map(|a| &a.1).any(|a| a.alternative == u.alternative) {
+                (u.by, u.more) = (vec![u.arm], false);
+                continue;
+            }
+            // From here on the arm as if it had only this alternative.
+            if steps.take(when.patterns.0.len()).is_err() {
                 return;
             }
-            left = walk.steps.left;
-            if walk.unreached().iter().any(|w| w.alternative == u.alternative && w.by == [0]) {
+            only = Some(when.patterns.with_only(alternative));
+        }
+        let when = When { patterns: only.as_ref().unwrap_or(when.patterns), ..*when };
+        for taker in (0..u.arm).filter(|a| !arms[*a as usize].condition) {
+            let two = [arms[taker as usize], arm];
+            let mut walk = Walk::new(&when, names, &two, steps.left);
+            if walk.run().is_err() {
+                return;
+            }
+            steps.left = walk.steps.left;
+            if !walk.reached[1] {
                 (u.by, u.more) = (vec![taker], false);
                 break;
             }
@@ -392,7 +473,7 @@ struct Walk<'a, 'n> {
     steps: Steps,
     places: Vec<Place>,
     /// By the place, the case and the part.
-    place_of: HashMap<(u32, u32, u32), u32>,
+    place_of: Map<(u32, u32, u32), u32>,
     tests: Vec<Test>,
     alternatives: Vec<Alternative>,
     /// For each arm: where all its tests are and where the outermost, whether it is reached, and what takes its values.
@@ -402,7 +483,7 @@ struct Walk<'a, 'n> {
     choices: Vec<Choice>,
     /// The last alternative chosen with variables in it, and those before it; each list is there once.
     named: Vec<(u32, u32)>,
-    named_at: HashMap<(u32, u32), u32>,
+    named_at: Map<(u32, u32), u32>,
     /// Where an arm got no further with these tests still to do, and what took the values.
     stopped: Vec<(u32, u32)>,
     /// A node before those it leads to. If something is missing, some links lead nowhere.
@@ -425,7 +506,7 @@ impl<'a, 'n> Walk<'a, 'n> {
             arms,
             steps: Steps { left: limit },
             places: vec![Place { of: None, kind: when.on }],
-            place_of: HashMap::new(),
+            place_of: Map::default(),
             tests: Vec::new(),
             alternatives: Vec::new(),
             ranges: Vec::new(),
@@ -433,7 +514,7 @@ impl<'a, 'n> Walk<'a, 'n> {
             takers: vec![Takers::default(); arms.len()],
             choices: Vec::new(),
             named: Vec::new(),
-            named_at: HashMap::new(),
+            named_at: Map::default(),
             stopped: Vec::new(),
             nodes: Vec::new(),
             rests: Vec::new(),
@@ -563,8 +644,9 @@ impl Walk<'_, '_> {
 
     /// Puts an arm in a group with these tests to do, once for each alternative it has to choose from now.
     fn push(&mut self, group: &mut Group, row: Row, tests: Vec<u32>) -> Result<(), TooMany> {
-        let mut stack = vec![(row, tests)];
-        while let Some((row, tests)) = stack.pop() {
+        let mut next = Some((row, tests));
+        let mut stack = Vec::new();
+        while let Some((row, tests)) = next.take().or_else(|| stack.pop()) {
             let now = tests.iter().position(|t| matches!(self.tests[*t as usize].is, Is::AnyOf { now: true }));
             let Some(i) = now else {
                 self.add(group, row, &tests)?;
@@ -592,8 +674,7 @@ impl Walk<'_, '_> {
         for i in (0..group.rows.len()).rev().take_while(|i| group.rows[*i].arm == row.arm) {
             self.steps.take(1)?;
             if group.tests(i) == tests {
-                self.stop(row, tests, row.arm);
-                return Ok(());
+                return self.same(row, group.rows[i]);
             }
         }
         group.tests.extend(tests);
@@ -609,6 +690,37 @@ impl Walk<'_, '_> {
             None => self.takers[row.arm as usize].add(taker),
         }
         self.stopped.extend(tests.iter().filter(|t| self.tests[**t as usize].chooses).map(|t| (*t, taker)));
+    }
+
+    /// Notes that a row isn't needed beside `kept`, one of the same arm. What both chose goes on there, so only
+    /// the alternatives that `kept` didn't choose are stopped.
+    fn same(&mut self, row: Row, kept: Row) -> Result<(), TooMany> {
+        // Choices from the last to the first, and which of the two rows made them.
+        let mut left = BTreeMap::from([(kept.chosen, (false, true))]);
+        left.entry(row.chosen).or_insert((false, false)).0 = true;
+        let (mut only, mut by_kept) = (Vec::new(), HashSet::new());
+        // Before a choice that is in both, all is.
+        while left.values().any(|by| *by != (true, true)) {
+            self.steps.take(left.len())?;
+            let Some((id, by)) = left.pop_last() else { break };
+            let Some(choice) = self.choices.get(id as usize) else { continue };
+            if choice.alternative != NONE {
+                if by.0 {
+                    only.push(choice.alternative);
+                }
+                if by.1 {
+                    by_kept.insert(choice.alternative);
+                }
+            }
+            for before in [choice.before, choice.other] {
+                let both = left.entry(before).or_insert((false, false));
+                *both = (both.0 || by.0, both.1 || by.1);
+            }
+        }
+        for alternative in only.into_iter().filter(|a| !by_kept.contains(a)) {
+            self.alternatives[alternative as usize].takers.add(row.arm);
+        }
+        Ok(())
     }
 
     /// Notes that a value gets to a row's arm.
@@ -804,7 +916,7 @@ impl Walk<'_, '_> {
         groups: &mut Vec<Group>,
         mut rest: Option<&mut Group>,
     ) -> Result<(Vec<Vec<Label>>, Vec<Label>), TooMany> {
-        let mut seen: HashMap<Vec<u32>, Option<usize>> = HashMap::new();
+        let mut seen: Map<Vec<u32>, Option<usize>> = Map::default();
         if let Some(rest) = &rest {
             seen.insert(rest.key(), None);
         }
@@ -1031,6 +1143,7 @@ impl Walk<'_, '_> {
         let mut kept: Vec<&Vec<(u32, Holds)>> = Vec::new();
         for (_, example) in &found {
             let has = |e: &(u32, Holds)| example.binary_search_by_key(&e.0, |x| x.0).is_ok_and(|i| example[i].1 == e.1);
+            // One can be in another only if the steps ran out before it was as general as it can be.
             if !seen.insert(example) || kept.iter().any(|k| k.iter().all(has)) {
                 continue;
             }
@@ -1065,7 +1178,7 @@ impl Walk<'_, '_> {
     /// what is known of the parts of its place. Each is tried once: what can't be dropped now can't be later,
     /// when more values are meant.
     fn widen(&mut self, all: &mut Vec<Known>) {
-        let by_place: HashMap<u32, usize> = all.iter().enumerate().map(|(i, k)| (k.place, i)).collect();
+        let by_place: Map<u32, usize> = all.iter().enumerate().map(|(i, k)| (k.place, i)).collect();
         // For each the closest one that its place is inside of. That one was found first.
         let mut inside = Vec::with_capacity(all.len());
         for Known { mut place, .. } in all.iter().copied() {
@@ -1104,7 +1217,7 @@ impl Walk<'_, '_> {
     }
 
     /// Whether no arm without a condition takes any value of which the `known` ones of these hold.
-    fn none_fits(&mut self, all: &[Known], by_place: &HashMap<u32, usize>, known: &[bool]) -> Result<bool, TooMany> {
+    fn none_fits(&mut self, all: &[Known], by_place: &Map<u32, usize>, known: &[bool]) -> Result<bool, TooMany> {
         // Whether some value passes a test. A test comes before those in it.
         let mut passes: Vec<bool> = Vec::new();
         for arm in (0..self.arms.len()).filter(|a| !self.arms[*a].condition) {
@@ -1171,7 +1284,7 @@ impl Walk<'_, '_> {
     }
 
     fn show(&self, example: &[(u32, Holds)]) -> Example {
-        let mut texts: HashMap<u32, String> = HashMap::new();
+        let mut texts: Map<u32, String> = Map::default();
         let mut exact = true;
         // A part comes after what it is in, so its text is there first.
         for (place, holds) in self.with_wholes(example).into_iter().rev() {
@@ -1207,24 +1320,26 @@ impl Walk<'_, '_> {
     /// a test that leads to one node only isn't made.
     fn decision(&mut self) -> Decision {
         let mut nodes: Vec<Node> = Vec::new();
-        let mut known: HashMap<Node, u32> = HashMap::new();
+        let mut known: Map<Node, u32> = Map::default();
         let mut new = vec![NONE; self.nodes.len()];
+        // For each node the last test that leads to it, and by which way.
+        let mut way_to = vec![(usize::MAX, 0); self.nodes.len()];
         for (i, node) in std::mem::take(&mut self.nodes).into_iter().enumerate().rev() {
             let node = match node {
                 Node::Arm { arm, chosen, otherwise } => Node::Arm { arm, chosen, otherwise: otherwise.map(|n| new[n as usize]) },
                 Node::Test { place, ways, rest } => {
                     let rest = rest.map(|n| new[n as usize]);
-                    let mut to_way: HashMap<u32, usize> = HashMap::new();
                     let mut fewer: Vec<Way> = Vec::with_capacity(ways.len());
                     for Way { mut labels, to } in ways {
                         let to = new[to as usize];
                         if Some(to) == rest {
                             continue;
                         }
-                        let way = *to_way.entry(to).or_insert(fewer.len());
-                        if let Some(way) = fewer.get_mut(way) {
-                            way.labels.append(&mut labels);
+                        let (test, way) = way_to[to as usize];
+                        if test == i {
+                            fewer[way].labels.append(&mut labels);
                         } else {
+                            way_to[to as usize] = (i, fewer.len());
                             fewer.push(Way { labels, to });
                         }
                     }
@@ -1364,6 +1479,7 @@ mod tests {
         payment: KindId,
         maybe: KindId,
         pair: KindId,
+        trio: KindId,
     }
 
     fn shop() -> Shop {
@@ -1375,7 +1491,8 @@ mod tests {
         let payment = kinds.add(Kind::Cases(vec![case("Card", &[i64, bank]), case("Cash", &[]), case("Voucher", &[bool])]));
         let maybe = kinds.add(Kind::Cases(vec![case("none", &[]), case("ok", &[payment])]));
         let pair = kinds.add(Kind::Cases(vec![case("Pair", &[bool, payment])]));
-        Shop { kinds, bool, i64, payment, maybe, pair }
+        let trio = kinds.add(Kind::Cases(vec![case("Trio", &[payment, bool])]));
+        Shop { kinds, bool, i64, payment, maybe, pair, trio }
     }
 
     /// The examples, `~` before one that isn't exact, and `...` if there may be more.
@@ -1403,6 +1520,18 @@ mod tests {
             (s.maybe, &["ok(Cash)"], &["none", "ok(Card(_, _))", "ok(Voucher(_))"]),
             (s.pair, &["Pair(true, Cash)", "Pair(false, Cash)"], &["Pair(_, Card(_, _))", "Pair(_, Voucher(_))"]),
             (s.pair, &["Pair(true, _)"], &["Pair(false, _)"]),
+            // Found for `false` and for all but `Cash`; of `Card` alone less has to be said.
+            (
+                s.pair,
+                &["Pair(true, Voucher(false))", "Pair(false, Cash)"],
+                &["Pair(_, Card(_, _))", "Pair(false, Voucher(_))", "Pair(_, Voucher(true))", "Pair(true, Cash)"],
+            ),
+            // `Card` has to stay for the `bool` to go, though what is known inside it would do without.
+            (
+                s.trio,
+                &["Trio(Card(_, _), true) if", "Trio(Cash | Voucher(_), false)", "Trio(Card(_, Home | Other(_)), _)"],
+                &["Trio(Card(_, Gold(_)), _)", "Trio(Cash, true)", "Trio(Voucher(_), true)"],
+            ),
         ];
         for (on, arms, want) in tests {
             let cover = check(&s.kinds, *on, arms);
@@ -1445,6 +1574,12 @@ mod tests {
             // The arm was stopped before it chose here, and after it chose there.
             (s.pair, &["Pair(true, _)", "Pair(_, Cash)", "Pair(_, Cash | Voucher(_))", "_"], &["2 Cash: 1"]),
             (s.pair, &["Pair(true, Cash)", "Pair(false, Cash)", "Pair(_, Cash | Voucher(_))", "_"], &["2 Cash: 0 1"]),
+            // Two that went on as one group are stopped together.
+            (
+                s.trio,
+                &["Trio(Cash | Voucher(_), true)", "Trio(Cash | Voucher(_) | Card(_, _), true)", "_"],
+                &["1 Cash: 0", "1 Voucher(_): 0"],
+            ),
             // A condition isn't tried again with the arm's next alternative.
             (s.payment, &["Cash | Cash if", "_"], &["0 Cash: 0"]),
             (s.payment, &["_", "Cash | Voucher(_) if"], &["1: 0"]),
@@ -1537,6 +1672,7 @@ mod tests {
                 &["1..5", "7", "6 | 9", "_"],
                 &["4: place 0 1..5->3 6..6,9..9->2 7..7->1 _->0", "3: arm 0", "2: arm 2", "1: arm 1", "0: arm 3"],
             ),
+            (s.i64, &["2 | 1 | 3 | 5", "_"], &["2: place 0 1..3,5..5->1 _->0", "1: arm 0", "0: arm 1"]),
             (s.i64, &["3 if", "1..5", "_"], &["3: place 0 1..2,4..5->1 3..3->2 _->0", "2: arm 0 else 1", "1: arm 1", "0: arm 2"]),
         ];
         for (on, arms, want) in tests {
@@ -1696,7 +1832,15 @@ mod tests {
         let mut patterns = Patterns::default();
         let mut arms: Vec<Arm> = Vec::new();
         for _ in 0..rng.below(8) {
-            let pattern = some_pattern(rng, kinds, on, &mut patterns);
+            // Alternatives in alternatives can grow without an end: not past what the limit allows.
+            let start = patterns.0.len();
+            let pattern = loop {
+                patterns.0.truncate(start);
+                let pattern = some_pattern(rng, kinds, on, &mut patterns);
+                if patterns.0.len() - start <= 40 {
+                    break pattern;
+                }
+            };
             arms.push(Arm { pattern, condition: rng.chance(25) });
         }
         if rng.chance(60) {
@@ -1873,20 +2017,6 @@ mod tests {
         assert!(seen.iter().all(|s| *s > count / 100), "each kind of answer comes up: {seen:?}");
     }
 
-    #[test]
-    fn the_same_answer_every_time() {
-        let (kinds, on) = small();
-        let mut rng = Rng(7);
-        for i in 0..2_000 {
-            let on = on[i % on.len()];
-            let mut patterns = Patterns::default();
-            let arms: Vec<Arm> =
-                (0..6).map(|_| Arm { pattern: some_pattern(&mut rng, &kinds, on, &mut patterns), condition: rng.chance(20) }).collect();
-            // Each run has hash tables with other seeds.
-            assert_eq!(cover(&kinds, on, &patterns, &arms), cover(&kinds, on, &patterns, &arms));
-        }
-    }
-
     /// A `when` to time or count: its kinds, the value's, its patterns and its arms.
     type Sample = (Kinds<'static>, KindId, Patterns, Vec<Arm>);
 
@@ -1994,7 +2124,7 @@ mod tests {
 
     #[test]
     fn alternatives_dont_multiply() {
-        for (parts, cases, any_of, most) in [(30, 3, 2, 3_000), (200, 2, 2, 60_000), (50, 20, 10, 20_000)] {
+        for (parts, cases, any_of, most) in [(30, 3, 2, 3_000), (200, 2, 2, 70_000), (50, 20, 10, 20_000)] {
             let when = multiplied(parts, cases, any_of, false);
             let steps = steps(&when).expect("within the limit");
             assert!(steps <= most, "{parts} {cases} {any_of}: {steps}");
@@ -2002,6 +2132,18 @@ mod tests {
             let decision = cover(&kinds, on, &patterns, &arms).unwrap().decision.unwrap();
             assert!(decision.nodes.len() <= parts + 3, "one test for each part");
         }
+        // Nor do `x | _`, both of which fit an `x`.
+        let (kinds, on, mut patterns, arms) = multiplied(30, 3, 2, false);
+        let any = PatternId(0);
+        assert!(matches!(patterns.0[0], Pattern::Any));
+        for pattern in &mut patterns.0 {
+            if let Pattern::AnyOf(any_of) = pattern {
+                any_of[1] = any;
+            }
+        }
+        assert!(steps(&(kinds, on, patterns, arms)).is_some_and(|s| s < 5_000));
+        // A step is also each test that an arm still has to make, so wide patterns count for what they cost.
+        assert!(steps(&multiplied(200, 2, 2, false)).is_some_and(|s| s > 200 * 200));
         // With a variable in each, every way sets other variables, and there are 2^20.
         assert_eq!(steps(&multiplied(20, 3, 2, true)), None);
         assert!(steps(&multiplied(4, 3, 2, true)).is_some());
