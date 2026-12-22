@@ -60,6 +60,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
     let mut p = Parser { tokens: &tokens, at: 0, decls: Decls::default() };
     let starts = p.items()?;
     let mut bodies: Vec<(DefId, Body)> = Vec::new();
+    let mut lines_of = Vec::new();
     let mut builder = Builder::new();
     for (def, at) in starts {
         p.at = at;
@@ -67,10 +68,12 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
         let (body, lines) = p.body(def, &mut builder)?;
         validate(&body).map_err(|e| ParseError { line: e.at.map_or(line, |i| lines[i.index()]), message: e.why })?;
         bodies.push((def, body));
+        lines_of.push(lines);
     }
     let program = Program { names: p.decls.items.into_iter().map(|d| d.name).collect(), bodies };
-    for (_, body) in &program.bodies {
-        validate_calls(body, &|d| super::Code::body(&program, d)).map_err(|e| ParseError { line: 1, message: e.why })?;
+    for ((_, body), lines) in program.bodies.iter().zip(&lines_of) {
+        validate_calls(body, &|d| super::Code::body(&program, d))
+            .map_err(|e| ParseError { line: e.at.map_or(1, |i| lines[i.index()]), message: e.why })?;
     }
     Ok(program)
 }

@@ -4,14 +4,14 @@
 //!
 //! Values have the bytes they have on the target (docs/mir.md). A local is kept in registers or in a buffer by the
 //! same rule a back end may use. A program can't take more time or memory than its [`Limits`]: a step
-//! is a bounded amount of work, and every buffer, frame and printed byte counts.
+//! is a bounded amount of work, and what it holds counts by the room it takes (`memory.rs`).
 #![expect(clippy::many_single_char_names, reason = "a body, a frame, a scalar and two operands")]
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::memory::{Addr, Memory, MemoryError, Val, size};
+use super::memory::{Addr, BufId, Memory, MemoryError, Val, size};
 use super::number::{Int, from_words, words};
 use super::{
     ArgsId, BinOp, Body, Builtin, CalleeId, Fit, Inst, Layouts, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo, Step, Use, is_value,
@@ -30,7 +30,8 @@ pub trait Code {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub steps: u64,
-    /// In bytes, of everything that is live at once and all that was printed.
+    /// In bytes, of everything that is held at once: buffers, frames, what was printed and what is worked out about
+    /// each function that was called.
     pub memory: u64,
 }
 
@@ -101,19 +102,7 @@ pub struct Run {
 /// Runs a function on arguments, each the bytes of a value in the target's layout. None can hold a reference,
 /// since there is nothing outside to refer to.
 pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &[&[u8]]) -> Run {
-    let mut it = Interp {
-        code,
-        target,
-        loaded: Vec::new(),
-        by_def: HashMap::new(),
-        frames: Vec::new(),
-        vals: Vec::new(),
-        slots: Vec::new(),
-        memory: Memory::new(limits.memory),
-        steps: limits.steps,
-        output: Vec::new(),
-        result: Vec::new(),
-    };
+    let mut it = Interp::new(code, target, limits);
     let mut carried = Vec::new();
     let result = match it.start(def, args).and_then(|()| it.run()) {
         Ok(None) => Ok(std::mem::take(&mut it.result)),
@@ -135,6 +124,9 @@ pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &
     };
     Run { result, carried, output: it.output, steps: limits.steps - it.steps }
 }
+
+/// More than each entry of a body's tables takes in [`Loaded`].
+const PER_ENTRY: u64 = 64;
 
 /// A [`Stop`] without its place.
 #[derive(Debug)]
@@ -186,8 +178,6 @@ struct Frame {
     pc: u32,
     vals: usize,
     slots: usize,
-    /// What it takes from the memory limit.
-    cost: u64,
 }
 
 /// Something to be written: a value, or bytes in a buffer.
@@ -232,6 +222,22 @@ struct Interp<'c> {
 }
 
 impl<'c> Interp<'c> {
+    fn new(code: &'c dyn Code, target: &'c Target, limits: Limits) -> Self {
+        Interp {
+            code,
+            target,
+            loaded: Vec::new(),
+            by_def: HashMap::new(),
+            frames: Vec::new(),
+            vals: Vec::new(),
+            slots: Vec::new(),
+            memory: Memory::new(limits.memory),
+            steps: limits.steps,
+            output: Vec::new(),
+            result: Vec::new(),
+        }
+    }
+
     /// Pays for some steps.
     fn tick(&mut self, steps: u64) -> Do {
         self.steps = self.steps.checked_sub(steps).ok_or(Halt::Steps)?;
@@ -249,6 +255,9 @@ impl<'c> Interp<'c> {
         }
         let body = self.code.body(def).ok_or(Halt::NoBody(def))?;
         self.work(body.insts.len() as u64 * 16)?;
+        let types = body.structs.len() + body.types.made().len() + body.tys.len();
+        let entries = body.locals.len() + body.consts.len() + body.callees.len() + types;
+        self.memory.charge(256 + entries as u64 * PER_ENTRY)?;
         let layouts = Layouts::new(body, self.target).ok_or(Halt::Memory)?;
         let home = |l: &super::Local| Ok(Home { size: size(layouts.of(body, l.ty))?, memory: l.addressed || !is_value(&body.types, l.ty) });
         let locals = body.locals.iter().map(home).collect::<Do<_>>()?;
@@ -289,12 +298,47 @@ impl<'c> Interp<'c> {
         for (i, a) in args.iter().enumerate() {
             let buf = self.memory.alloc(a.len() as u64)?;
             let at = Addr { buf, at: 0 };
-            self.memory.write(at, a)?;
+            self.argument(&l, l.body.locals[i].ty, a, buf)?;
             if l.locals[i].memory {
                 self.slots[i].buf = Some(buf);
             } else {
                 self.slots[i] = self.memory.load(at, l.locals[i].size)?;
                 self.memory.free(buf);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes an argument to a buffer of zeros, but not what is between its fields.
+    fn argument(&mut self, c: &Loaded<'_>, ty: Ty, given: &[u8], buf: BufId) -> Do {
+        // So many of a type, one after the other.
+        let mut todo = vec![(ty, 0, 1)];
+        while let Some((ty, at, n)) = todo.pop() {
+            let size = size(c.layouts.of(c.body, ty))?;
+            self.tick(1)?;
+            if size == 0 || n == 0 {
+                continue;
+            }
+            if n > 1 && !matches!(c.body.types.kind(ty), TypeKind::Scalar(_)) {
+                todo.push((ty, at + size, n - 1));
+            }
+            match c.body.types.kind(ty) {
+                TypeKind::Scalar(s) => {
+                    let range = usize::try_from(at).ok().zip(usize::try_from(at + size * n).ok()).ok_or(INVALID)?;
+                    let bytes = given.get(range.0..range.1).ok_or(INVALID)?;
+                    if s.kind == ScalarKind::Bool && bytes.iter().any(|&b| b > 1) {
+                        return Err(Halt::Wrong("an argument is a `bool` that is neither true nor false"));
+                    }
+                    self.work(size * n)?;
+                    self.memory.write(Addr { buf, at }, bytes)?;
+                }
+                TypeKind::Array { elem, len } => todo.push((elem, at, len)),
+                TypeKind::Struct(_) => {
+                    for (i, &f) in c.layouts.fields(c.body, ty).ok_or(INVALID)?.iter().enumerate() {
+                        todo.push((f, at + c.layouts.field(c.body, ty, super::index(i)).ok_or(INVALID)?, 1));
+                    }
+                }
+                _ => return Err(INVALID),
             }
         }
         Ok(())
@@ -419,7 +463,7 @@ impl<'c> Interp<'c> {
                     at = at.and_then(|a| forward(a, offset));
                 }
             }
-            info = c.body.step(info, step, |ty| c.body.fields(ty)).ok_or(INVALID)?;
+            info = c.body.step(info, step, |ty| c.layouts.fields(c.body, ty)).ok_or(INVALID)?;
         }
         Ok(Spot { ty: info.ty, at, len })
     }
@@ -525,7 +569,7 @@ impl<'c> Interp<'c> {
         self.work(whole)?;
         let new = self.memory.alloc(whole)?;
         let (elem, count) = match c.body.types.kind(ty) {
-            TypeKind::Struct(_) => (None, c.body.fields(ty).ok_or(INVALID)?.len()),
+            TypeKind::Struct(_) => (None, c.layouts.fields(c.body, ty).ok_or(INVALID)?.len()),
             TypeKind::Array { elem, len } => (Some(elem), usize::try_from(len).map_err(|_| INVALID)?),
             _ => return Err(INVALID),
         };
@@ -630,7 +674,8 @@ impl<'c> Interp<'c> {
         match which {
             Builtin::Print => {
                 self.work(high)?;
-                self.memory.charge(high.saturating_add(1))?;
+                let room = usize::try_from(high).ok().and_then(|n| n.checked_add(1)).ok_or(Halt::Memory)?;
+                self.memory.reserve(&mut self.output, room)?;
                 let at = Addr { buf: v.buf.ok_or(INVALID)?, at: low };
                 self.output.extend_from_slice(self.memory.bytes(at, high)?);
                 self.output.push(b'\n');
@@ -638,7 +683,7 @@ impl<'c> Interp<'c> {
             }
             Builtin::PrintI64 => {
                 let text = format!("{}\n", low.cast_signed());
-                self.memory.charge(text.len() as u64)?;
+                self.memory.reserve(&mut self.output, text.len())?;
                 self.output.extend_from_slice(text.as_bytes());
                 Ok(None)
             }
@@ -660,11 +705,11 @@ impl<'c> Interp<'c> {
     fn push_frame(&mut self, code: u32) -> Do {
         let l = &self.loaded[code as usize];
         let (vals, slots) = (l.body.insts.len(), l.locals.len());
-        let entries = (vals + slots) as u64;
-        let cost = 64 + entries * size_of::<Val>() as u64;
-        self.work(cost)?;
-        self.memory.charge(cost)?;
-        self.frames.push(Frame { code, pc: 0, vals: self.vals.len(), slots: self.slots.len(), cost });
+        self.work(64 + ((vals + slots) * size_of::<Val>()) as u64)?;
+        self.memory.reserve(&mut self.vals, vals)?;
+        self.memory.reserve(&mut self.slots, slots)?;
+        self.memory.reserve(&mut self.frames, 1)?;
+        self.frames.push(Frame { code, pc: 0, vals: self.vals.len(), slots: self.slots.len() });
         self.vals.resize(self.vals.len() + vals, Val::default());
         self.slots.resize(self.slots.len() + slots, Val::default());
         Ok(())
@@ -681,7 +726,9 @@ impl<'c> Interp<'c> {
         }
         self.slots.truncate(f.slots);
         self.vals.truncate(f.vals);
-        self.memory.refund(f.cost);
+        self.memory.trim(&mut self.slots);
+        self.memory.trim(&mut self.vals);
+        self.memory.trim(&mut self.frames);
         Ok(self.frames.last().copied())
     }
 
@@ -762,7 +809,7 @@ impl<'c> Interp<'c> {
         if self.memory.has_pointer(at, size) {
             return Err(Halt::Wrong("a reference is returned to outside"));
         }
-        Ok(self.memory.bytes(at, size)?.to_vec())
+        Ok(self.memory.take(buf)?)
     }
 
     /// Leaves the last frame by an exit, to the region of the caller that handles it, with what it carries.
@@ -859,5 +906,53 @@ impl Lanes {
     /// A vector of what each lane is.
     fn map(self, mut lane: impl FnMut(u32) -> Do<u64>) -> Do<u128> {
         (0..self.count).try_fold(0, |all, i| Ok(all | u128::from(lane(i)?) << (i * self.width)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Program, parse};
+    use super::*;
+
+    /// Runs `main`, and gives how it ended and what is held then, by the room it takes.
+    fn held(text: &str, limits: Limits) -> (Do<Option<u16>>, u64) {
+        fn of<T>(v: &Vec<T>) -> u64 {
+            (v.capacity() * size_of::<T>()) as u64
+        }
+        let p: Program = parse(text).unwrap();
+        let mut it = Interp::new(&p, &Target::AARCH64_MACOS, limits);
+        let end = it.start(p.def("main").unwrap(), &[]).and_then(|()| it.run());
+        let held = of(&it.frames) + of(&it.vals) + of(&it.slots) + of(&it.output) + it.memory.held();
+        (end, held)
+    }
+
+    /// Programs that take memory in one shape and then in another. Each shape used to be forgotten once it was freed.
+    #[test]
+    fn what_was_freed_is_not_held_beside_what_is_live() {
+        let limits = Limits { steps: 3_000_000, memory: 1 << 20 };
+        let turns = |n: u32, lines: &str| {
+            format!("loop '0 {{\n%0 = lt _0, {n}i64\nbreak '0 unless %0\n%1 = checked_add _0, 1i64\n_0 = %1\n{lines}\n}}\n")
+        };
+        let main = |code: &str| {
+            format!(
+                "fn main() {{\nlive _0: i64\n_0 = 0i64\n{code}return\n}}\nfn deep(_0: i64) {{\n%0 = gt _0, 0i64\nif %0 {{\n%1 = checked_sub _0, 1i64\ncall deep(%1)\n}}\nreturn\n}}\n"
+            )
+        };
+        // A small local is freed, and an empty array that stays takes its place.
+        let places = "live _1: [i64; 512]\n_1 = fill 1i64\ndead _1\n%2 = alloc_array 0i64 to &mut [i64]\ndiscard %2";
+        // Then a stack that was deep, before a big array; and what is printed.
+        let deep = "call deep(2000i64)\n%9 = alloc_array 60000i64 to &mut [i64]\ndiscard %9\n";
+        let programs = [
+            (main(&turns(5000, places)), true),
+            (main(&turns(1_000_000, places)), false),
+            (main(deep), true),
+            (main(&turns(5000, "print \"0123456789012345678901234567890123456789\"")), true),
+            (main(&turns(1_000_000, "print \"0123456789012345678901234567890123456789\"")), false),
+        ];
+        for (text, returns) in programs {
+            let (end, held) = held(&text, limits);
+            assert!(if returns { matches!(end, Ok(None)) } else { matches!(end, Err(Halt::Memory)) }, "{end:?}\n{text}");
+            assert!(held <= limits.memory + (32 << 10), "{held} bytes\n{text}");
+        }
     }
 }

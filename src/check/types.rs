@@ -112,6 +112,14 @@ pub struct Types {
     pub(super) more: Vec<TypeData>,
 }
 
+impl TypeKind {
+    /// Whether a value of this type can be a field or an element: it has a size, and holds no reference.
+    /// So can an error, which was reported.
+    pub(super) fn storable(self) -> bool {
+        matches!(self, TypeKind::Error | TypeKind::Scalar(_) | TypeKind::Struct(_) | TypeKind::Array { .. })
+    }
+}
+
 impl Types {
     pub fn get(&self, ty: Ty) -> TypeData {
         let i = ty.0 as usize;
@@ -147,11 +155,6 @@ impl Types {
             kind => kind,
         };
         self.intern(kind)
-    }
-
-    /// Whether a value of this type can be a field or an element: it has a size, and holds no reference.
-    pub(super) fn storable(&self, ty: Ty) -> bool {
-        matches!(self.kind(ty), TypeKind::Error | TypeKind::Scalar(_) | TypeKind::Struct(_) | TypeKind::Array { .. })
     }
 
     /// The type as it is written, `name` giving a struct's.

@@ -14,6 +14,11 @@ path = "bench/check.rs"
 harness = false
 
 [[bench]]
+name = "codegen"
+path = "bench/codegen.rs"
+harness = false
+
+[[bench]]
 name = "link"
 path = "bench/link.rs"
 harness = false
@@ -41,7 +46,7 @@ harness = false
 [dependencies]
 # Names and compares query results (docs/query.md). `pure`: Rust only, so no C compiler is needed.
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context"] }
 # Page hashes in the code signature that arm64 macOS asks of every executable (docs/link.md).
 sha2 = { version = "0.11", default-features = false }
 

@@ -14,7 +14,8 @@ use crate::syntax::{Kind, NodeId};
 pub struct Sig {
     pub types: Types,
     pub kind: SigKind,
-    /// Something in it is wrong or missing: the definition's own check says what.
+    /// Something in it is wrong or missing: the definition's own check says what, and the bodies that use it
+    /// aren't compiled either. That a struct contains itself can't be seen here.
     pub broken: bool,
 }
 
@@ -125,7 +126,7 @@ impl Reader<'_, '_> {
         if matches!(self.types.kind(ty), TypeKind::Slice { .. }) {
             return self.error(Code::TypeNotHere, node, "a slice has no size of its own: use an array, `[T; n]`");
         }
-        if self.types.storable(ty) {
+        if self.types.kind(ty).storable() {
             ty
         } else {
             self.error(Code::TypeNotHere, node, "a reference can't be stored in a struct, an array or a slice")
@@ -198,6 +199,19 @@ pub(crate) fn signature<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, wrong: &mut Ve
         SigKind::Struct { fields: fields.into() }
     };
     wrong.extend(unknown.iter().map(|&(node, name)| unknown_type(node, name)));
-    let broken = !whole || list.is_none() || wrong.len() > before;
+    let mut broken = !whole || list.is_none() || wrong.len() > before || header_syntax(ast);
+    if let SigKind::Struct { fields } = &kind {
+        // Two of one name, which the struct's check reports: only the first can be given a value.
+        let mut sorted: Vec<&str> = fields.iter().map(|f| &*f.name).collect();
+        sorted.sort_unstable();
+        broken = broken || sorted.windows(2).any(|w| w[0] == w[1]);
+    }
     Sig { types, kind, broken }
+}
+
+/// Whether there is a syntax error before the body. One in a body changes no signature.
+fn header_syntax(ast: Ast<'_>) -> bool {
+    let errors = ast.tree.diagnostics();
+    // What is missing before the body is missing at its `{`.
+    !errors.is_empty() && ast.part(Kind::Block).is_none_or(|b| errors.iter().any(|d| d.span.start <= ast.span(Place::whole(b)).start))
 }

@@ -1,12 +1,18 @@
 //! Runs a linked test program on any host: reads the file as the system does, by its load commands, and
-//! interprets the instructions that `tests/program` and the linker's stubs use. So CI, which has no Mac,
-//! checks what a linked or patched program does, not only its bytes.
+//! interprets the integer instructions there are in `src/codegen` and in the linker's stubs. So CI, which has no
+//! Mac, checks what a linked or patched program does, not only its bytes. The decoder shares nothing with the encoder.
+#![expect(clippy::many_single_char_names, clippy::similar_names, reason = "the names in the architecture's manual")]
 
 const BASE: u64 = 1 << 32;
 const STACK: u64 = 0x10_0000;
 const STACK_SIZE: usize = 1 << 20;
 /// Where the system's functions are: the first import bound is here, the next one instruction on.
 const SYSTEM: u64 = 0x10;
+/// What `_mmap` hands out, up to `HEAP_SIZE` in all.
+const HEAP: u64 = 0x70_0000_0000;
+const HEAP_SIZE: u64 = 16 << 20;
+/// macOS keeps one page unmapped below a stack, of this size.
+const GUARD: u64 = 0x4000;
 
 fn u32_at(b: &[u8], at: u64) -> u32 {
     let at = usize::try_from(at).unwrap();
@@ -119,15 +125,77 @@ fn load(b: &[u8]) -> Loaded {
 pub(crate) struct Machine {
     image: Loaded,
     stack: Vec<u8>,
+    /// The lowest address of the stack written to so far.
+    lowest: u64,
+    heap: Vec<u8>,
     /// x0 to x30, and the stack pointer.
     pub(crate) x: [u64; 32],
+    /// Negative, zero, carry, overflow.
+    flags: [bool; 4],
+}
+
+/// How a program ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    /// With an exit code, from `_exit` or by returning from its entry.
+    Exit(i32),
+    /// At a `brk` with this number.
+    Trap(u32),
+}
+
+/// A program that ended, and what it wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub(crate) output: Vec<u8>,
+    pub(crate) errors: Vec<u8>,
+    pub(crate) how: How,
+}
+
+/// What the system does with writes to the output.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Writes {
+    /// The most bytes it takes at once.
+    pub(crate) most: usize,
+    /// How many writes work before all fail, and what those give.
+    pub(crate) works: usize,
+    pub(crate) then: i64,
+}
+
+impl Writes {
+    pub(crate) const ALL: Self = Self { most: usize::MAX, works: usize::MAX, then: -1 };
+}
+
+/// The lowest `bits` of `x`, with copies of the highest of them above.
+fn signed(x: u64, bits: u32) -> u64 {
+    ((x << (64 - bits)).cast_signed() >> (64 - bits)).cast_unsigned()
+}
+
+fn low(x: u64, bits: u32) -> u64 {
+    if bits >= 64 { x } else { x & ((1 << bits) - 1) }
+}
+
+/// Bits `at` to `at + len` of an instruction.
+fn field(w: u32, at: u32, len: u32) -> u64 {
+    low(u64::from(w >> at), len)
+}
+
+/// `a + b`, or `a - b`, and the flags.
+fn sum(bits: u32, a: u64, b: u64, subtract: bool) -> (u64, [bool; 4]) {
+    let b = low(if subtract { !b } else { b }, bits);
+    let a = low(a, bits);
+    let whole = u128::from(a) + u128::from(b) + u128::from(subtract);
+    let sum = low(u64::try_from(whole & u128::from(u64::MAX)).unwrap(), bits);
+    let sign = |x: u64| x >> (bits - 1) & 1 == 1;
+    (sum, [sign(sum), sum == 0, whole >> bits != 0, sign(a) == sign(b) && sign(a) != sign(sum)])
 }
 
 impl Machine {
-    /// The bytes at an address in a segment with this protection, or on the stack.
+    /// The bytes at an address in a segment with this protection, on the stack or in the heap.
     fn memory(&self, at: u64, need: u32) -> &[u8] {
-        if (STACK..STACK + STACK_SIZE as u64).contains(&at) {
-            return &self.stack[usize::try_from(at - STACK).unwrap()..];
+        for (start, bytes) in [(STACK, &self.stack), (HEAP, &self.heap)] {
+            if (start..start + bytes.len() as u64).contains(&at) {
+                return &bytes[usize::try_from(at - start).unwrap()..];
+            }
         }
         let segment = self.image.segments.iter().find(|(start, end, _, protection)| (*start..*end).contains(&at) && protection & need != 0);
         let (start, _, file, _) = segment.unwrap_or_else(|| panic!("{at:#x} is not mapped for {need}"));
@@ -135,114 +203,400 @@ impl Machine {
     }
 
     pub(crate) fn load(&self, at: u64) -> u64 {
-        u64_at(self.memory(at, 1), 0)
+        self.read(at, 8)
     }
 
-    fn store(&mut self, at: u64, value: u64) {
-        let at = usize::try_from(at - STACK).unwrap();
-        self.stack[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    fn read(&self, at: u64, size: usize) -> u64 {
+        self.memory(at, 1)[..size].iter().rev().fold(0, |x, b| x << 8 | u64::from(*b))
+    }
+
+    fn write(&mut self, at: u64, value: u64, size: usize) {
+        let (start, bytes) = if at >= HEAP { (HEAP, &mut self.heap) } else { (STACK, &mut self.stack) };
+        if start == STACK {
+            // Else a full stack could grow past its guard page unseen.
+            assert!(at + GUARD >= self.lowest, "a write at {at:#x} is more than a page below the last, {:#x}", self.lowest);
+            self.lowest = self.lowest.min(at);
+        }
+        let at = usize::try_from(at.checked_sub(start).expect("a write to memory that can be written")).unwrap();
+        bytes[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
     }
 
     /// A register that isn't the stack pointer.
-    fn get(&self, n: u32) -> u64 {
-        if n == 31 { 0 } else { self.x[n as usize] }
+    fn get(&self, n: u64) -> u64 {
+        if n == 31 { 0 } else { self.x[usize::try_from(n).unwrap()] }
+    }
+
+    fn set(&mut self, n: u64, value: u64) {
+        if n != 31 {
+            self.x[usize::try_from(n).unwrap()] = value;
+        }
+    }
+
+    /// A register that may be the stack pointer.
+    fn sp(&mut self, n: u64) -> &mut u64 {
+        &mut self.x[usize::try_from(n).unwrap()]
+    }
+
+    fn holds(&self, cond: u64) -> bool {
+        let [n, z, c, v] = self.flags;
+        let holds = match cond >> 1 {
+            0 => z,
+            1 => c,
+            2 => n,
+            3 => v,
+            4 => c && !z,
+            5 => n == v,
+            6 => n == v && !z,
+            _ => panic!("a condition that is always so"),
+        };
+        holds != (cond & 1 == 1)
+    }
+
+    /// Adds or subtracts, as bits 29 and 30 of the instruction say. Without flags the result may go to the stack
+    /// pointer, if the form allows that.
+    fn arithmetic(&mut self, w: u32, a: u64, b: u64, to_sp: bool) {
+        let bits = if w >> 31 == 1 { 64 } else { 32 };
+        let (sum, flags) = sum(bits, a, b, w >> 30 & 1 == 1);
+        let d = field(w, 0, 5);
+        if w >> 29 & 1 == 1 {
+            self.flags = flags;
+            self.set(d, sum);
+        } else if to_sp {
+            *self.sp(d) = sum;
+        } else {
+            self.set(d, sum);
+        }
+    }
+
+    fn logic(&mut self, w: u32, a: u64, b: u64, to_sp: bool) {
+        let bits = if w >> 31 == 1 { 64 } else { 32 };
+        let operation = w >> 29 & 3;
+        let value = low([a & b, a | b, a ^ b, a & b][operation as usize], bits);
+        let d = field(w, 0, 5);
+        if operation == 3 {
+            self.flags = [value >> (bits - 1) & 1 == 1, value == 0, false, false];
+        }
+        if to_sp && operation != 3 {
+            *self.sp(d) = value;
+        } else {
+            self.set(d, value);
+        }
+    }
+
+    /// Runs an instruction with immediates: bits 26 to 28 are 100.
+    fn immediate(&mut self, pc: u64, w: u32) {
+        let (d, n, bits) = (field(w, 0, 5), field(w, 5, 5), if w >> 31 == 1 { 64 } else { 32 });
+        let (immr, imms) = (u32::try_from(field(w, 16, 6)).unwrap(), u32::try_from(field(w, 10, 6)).unwrap());
+        match field(w, 23, 3) {
+            0 | 1 => {
+                let by = signed(field(w, 5, 19) << 2 | field(w, 29, 2), 21);
+                let address = if w >> 31 == 1 { (pc & !0xfff).wrapping_add(by << 12) } else { pc.wrapping_add(by) };
+                self.set(d, address);
+            }
+            2 => {
+                let imm = field(w, 10, 12) << (12 * field(w, 22, 1));
+                let a = *self.sp(n);
+                self.arithmetic(w, a, imm, true);
+            }
+            4 => {
+                // The element's size is where the highest one of N and the inverse of `imms` is.
+                let size = 1u32 << (u32::try_from(field(w, 22, 1)).unwrap() << 6 | (!imms & 63)).ilog2();
+                let ones = low(u64::MAX, (imms & (size - 1)) + 1);
+                let turn = immr & (size - 1);
+                let element = low(ones >> turn | ones << ((size - turn) % size), size);
+                let mask = (0..64 / size).fold(0, |all, i| all | element << (i * size));
+                self.logic(w, self.get(n), low(mask, bits), true);
+            }
+            5 => {
+                let (shift, imm) = (16 * u32::try_from(field(w, 21, 2)).unwrap(), field(w, 5, 16));
+                let value = match w >> 29 & 3 {
+                    0 => !(imm << shift),
+                    2 => imm << shift,
+                    3 => self.get(d) & !(0xffff << shift) | imm << shift,
+                    _ => panic!("{w:#010x} is reserved"),
+                };
+                self.set(d, low(value, bits));
+            }
+            6 => {
+                let from = low(self.get(n), bits);
+                // Either a field from `immr` on goes to the bottom, or the lowest bits go up.
+                let (len, at) = if imms >= immr { (imms - immr + 1, 0) } else { (imms + 1, bits - immr) };
+                let part = low(if at == 0 { from >> immr } else { from }, len);
+                let value = match w >> 29 & 3 {
+                    0 => signed(part, len) << at,
+                    1 => self.get(d) & !(low(u64::MAX, len) << at) | part << at,
+                    2 => part << at,
+                    _ => panic!("{w:#010x} is reserved"),
+                };
+                self.set(d, low(value, bits));
+            }
+            7 => {
+                let whole = u128::from(low(self.get(n), bits)) << bits | u128::from(low(self.get(field(w, 16, 5)), bits));
+                self.set(d, low(u64::try_from(whole >> imms & u128::from(u64::MAX)).unwrap(), bits));
+            }
+            _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+        }
+    }
+
+    /// Runs an instruction on registers: bits 25 to 27 are 101.
+    fn registers(&mut self, pc: u64, w: u32) {
+        let (d, n, m, bits) = (field(w, 0, 5), field(w, 5, 5), field(w, 16, 5), if w >> 31 == 1 { 64 } else { 32 });
+        let (a, b) = (low(self.get(n), bits), low(self.get(m), bits));
+        let amount = u32::try_from(field(w, 10, 6)).unwrap();
+        let shifted = |kind: u64, by: u32| {
+            assert!(by < bits, "{w:#010x} is reserved");
+            let up = if by == 0 { 0 } else { b << (bits - by) };
+            low(
+                [b << by, b >> by, (signed(b, bits).cast_signed() >> by).cast_unsigned(), b >> by | up][usize::try_from(kind).unwrap()],
+                bits,
+            )
+        };
+        match w >> 21 & 0xff {
+            0x50..=0x57 => {
+                let b = shifted(field(w, 22, 2), amount);
+                self.logic(w, a, if w >> 21 & 1 == 1 { !b } else { b }, false);
+            }
+            0x58 | 0x5a | 0x5c => self.arithmetic(w, a, shifted(field(w, 22, 2), amount), false),
+            0x59 => {
+                let (option, part) = (field(w, 13, 3), 8 << (field(w, 13, 2)));
+                let b = self.get(m);
+                let b = if option >> 2 == 1 { signed(b, part) } else { low(b, part) };
+                let a = *self.sp(n);
+                self.arithmetic(w, a, b << field(w, 10, 3), true);
+            }
+            0xd2 => {
+                let b = if w >> 11 & 1 == 1 { m } else { b };
+                if self.holds(field(w, 12, 4)) {
+                    self.flags = sum(bits, a, b, true).1;
+                } else {
+                    self.flags = [3, 2, 1, 0].map(|i| w >> i & 1 == 1);
+                }
+            }
+            0xd4 => {
+                let other = if w >> 30 & 1 == 1 { !b } else { b };
+                let value = if self.holds(field(w, 12, 4)) { a } else { other.wrapping_add(field(w, 10, 1)) };
+                self.set(d, low(value, bits));
+            }
+            0xd6 => {
+                let by = u32::try_from(b % u64::from(bits)).unwrap();
+                let quotient = |a: i64, b: i64| if b == 0 { 0 } else { a.wrapping_div(b).cast_unsigned() };
+                let value = match amount {
+                    2 => a.checked_div(b).unwrap_or(0),
+                    3 => quotient(signed(a, bits).cast_signed(), signed(b, bits).cast_signed()),
+                    // The shifted register is the first here.
+                    8 => a << by,
+                    9 => a >> by,
+                    10 => (signed(a, bits).cast_signed() >> by).cast_unsigned(),
+                    11 => a >> by | if by == 0 { 0 } else { a << (bits - by) },
+                    _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+                };
+                self.set(d, low(value, bits));
+            }
+            0xd8..=0xdf => {
+                let (words, third) = ((signed(a, 32), signed(b, 32)), self.get(field(w, 10, 5)));
+                let high = |x: u128| u64::try_from(x >> 64).unwrap();
+                let product = match w >> 21 & 7 {
+                    0 => a.wrapping_mul(b),
+                    1 => words.0.wrapping_mul(words.1),
+                    2 => high((i128::from(a.cast_signed()) * i128::from(b.cast_signed())).cast_unsigned()),
+                    5 => low(a, 32) * low(b, 32),
+                    6 => high(u128::from(a) * u128::from(b)),
+                    _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+                };
+                let high_half = matches!(w >> 21 & 7, 2 | 6);
+                let third = if high_half { 0 } else { third };
+                let value = if w >> 15 & 1 == 1 { third.wrapping_sub(product) } else { third.wrapping_add(product) };
+                self.set(d, low(value, bits));
+            }
+            _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+        }
+    }
+
+    /// Runs a load or a store: bit 27 is one and bit 25 zero.
+    fn access(&mut self, pc: u64, w: u32) {
+        let (t, n) = (field(w, 0, 5), field(w, 5, 5));
+        let base = *self.sp(n);
+        assert!(n != 31 || base.is_multiple_of(16), "the stack pointer is aligned");
+        if w >> 25 & 0x1f == 0b10100 {
+            let (size, u) = if w >> 31 == 1 { (8, field(w, 10, 5)) } else { (4, field(w, 10, 5)) };
+            let by = signed(field(w, 15, 7), 7).wrapping_mul(size);
+            let mode = field(w, 23, 2);
+            let at = if mode == 1 { base } else { base.wrapping_add(by) };
+            let width = usize::try_from(size).unwrap();
+            if w >> 22 & 1 == 1 {
+                let (low, high) = (self.read(at, width), self.read(at + size, width));
+                self.set(t, low);
+                self.set(u, high);
+            } else {
+                // The way a push goes: from the top down.
+                self.write(at + size, self.get(u), width);
+                self.write(at, self.get(t), width);
+            }
+            if mode & 1 == 1 {
+                *self.sp(n) = base.wrapping_add(by);
+            }
+            return;
+        }
+        assert_eq!(w >> 26 & 0xf, 0b1110, "{w:#010x} at {pc:#x} is not known here");
+        let scale = w >> 30;
+        let by = signed(field(w, 12, 9), 9);
+        let (at, after) = if w >> 24 & 1 == 1 {
+            (base + (field(w, 10, 12) << scale), base)
+        } else {
+            match (w >> 21 & 1, w >> 10 & 3) {
+                (0, 0) => (base.wrapping_add(by), base),
+                (0, 1) => (base, base.wrapping_add(by)),
+                (0, 3) => (base.wrapping_add(by), base.wrapping_add(by)),
+                (1, 2) => {
+                    let (option, index) = (field(w, 13, 3), self.get(field(w, 16, 5)));
+                    let index = match option {
+                        2 => low(index, 32),
+                        3 | 7 => index,
+                        6 => signed(index, 32),
+                        _ => panic!("{w:#010x} is reserved"),
+                    };
+                    (base.wrapping_add(index << (scale * (w >> 12 & 1))), base)
+                }
+                _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+            }
+        };
+        let size = 1 << scale;
+        match w >> 22 & 3 {
+            0 => self.write(at, self.get(t), size),
+            1 => self.set(t, self.read(at, size)),
+            operation => {
+                let value = signed(self.read(at, size), 8 << scale);
+                self.set(t, if operation == 2 { value } else { low(value, 32) });
+            }
+        }
+        if after != base {
+            *self.sp(n) = after;
+        }
+    }
+
+    /// Runs a branch, which bits 26 to 28 say it is, and gives where to go on.
+    fn branch(&mut self, pc: u64, w: u32) -> u64 {
+        let (t, next) = (self.get(field(w, 0, 5)), pc + 4);
+        let to = |bits: u32, at: u32| pc.wrapping_add(signed(field(w, at, bits), bits) << 2);
+        let short = |taken: bool| if taken { to(19, 5) } else { next };
+        match w >> 24 {
+            0x14..=0x17 => to(26, 0),
+            0x94..=0x97 => {
+                self.x[30] = next;
+                to(26, 0)
+            }
+            0x54 => short(self.holds(field(w, 0, 4))),
+            0x34 | 0xb4 | 0x35 | 0xb5 => {
+                let zero = low(t, if w >> 31 == 1 { 64 } else { 32 }) == 0;
+                short(zero != (w >> 24 & 1 == 1))
+            }
+            0x36 | 0xb6 | 0x37 | 0xb7 => {
+                let bit = field(w, 31, 1) << 5 | field(w, 19, 5);
+                if t >> bit & 1 == u64::from(w >> 24 & 1) { to(14, 5) } else { next }
+            }
+            0xd6 => {
+                let to = self.get(field(w, 5, 5));
+                match w & 0xffff_fc1f {
+                    0xd61f_0000 | 0xd65f_0000 => {}
+                    0xd63f_0000 => self.x[30] = next,
+                    _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+                }
+                to
+            }
+            _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+        }
     }
 }
 
-/// Runs the program to its call of `_exit`: what it wrote to its output, and its exit code.
+/// Runs the program to its end: what it wrote to its output, and its exit code.
 pub(crate) fn run(file: &[u8]) -> (Vec<u8>, i32) {
     watch(file, |_, _| {})
 }
 
 /// `run`, and shows each instruction's address and the state before it to `see`.
-pub(crate) fn watch(file: &[u8], mut see: impl FnMut(u64, &Machine)) -> (Vec<u8>, i32) {
+pub(crate) fn watch(file: &[u8], see: impl FnMut(u64, &Machine)) -> (Vec<u8>, i32) {
+    let ended = execute(file, Writes::ALL, see);
+    let How::Exit(code) = ended.how else { panic!("{ended:?}") };
+    assert!(ended.errors.is_empty(), "{ended:?}");
+    (ended.output, code)
+}
+
+/// Runs the program to its end, whatever that is.
+pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Machine)) -> Ended {
     let image = load(file);
     let mut pc = image.entry;
-    let mut cpu = Machine { image, stack: vec![0; STACK_SIZE], x: [0; 32] };
-    cpu.x[31] = STACK + STACK_SIZE as u64;
-    let mut out = Vec::new();
-    for _ in 0..10_000_000 {
+    let top = STACK + STACK_SIZE as u64;
+    let mut cpu = Machine { image, stack: vec![0; STACK_SIZE], lowest: top, heap: Vec::new(), x: [0; 32], flags: [false; 4] };
+    cpu.x[31] = top;
+    let (mut output, mut errors, mut calls) = (Vec::new(), Vec::new(), 0);
+    let exit = |x: u64| How::Exit(i32::try_from(x & 0xff).unwrap());
+    for _ in 0..50_000_000 {
         assert_eq!(cpu.x[31] % 16, 0, "the stack pointer is aligned");
+        if pc == 0 {
+            // The entry returned: the system's own code exits then.
+            return Ended { output, errors, how: exit(cpu.x[0]) };
+        }
         if let Some(name) = cpu.image.bound.iter().zip(0..).find(|(_, i)| pc == SYSTEM + 4 * i).map(|(name, _)| name.as_str()) {
-            match name {
+            let result = match name {
                 "_write" => {
-                    assert_eq!(cpu.x[0], 1);
-                    let len = usize::try_from(cpu.x[2]).unwrap();
-                    out.extend_from_slice(&cpu.memory(cpu.x[1], 1)[..len]);
-                    cpu.x[0] = cpu.x[2];
+                    let bytes = &cpu.memory(cpu.x[1], 1)[..usize::try_from(cpu.x[2]).unwrap()];
+                    match cpu.x[0] {
+                        1 if calls >= writes.works => writes.then.cast_unsigned(),
+                        1 => {
+                            calls += 1;
+                            let bytes = &bytes[..bytes.len().min(writes.most)];
+                            output.extend_from_slice(bytes);
+                            bytes.len() as u64
+                        }
+                        2 => {
+                            errors.extend_from_slice(bytes);
+                            bytes.len() as u64
+                        }
+                        file => panic!("a write to file {file}"),
+                    }
                 }
-                "_exit" => return (out, i32::try_from(cpu.x[0]).unwrap()),
+                "_mmap" => {
+                    let [0, len, 3, 0x1002, u64::MAX, 0] = cpu.x[..6] else { panic!("mmap of {:x?}", &cpu.x[..6]) };
+                    assert!(len > 0);
+                    let at = cpu.heap.len() as u64;
+                    match len.checked_next_multiple_of(0x4000).filter(|len| at + len <= HEAP_SIZE) {
+                        Some(len) => {
+                            cpu.heap.resize(usize::try_from(at + len).unwrap(), 0);
+                            HEAP + at
+                        }
+                        None => u64::MAX,
+                    }
+                }
+                "_exit" => return Ended { output, errors, how: exit(cpu.x[0]) },
                 name => panic!("a call of {name}"),
-            }
+            };
+            // A call may lose all of these.
+            cpu.x[..18].fill(0xdead_dead_dead_dead);
+            cpu.flags = cpu.flags.map(|f| !f);
+            cpu.x[0] = result;
             pc = cpu.x[30];
             continue;
         }
         see(pc, &cpu);
         let w = u32_at(cpu.memory(pc, 4), 0);
-        let (d, n, k) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
-        let unsigned = u64::from((w >> 10) & 0xfff);
-        let branch = i64::from((w << 6).cast_signed() >> 4);
-        let mut next = pc + 4;
-        match w {
-            // stp x20, x19, [sp, #-32]!
-            0xa9be_4ff4 => {
-                let sp = cpu.x[31] - 32;
-                cpu.x[31] = sp;
-                cpu.store(sp, cpu.x[20]);
-                cpu.store(sp + 8, cpu.x[19]);
+        match w >> 25 & 0xf {
+            _ if w == 0xd503_201f => pc += 4,
+            _ if w & 0xffe0_001f == 0xd420_0000 => return Ended { output, errors, how: How::Trap(w >> 5 & 0xffff) },
+            0b1000 | 0b1001 => {
+                cpu.immediate(pc, w);
+                pc += 4;
             }
-            // stp x29, x30, [sp, #16]
-            0xa901_7bfd => {
-                cpu.store(cpu.x[31] + 16, cpu.x[29]);
-                cpu.store(cpu.x[31] + 24, cpu.x[30]);
+            0b1010 | 0b1011 => pc = cpu.branch(pc, w),
+            0b0101 | 0b1101 => {
+                cpu.registers(pc, w);
+                pc += 4;
             }
-            // ldp x29, x30, [sp, #16]
-            0xa941_7bfd => (cpu.x[29], cpu.x[30]) = (cpu.load(cpu.x[31] + 16), cpu.load(cpu.x[31] + 24)),
-            // ldp x20, x19, [sp], #32
-            0xa8c2_4ff4 => {
-                let sp = cpu.x[31];
-                (cpu.x[20], cpu.x[19], cpu.x[31]) = (cpu.load(sp), cpu.load(sp + 8), sp + 32);
+            _ if w >> 27 & 1 == 1 && w >> 25 & 1 == 0 && w >> 26 & 1 == 0 => {
+                cpu.access(pc, w);
+                pc += 4;
             }
-            // stp x29, x30, [sp, #-16]!
-            0xa9bf_7bfd => {
-                let sp = cpu.x[31] - 16;
-                cpu.x[31] = sp;
-                cpu.store(sp, cpu.x[29]);
-                cpu.store(sp + 8, cpu.x[30]);
-            }
-            // ldp x29, x30, [sp], #16
-            0xa8c1_7bfd => {
-                let sp = cpu.x[31];
-                (cpu.x[29], cpu.x[30], cpu.x[31]) = (cpu.load(sp), cpu.load(sp + 8), sp + 16);
-            }
-            0xd503_201f => {}
-            // sub sp, sp, #16
-            0xd100_43ff => cpu.x[31] -= 16,
-            0xd65f_03c0 => next = cpu.x[30],
-            0x3600_005f => next = pc + 8,
-            0x9240_1e60 => cpu.x[0] = cpu.x[19] & 0xff,
-            _ if w >> 21 == 0xd280_0000 >> 21 => cpu.x[d as usize] = u64::from((w >> 5) & 0xffff),
-            _ if w & 0xffe0_ffe0 == 0xaa00_03e0 => cpu.x[d as usize] = cpu.get(k),
-            _ if w & 0xffe0_fc00 == 0x8b00_0000 => cpu.x[d as usize] = cpu.get(n).wrapping_add(cpu.get(k)),
-            _ if w & 0xffe0_fc00 == 0xca00_0000 => cpu.x[d as usize] = cpu.get(n) ^ cpu.get(k),
-            _ if w & 0xffe0_fc00 == 0x9b00_7c00 => cpu.x[d as usize] = cpu.get(n).wrapping_mul(cpu.get(k)),
-            _ if w >> 22 == 0x9100_0000 >> 22 => cpu.x[d as usize] = cpu.x[n as usize] + unsigned,
-            _ if w >> 22 == 0xf940_0000 >> 22 => cpu.x[d as usize] = cpu.load(cpu.x[n as usize] + 8 * unsigned),
-            _ if w >> 22 == 0xf900_0000 >> 22 => cpu.store(cpu.x[n as usize] + 8 * unsigned, cpu.get(d)),
-            _ if w & 0x9f00_0000 == 0x9000_0000 => {
-                let pages = (((w >> 5) & 0x7_ffff) << 2) | ((w >> 29) & 3);
-                let pages = i64::from((pages << 11).cast_signed() >> 11);
-                cpu.x[d as usize] = (pc & !0xfff).wrapping_add_signed(pages << 12);
-            }
-            _ if w >> 26 == 0b10_0101 => {
-                cpu.x[30] = next;
-                next = pc.wrapping_add_signed(branch);
-            }
-            _ if w >> 26 == 0b00_0101 => next = pc.wrapping_add_signed(branch),
-            0xd61f_0200 => next = cpu.x[16],
-            _ => panic!("{w:#010x} at {pc:#x} is not an instruction of the test programs"),
+            _ => panic!("{w:#010x} at {pc:#x} is not known here"),
         }
-        pc = next;
     }
     panic!("the program doesn't end");
 }
