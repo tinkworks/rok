@@ -3,22 +3,23 @@
 A design; nothing of it is built. It covers folders as modules, `pub` and `rok.toml` (#108), named arguments and default values (#118), and the parts of a
 dev build that are optimized (#122).
 
-Each rule is marked: **owner** (decided 2026-12-21), **ours** (we chose; easy to change, or it only refuses something that can be allowed later) or **open**
-(a [question for the owner](#questions-for-the-owner); the text describes our recommendation).
+Each rule is marked: **owner** (decided 2026-12-21 and 22), **ours** (we chose; easy to change, or it only refuses something that can be allowed later) or
+**open** (a question to the owner that isn't answered).
 
 ## The rules: folders
 
 ```text
-notes/                 the project: the folder with rok.toml
+notes/                     the project: the folder with rok.toml
   rok.toml
-  main.rok             the module of the project folder itself
-  text.rok             the same module
-  net/http/get.rok     the module net.http
-  net/http/parse.rok   the same module
+  src/main.rok             the program notes
+  src/text.rok             the same module as main.rok
+  src/net/http/get.rok     the module net.http
+  src/net/http/parse.rok   the same module
+  src/bin/import.rok       a program of its own, import
 ```
 
 ```rok
-// main.rok
+// src/main.rok
 use net.http;
 
 fn main() -> i64 {
@@ -26,7 +27,7 @@ fn main() -> i64 {
     status(answer)                      // from text.rok: nothing to declare
 }
 
-// net/http/get.rok
+// src/net/http/get.rok
 pub struct Response { pub code: i64, retries: i64 }
 
 pub fn get(port: i64) -> Response {
@@ -36,10 +37,11 @@ pub fn get(port: i64) -> Response {
 
 1. **A folder is a module.** All `.rok` files directly in it share their names. A folder inside it is another module, with no special rights: `net.http`
    sees no more of `net` than anyone. *Owner; no special rights: ours.*
-2. **`use net.http;` names a folder,** always from the project folder, never relative to the file. So moving the file that has the line never changes it.
-   *Open (question 1): the form. Question 2: where paths start.*
+2. **`use net.http;` names a folder,** always from `src/`, never relative to the file: `src/net/http` is `net.http`. So moving the file that has the line
+   never changes it. The files directly in `src/` have no folder name, so no other folder and no program in `src/bin/` can use them: what is shared goes in
+   a folder. *Owner; the last part follows from it.*
 3. **What the folder has is written after its last part:** `http.get(80)`, `http.Response { … }`, `r: &http.Response`. A single name can't be brought in,
-   and there is no `*`. *Open (question 1).*
+   and there is no `*`. *Owner: "Name the folder, write it each time".*
 4. **`use db.util as db_util;`** gives another word, needed when two folders end in the same one. *Ours.*
 5. **`use` lines come first in a file,** and hold for that file: a file that writes `http.` needs the line. **But a word means the same folder in every file
    of a module.** `use net.http;` in one file and `use web.http;` in the next is an error that asks for `as`. So a definition keeps its meaning when it
@@ -49,17 +51,18 @@ pub fn get(port: i64) -> Response {
 7. **Names that clash.** A variable hides a folder's word, as it hides a function. A `use` whose word is also a function or a type of the module, or a
    built-in type, is an error with `as` as its fix. Two definitions of one name in one folder are an error in the second, by path and then by order, as
    today. *Ours.*
-8. **Folders may use each other in a circle.** Only what has no meaning is an error: a struct that contains itself, through however many folders. Projects
-   may not use each other in a circle. *Open (question 3).*
+8. **Folders may use each other in a circle.** Only what has no meaning is an error: a struct that contains itself, through however many folders. rok can
+   show the circles. *Owner.* Projects may not use each other in a circle. *Ours.*
 9. **No re-exports.** `pub use` is refused with a message of its own. *Ours; can be added.*
-10. **A folder's name has to be a rok name to be used:** `my-tool` can hold a program, but `use` can't name it. Upper and lower case count, even on a disk
-    that ignores them. Hidden folders, symbolic links, `build` and `rok-failures` are never modules. *Ours.*
+10. **A folder's name has to be a rok name:** `use` can't name `my-tool`. Upper and lower case count, even on a disk that ignores them. Hidden folders
+    and symbolic links are never modules. *Ours.*
+11. **Between items there are only definitions:** a file has no values at its top, and none that change. Constants come with #31. *Ours.*
 
 ### `pub`
 
 1. **Everything is private to its folder unless marked `pub`:** functions, structs, enums, traits, macros. *Owner.*
 2. **A field too.** From other folders a private field can't be read, written, or given in a literal. So a struct with one is made only by its own folder,
-   which can keep it right. *Open (question 4).*
+   which can keep it right. *Owner.*
 3. The variants of a `pub` enum and the methods of a `pub` trait are as visible as it is. A method in an `impl` block has its own `pub`. *Ours; #104, #105
    and #109 have to agree.*
 4. **A `pub` signature may name only `pub` types.** Else a caller would hold something it can't name. *Ours.*
@@ -71,29 +74,33 @@ error in another folder. The message says which field is private and that `.copy
 
 ### Programs, files and tests
 
-1. **A folder with a `fn main` is a program,** and a project may have any number. The project folder's program is named by `rok.toml`, any other by its
-   folder. `rok run tools/import` runs `main` of that folder. *Open (question 5).*
-2. **`main` is never `pub`,** nothing can call it, and a folder has at most one. The folder's other names work as in any. *Ours.*
-3. **In a project, a file stands for its folder:** `rok run main.rok` sees `text.rok`. In Go, `go run main.go` compiles that file alone, and a function in
-   the file beside it isn't found. *Ours.*
-4. **Without `rok.toml`** the paths given make one program, as [cli.md](cli.md) says, and `use` starts at the folder that was given, or the file's. *Owner:
-   it still builds.*
-5. **Tests are beside the code,** in any file of the folder, and see its private names. A folder of tests is an ordinary module and sees what is `pub`. A
-   `use` needed only by a test is used. *Ours; #17 decides how a test is written.*
+1. **`src/main.rok` is the project's program,** named by `rok.toml`, **and each file in `src/bin/` is a program of its own,** named after the file. *Owner.*
+   The first is a module with the other files directly in `src/`; `main` may be in any of them. *Ours.*
+2. **A file in `src/bin/` shares no names,** not with the file beside it nor with `src/`: it is a module alone, and reaches the folders by `use`. `src/bin/`
+   has no folders in it, and nothing can `use bin`. Its files may have any name, such as `my-tool.rok`; two programs of one name are an error. *Ours.*
+3. **`main` is never `pub`,** nothing can call it, and one in any other folder is an error that says to move it to `src/bin/`. `rok run` runs the project's
+   program and `rok run src/bin/import.rok` that one; `rok build` without a path builds all. **A file elsewhere in `src/` stands for its module:** `rok run
+   src/main.rok` sees `text.rok`, which `go run main.go` in Go wouldn't. *Ours.*
+4. **Without `rok.toml`** the paths given make one program, as [cli.md](cli.md) says, and `use` starts at the folder that was given, or the file's. No
+   `src/` is needed, and `bin` means nothing special. *Owner: it still builds. The rest: ours.*
+5. **Tests are beside the code,** in any file of the folder, and see its private names. A folder of tests in `src/` is an ordinary module and sees what is
+   `pub`. A `use` needed only by a test is used. *Ours; #17 decides how a test is written.*
 6. **`impl Trait for Type`** has to be in the folder of the trait or of the type. rok reads only the folders a program uses (below), so one anywhere else
-   would change what a program means by being read or not. *Ours; it answers #109's question: "foreign" means another module.*
+   would change what a program means by being read or not. *Open: question 2 in docs/generics.md
+   (#142). "Foreign" then means another module. The rule can be relaxed later, not narrowed.*
 
 ### `rok.toml`
 
 ```toml
 name = "notes"
 version = "0.1.0"
-optimize = ["net.codec"]
+optimize = ["net.codec"]          # src/net/codec
 ```
 
 - **Every key can be left out,** and an empty file is right: it marks the project folder. The program is then named after the folder, which differs between
   worktrees, so `rok` suggests a `name`. *Owner: small, with a name and a version. The rest: ours.*
-- **An unknown key is an error** with "did you mean": a typo in `optimize` must not just make a program slow. *Ours.*
+- **An unknown key is an error** with "did you mean": a typo in `optimize` must not just make a program slow. Which libraries may call code that isn't rok
+  will be a key too (docs/capabilities.md, rule 20, #140). *Ours.*
 - **It is found** by going up from the path given, or from where rok runs, to the first folder that has one, but not past a folder with `.git`. A folder
   below with its own `rok.toml` is another project and no module of this one. *Ours.*
 - **No code, no commands and no conditions** in it, ever. It is TOML with strings, lists of strings and one level of tables; the rest is refused. *Ours.*
@@ -123,7 +130,7 @@ connect(timeout: slow(), host: host)   // slow() runs first
 ```
 
 1. **Every parameter can be named,** in functions and methods, but `self`. Unnamed arguments come first and fill parameters in order; named ones follow in
-   any order. *Owner.* Built-ins and conversions such as `u64(x)` take no names. *Ours.*
+   any order. *Owner: names and defaults. The order: ours (#118).* Built-ins and conversions such as `u64(x)` take no names. *Ours.*
 2. **Arguments run as written, left to right,** then the defaults that are needed, in the parameters' order. Borrowing follows the same order
    ([types.md](types.md), rule 6). *Owner for the written ones; ours for defaults.*
 3. **A default runs at each call that leaves the argument out,** never once for all. It means what it means where the function is: it may use private names
@@ -135,7 +142,7 @@ connect(timeout: slow(), host: host)   // slow() runs first
 7. **`_port`, unused on purpose, is named `port:`** at the call, so using it later breaks no caller. *Ours.*
 8. **Traits:** a call through a trait uses the trait's names and defaults, and an `impl` can't write defaults of its own. Kotlin does the same for
    overridden methods [K1]. A function kept in a variable has neither names nor defaults: its type doesn't have them. *Ours.*
-9. **Renaming a parameter breaks callers that name it.** That is the price of names, and why they are part of the signature. *Owner.*
+9. **Renaming a parameter breaks callers that name it.** That is the price of names, and why they are part of the signature. *As design.md says.*
 
 ## The rules: optimized parts of a dev build
 
@@ -143,9 +150,12 @@ connect(timeout: slow(), host: host)   // slow() runs first
    those below it too. *Ours.*
 2. **They still check for overflow.** A dev build then stops at the same places whether a folder is listed or not. That costs speed: 23% in the Levenshtein
    row in Rust (386 and 475 ms), and four times in a sum of `i64`s ([bench](../bench/README.md)). *Ours; the owner may object.*
-3. **An optimized function takes code in from other optimized parts only,** never from the code being edited. So an edit outside never recompiles inside. A
-   generic is the exception: see [below](#optimized-parts). *Ours.*
-4. **The first build waits** for the optimized parts, and says so. There is no slow version in the meantime. *Owner: no swapping while a program runs.*
+3. **An optimized function takes code in from other optimized parts only,** never from the code being edited. So an edit outside never recompiles inside.
+   *Ours.*
+4. **An instance of a generic with a type from the code being edited is compiled by `quick`,** any other of an optimized part by Cranelift. So a field added
+   to `User` sends no `Vec<User>` through the slow back end. *Ours.*
+5. **The first build waits** for the optimized parts, and says so. There is no slow version in the meantime. *Ours; #122 records that the owner chose this
+   over swapping code while a program runs.*
 
 ## What an edit makes again
 
@@ -153,7 +163,8 @@ A query that runs and gives the same answer as before stops what reads it.
 
 | Edit | What runs again |
 |---|---|
-| A body | that definition |
+| A body | that definition, and the code of every function that fuses it. For a generic, each shape it is used with |
+| A struct begins to own memory, or gets a field | its signature; the check of its users, and borrow checking, MIR and code of those that hold one by value, instances such as `Vec<User>` included |
 | A definition moves to another file of its folder, or a file gets another name | the two files' `use` check. No definition: the program has the same bytes |
 | A `use` is added | the file's check, and definitions that looked for that word |
 | `pub` is put before a function | its own check, and the names of the definitions in other folders that use it, which come out the same |
@@ -177,17 +188,18 @@ path       = ident ('.' ident)*
 item       = 'pub'? (fn | struct | …)
 param      = 'mut'? ident ':' type ('=' expr)?
 field      = 'pub'? ident ':' type
-type       = ident ('.' ident)? | …
+type       = ident ('.' ident)* args? | …            args: `<A, B>` (#109)
 call       = '(' (arg (',' arg)* ','?)? ')'
 arg        = (ident ':')? expr
-literal    = ident ('.' ident)? '{' … '}'          still not in a condition: `if a.b {` opens the body
+pattern    = ident ('.' ident)* …                    at most three parts: `pay.Payment.Cash` (#104)
+literal    = ident ('.' ident)* '{' … '}'          still not in a condition: `if a.b {` opens the body
 ```
 
-- **`use` has to join the words to be reserved** before milestone 1 ends. design.md's list has `pub` and not `use`. `as` is special only in a `use`.
-  `http.get(80)` parses as today, as a field that is called; the names decide.
-
+- **`use` has to be reserved** before milestone 1 ends, in the one pull request that reserves all words. `as` is special only in a `use`. `http.get(80)`
+  parses as today, as a field that is called; the names decide.
 - **Pieces:** a line that begins with `pub fn`, `pub struct` and so on becomes a cut, but not one with `pub` and a field's name. `use` is no cut. An item
-  then starts at its `pub`.
+  then starts at its `pub`. An `fn` or `pub fn` at the start of a line inside an `impl` or `trait` is a bad cut, and needs the check that
+  [syntax.md](syntax.md) asks for, with a test: the tree must not depend on the number of threads.
 - **`rok fmt`** sorts the `use` lines, with comments staying at theirs. A call that doesn't fit on its line and has a named argument gets a line for each;
   it is never filled, as lists of short values are.
 
@@ -196,10 +208,11 @@ literal    = ident ('.' ident)? '{' … '}'          still not in a condition: `
 Today a definition is named by its file, so moving it makes everything again. The key becomes
 
 ```text
-project, folder, type, namespace, name, nth, part
+project, folder, type, trait, namespace, name, nth, part
 ```
 
-- **project** is empty for one's own; **type** is there for a method (#105); **part** is `Default(parameter)` for a default.
+- **project** is empty for one's own; **type** and **trait** are there for a method (#105, #109), each with its own project and folder, so `show` of two
+  traits on one type are two keys. **folder** is `bin/import` for a program in `src/bin/`; **part** is `Default(parameter)` for a default.
 - **`nth`** counts equal names in the folder, by path and then by order: 0 in every program without an error.
 - **The file is no part of it.** A row knows its file, to show places, and no query can read that, as with `start` today.
 - **In a sync,** files that changed give and take rows of their folder together, so a definition cut from one file and pasted into another keeps its `DefId`
@@ -238,8 +251,8 @@ lines from nothing take 28 ms as a whole process (#135). It pays for functions c
 
 ### Reading the files
 
-`rok build` reads the program's folder, then the folders its `use` lines name, and so on, each round on all threads. It never lists the whole project.
-`rok check` without a path reads all of it.
+`rok build` reads the program's module, then the folders its `use` lines name, and so on, each round on all threads. It never lists the whole project. `rok
+check` without a path reads all of it.
 
 100,000 lines in files of equal size, ten in a folder, one thread, files already in memory (Apple M3 Max, macOS, 2026-12-22 03:14 UTC, load 11 to 14, a
 program that isn't in the tree; medians of 41, the middle of three runs):
@@ -273,9 +286,10 @@ bytes, of the same call without names.
 
 ### Machine code and symbols
 
-- **A symbol** is the folder's path, a dot and the name: `net/http.get`, `net/http.Response.parse` for a method, `net/http.connect(port)` for a default,
-  `json:reader.next` in another project, and just `main` in the project folder. No name in rok can hold `/`, `:` or `(`, so none are alike. A name in the
-  project folder that starts with `_` keeps the `rok.` that #135 puts before it.
+- **A symbol** is the folder's path, a dot and the name: `net/http.get`, `net/http.Response.parse` for a method, `net/http.Response[text.Show].show` for a
+  trait's, wherever the `impl` stands, `net/http.connect(port)` for a default, `json:reader.next` in another project, `bin/import.main`, and just `main` for
+  what is directly in `src/`. No name in rok can hold `/`, `:`, `[` or `(`, so none are alike. A name directly in `src/` that starts with `_` keeps the
+  `rok.` that #135 puts before it.
 - **A function's own name is in its code,** for the message when it stops. That would tie its bytes to the folder. So the stored `Object` refers to "own
   name", and the text is made when it goes into a program.
 - **A default that isn't a constant costs a call** in a dev build, about 1.3 ns, as in `fib(35)`: 38 ms for 30 million calls. A release build can inline it.
@@ -286,11 +300,9 @@ bytes, of the same call without names.
   of the key of `codegen`, never an input of everything. So another folder in `optimize` leaves the rest as it is, and a program can hold both kinds.
 - **Calls across** use one convention, the one in [codegen.md](codegen.md): numbers widened to 64 bits by whoever makes them, a frame record in every
   function. **One part of it doesn't fit:** a function that can fail leaves its exit's number in x8, and Cranelift 0.134 returns values in x0 to x7 and v0
-  to v7 only (`isa/aarch64/abi.rs`). The number has to move to a register both can use, best before #107 and #115 are built.
+  to v7 only (`isa/aarch64/abi.rs`). **It moves to x2** (proposed): a result takes x0 and x1 at most, and Cranelift can return three numbers. Best before
+  anything uses exits.
 - **Panics, stack traces and the sampler** use the same runtime functions and frame pointers.
-- **A generic of an optimized part** is specialized for the types it is used with. If one is from the code being edited, a change to that type recompiles it
-  with the slower back end. Our proposal to #109: specialize only for types of optimized parts and built-in ones, and use the version with tables, itself
-  optimized, for the others, until it is measured.
 - **`items.each(|x| …)`** in code being edited is fused there, by `quick`. Listing a library doesn't make that loop fast; listing the folder does.
 
 ### Errors
@@ -305,7 +317,7 @@ New codes, numbered in `R01xx` for names and `R02xx` for calls when they are bui
 | `http` is used without its `use` in this file | add the line, if only one folder fits |
 | one word stands for two folders, or for a folder and a definition | add `as` |
 | a name or a field is private to its folder, or a `pub` signature names a private type | put `pub` before it |
-| `main` is `pub`, or is called; projects use each other in a circle | remove `pub`; –; –, with the whole circle, one `use` a line |
+| `main` is `pub`, is called, or is outside `src/` and `src/bin/`; projects use each other in a circle | remove `pub`; –; –; –, with the whole circle, one `use` a line |
 | no parameter has this name; an argument is given twice, or missing (`R0204` today) | the closest one; –; –, with its name and type |
 | an unnamed argument follows a named one | add its name |
 | a default uses a parameter, can fail or needs a capability | – |
@@ -341,60 +353,48 @@ that a cold check of it doesn't get slower. An edit in a signature checks each c
 
 ## The order to build it in
 
-Each is one pull request. 1, 2, 3 and 7 can start at once; 1 and 7 both change the parser, in different functions.
+Five designs are built together, in one order: ten lanes, agreed in the review of #136, #140, #141, #142 and #143. These are the pull requests of this
+document and what they wait for. Inside a lane, steps go one after the other.
 
-| | What | Files | Needs |
+| | What | Files under `src/` | Waits for |
 |---|---|---|---|
-| 1 | `use`, `pub` and dotted names parse and format; the checker says "not yet" | `src/syntax/`, `src/fmt.rs`, `src/testgen.rs`, docs/syntax.md, docs/fmt.md | |
-| 2 | Keys without files, all files in one folder's row for now: moving a definition runs nothing | `src/query/{db,names,store,mir,codegen}.rs`, `src/check/persist.rs`, docs/query.md | #135 merged |
-| 3 | A reader for `rok.toml`, and finding the project | `src/project.rs` (new) | |
-| 4 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `src/check/{resolve,signature,checker,code}.rs`, `src/check/uses.rs` (new), `src/query/{db,names,queries}.rs`, docs/types.md | 1, 2 |
-| 5 | The commands: programs by folder, reading by `use`, `build/` in the project | `src/cli/{program,input,output}.rs`, docs/cli.md | 3, 4 |
-| 6 | Symbols with folders, and code that doesn't hold its own name | `src/query/codegen.rs`, `src/codegen/quick/object.rs`, docs/link.md | 4 |
-| 7 | Named arguments and `= value` parse and format | `src/syntax/parser.rs`, `src/fmt.rs` | |
-| 8 | Named arguments are checked and lowered | `src/check/{signature,checker,code}.rs`, `src/lower/` | 7 |
-| 9 | Defaults as definitions, and `default_value` | `src/query/{db,queries,mir}.rs`, `src/check/`, `src/lower/` | 2, 8 |
-| 10 | "Own" in stored names | `src/query/{store,hash}.rs`, `src/check/persist.rs`, `src/mir/persist.rs` | 4, 6, #99 |
-| 11 | `optimize`, and both back ends in one program | `src/query/codegen.rs`, `src/project.rs`, `src/codegen/` | 3, 6, #115 |
+| A1, A2 | All words and code ranges at once; then the parser and `rok fmt` split into files | `syntax/`, `fmt/` | #126, #94, #125 |
+| A3 | `use`, `pub`, and the items of the other designs; cuts | `syntax/parser/items.rs`, `syntax/pieces.rs`, `fmt/items.rs` | A2 |
+| A4, A5, A6 | Defaults on the first line; dotted types; named arguments | `syntax/parser/{first_line,types,exprs}.rs`, `fmt/` | A2 |
+| C1 | A reader for `rok.toml`; finding the project, `src/` and `src/bin/` | `project.rs` (new) | |
+| C2 | Keys without files and with the trait, all in one folder for now: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | #135, #99 |
+| B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `query/{db,names,queries}.rs` | A3, A5, C2, B2 (the checker split) |
+| C4 | The commands: programs, reading by `use`, `build/` in the project | `cli/{program,input,output}.rs` | B3, C1 |
+| C5 | Symbols with folders, and code that doesn't hold its own name | `query/codegen.rs`, `codegen/quick/object.rs` | C3 (methods as definitions) |
+| F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
+| B8 | Named arguments are checked; then defaults as definitions, and `default_value` | `check/signature.rs`, `check/checker/calls.rs`, `query/queries.rs` | B7 (generics without bounds) |
+| D6 | Named arguments and defaults are lowered | `lower/calls.rs` | B8 |
+| C8 | "Own" in stored names; then `optimize`, and both back ends in one program | `query/{store,hash,codegen}.rs`, `mir/persist.rs` | C6 (instances), #115 |
 
-**Tests worth naming.** In 2, moving random definitions between files in one sync runs no query and gives the same bytes. In 4, random programs split over
-folders mean the same as in one folder, with every name `pub` and dotted. In 9, counted, a changed literal lowers only the calls that leave it out, and a
-call with names in order has the same MIR as one without. In 10, the two copies above, and that a renamed folder's functions are found.
+C1 and F1 can start at once. **Tests worth naming.** In C2, moving random definitions between files in one sync runs no query and gives the same bytes, and an `impl` added above another
+renumbers nothing. In B3, random programs split over folders mean the same as in one folder, with every name `pub` and dotted. In D6, counted, a changed
+literal lowers only the calls that leave it out, and a call with names in order has the same MIR as one without. In C8, the two copies above, and that a
+renamed folder's functions are found.
 
 ## What the neighbors have to agree with
 
 - **#104, enums:** in `when`, a bare `Cash` is a variant of the value's type, whichever folder that is from. Elsewhere it is `pay.Payment.Cash`.
-- **#105, methods:** `impl User` is in `User`'s folder, and a method is keyed by its type. **#109, generics:** "foreign" is another module (rule 6 of
-  [programs](#programs-files-and-tests)); which generics are specialized in optimized parts.
+- **#105, #109, methods and generics:** `impl User` is in the folder that defines `User`; an `impl` of a trait in the trait's or the type's. A method's key
+  has both. Which back end an instance gets is rule 4 of [optimized parts](#the-rules-optimized-parts-of-a-dev-build).
 - **#113, capabilities:** `Fs`, `Net` and `Out` are built-in names that need no `use`. What a program may do is in `main`, not in `rok.toml`.
-- **#107 and #115:** the exit's number leaves x8.
-- **#30, macros:** a name in a macro means what it means in the macro's folder, private ones too. The list of modules trusted with assembly is a key like `optimize`.
+- **#107 and #115:** the exit's number is in x2.
+- **Error codes:** names in `R01`, calls in `R02`. The other designs have ranges of their own.
+- **#30, macros:** a name in a macro means what it means in the macro's folder, private ones too. The list of modules trusted with assembly is a key like
+  `optimize`.
 
-## Questions for the owner
+## What the owner answered
 
-**1. How does code use something from another folder?** It is in nearly every file, so it can't change later.
-- (a) *Name the folder at the top and write it at each use* **(recommended)**: `use net.http;`, then `http.get(80)`. Every line says where a name is from.
-  Costs some repetition: `http.Response` in each signature.
-- (b) *As (a), and single names too*: `use net.http { Response };`, then `Response`. Shorter lines, but two ways to write one thing. Can be added later.
-- (c) *No line at the top*: `net.http.get(80)` in full each time. Nothing to keep tidy, but long.
+2026-12-22. Nothing here is open but where an `impl` may stand, which docs/generics.md asks.
 
-**2. Where do folder names start?** `rok.toml` is in `notes/`.
-- (a) *In the folder with `rok.toml`* **(recommended)**: `notes/net/http` is `net.http`. No rule to learn; code sits beside `docs/`.
-- (b) *In `src/`*: `notes/src/net/http` is `net.http`, as Rust programmers expect. Tidier, but one folder deeper, and code outside `src/` needs another rule.
-
-**3. May two folders use each other?** Say `orders` uses `users`, and `users` uses `orders`.
-- (a) *Yes, within one project* **(recommended)**: it costs no compile time in rok. 8 of 9 Rust libraries we looked at do it, and so does rok's compiler.
-- (b) *No, as in Go*: an error that shows the circle. Programs stay in layers, but people have to move code to a third folder to go on. Allowing it later
-  breaks nothing; forbidding it later would.
-
-**4. Are the fields of a `pub` struct visible to other folders?**
-- (a) *Only those marked `pub`* **(recommended)**: `pub struct User { pub name: String, visits: i64 }`. The same rule as everywhere, and a folder can
-  protect what it relies on. Costs a word on each open field.
-- (b) *All, unless marked `private`*: shorter for plain data, but a forgotten word opens something that others then use.
-- (c) *All, always*: simplest, but nothing can be protected.
-
-**5. How does a project have several programs?**
-- (a) *Any folder with a `main` is a program* **(recommended)**: `rok run tools/import`. Nothing to write down, but each small example needs a folder of its
-  own.
-- (b) *They are listed in `rok.toml`*: one place to look, and one more thing to keep right.
-- (c) *Each file in `bin/` is a program*, as in Rust: good for many small ones, but files in that folder don't share names, unlike all others.
+| Question | Answer | Not chosen |
+|---|---|---|
+| How code uses another folder | `use net.http;`, then `http.get(80)` | single names too: can be added later; the full path each time |
+| Where names start | in `src/` | in the folder with `rok.toml`, which we recommended |
+| Several programs | each file in `src/bin/` | any folder with a `main`, which we recommended; a list in `rok.toml` |
+| Folders that use each other | allowed inside one project, and rok can show the circles | an error, as in Go |
+| Fields of a `pub` struct | only those marked `pub` are visible | all; all but those marked `private` |
