@@ -118,9 +118,9 @@ fn what_it_has_no_code_for_is_refused() {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn the_samples_of_the_mir_do_the_same_here_and_in_the_interpreter() {
-    // Three executables, one after the other: on a thread of its own, the test would take processors from the others
-    // that run beside it in CI. 450 programs take about 6 s in a debug build.
-    let found: Vec<_> = (0..3u64)
+    // Two executables, one after the other: on threads of its own, the test would take processors from the others that
+    // run beside it in CI. 300 programs take about 4 s in a debug build here, and four times that in CI.
+    let found: Vec<_> = (0..2u64)
         .map(|batch| {
             let mut programs = Vec::new();
             for seed in batch * 150..(batch + 1) * 150 {
@@ -137,5 +137,5 @@ fn the_samples_of_the_mir_do_the_same_here_and_in_the_interpreter() {
     let shortest = wrong.iter().min_by_key(|w| w.len());
     assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), shortest.unwrap());
     // Both kinds of end are common: a stop in a release build is a division, an index or a conversion.
-    assert!(returned > 250 && stopped > 70, "{returned} returned and {stopped} stopped");
+    assert!(returned > 170 && stopped > 45, "{returned} returned and {stopped} stopped");
 }

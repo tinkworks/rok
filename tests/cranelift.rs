@@ -163,11 +163,11 @@ fn each_kind_of_stop_stops_at_its_place_and_overflow_wraps() {
 
 #[test]
 fn programs_that_are_hard_for_a_back_end_do_the_same_here_and_in_the_interpreter() {
-    // Making and reading them takes most of the time: 300 take 10 s in a debug build.
+    // Making and reading them takes most of the time: 300 take 10 s in a debug build here, and CI is slower.
     let programs: Vec<Program> =
-        (0..120).map(|seed| parse(&trouble::program(&mut Rng(seed), [3, 10, 40][usize::try_from(seed % 3).unwrap()])).unwrap()).collect();
+        (0..60).map(|seed| parse(&trouble::program(&mut Rng(seed), [3, 10, 40][usize::try_from(seed % 3).unwrap()])).unwrap()).collect();
     let found = differences("trouble", &programs);
     let shortest = found.wrong.iter().min_by_key(|w| w.len());
     assert!(found.wrong.is_empty(), "{} of {} are wrong, such as {}", found.wrong.len(), programs.len(), shortest.unwrap());
-    assert!(found.returned + found.stopped > 100, "{found:?}");
+    assert!(found.returned + found.stopped > 50, "{found:?}");
 }

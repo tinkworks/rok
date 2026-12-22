@@ -111,9 +111,9 @@ the artifact can't express yet, and is not changed here:
 ## Tests
 
 - `src/codegen/cranelift/tests.rs`: what the artifact holds (relocations, data beside it, prologue, source map),
-  what is refused, and 450 programs of `src/mir/sample.rs` here and in the interpreter.
+  what is refused, and 300 programs of `src/mir/sample.rs` here and in the interpreter.
 - `tests/cranelift.rs`: `hello`, `fib`, `sieve`, `structs` and `exits` of `tests/mir`, and a rok program with structs,
-  arrays and slices; each kind of stop, the smallest number by -1 included; what wraps; and 120 programs of
+  arrays and slices; each kind of stop, the smallest number by -1 included; what wraps; and 60 programs of
   `tests/trouble`, which aim at what is hard for a back end.
 
 Each program runs here and in the interpreter, and they have to print the same and stop at the same node for the
