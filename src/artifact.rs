@@ -190,7 +190,7 @@ pub enum ArtifactKind {
 }
 
 /// A place in an artifact's bytes that depends on where a symbol ends up. On aarch64 each is one instruction,
-/// whose address field the writer fills in.
+/// whose address field the writer fills in. On x86-64 it is a 32-bit field inside an instruction, at `offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reloc {
     /// From the artifact's first byte.
@@ -205,8 +205,14 @@ pub struct Reloc {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocKind {
-    /// A call or tail call: `bl` or `b` on aarch64.
+    /// A call or tail call: `bl` or `b` on aarch64. On x86-64 the 32-bit displacement of `call`, `jmp` or a
+    /// conditional `jmp`, which counts from the field's end, as the instruction ends there: the linker writes the
+    /// target minus the field's address minus 4 (ELF's `R_X86_64_PLT32` with an addend of -4).
     Call,
+    /// x86-64 only: a 32-bit field that holds the target plus `addend` minus the field's own address (ELF's
+    /// `R_X86_64_PC32`). In the displacement of `[rip + disp32]`, `addend` is -4 when the field ends the
+    /// instruction, and less by the bytes of an immediate after it. The target must be data.
+    PcRel32,
     /// The 4 KiB page of an address: `adrp`.
     Page,
     /// The rest of the address: `add`, or a load or store with an unsigned offset, scaled by its size.

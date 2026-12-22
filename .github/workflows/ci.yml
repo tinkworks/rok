@@ -94,8 +94,9 @@ jobs:
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
         run: cargo clippy --locked --all-targets --profile ci -- -D warnings
-      # An emulator runs the arm64 Linux programs of tests/elf.rs. A pull request goes without if ci-verdict.toml says that it
-      # can't change an ELF program; without an answer, on main and in a dispatch it is installed.
+      # An emulator runs the arm64 Linux programs of tests/elf.rs, and strace changes what a release build's writes give in
+      # tests/cranelift.rs. A pull request goes without if ci-verdict.toml says that it can't change an ELF program; without
+      # an answer, on main and in a dispatch they are installed.
       - if: github.event_name == 'pull_request'
         continue-on-error: true
         uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
@@ -113,9 +114,10 @@ jobs:
             sudo timeout --kill-after=5 45 "$@"
           }
           twice apt-get update -qq
-          twice apt-get install -y -qq --no-install-recommends --download-only qemu-user
-          sudo apt-get install -y -qq --no-install-recommends qemu-user
-      # A filter that matches no test fails the run. ROK_ELF_RUNS makes a missing emulator an error in tests/elf.rs, not a skip.
+          twice apt-get install -y -qq --no-install-recommends --download-only qemu-user strace
+          sudo apt-get install -y -qq --no-install-recommends qemu-user strace
+      # A filter that matches no test fails the run. ROK_ELF_RUNS makes a missing emulator an error in tests/elf.rs, and a
+      # missing strace one in tests/cranelift.rs, not a skip.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}

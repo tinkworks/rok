@@ -20,7 +20,7 @@ use crate::artifact::{ArtifactId, Artifacts, SymbolId};
 use crate::target::Target;
 
 pub use entitlements::{BadEntitlement, Entitlement, Entitlements};
-pub use file::write;
+pub use file::{write, write_bytes};
 pub use libraries::{Import, ImportKind, Libraries, Library, LibraryError};
 pub use patch::{Patch, PatchError, Relink};
 
