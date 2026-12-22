@@ -221,12 +221,12 @@ lowering part of a program to a chosen target ahead of time [T4].
 A GPU kernel is a `kernel fn`: ordinary rok that also runs on the CPU, and that can't allocate, open files or
 print.
 
-GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the
-maths are all rok, with only the vendors' drivers outside; a vendor's maths library can be plugged in, to compare
-speed. Until rok compiles itself (goal 9), the compiler is Rust. `quick` comes first and Cranelift after it, for
-optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelift once
-rok's optimizer matches its run time, the system linker everywhere a platform doesn't demand
-it, as App Store builds may.
+GPU back ends come in this order: Metal, Vulkan, then CUDA. The goal is that the compiler, the GPU layer and the maths
+are all rok, with only the vendors' drivers outside. A program can choose a vendor's maths library for speed; rok's
+own is the default. Until rok compiles itself (goal 9), the compiler is Rust. `quick` comes first and Cranelift after
+it, for optimized builds, and releases use the system linker. The last two go when rok's own are as good: Cranelift
+once rok's optimizer matches its run time, the system linker everywhere a platform doesn't demand it, as App Store
+builds may.
 
 Once SIMD and the GPU layer work, machine learning comes before games and rendering:
 
@@ -328,10 +328,10 @@ build scripts, full debuginfo, and an external linker.
 
 ### Memory
 
-- **Values with second-class borrows.** Values are owned and moved. `&` and `&mut` are parameters that
-  can't be stored in a struct or returned, except as a projection of a parameter, so no lifetime appears
-  in a signature. Borrow checking is local to each function and needs no region inference across items:
-  cheap, and easy to make incremental (Hylo, Blood) [O6, B1].
+- **Values with second-class borrows.** Values are owned and moved. `&` and `&mut` are parameters that can't be
+  returned, except as a projection of a parameter, and a struct can hold one only within the function that made the
+  data, so no lifetime appears in a signature. Borrow checking is local to each function and needs no region inference
+  across items: cheap, and easy to make incremental (Hylo, Blood) [O6, B1].
 - **Owned heap types** (`Box`, `Vec`, `String`, `Map`) live in the standard library on a small trusted
   runtime. Sharing goes through `Rc`, `Arc` and arena indices. An `Arena` capability gives bump
   allocation with a lexical lifetime [B5].
@@ -378,10 +378,15 @@ breaking code. The subset under First milestone says what is built first; most o
 
 **Numbers**
 
-- **Overflow stops the program,** in every build. So do dividing by zero, the smallest `i64` divided by -1, and a
-  shift by the type's width or more. Code that wants to wrap says so with its own operator, such as `+%`. The cost of
-  the checks is measured, and a check goes away when the compiler can prove it isn't needed.
+- **Overflow stops the program in dev builds and wraps in release builds,** as in Rust. `rok test` checks too. The
+  owner first chose a stop in every build, and changed it on seeing the cost: on an M3 Max, summing 4,096 `i64`s in
+  Rust took 1,098 ns with a check on each step and 264 ns without (**measured**, 2026-12-21). `+%` wraps in both.
+- **What has no answer stops in every build:** dividing by zero, the smallest `i64` divided by -1, an index out of
+  bounds, and a conversion that doesn't fit. A shift by the type's width or more stops in dev builds.
 - **Dividing a float by zero gives infinity,** as IEEE 754 says.
+- **Float arithmetic keeps its written order,** except in rok's own `sum`, `dot` and tensor operations. Those add in
+  fixed groups, so the answer is the same on every run and machine, and a loop can opt in. A dot product of 4,096
+  `f32`s took 2,907 ns in strict order and 204 ns in groups of 32 (**measured**, as above).
 - **A conversion is automatic only when no value can be lost,** such as `i32` to `i64`. Any other is written out and
   says what happens. `u64(x)` stops the program if the value doesn't fit, and `i64(1.9)` stops because of the fraction:
   `round`, `floor` and `trunc` say how to drop it.
@@ -396,6 +401,8 @@ breaking code. The subset under First milestone says what is built first; most o
   before it calls `v`.
 - **A name can be reused** in the same function, as in Rust.
 - **An ignored result is an error,** unless written `let _ = compute(x);`.
+- **An unused variable is an error.** The message shows everything else that has to change with it, and `_name` says it
+  is on purpose. rok can also answer what would fail if a line or a variable were removed.
 - **`items.len()`** is the length of an array or a slice.
 - **Values go into text with `f"Hello, {name}"`.** In a plain string, braces are plain characters. A name that touches
   a quote is an error, so that prefixes can be added.
@@ -419,9 +426,20 @@ breaking code. The subset under First milestone says what is built first; most o
   }
   ```
 
-- **A struct of simple data is copied** when it is passed or assigned, like a number. One that owns memory is moved.
+- **A struct of simple data is copied if it is small,** up to 64 bytes. A larger one is borrowed, or copied on purpose
+  with `.copy()`. One that owns memory is moved. Passing a 64 KB struct took 606 ns copied and under 1 ns borrowed
+  (**measured**, as above).
+- **A struct may hold a reference for a short time:** never longer than the function that made the data runs, so no
+  lifetime appears in a signature. The checking cost is to be measured.
+- **Generics are written as in Rust:** `fn largest<T: Ordered>(items: &[T]) -> T?`.
+- **Closures are written as in Rust:** `users.filter(|u| u.age > 18)`. In one passed to `each`, `continue` goes to the
+  next item and `return` leaves the enclosing function.
+- **Iterators with `next()`** cover what `each` can't, such as merging two sorted files. The short form stays the normal
+  way.
 - **Methods** are written in `impl User { }` blocks.
-- **A call shows what may change:** `sort(&mut items)`.
+- **A call shows what may change:** `sort(&mut items)`. A method call doesn't: `items.push(5)`, with `items` declared
+  `let mut`.
+- **Arguments can be named, and parameters can have defaults** (#118): `connect(host, timeout: 30)`.
 - **The compiler refuses data races.** A task gets its own data, data nobody changes, or data behind a lock or channel.
 
 **Errors, missing values and contracts**
@@ -429,6 +447,8 @@ breaking code. The subset under First milestone says what is built first; most o
 - **`fails`, with `?` at the call.** A function's first line lists what can fail, and each call that can fail is marked
   with `?`, so every exit is visible. A failure is an ordinary return, with no unwinding. It isn't in milestone 1; the
   MIR leaves room for a function with two ways out.
+- **A failure can be handled on the spot:** `load(path) else default_config()`, or `when load(path) { ok(c) -> c … }`
+  to treat each kind on its own. Every kind has to be covered.
 - **`User?` is a value that may be missing.** After a check, it is used as a plain `User`.
 - **Contracts are written under the signature,** one condition a line (#18). `result` is what the function returns, and
   `old(x)` is `x` as it was at the call:
@@ -440,6 +460,9 @@ breaking code. The subset under First milestone says what is built first; most o
   {
   ```
 
+- **A property test has its own keyword** (#17): `property name(a: i64) requires a > 0 { … }`. A failure found is
+  saved in `rok-failures/`, in Git, and kept after the fix. Every run tries the same inputs, and a nightly one looks
+  for more.
 - **A stopped program says where.** `rok run` shows the file, line and column. Run on its own, a program prints the
   function and a position, and a `rok` command turns that into a line. So a line added above changes no compiled code.
 
@@ -448,6 +471,9 @@ breaking code. The subset under First milestone says what is built first; most o
 - **A folder is a module.** Its files see each other with nothing to declare, and other folders are imported by name.
   In milestone 1 all files share one set of names, and two functions with one name are an error.
 - **A name is private to its module** unless marked `pub`.
+- **`main` lists what the program may touch:** `fn main() needs Fs, Net`. Anything else is refused.
+- **Dev builds can optimize the parts you pick:** libraries, and the modules a project lists, are compiled with
+  optimizations and kept in the shared cache, so the code being edited still compiles at once.
 - **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder without
   one, still builds.
 
@@ -464,7 +490,7 @@ Not decided by the owner, but taken as usual unless they object: `<<` drops the 
 is allowed, because 1 is exact; a contract that doesn't type check is an error in the editor, `rok test` and `rok
 verify`, but `rok build` still builds; and the build folder is `build/` where `rok build` runs.
 
-Not decided yet: the names for wrapping and clamping, whether an unused variable is reported, how a private value
+Not decided yet: the names for wrapping and clamping, how a private value
 behaves in `f"…"` (#65), what overflow does in a GPU kernel, which can't stop the program, and whether "foreign" in
 the rule about traits means another module or another project.
 
@@ -513,8 +539,8 @@ commenters doubted the numbers until the source ships [B4].
 
 The owner, 2026-12-21:
 
-- **Second-class borrows,** as described under Memory. Iterators and views become closures or
-  indices instead of structs that hold references.
+- **Second-class borrows, with short-lived views,** as described under Memory. A struct may hold a reference that never
+  outlives the function that made the data, which covers parsers and iterators.
 - **Internal iteration, fused.** `each`, `filter`, `map` and the rest take closures, and the compiler fuses a
   chain into one loop. `break` and `return` work inside the closure, so the MIR needs closures that can break
   out of the call or return from the enclosing function. There are no resumable generators.
