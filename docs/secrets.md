@@ -2,8 +2,8 @@
 
 A `secret` type whose values can't decide a branch, choose an address or be shown (#60), and logging that hides every value
 that isn't marked public (#65). A design: nothing of it is built. Each rule is marked **owner** (decided, in
-[design.md](design.md), goals 17 and 18), **ours** (chosen here; can still change), **open** (a question at the end; the text
-follows our recommendation) or **refusal** (an error now that can be allowed later without breaking a program).
+[design.md](design.md), goals 17 and 18), **ours** (chosen here; can still change) or
+**refusal** (an error now that can be allowed later without breaking a program).
 
 ```rok
 struct Session { user: i64, key: secret [u8; 32] }
@@ -61,11 +61,12 @@ There are three kinds of value, and only one of them needs a mark that the compi
 8. **So no value has to be followed around.** No branch depends on a secret, so what a program does, which memory it touches and what it writes to
    ordinary variables don't either. That needs one look at the types of each operation: a definition is still checked by itself.
 9. **Generic code** may move, store and `.copy()` a `secret u64`, for that needs only `Copy`. It has no `Equal`, `Ordered`, `Key`, `Number` or `Show`:
-   their functions give an ordinary `bool`, stop on overflow, or show it (*ours*).
+   their functions give an ordinary `bool`, stop on overflow, or show it (*ours*). Its `==` is the operation of rule 7. **So a struct or an enum that holds a
+   secret doesn't get `==`, printing or use as a map's key by itself,** as others do (generics.md, #109). Compare the parts: `a.key == b.key` is a `secret bool`.
 
 ### Making one public
 
-10. **`reveal(x, "why")`** gives the ordinary value (*owner:* one named, searchable function; the text is *open 1*). It costs nothing: it is the same
+10. **`reveal(x, "why")`** gives the ordinary value (*owner*). It costs nothing: it is the same
     bits. `reveal(&bytes, "…")` gives a `&[u8]`. The text has to be a literal, and isn't in the program.
     Nothing else does it: not `wrap`, not a field, not an `extern` function, which can't have a secret parameter outside the library.
 11. `rok check --reveals` lists every place with its reason, libraries included, and `rok mcp` has the same (*ours*). A review reads that list.
@@ -74,7 +75,7 @@ There are three kinds of value, and only one of them needs a mark that the compi
 ### Copies, and what stays behind
 
 12. **A single secret number is copied like any other. An array or a struct that holds a secret is moved,** also below 64 bytes, or copied on purpose
-    with `.copy()` (*ours; narrows the owner's rule on copies, for the reason that types with a drop have:* something is done when it ends).
+    with `.copy()` (*owner* for structs, *ours* for arrays: as with types that have a drop, something is done when it ends).
 13. **What held a secret is overwritten when it ends:**
 
     | Where | Who, and when |
@@ -99,7 +100,7 @@ nor from measuring power or clock speed. Jasmin has types against the first ([do
 - **Types.** One bit of `Marks`, which each type has already, on the number. "Holds a secret" of a struct is worked out from its fields and kept
   with its signature, as "owns memory" is (#111). A type's marks are part of its identity, so they join a signature's hash: `u64` made `secret u64` checks the
   callers again; a new `reveal` in a body doesn't. The reason isn't in the MIR, so editing it makes no code again.
-- **Borrow checking.** Only rule 12. Tasks (#57): a secret may be moved into one, like any value.
+- **Borrow checking.** Only rule 12: `borrow::copied` asks whether a type holds a secret. Tasks (#57): a secret may be moved into one, like any value.
 - **MIR: two new operations.** `%0 = choose c, x, y`, and `%0 = reveal x`. A `coerce` hides. `eq`, `lt` and the like give a marked `bool` if an operand is
   marked, which closes the gap that mir.md names; the text form writes `secret`. **`validate` refuses a mark** on what `if` and `break … unless` ask, in
   `bounds` and in the index of a place, in every `checked_` form, `div`, `rem` and the count of a shift, in `print`, and where the place's type has none.
@@ -174,15 +175,15 @@ the arguments (2026-12-22, 03:58 to 04:12 UTC). The ChaCha20 result agreed with 
 2. **The fixed text is shown, and every value hidden** (*owner*), numbers and `bool`s too, unless one of these holds:
    - **its type is public:** `impl Public for OrderId {}`. `Public` is a trait without functions, for a type of your own project. So finding it is one look in a table, as
      for any trait. A type that holds a secret can't have it (`R0708`). For a struct it means all of its fields. No built-in type has it;
-   - **the line says so** (*open 2*): `{public(order.total)}`.
+   - **the line says so** (*owner*): `{public(order.total)}`.
 3. **A text made from values is an ordinary text, so it is hidden:** `let who = f"{first} {last}"; Log.info(f"hello {who}")`. Hiding is what happens to
-   anything unmarked, so nobody has to follow which text was made from what. *This replaces the marks that the memory design (#112) assumes for private texts.*
+   anything unmarked, so nobody has to follow which text was made from what.
 4. **A `secret` in a log line doesn't compile** (*owner*; `R0707`), nor inside `public(…)` or `coded(…)`, nor a struct that holds one. Nor may it be in any other
-   `f"…"`, or in `print`, since it has no `Show`.
-5. **`{coded(user.email)}` shows `<hidden 5f0c91d2e8a4>`:** the same for equal values during one run, so two lines can be matched (*owner:* it can; that it has to be asked for is
-   *open 3*). It is SipHash-2-4 of the text it would have been, with a key drawn at random when the program first needs it, never written anywhere. 48 bits are shown: among a
+   `f"…"`, or in `print`, since it has no `Show`. A struct with a `Show` of its own is an ordinary value there: that can't show the secret either.
+5. **`{coded(user.email)}` shows `<hidden 5f0c91d2e8a4>`:** the same for equal values during one run, so two lines can be matched (*ours*; the owner
+   chose `<hidden>` for what isn't marked). It is SipHash-2-4 of the text it would have been, with a key drawn at random when the program first needs it, never written anywhere. 48 bits are shown: among a
    million different values, two share a code about once in 560 runs. **It says that two values are equal,** so `coded(user.is_admin)` tells much: for a `bool` it is an error.
-6. **A line that is off does nothing, and can't be noticed** (*ours*). So what is in its braces may only be worked out and looked at: a call there needs an empty `needs`, no `fails` and no
+6. **A line that is off does nothing, and can't be noticed** (*ours*). So what is in its braces may only be worked out and looked at: a call there needs an empty `needs`, no `throws` and no
    `&mut` (`R0709`), which its signature says. Whatever would stop the program stops it only if the line is on.
 
 ### Where it goes, for people and machines
@@ -219,11 +220,11 @@ One function in the compiler decides, `shown(type, to whom)`, and everything bel
 | `print`, files, the network | shown | shown | doesn't compile |
 | A stopped program, a crash report | **no values at all,** only what went wrong, and where. `assert!` prints its condition's text, not its values | | |
 | `rok test`: a failed property's inputs, `rok-failures/` | shown | shown: the test made them | shown, for the same reason |
-| The debugger in an editor, on a dev build | shown | shown (*open 4*) | `secret, 32 bytes` |
-| The debugger for an agent, through MCP | shown | `<hidden>`, unless a person started it with `--show-values` (*open 4*) | `secret, 32 bytes` |
+| The debugger in an editor, on a dev build | shown | shown (owner) | `secret, 32 bytes` |
+| The debugger for an agent, through MCP | shown | `<hidden>`, unless a person started it with `--show-values` (owner) | `secret, 32 bytes` |
 | `rok top`, monitoring | names, counts and times; never a value ([monitor.md](monitor.md)) | | |
 
-- **Hidden values during development** (*open 5*): `rok run --show-values` shows them in the log lines of a dev build, in brackets: `<54.20>`. A release build has no code for it.
+- **Hidden values during development** (*owner*): `rok run --show-values` shows them in the log lines of a dev build, in brackets: `<54.20>`. A release build has no code for it.
 - **MCP tools** give what the command of the same name prints, by the same rules. A program's own output is passed on as it is. `--show-values` isn't in any tool's
   schema: the tool answers that a person has to use it, so an agent can't do it by itself.
 - Memory and registers, read raw in the debugger, can hold anything. For an agent these requests are refused; in an editor, a range known to hold a secret shows `??`.
@@ -231,7 +232,7 @@ One function in the compiler decides, `shown(type, to whom)`, and everything bel
 
 ## Errors
 
-A group of its own, R07: cases have R04, capabilities R05 and another design R06.
+A group of its own, R07: cases have R04, capabilities R05, generics R06, kernels R08, and memory and text R10.
 
 | Code | Says | Fix |
 |---|---|---|
@@ -280,7 +281,7 @@ Small pull requests, each useful by itself. 1, 2, 3 and 8 can start at once and 
 | 1 | Marks in the emulator, with the planted leaks, on today's `quick` | `tests/emulator`, a new `tests/secret.rs` | |
 | 2 | Parse and format `secret T` | `src/syntax`, `src/fmt.rs`, docs/syntax.md | |
 | 3 | MIR: marked results, `choose`, `reveal`, `validate`'s refusals, text form, interpreter | `src/mir` | |
-| 4 | The type, what spreads, `R0701` to `R0706`, `choose`, `reveal`; lowering | `src/check`, `src/lower` | 2, 3, `+%` (#40) |
+| 4 | The type, what spreads, `R0701` to `R0706`, `choose`, `reveal`; lowering | `src/check`, `src/borrow`, `src/lower` | 2, 3, `+%` (#40) |
 | 5 | `quick`: the list of instructions, slots for secrets, wiping frames and registers; `panic` clears registers | `src/codegen/quick`, `runtime.rs` | 1, 3 |
 | 6 | The mode at the start of the program, and of each thread | `runtime.rs`, `src/artifact.rs`, `src/link` | 5 |
 | 7 | `look_up`, `==` on arrays, `Random.fill_secret`, wiping in `free` and `grow` | the library | 4, #111, #113 |
@@ -302,25 +303,7 @@ Encryption (#61) needs 1 to 7 before anyone may rely on it, and in the emulator 
 - **Debugger (#14):** the type table has the mark and whether a type is `Public`. **Numbers (#40):** `+%`, `-%`, `*%`, rotating, and a multiplication that gives both halves.
 - **Optimized builds (#115):** `validate` runs on bodies with marks, and those bodies go to `quick`.
 
-## Questions for the owner
+## What the owner decided on 2026-12-22
 
-1. **How does a program make a secret public?** It is in every program that checks a password or sends an encrypted message.
-   - (a) *Recommended:* `reveal(same, "the sender learns this anyway")`. Who reviews the program sees every place and why. Costs a sentence each time; a program has few.
-   - (b) `reveal(same)`. Shorter, and just as easy to find, but the reason is in somebody's head.
-   - (c) As (a), and only in files that the project lists as trusted. Strictest; but every small tool that compares a password needs a project file.
-2. **How does a log line show a value?**
-   - (a) *Recommended:* `f"{public(count)} orders"`. An ordinary word that can be searched for, and needs no new syntax.
-   - (b) `f"{count:public} orders"`. Closer to Swift, a little shorter, and a small second language inside the braces, which we just avoided for decimals.
-   - (c) `Log.info(f"{count} orders", public: count)`. The text stays clean, but the value is named twice, and one forgets which is which.
-3. **What stands in place of a hidden value?** Say 200 lines have a hidden customer, and you want those of one customer.
-   - (a) *Recommended:* `<hidden>`, and `<hidden 5f0c91d2e8a4>` where the line asks with `coded(customer)`. Nothing about the values shows unless someone wanted it.
-   - (b) Always the code. Every line can be matched later, but a log then shows how often each value occurs, which for "yes" and "no" is the value itself. Costs about 15 ns for each.
-4. **You stop your own program in the debugger. Does it show ordinary values, such as `total = 54.20`?** You decided that the debugger follows the logging rules. Taken by the letter,
-   nearly every variable would read `<hidden>`. A `secret` stays hidden in all three.
-   - (a) *Recommended:* shown to you in the editor, for a dev build; hidden from an AI agent, unless you start the session with `--show-values`.
-   - (b) Hidden for both until `--show-values`. One rule for all, and one more step whenever you debug.
-   - (c) Shown to both. Easiest for agents, which may then send your customers' data to whoever runs them.
-5. **May a log show hidden values while you develop?**
-   - (a) *Recommended:* yes, with `rok run --show-values`, in dev builds only. A finished program can't do it at all, whoever starts it.
-   - (b) Never. The simplest promise, but people will then write `public(…)` to see something, and forget to take it out.
-   - (c) Always in dev builds. Handy; but then nobody sees what the log of the finished program will look like, and test logs hold real data.
+Nothing is open. `reveal(key, "why")`; `{public(ms)}` in a log line, and `<hidden>` for the rest; the debugger shows you ordinary values; agents, and the log of a
+dev build, show them only with `--show-values`; nobody sees a secret; a small struct that holds a secret is moved, never copied silently. All as we recommended.
