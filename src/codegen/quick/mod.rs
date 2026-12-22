@@ -95,12 +95,11 @@ impl Quick {
     /// offsets, which change with the formatting.
     pub fn function(&mut self, store: &mut Artifacts, symbols: Symbols<'_>, def: DefId, body: &Body) -> Result<ArtifactId, Error> {
         supported(body)?;
-        let layouts = Layouts::new(body, store.target()).ok_or(Error::TooLarge)?;
         let own = symbols(store, def)?;
         let (state, mut error) = (&mut self.state, None);
         let made = self.asm.function(store, own, |a, store| {
             state.clear();
-            let mut e = Emit { a, store, symbols: &mut *symbols, body, layouts: &layouts, own, s: &mut *state, error: None };
+            let mut e = Emit { a, store, symbols: &mut *symbols, body, layouts: None, own, s: &mut *state, error: None };
             e.body();
             error = e.error;
             if error.is_some() {
@@ -162,7 +161,8 @@ struct Emit<'e, 's> {
     store: &'e mut Artifacts,
     symbols: &'e mut (dyn FnMut(&mut Artifacts, DefId) -> Result<SymbolId, ArtifactError> + 's),
     body: &'e Body,
-    layouts: &'e Layouts,
+    /// Made when a type is first met that is in memory: most functions have none.
+    layouts: Option<Layouts>,
     own: SymbolId,
     s: &'e mut State,
     error: Option<Error>,
@@ -232,17 +232,41 @@ impl Emit<'_, '_> {
     }
 
     fn size(&mut self, ty: Ty) -> u64 {
-        match self.shape(ty) {
+        self.shape_and_size(ty).1
+    }
+
+    fn shape_and_size(&mut self, ty: Ty) -> (Shape, u64) {
+        let shape = self.shape(ty);
+        let size = match shape {
             Shape::One(n) => n.bytes(),
             Shape::Two => 16,
             Shape::Memory => {
-                if let Some(Layout { size, .. }) = self.layouts.of(self.body, ty) {
-                    return size;
+                let body = self.body;
+                let layout = self.layouts().and_then(|l| l.of(body, ty));
+                if layout.is_none() {
+                    self.fail(Error::TooLarge);
                 }
-                self.fail(Error::TooLarge);
-                0
+                layout.map_or(0, |Layout { size, .. }| size)
             }
+        };
+        (shape, size)
+    }
+
+    fn layouts(&mut self) -> Option<&Layouts> {
+        if self.layouts.is_none() {
+            self.layouts = Layouts::new(self.body, self.store.target());
         }
+        self.layouts.as_ref()
+    }
+
+    /// How far a struct's field is from its start.
+    fn field(&mut self, of: Ty, field: u32) -> u64 {
+        let body = self.body;
+        let offset = self.layouts().and_then(|l| l.field(body, of, field));
+        if offset.is_none() {
+            self.fail(Error::TooLarge);
+        }
+        offset.unwrap_or(0)
     }
 
     fn local_ty(&self, l: LocalId) -> Ty {

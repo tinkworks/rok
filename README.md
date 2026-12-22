@@ -10,6 +10,7 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Design](docs/design.md), and its [inspiration and sources](docs/inspiration.md)
 - [Syntax of the first subset](docs/syntax.md)
 - [Names and types](docs/types.md)
+- [Enums, missing values and failures: a design](docs/cases.md)
 - [Values and references](docs/borrow.md)
 - [The `rok` commands, `--json` and `rok mcp`](docs/cli.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
@@ -22,4 +23,5 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Property and model tests](docs/testing.md)
 - [The debugger](docs/debug.md)
 - [Monitoring](docs/monitor.md)
+- [The GPU: a design](docs/gpu.md)
 - [Benchmarks and the rustc baseline](bench/README.md)

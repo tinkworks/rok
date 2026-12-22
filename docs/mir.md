@@ -3,7 +3,7 @@
 MIR is the form of a function between the type checker (#5) and whatever runs it: a back end (#6), or the
 interpreter that runs plugins and compile-time functions (#16, #31). `src/mir/` holds the data, a builder, a
 validator, a text form, the interpreter and the stored bytes. `src/lower/` makes it from the typed
-body. Borrow checking is the next step of #5.
+body. Borrow checking ([borrow.md](borrow.md)) runs before lowering.
 
 ```text
 fn fib(_0: i64) -> i64 {
@@ -112,7 +112,7 @@ bytes, and what it made comes back the same from the text form, but for marks on
 Another order of the types, structs or callees, or a constant that is there twice, is another body that does the same. `validate`
 takes it: only the builder's order is always the same.
 
-### Exits, and functions that fail
+### Exits, and functions that throw
 
 A function may have other ways to leave than returning, numbered from 1, and each may carry a value of one type:
 `fn each(…) exits (_, i64)` has two, and the first carries nothing. Where none does, `exits 2` says how many there are.
@@ -126,9 +126,9 @@ left. The call's own result isn't there in these regions.
 This is a closure's `break` and `return` from the function around it. `tests/mir/exits.mir` has both. Where the closure is
 inlined, an exit is a jump, and what it carries is written to a local first. Nothing unwinds.
 
-**`fails E`** fits the same shape, later:
+**`throws E`** fits the same shape, later ([cases.md](cases.md)):
 
-- the function has exit 1, which carries an `E`, and failing is `exit 1, x`;
+- the function has exit 1, which carries an `E`, and `throw x` is `exit 1, x`. A second enum in the list is exit 2;
 - `f()?` is the call and `on_exit 1, _4: E { … exit 1, _4 }`, after whatever has to be dropped;
 - a call that is matched goes on in one place or another: both inside a `loop` that each leaves by `break`.
 

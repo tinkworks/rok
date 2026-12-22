@@ -411,27 +411,44 @@ plain divisions at 2.85.
 ### The quick back end
 
 `quick.rs` times `quick` (#6), from MIR to artifacts: the 9,211 functions of the 100k-line program, 248,697 operations, which become
-2,300,780 bytes of code, 1,825,808 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
+2,374,468 bytes of code, 1,899,496 of them without the code of failed checks. Each thread takes an equal part and has a store of its own,
 empty at the start of each of 200 runs; starting the threads is in the time.
 
-2026-12-22, 02:17 to 02:18 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.6 to 7.6 (other builds running),
-rustc 1.100.1, `cargo bench --bench quick` (the release profile), three runs:
+2026-12-22, 05:14 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 16 to 17 (other builds on every core, so more threads
+than four show little), rustc 1.100.1, `cargo bench --bench quick` (the release profile), one run:
 
 | Threads | 1 | 2 | 4 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|
-| Median, ms | 7.2 to 7.5 | 3.9 to 4.0 | 2.1 to 2.3 | 1.3 | 1.2 to 1.3 | 1.1 to 1.2 |
-| Fastest, ms | 7.0 to 7.2 | 3.8 to 3.9 | 2.0 | 1.1 | 1.0 to 1.2 | 1.0 to 1.1 |
+| Median, ms | 6.9 | 3.8 | 2.7 | 2.1 | 1.9 | 3.9 |
+| Fastest, ms | 6.6 | 3.4 | 1.9 | 1.7 | 1.3 | 1.4 |
 
-**The goal of 3 ms for 100k lines is met on four threads, and not on one.** The machine layer alone would take more than a third of the time on one,
-at the speed above. One function alone takes 2.1 to 2.3 µs, with a new store.
+**The goal of 3 ms for 100k lines is met on four threads, and not on one.** One function alone takes 2.0 to 2.2 µs, with a new store.
 
-Then it links and runs programs, the best of ten runs. `fib` and `sieve` are those of `tests/mir` with larger numbers, and the same functions
-in Rust. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only with `-C overflow-checks=on`; rok's release builds won't:
+Then it links and runs programs, the best and the median of ten runs. They are those of `tests/mir` with larger numbers, and the same functions
+in Rust: `bodies` is structs in an array, `collatz` divisions by 2. `quick` always checks for overflow. rustc does at `-O0`, and at `-O3` only
+with `-C overflow-checks=on`; rok's release builds won't. The same run:
 
 | | quick | `rustc -O0` | `rustc -O3`, with checks | `rustc -O3` |
 |---|---|---|---|---|
-| `fib(35)` | 38 to 39 ms | 58 to 59 ms | 32 to 33 ms | 26 to 27 ms |
-| `sieve(50000000)` | 174 to 184 ms | 554 to 573 ms | 157 to 171 ms | 157 to 166 ms |
+| `fib(35)` | 41 to 44 ms | 63 to 68 ms | 34 to 37 ms | 28 to 30 ms |
+| `sieve(50000000)` | 196 to 222 ms | 612 to 632 ms | 173 to 190 ms | 183 to 200 ms |
+| `bodies`, 200,000 turns | 34 to 35 ms | 156 to 157 ms | 28 ms | 13 to 14 ms |
+| `collatz(1000000)` | 230 to 232 ms | 467 to 475 ms | 182 ms | 116 to 117 ms |
+
+**Checks and addresses that aren't done twice, and no `sdiv` by a power of two (docs/codegen.md), against c8239d6 before them.** Both in one
+program that took them in turn, 300 times to compile and 25 times to run, the same day at 05:10 UTC, 1-minute load 12 to 16, medians:
+
+| | Before | After |
+|---|---|---|
+| Compile the 100k-line program, one thread | 7.66 ms | 6.85 ms |
+| The same, four threads | 2.73 ms | 2.49 ms |
+| Its code, without failed checks | 1,825,808 bytes | 1,899,496 bytes |
+| `fib(35)` | 39.7 ms, 136 bytes | 39.4 ms, 132 bytes |
+| `sieve(50000000)` | 205 ms, 228 bytes | 203 ms, 228 bytes |
+| `bodies` | 55.4 ms, 1,484 bytes | 34.5 ms, 1,092 bytes |
+| `collatz(1000000)` | 372 ms, 148 bytes | 230 ms, 156 bytes |
+
+The 100k-line program's code grew because it divides by 2 and 4 in every function: a remainder takes four instructions instead of three.
 
 Hello, world takes 0.13 ms at best and 0.14 ms in the middle, from its MIR to a signed file of 165,650 bytes.
 
@@ -633,3 +650,6 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 | Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
 | Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
 | Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |
+
+`rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
+case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).
