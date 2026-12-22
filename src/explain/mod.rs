@@ -2,7 +2,7 @@
 //! rule. Each is a page of docs/errors/, compiled in, so that the explanations are those of this compiler.
 //!
 //! The first two digits of a code say which stage finds the error: `R00` syntax, `R01` names, `R02` types, `R03`
-//! values and references, and `R09` is a mistake of the compiler's own.
+//! values and references, `R09` is a mistake of the compiler's own, and `R11` is about a project: its `rok.toml` and its folders.
 
 mod language;
 mod reference;
@@ -95,6 +95,16 @@ pages! {
     R0308
     R0309
     R0901
+    R1101
+    R1102
+    R1103
+    R1104
+    R1105
+    R1106
+    R1107
+    R1108
+    R1109
+    R1110
 }
 
 /// Every code's explanation, in the order of the codes.
@@ -112,8 +122,8 @@ pub fn explain(code: &str) -> Option<Explanation> {
 }
 
 impl Explanation {
-    /// A whole rok file that has this error and no other. `None` for `R0309`, whose file would be too long, and for `R09`:
-    /// no file should ever have one. In bytes, for one isn't UTF-8: `⟨B0⟩` stands for that byte.
+    /// A whole rok file that has this error and no other. `None` for `R0309`, whose file would be too long, for `R09`:
+    /// no file should ever have one, and for `R11`, which is about no rok file. In bytes, for one isn't UTF-8: `⟨B0⟩` stands for that byte.
     pub fn wrong(&self) -> Option<Vec<u8>> {
         let text = self.example("\nWrong:\n")?;
         let parts: Vec<_> = text.split("⟨B0⟩").map(str::as_bytes).collect();
@@ -137,7 +147,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::{check, fmt, syntax};
+    use crate::{check, fmt, project, syntax};
 
     #[test]
     fn the_pages_are_the_files_of_docs_errors() {
@@ -168,7 +178,10 @@ mod tests {
     fn every_code_in_src_has_a_page_and_every_page_a_code() {
         let pages: Vec<_> = all().map(|e| (e.code, e.title)).collect();
         let syntax = syntax::Code::ALL.iter().map(|c| (c.as_str(), c.title()));
-        let codes: Vec<_> = syntax.chain(check::Code::ALL.iter().map(|c| (c.as_str(), c.title()))).collect();
+        let codes: Vec<_> = syntax
+            .chain(check::Code::ALL.iter().map(|c| (c.as_str(), c.title())))
+            .chain(project::Code::ALL.iter().map(|c| (c.as_str(), c.title())))
+            .collect();
         assert_eq!(pages, codes, "each code has a page in docs/errors/ with its title, and a line in `pages!`");
         // A table that this test doesn't know, too.
         let mut found = Vec::new();
@@ -186,14 +199,28 @@ mod tests {
                 assert_eq!(e.text.matches("\n\nWhy: ").count(), 1, "{}", e.code);
                 continue;
             }
+            // `rok.toml`, or the files of a project: src/project/tests.rs tries them.
+            let is_project = e.code.starts_with("R11");
+            let language = if !is_project {
+                "rok"
+            } else if e.text.contains("```toml") {
+                "toml"
+            } else {
+                "text"
+            };
             let mut from = 0;
             for part in ["\n\nWrong:\n\n```rok\n", "\n```\n\nRight:\n\n```rok\n", "\n```\n\nWhy: "] {
+                let part = &part.replace("rok\n", &format!("{language}\n"));
                 assert_eq!(e.text.matches(part).count(), 1, "{}: {part:?}", e.code);
                 let at = e.text.find(part).unwrap();
                 assert!(at > from, "{}: {part:?} comes too early", e.code);
                 from = at;
             }
-            assert_ne!(e.wrong(), e.right().map(String::into_bytes), "{}", e.code);
+            if is_project {
+                assert_eq!((e.wrong(), e.right()), (None, None), "{}", e.code);
+            } else {
+                assert_ne!(e.wrong(), e.right().map(String::into_bytes), "{}", e.code);
+            }
         }
     }
 

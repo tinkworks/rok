@@ -9,7 +9,7 @@ fn set(x: &mut i64) {
 
 fn assigned(n: i64) {
 //          - it is defined here
-//          + mut n
+//          + mut
     let x = 1;
 //      - it is defined here
 //      + mut x

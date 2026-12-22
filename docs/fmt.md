@@ -20,7 +20,7 @@ A file named twice is formatted once. Of many syntax errors only the first are s
 
 ## Writing a file
 
-The new text goes to a new file in the same directory, which then takes the old one's name, so a write that
+`rok fix` writes the same way. The new text goes to a new file in the same directory, which then takes the old one's name, so a write that
 fails leaves the file as it was.
 
 - A symlink stays, and the file it points to is formatted. A hard link is broken: the file's other names
@@ -34,6 +34,9 @@ fails leaves the file as it was.
 - A file edited between reading and replacing it is an error, and the edit stays. The check is just before
   the rename: an edit in the instant between the two would still be lost. If the file holds the formatted
   text by then, another run was first, and that is no error.
+- The new file isn't flushed to the disk before it is renamed, so after a loss of power within seconds the file may be empty or
+  cut. Flushing takes 6 ms a file: `rok fmt` on 1,000 small files took 5.9 to 6.3 s with `File::sync_all` before the rename and
+  0.18 to 0.24 s without (Apple M3 Max, macOS 26.6, three runs each of a release build, 2026-12-22, load average 13).
 
 A byte-order mark (U+FEFF) at the start of a file is removed, so there is still one way to write a file.
 

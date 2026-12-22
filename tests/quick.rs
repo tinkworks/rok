@@ -551,6 +551,150 @@ fn an_element_is_checked_and_found_once() {
     assert_eq!(path_of(&text(2, "%n = xor _1, 1u64\n_1 = %n\n")), path_of(&text(2, "")) + 4 * 5);
 }
 
+/// Reads the element of `$s` at an index, after a check at node `n`, and shows it.
+fn checked_read(n: usize, index: &str, show: &dyn Fn(&str) -> String) -> String {
+    format!("%l{n} = len $s\n%i{n} = bounds {index}, %l{n} @{n}\n%x{n} = load $s.*[%i{n}]\n{}", show(&format!("%x{n}")))
+}
+
+/// Bodies whose second access is outside, with the index they begin with. The first access has checked the same index
+/// before something changed it or the length, against another length, or in code that isn't run. So its check says nothing
+/// about the second.
+///
+/// `$s` and `$t` are slices of 5 and 3 elements, `$i` is the index and `$j` is 0.
+fn repeated_checks(show: &dyn Fn(&str) -> String) -> Vec<(&'static str, u64, String)> {
+    let get = |n: usize| checked_read(n, "$i", show);
+    let (a, b) = (get(1), get(2));
+    let first_in = |local: &str| format!("live {local}: u64\n{local} = $i\n{}dead {local}\n", checked_read(1, local, show));
+    let second_in = |local: &str| format!("live {local}: u64\n{local} = 9u64\n{}dead {local}\n", checked_read(2, local, show));
+    vec![
+        ("the length changes", 4, format!("{a}$s = $t\n{b}")),
+        ("the index changes", 1, format!("{a}%n = wrapping_add $i, 4u64\n$i = %n\n{b}")),
+        ("the index changes in one arm", 1, format!("{a}%c = eq $j, 0u64\nif %c {{\n$i = 9u64\n}}\n{b}")),
+        ("the length changes in one arm", 4, format!("{a}%c = eq $j, 0u64\nif %c {{\n$s = $t\n}}\n{b}")),
+        (
+            "checked before a loop, changed at its end",
+            1,
+            format!(
+                "{a}loop '0 {{\n%c = lt $j, 3u64\nbreak '0 unless %c\n{b}%n = wrapping_add $i, 4u64\n$i = %n\n\
+                 %m = wrapping_add $j, 1u64\n$j = %m\n}}\n"
+            ),
+        ),
+        ("checked in the arm not taken, used after", 7, format!("%c = eq $j, 1u64\nif %c {{\n{a}}}\n{b}")),
+        ("checked in the arm not taken, used in the other", 7, format!("%c = eq $j, 1u64\nif %c {{\n{a}}} else {{\n{b}}}\n")),
+        ("checked in a loop left before it", 7, format!("loop '0 {{\n%c = lt $j, 0u64\nbreak '0 unless %c\n{a}break '0\n}}\n{b}")),
+        (
+            "used in the handler of an exit, checked after the call",
+            7,
+            format!("loop '0 {{\ncall leave(1u64)\non_exit 1 {{\n{b}break '0\n}}\n{a}break '0\n}}\n"),
+        ),
+        (
+            "checked in the handler of an exit not taken",
+            7,
+            format!("loop '0 {{\ncall leave($j)\non_exit 1 {{\n{a}break '0\n}}\n{b}break '0\n}}\n"),
+        ),
+        (
+            "changed in the handler of an exit, used after the loop",
+            1,
+            format!("{a}loop '0 {{\ncall leave(1u64)\non_exit 1 {{\n$i = 9u64\nbreak '0\n}}\nbreak '0\n}}\n{b}"),
+        ),
+        ("the index is a new local in the same register", 1, first_in("_4") + &second_in("_5")),
+        ("the second index of a pair", 1, format!("{a}%t = bounds $j, 5u64\ndiscard %t\n$j = 9u64\n%u = bounds $j, 5u64 @2\ndiscard %u\n")),
+        ("the other slice is shorter", 4, format!("{a}%m = len $t\n%k = bounds $i, %m @2\n%y = load $t.*[%k]\n{}", show("%y"))),
+        ("the other number is smaller", 4, "%t = bounds $i, 5u64 @1\ndiscard %t\n%u = bounds $i, 3u64 @2\ndiscard %u\n".to_owned()),
+    ]
+}
+
+/// With the parameters in several orders, so in several registers, and with a call for each value shown, which puts them in
+/// registers that calls keep.
+#[test]
+fn an_earlier_check_never_replaces_one_that_is_needed() {
+    for calls in [false, true] {
+        let show = |v: &str| if calls { format!("call show({v})\n") } else { format!("print_i64 {v}\n") };
+        for (name, index, body) in repeated_checks(&show) {
+            for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+                let params = [("$s", "&[i64]", "%s"), ("$t", "&[i64]", "%t"), ("$i", "u64", &format!("{index}u64")), ("$j", "u64", "0u64")];
+                let taken: Vec<_> = order.iter().enumerate().map(|(n, &k)| format!("_{n}: {}", params[k].1)).collect();
+                let given: Vec<_> = order.iter().map(|&k| params[k].2).collect();
+                let body = order.iter().enumerate().fold(body.clone(), |body, (n, &k)| body.replace(params[k].0, &format!("_{n}")));
+                let last = if calls { show("1i64") } else { String::new() };
+                let (taken, given) = (taken.join(", "), given.join(", "));
+                let text = format!(
+                    "fn show(_0: i64) {{\nprint_i64 _0\nreturn\n}}\n\
+                     fn leave(_0: u64) exits (_) {{\n%0 = eq _0, 1u64\nif %0 {{\nexit 1\n}}\nreturn\n}}\n\
+                     fn f({taken}) {{\n{body}{last}return\n}}\n\
+                     fn main() {{\nlive _0: [i64; 5]\n_0 = fill 3i64\nlive _1: [i64; 3]\n_1 = fill 4i64\n%a = ref _0\n%b = ref _1\n\
+                     %s = coerce %a to &[i64]\n%t = coerce %b to &[i64]\ncall f({given})\nreturn\n}}\n"
+                );
+                let p = parse(&text).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+                let expected = interpreted(&p).unwrap();
+                assert!(expected.errors.starts_with(b"panic: index out of bounds at node 2 "), "{name}: {expected:?}\n{text}");
+                assert_eq!(emulated(&built(&p)), expected, "{name}, order {order:?}, calls: {calls}\n{text}");
+            }
+        }
+    }
+}
+
+/// The same index in slices as long as each other, and in arrays of the frame whose elements have other sizes. The
+/// addresses of parts of elements are remembered, until a call, so everything is printed at the end.
+#[test]
+fn an_earlier_address_never_replaces_another_elements() {
+    let text = "struct Pair {i64, i64}
+struct Wide {i64, i64, i64}
+fn slices(_0: &[Wide], _1: &[Wide], _2: u64) {
+  %0 = len _0
+  %1 = bounds _2, %0
+  %2 = load _0.*[%1].1
+  _0 = _1
+  %3 = len _0
+  %4 = bounds _2, %3
+  %5 = load _0.*[%4].1
+  print_i64 %2
+  print_i64 %5
+  return
+}
+fn sizes(_0: u64) {
+  live _1: Pair
+  _1 = make(1i64, 5i64)
+  live _2: [Pair; 4]
+  _2 = fill _1
+  live _3: Wide
+  _3 = make(1i64, 7i64, 1i64)
+  live _4: [Wide; 4]
+  _4 = fill _3
+  %0 = bounds _0, 4u64
+  %1 = load _2[%0].1
+  %2 = bounds _0, 4u64
+  %3 = load _4[%2].1
+  %4 = bounds _0, 4u64
+  %5 = load _2[%4].1
+  print_i64 %1
+  print_i64 %3
+  print_i64 %5
+  return
+}
+fn main() {
+  live _0: Wide
+  _0 = make(1i64, 3i64, 1i64)
+  live _1: Wide
+  _1 = make(1i64, 4i64, 1i64)
+  live _2: [Wide; 4]
+  _2 = fill _0
+  live _3: [Wide; 4]
+  _3 = fill _1
+  %0 = ref _2
+  %1 = ref _3
+  %2 = coerce %0 to &[Wide]
+  %3 = coerce %1 to &[Wide]
+  call slices(%2, %3, 2u64)
+  call sizes(3u64)
+  return
+}
+";
+    let p = parse(text).unwrap();
+    let expected = Ended { output: b"3\n4\n5\n7\n5\n".into(), errors: Vec::new(), how: How::Exit(0) };
+    assert_eq!((interpreted(&p).unwrap(), emulated(&built(&p))), (expected.clone(), expected));
+}
+
 /// `fib` as docs/mir.md shows it.
 #[test]
 fn a_local_that_crosses_calls_is_in_a_register_they_keep() {

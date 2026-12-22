@@ -26,8 +26,8 @@ pub(super) enum Kind {
     Path { short: Option<char> },
     /// One or more files and directories, named by position.
     Paths,
-    /// A word named by position, which may be left out.
-    Word,
+    /// A word named by position, which may be left out. Help calls it this.
+    Word(&'static str),
     /// `--name <SECONDS>`: a time.
     Seconds,
     /// Everything after `--`, passed on as it is.
@@ -112,7 +112,7 @@ impl Args {
             Kind::Flag => Some(Value::Flag(matches.get_flag(arg.name))),
             Kind::Path { .. } => matches.remove_one(arg.name).map(Value::Path),
             Kind::Paths => matches.remove_many(arg.name).map(|paths| Value::Paths(paths.collect())),
-            Kind::Word => matches.remove_one(arg.name).map(Value::Word),
+            Kind::Word(_) => matches.remove_one(arg.name).map(Value::Word),
             Kind::Seconds => matches.remove_one(arg.name).map(Value::Seconds),
             Kind::Rest => matches.remove_many(arg.name).map(|words| Value::Rest(words.collect())),
         };
@@ -153,7 +153,7 @@ impl Args {
                     }
                     Value::Paths(paths.into_iter().map(Into::into).collect())
                 }
-                (Kind::Word, Some(json)) => Value::Word(json.as_str().ok_or_else(|| wrong("a string"))?.into()),
+                (Kind::Word(_), Some(json)) => Value::Word(json.as_str().ok_or_else(|| wrong("a string"))?.into()),
                 (Kind::Seconds, Some(json)) => {
                     let number = if let Json::Number(n) = json { n.parse().ok() } else { None };
                     let number = number.filter(|n| (1..=MOST_SECONDS).contains(n));
@@ -186,7 +186,7 @@ impl Arg {
             Kind::Flag => arg.long(self.name).action(ArgAction::SetTrue),
             Kind::Path { short } => arg.long(self.name).short(short).value_name("PATH").value_parser(paths),
             Kind::Paths => arg.value_name("PATHS").num_args(1..).action(ArgAction::Append).required(true).value_parser(paths),
-            Kind::Word => arg.value_name("NAME"),
+            Kind::Word(name) => arg.value_name(name),
             Kind::Seconds => arg.long(self.name).value_name("SECONDS").value_parser(clap::value_parser!(u64).range(1..=MOST_SECONDS)),
             Kind::Rest => arg.value_name("ARGS").num_args(0..).last(true).value_parser(ValueParser::os_string()),
         }
@@ -200,7 +200,7 @@ impl Arg {
         match self.kind {
             Kind::Flag => Json::object([of("boolean"), help]),
             Kind::Path { .. } => Json::object(path.into_iter().chain([help])),
-            Kind::Word => Json::object([of("string"), help]),
+            Kind::Word(_) => Json::object([of("string"), help]),
             Kind::Seconds => {
                 Json::object([of("integer"), ("minimum", 1.into()), ("maximum", Json::Number(MOST_SECONDS.to_string())), help])
             }
