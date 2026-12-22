@@ -110,7 +110,7 @@ native = ["json"]                 # a library that may call code that isn't rok
 A package registry is not planned ([design.md](design.md)). What has to be right **now**, because names, keys and symbols depend on it:
 
 - **The first part of a `use` is a folder of this project or the name of another project:** `use json.reader;`. If both exist, the `use` is an error. `std`
-  is always the standard library.
+  is always the standard library ([library.md](library.md)).
 - **A project's identity is the `name` in its own `rok.toml`,** the same whoever uses it, so two users of `json` have the same `json.Value`. Two different
   projects of one name in one program are an error.
 - **A definition's key has room for the project** (below).
