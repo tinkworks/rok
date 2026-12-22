@@ -7,6 +7,7 @@ mod build_id;
 mod db;
 mod engine;
 mod hash;
+mod mir;
 #[cfg(test)]
 mod model;
 mod names;

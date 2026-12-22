@@ -241,6 +241,29 @@ Apple M3 Max, 2026-12-21, 23:40 UTC, 1-minute load 9 to 13, the plain row on wor
 in Rust with overflow checks, and 392 ms in C++ (medians of 9). That page has the other rows, the method, the commands
 and what decides the speed.
 
+## MIR
+
+`mir.rs` times MIR ([../docs/mir.md](../docs/mir.md)) of the size of the 100k-line program. Lowering doesn't exist yet,
+so the program's 9,211 functions are made with the builder, by the calls that lowering their text would come to:
+248,697 operations, 27 a function, all of it on one thread. "Walk" is one pass that picks a register for every value and
+local, as docs/mir.md says a back end would, and counts instructions instead of writing them.
+
+2026-12-22, 00:29 to 00:30 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 6.6 to 6.8 (other
+builds running), rustc 1.100.1, `cargo bench --bench mir` (the release profile), three runs, the medians of 100 passes over the program
+and of 10,000 over one function:
+
+| | The whole program | One function |
+|---|---|---|
+| Build | 2.9 to 3.1 ms | 0.33 µs |
+| Walk | 1.0 to 1.1 ms | 0.08 to 0.13 µs |
+| Validate (debug builds and tests, and what is read back) | 10.7 to 11.7 ms | |
+| Encode and hash | 7.0 to 7.3 ms | |
+| Decode and validate | 18.8 to 19.9 ms | |
+
+**It takes 101 bytes a source line in memory,** 10.2 MB, and 22 a line stored. Of an edit's 20 ms, one function's
+MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
+unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 2.1 to 2.3 ms.
+
 ## Link
 
 `link.rs` times rok's linker (#7, [../docs/link.md](../docs/link.md)). There is no back end yet, so its functions
