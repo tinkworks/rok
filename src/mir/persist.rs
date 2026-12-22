@@ -6,8 +6,8 @@
 //! be, so a body has one form. What is read back is checked as any MIR is.
 
 use super::{
-    ArgsId, BinOp, Body, Builtin, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, List, Local, LocalId, Op, Operand, Overflow,
-    Place, PlaceId, Step, Struct, Use, index, validate,
+    ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, Instance, List, Local, LocalId, Op,
+    Operand, Overflow, Place, PlaceId, Step, Struct, Use, index, validate,
 };
 use crate::check::{Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types};
 use crate::query::DefId;
@@ -99,8 +99,9 @@ fields! {
     Scalar { kind, bits, lanes }
     TypeData { kind, marks }
     List { start, len }
-    Struct { def, fields }
-    Callee { def, params, ret, exits }
+    Instance { def, args }
+    Struct { of, fields }
+    Callee { of, params, ret, exits }
     Local { ty, node, addressed, crosses_call }
     Inst { op, node }
     Place { local, steps }
@@ -148,6 +149,7 @@ variants!(TypeKind {
     7 => Slice { elem },
     8 => Ref { space, mutable, to },
 });
+variants!(Called { 0 => Fn(of), });
 variants!(Use { 0 => Value(v), 1 => Copy(l), 2 => Move(l), 3 => Const(c), });
 variants!(Step { 0 => Deref, 1 => Field(i), 2 => Index(i), });
 variants!(Op {
@@ -175,12 +177,12 @@ variants!(Op {
     21 => If { cond, other, end },
     22 => Else { of },
     23 => Loop { end },
-    24 => OnExit { exit, end },
+    24 => OnExit { exit, end, to },
     25 => End { of },
     26 => Break { of },
     27 => Continue { of },
     28 => Return { value },
-    29 => Exit { exit },
+    29 => Exit { exit, value },
     30 => BreakUnless { cond, of },
 });
 

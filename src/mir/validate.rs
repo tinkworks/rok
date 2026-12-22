@@ -3,17 +3,27 @@
 //! every body the builder makes.
 #![expect(clippy::many_single_char_names, reason = "two types that are compared, part by part")]
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 
 use super::{
-    ArgsId, BinOp, Body, Builtin, CalleeId, CmpOp, InstId, List, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo, Step, Use, index,
-    is_int, is_slice, is_value, part,
+    ArgsId, BinOp, Body, Builtin, Called, CalleeId, CmpOp, InstId, Instance, List, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo,
+    Step, Use, index, is_int, is_slice, is_value, part,
 };
 use crate::check::{Scalar, ScalarKind, Ty, TypeKind};
 use crate::query::DefId;
 
 /// How deep types may nest, as deep as the parser lets anyone write one, so that a reader may recurse.
 const MAX_TYPE_DEPTH: u32 = 256;
+
+/// What each open region remembers of the locals that were live when it began, all of them together, in words of
+/// 64 bits: 32 MB. Regions may nest as deep as an `else if` chain is long, and that needs a word or two for each.
+/// Only many thousand locals under as many regions reach this.
+const MAX_HELD: usize = 1 << 22;
+
+/// The same, but all that is ever written, so that a long body with many live locals ends too: 4 GB.
+const MAX_WORK: usize = 1 << 29;
 
 /// What is wrong with a body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,8 +62,12 @@ pub fn validate(body: &Body) -> Result<(), Invalid> {
         owner: vec![NOT_YET; body.insts.len()],
         locals: vec![Storage::NotYet; body.locals.len()],
         live: Vec::new(),
-        holds: Holds::none(body.locals.len()),
+        holds: Holds::default(),
         loops: Vec::new(),
+        turns: Vec::new(),
+        held: 0,
+        work: 0,
+        structs: HashMap::new(),
         regions: vec![Region { opener: None, kind: Kind::Body, number: 0, live: body.params as usize, pending: 0 }],
         numbered: 0,
         reachable: true,
@@ -73,18 +87,20 @@ pub fn validate(body: &Body) -> Result<(), Invalid> {
 
 /// Checks that a set of functions agrees on how they call each other. `body` gives a function's, if it is one of them.
 pub fn validate_calls<'b>(body: &'b Body, of: &dyn Fn(DefId) -> Option<&'b Body>) -> Result<(), Invalid> {
-    for c in &body.callees {
-        let Some(callee) = of(c.def) else { continue };
-        let structs = body.structs.iter().filter_map(|s| Some((body.fields(s.def)?, callee.fields(s.def)?)));
-        let params = body.ty_list(c.params).unwrap_or_default();
-        let theirs = callee.locals.get(..callee.params as usize).unwrap_or_default();
-        let same = params.len() == theirs.len()
-            && params.iter().zip(theirs).all(|(&a, b)| same_type(body, a, callee, b.ty))
+    for (i, c) in body.callees.iter().enumerate() {
+        let Some((def, callee)) = c.def().and_then(|d| Some((d, of(d)?))) else { continue };
+        let same_types = |x: &[Ty], y: &[Ty]| x.len() == y.len() && x.iter().zip(y).all(|(&x, &y)| same_type(body, x, callee, y));
+        let types = |b: &Body, l: List| b.ty_list(l).unwrap_or_default().to_vec();
+        let params: Vec<Ty> = callee.locals.iter().take(callee.params as usize).map(|l| l.ty).collect();
+        let mut structs = body.structs.iter().filter_map(|s| Some((s, callee.structs.iter().find(|t| t.of.def == s.of.def)?)));
+        let same = same_types(&types(body, c.params), &params)
             && same_type(body, c.ret, callee, callee.ret)
-            && c.exits == callee.exits
-            && structs.into_iter().all(|(f, g)| f.len() == g.len() && f.iter().zip(g).all(|(&x, &y)| same_type(body, x, callee, y)));
+            && same_types(&types(body, c.exits), &types(callee, callee.exits))
+            && structs.all(|(s, t)| same_types(&types(body, s.fields), &types(callee, t.fields)));
         if !same {
-            return Err(Invalid { at: None, why: format!("definition {} is called as something it isn't", c.def.0) });
+            let calls = |op: Op| matches!(op, Op::Call { callee, .. } | Op::CallInto { callee, .. } if callee.index() == i);
+            let at = body.insts.iter().position(|i| calls(i.op)).map(|i| InstId(index(i)));
+            return Err(Invalid { at, why: format!("definition {} is called as something it isn't", def.0) });
         }
     }
     Ok(())
@@ -107,8 +123,12 @@ fn same_type(a: &Body, x: Ty, b: &Body, y: Ty) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Storage {
     NotYet,
-    /// Since when, in calls.
-    Live(u32),
+    Live {
+        /// Since when, in calls.
+        since: u32,
+        /// Its place among those that are live, which is its bit in [`Holds`].
+        at: usize,
+    },
     Over,
 }
 
@@ -148,22 +168,21 @@ struct Next {
     callee: usize,
 }
 
-/// Which locals hold something, as far as the innermost loop is concerned: certainly, or exactly if they do
-/// at the start of each of its turns. In neither, a local may hold nothing.
-#[derive(Clone, Debug)]
+/// Which of the live locals hold something, a bit for each in the order they began, as far as the innermost loop is
+/// concerned: certainly, or exactly if they do at the start of each of its turns. In neither, a local may hold nothing.
+#[derive(Clone, Debug, Default)]
 struct Holds {
     yes: Vec<u64>,
     if_before: Vec<u64>,
 }
 
 impl Holds {
-    fn none(locals: usize) -> Holds {
-        let words = locals.div_ceil(64);
-        Holds { yes: vec![0; words], if_before: vec![0; words] }
-    }
-
-    fn set(&mut self, l: LocalId, holds: bool) {
-        let (word, bit) = (l.index() / 64, 1 << (l.index() % 64));
+    fn set(&mut self, at: usize, holds: bool) {
+        let (word, bit) = (at / 64, 1 << (at % 64));
+        if self.yes.len() <= word {
+            self.yes.resize(word + 1, 0);
+            self.if_before.resize(word + 1, 0);
+        }
         self.if_before[word] &= !bit;
         if holds {
             self.yes[word] |= bit;
@@ -172,7 +191,22 @@ impl Holds {
         }
     }
 
-    /// What holds whichever of the two ways was taken.
+    /// What it says of the first `live` locals.
+    fn of_first(&self, live: usize) -> Holds {
+        let first = |all: &[u64]| {
+            let mut out = vec![0; live.div_ceil(64)];
+            for (to, from) in out.iter_mut().zip(all) {
+                *to = *from;
+            }
+            if let Some(last) = out.last_mut().filter(|_| !live.is_multiple_of(64)) {
+                *last &= (1 << (live % 64)) - 1;
+            }
+            out
+        };
+        Holds { yes: first(&self.yes), if_before: first(&self.if_before) }
+    }
+
+    /// What holds whichever of the two ways was taken. Both are of the same locals.
     fn meet(&mut self, other: &Holds) {
         for i in 0..self.yes.len() {
             let yes = self.yes[i] & other.yes[i];
@@ -190,26 +224,30 @@ fn join(at: &mut Option<Holds>, way: Holds) {
     }
 }
 
-/// An `if` or a loop, and the ways that lead to its end and, for a loop, back to its start.
+/// An `if`, a loop or an exit, and the ways that lead to its end and, for a loop, back to its start. Each says only what
+/// holds of the locals that were live when it began.
 struct Flow {
     opener: InstId,
-    /// What held when it began, seen from around it.
+    live: usize,
+    /// What held when it began, seen from around it. An `if` needs it no more after its `else`.
     before: Holds,
     /// Of a loop: the locals it reads that must hold something at the start of every turn.
     needs: Vec<u64>,
     to_end: Option<Holds>,
     to_start: Option<Holds>,
-    /// Of a loop: ways to loops around it, as seen from it.
-    out: Vec<(InstId, bool, Holds)>,
+    /// Of a loop: ways to loops around it, to the end or to the start, as seen from it.
+    out: BTreeMap<(InstId, bool), Holds>,
     handles: Option<Handler>,
+    /// Its part of [`Checker::held`].
+    held: usize,
 }
 
 /// One of the regions that follow a call with exits.
 #[derive(Clone, Copy)]
 struct Handler {
-    exit: u32,
-    /// How many exits there are.
-    of: u32,
+    exit: u16,
+    /// Those of the callee.
+    exits: List,
     /// Where the call's result goes, if not to a value.
     to: Option<LocalId>,
 }
@@ -223,6 +261,13 @@ struct Checker<'b> {
     holds: Holds,
     /// The open `if`s, loops and exits.
     loops: Vec<Flow>,
+    /// Which of them are loops.
+    turns: Vec<usize>,
+    /// The words of all [`Holds`] in `loops`, at the most, and of all that there ever were.
+    held: usize,
+    work: usize,
+    /// The place of each struct in its table.
+    structs: HashMap<DefId, usize>,
     regions: Vec<Region>,
     numbered: u32,
     reachable: bool,
@@ -235,16 +280,20 @@ struct Checker<'b> {
     used: Vec<bool>,
 }
 
-impl Checker<'_> {
+impl<'b> Checker<'b> {
     fn tables(&mut self) -> Check {
         let b = self.body;
+        ensure!(distinct(b.types.made().iter()), "a type is in the table twice");
+        for (i, s) in b.structs.iter().enumerate() {
+            plain(s.of)?;
+            ensure!(self.structs.insert(s.of.def, i).is_none(), "a struct is in the table twice");
+        }
         let mut depth: Vec<u32> = Vec::with_capacity(b.types.made().len());
-        for (i, t) in b.types.made().iter().enumerate() {
+        for t in b.types.made() {
             let inner = |ty: Ty| match ty.made_index() {
                 None => Ok(0),
                 Some(j) => depth.get(j).copied().ok_or("a type is made of one that comes after it"),
             };
-            ensure!(!b.types.made()[..i].contains(t), "a type is in the table twice");
             let d = match t.kind {
                 TypeKind::Array { elem, .. } | TypeKind::Slice { elem } => {
                     let d = inner(elem)?;
@@ -257,7 +306,7 @@ impl Checker<'_> {
                     d
                 }
                 TypeKind::Struct(def) => {
-                    ensure!(b.structs.iter().any(|s| s.def == def), "a struct isn't in the table");
+                    ensure!(self.structs.contains_key(&def), "a struct isn't in the table");
                     0
                 }
                 TypeKind::Scalar(s) => {
@@ -271,16 +320,20 @@ impl Checker<'_> {
         }
 
         // Every list of types belongs to one entry. The fields come after those of the structs they hold.
-        let mut lists: Vec<List> = b.structs.iter().map(|s| s.fields).chain(b.callees.iter().map(|c| c.params)).collect();
+        let of_callees = b.callees.iter().flat_map(|c| [c.params, c.exits]);
+        let mut lists: Vec<List> = b.structs.iter().map(|s| s.fields).chain(of_callees).chain([b.exits]).collect();
         lists.sort_unstable_by_key(|l| (l.start, l.len));
         let mut end = 0;
         for l in lists {
+            ensure!(l.len > 0 || l.start == 0, "an empty list doesn't start at 0");
+            if l.len == 0 {
+                continue;
+            }
             ensure!(l.start == end, "the lists of types overlap or leave some out");
             end = l.start.checked_add(l.len).ok_or("a list of types is too long")?;
         }
         ensure!(end as usize == b.tys.len(), "the lists of types leave some out");
         for (i, s) in b.structs.iter().enumerate() {
-            ensure!(!b.structs[..i].iter().any(|t| t.def == s.def), "a struct is in the table twice");
             for &f in b.ty_list(s.fields).unwrap_or_default() {
                 self.uses(f)?;
                 ensure!(self.storable(f), "a field can't be stored");
@@ -289,19 +342,23 @@ impl Checker<'_> {
                     of = elem;
                 }
                 if let TypeKind::Struct(def) = b.types.kind(of) {
-                    ensure!(b.structs[..i].iter().any(|t| t.def == def), "a struct comes before one it holds");
+                    ensure!(self.structs.get(&def).is_some_and(|&j| j < i), "a struct comes before one it holds");
                 }
             }
         }
-        for (i, c) in b.callees.iter().enumerate() {
-            ensure!(!b.callees[..i].iter().any(|d| d.def == c.def), "a callee is in the table twice");
+        ensure!(distinct(b.callees.iter().map(|c| c.of)), "a callee is in the table twice");
+        for c in &b.callees {
+            let Called::Fn(of) = c.of;
+            plain(of)?;
             for &p in b.ty_list(c.params).unwrap_or_default() {
                 self.uses(p)?;
                 ensure!(self.sized(p), "a parameter has no size");
             }
             self.uses(c.ret)?;
             ensure!(c.ret == Ty::UNIT || self.sized(c.ret), "a call returns what has no size");
+            self.exits(c.exits)?;
         }
+        self.exits(b.exits)?;
 
         self.uses(b.ret)?;
         ensure!(b.ret == Ty::UNIT || self.sized(b.ret), "the function returns what has no size");
@@ -311,9 +368,7 @@ impl Checker<'_> {
         }
         ensure!(b.params as usize <= b.locals.len(), "there are more parameters than locals");
         for p in 0..b.params {
-            self.locals[p as usize] = Storage::Live(0);
-            self.live.push(LocalId(p));
-            self.holds.set(LocalId(p), true);
+            self.begin(LocalId(p), true);
         }
         self.next.local = self.live.len();
         for c in &b.consts {
@@ -330,6 +385,22 @@ impl Checker<'_> {
         }
         ensure!(self.next.string == b.strings.len(), "a string is never used");
         Ok(())
+    }
+
+    /// What the ways to leave a function carry.
+    fn exits(&mut self, exits: List) -> Check {
+        ensure!(u16::try_from(exits.len).is_ok(), "there are too many exits");
+        for &ty in self.body.ty_list(exits).unwrap_or_default() {
+            self.uses(ty)?;
+            ensure!(ty == Ty::UNIT || self.sized(ty), "an exit carries what has no size");
+        }
+        Ok(())
+    }
+
+    /// The types of a struct's fields: [`Body::fields`], in the same time however many structs there are.
+    fn fields(&self, ty: Ty) -> Option<&'b [Ty]> {
+        let TypeKind::Struct(def) = self.body.types.kind(ty) else { return None };
+        self.body.ty_list(self.body.structs[*self.structs.get(&def)?].fields)
     }
 
     /// Notes that a type is used; an error if it isn't in the table.
@@ -370,9 +441,33 @@ impl Checker<'_> {
                 self.uses(of)?;
             }
         }
-        for s in &b.structs {
-            ensure!(b.types.made().iter().any(|t| t.kind == TypeKind::Struct(s.def)), "a struct is never used");
+        for t in b.types.made() {
+            if let TypeKind::Struct(def) = t.kind {
+                self.structs.remove(&def);
+            }
         }
+        ensure!(self.structs.is_empty(), "a struct is never used");
+        Ok(())
+    }
+
+    /// Begins a local.
+    fn begin(&mut self, l: LocalId, holds: bool) {
+        let at = self.live.len();
+        self.locals[l.index()] = Storage::Live { since: self.calls, at };
+        self.live.push(l);
+        self.holds.set(at, holds);
+    }
+
+    /// Begins the local that an operation says it does.
+    fn next_local(&mut self, id: InstId, l: LocalId, holds: bool) -> Check {
+        ensure!(l.index() == self.next.local && l.index() < self.locals.len(), "_{} isn't the next local", l.0);
+        ensure!(
+            self.body.locals[l.index()].node == self.body.insts[id.index()].node,
+            "_{} comes from another node than its beginning",
+            l.0
+        );
+        self.next.local += 1;
+        self.begin(l, holds);
         Ok(())
     }
 
@@ -381,7 +476,7 @@ impl Checker<'_> {
         while self.live.len() > keep {
             let Some(l) = self.live.pop() else { break };
             let (said, i) = (self.body.locals[l.index()], l.index());
-            let Storage::Live(since) = self.locals[i] else { return Err(format!("_{i} is not live")) };
+            let Storage::Live { since, .. } = self.locals[i] else { return Err(format!("_{i} is not live")) };
             self.locals[i] = Storage::Over;
             ensure!(said.addressed == self.addressed[i], "_{i} says wrongly whether its address is taken");
             ensure!(said.crosses_call == (since != self.calls), "_{i} says wrongly whether something is called while it is live");
@@ -395,29 +490,32 @@ impl Checker<'_> {
 
     // Operands and places.
 
+    /// Where a live local's bit is.
+    fn bit(&self, l: LocalId) -> Check<usize> {
+        match self.locals.get(l.index()).ok_or("a local isn't in the table")? {
+            Storage::Live { at, .. } => Ok(*at),
+            _ => Err(format!("_{} is used outside its storage", l.0)),
+        }
+    }
+
     /// Uses a local's value.
     fn read(&mut self, l: LocalId) -> Check {
-        let storage = self.locals.get(l.index()).ok_or("a local isn't in the table")?;
-        ensure!(matches!(storage, Storage::Live(_)), "_{} is used outside its storage", l.0);
-        let (word, bit) = (l.index() / 64, 1 << (l.index() % 64));
+        let at = self.bit(l)?;
+        let (word, bit) = (at / 64, 1 << (at % 64));
         if self.holds.yes[word] & bit == 0 {
             ensure!(self.holds.if_before[word] & bit != 0, "_{} is read and may hold nothing", l.0);
-            if let Some(turn) = self.innermost_loop() {
-                turn.needs[word] |= bit;
+            // It was live when the loop began, or it couldn't depend on what held then.
+            if let Some(needs) = self.turns.last().and_then(|&i| self.loops[i].needs.get_mut(word)) {
+                *needs |= bit;
             }
         }
         Ok(())
     }
 
-    fn innermost_loop(&mut self) -> Option<&mut Flow> {
-        self.loops.iter_mut().rev().find(|f| !f.needs.is_empty())
-    }
-
     /// Gives a whole local a value.
     fn write(&mut self, l: LocalId) -> Check<Ty> {
-        let storage = self.locals.get(l.index()).ok_or("a local isn't in the table")?;
-        ensure!(matches!(storage, Storage::Live(_)), "_{} is written outside its storage", l.0);
-        self.holds.set(l, true);
+        let at = self.bit(l)?;
+        self.holds.set(at, true);
         Ok(self.body.locals[l.index()].ty)
     }
 
@@ -438,7 +536,8 @@ impl Checker<'_> {
             Use::Copy(l) => self.read(l)?,
             Use::Move(l) => {
                 self.read(l)?;
-                self.holds.set(l, false);
+                let at = self.bit(l)?;
+                self.holds.set(at, false);
             }
             Use::Const(c) => {
                 ensure!(
@@ -484,12 +583,18 @@ impl Checker<'_> {
         if !steps.is_empty() {
             self.read(place.local)?;
         }
+        let mut at = self.body.start(place.local).ok_or("a local isn't in the table")?;
         for &s in steps {
             if let Step::Index(i) = s {
                 self.expect(i, Ty::U64)?;
+                if let (Use::Const(c), TypeKind::Array { len, .. }) = (i.get(), self.body.types.kind(at.ty)) {
+                    let i = self.body.consts[c.index()].bits;
+                    ensure!(i < len, "element {i} of an array of {len}");
+                }
             }
+            at = self.body.step(at, s, |ty| self.fields(ty)).ok_or("a step doesn't fit what it is taken from")?;
         }
-        self.body.place(id).ok_or_else(|| "a step doesn't fit what it is taken from".into())
+        Ok(at)
     }
 
     /// A place that is read.
@@ -511,7 +616,8 @@ impl Checker<'_> {
     // Operations.
 
     fn op(&mut self, id: InstId, op: Op) -> Check {
-        if let Some(Handler { exit, of, .. }) = self.handlers {
+        if let Some(Handler { exit, exits, .. }) = self.handlers {
+            let of = exits.len;
             ensure!(matches!(op, Op::OnExit { exit: e, .. } if e == exit), "exit {exit} of {of} isn't handled after the call");
         } else {
             ensure!(!matches!(op, Op::OnExit { .. }), "no call is before this");
@@ -532,20 +638,11 @@ impl Checker<'_> {
         let types = &self.body.types;
         match op {
             Op::Live(l) => {
-                ensure!(l.index() == self.next.local && l.index() < self.locals.len(), "_{} isn't the next local", l.0);
-                ensure!(
-                    self.body.locals[l.index()].node == self.body.insts[id.index()].node,
-                    "_{} comes from another node than its beginning",
-                    l.0
-                );
-                self.next.local += 1;
-                self.locals[l.index()] = Storage::Live(self.calls);
-                self.live.push(l);
+                self.next_local(id, l, false)?;
             }
             Op::Dead(l) => {
                 let floor = self.region().live;
                 ensure!(self.live.len() > floor && self.live.last() == Some(&l), "_{} isn't the last local begun in this region", l.0);
-                self.holds.set(l, false);
                 self.close_locals(self.live.len() - 1)?;
             }
             Op::Set { to, value } => {
@@ -566,7 +663,7 @@ impl Checker<'_> {
             Op::Make { to, parts } => {
                 let ty = self.body.local_ty(to).ok_or("a local isn't in the table")?;
                 match types.kind(ty) {
-                    TypeKind::Struct(def) => self.args(parts, self.body.fields(def).unwrap_or_default())?,
+                    TypeKind::Struct(_) => self.args(parts, self.fields(ty).unwrap_or_default())?,
                     TypeKind::Array { elem, len } => {
                         // As many as there are is checked before a list that long is made.
                         let len = usize::try_from(len).ok().filter(|&n| part(&self.body.args, parts.0, n).is_some());
@@ -721,7 +818,7 @@ impl Checker<'_> {
         let c = self.body.callees[callee.index()];
         self.args(args, self.body.ty_list(c.params).unwrap_or_default())?;
         self.calls += 1;
-        self.handlers = (c.exits > 0).then_some(Handler { exit: 1, of: c.exits, to });
+        self.handlers = (c.exits.len > 0).then_some(Handler { exit: 1, exits: c.exits, to });
         let value = is_value(types, c.ret);
         let Some(to) = to else {
             ensure!(value || c.ret == Ty::UNIT, "a call's result is no value and goes nowhere");
@@ -730,9 +827,10 @@ impl Checker<'_> {
         ensure!(!value && c.ret != Ty::UNIT, "a call into a local returns a value or nothing");
         let want = self.write(to)?;
         self.same(c.ret, want)?;
-        if c.exits > 0 {
+        if c.exits.len > 0 {
             // It holds nothing in the regions that handle an exit; after them it does.
-            self.holds.set(to, false);
+            let at = self.bit(to)?;
+            self.holds.set(at, false);
         }
         Ok(None)
     }
@@ -749,30 +847,36 @@ impl Checker<'_> {
         match op {
             Op::If { cond, .. } => {
                 self.expect(cond, Ty::BOOL)?;
-                self.open(id, Kind::Then);
+                self.open(id, Kind::Then)?;
             }
             Op::Loop { .. } => {
-                self.open(id, Kind::Loop);
+                self.open(id, Kind::Loop)?;
                 // From here on, what held before is only what held at the start of this turn.
                 for (yes, before) in self.holds.yes.iter_mut().zip(&mut self.holds.if_before) {
                     *before |= std::mem::take(yes);
                 }
             }
-            Op::OnExit { .. } => {
-                let handles = self.handlers.take();
-                self.open(id, Kind::OnExit);
-                self.flow(id)?.handles = handles;
+            Op::OnExit { to, .. } => {
+                let h = self.handlers.take().ok_or("no call is before this")?;
+                self.open(id, Kind::OnExit)?;
+                self.flow(id)?.handles = Some(h);
+                match (self.body.exit_ty(h.exits, h.exit), to) {
+                    (Some(Ty::UNIT), None) => {}
+                    (Some(ty), Some(l)) if ty != Ty::UNIT => {
+                        self.next_local(id, l, true)?;
+                        self.same(ty, self.body.locals[l.index()].ty)?;
+                    }
+                    (_, None) => return Err(format!("what exit {} carries goes nowhere", h.exit)),
+                    (_, Some(_)) => return Err(format!("exit {} carries nothing", h.exit)),
+                }
             }
             Op::Else { of } => {
                 ensure!(matches!(self.body.op(of), Some(Op::If { other, .. }) if other == id), "an `if` has its `else` elsewhere");
                 self.close(of, Kind::Then)?;
-                let before = self.loops.last().map(|f| f.before.clone()).ok_or("no `if` is open")?;
-                if self.reachable {
-                    let way = std::mem::replace(&mut self.holds, before);
-                    self.flow(of)?.to_end = Some(way);
-                } else {
-                    self.holds = before;
-                }
+                let reached = self.reachable;
+                let f = self.loops.last_mut().filter(|f| f.opener == of).ok_or("no `if` is open")?;
+                let way = std::mem::replace(&mut self.holds, std::mem::take(&mut f.before));
+                f.to_end = reached.then(|| way.of_first(f.live));
                 self.reachable = true;
                 self.push_region(of, Kind::Else);
             }
@@ -796,8 +900,13 @@ impl Checker<'_> {
                 }
                 self.reachable = false;
             }
-            Op::Exit { exit } => {
-                ensure!((1..=self.body.exits).contains(&exit), "the function has no exit {exit}");
+            Op::Exit { exit, value } => {
+                let ty = self.body.exit_ty(self.body.exits, exit).ok_or_else(|| format!("the function has no exit {exit}"))?;
+                match value {
+                    Some(v) if ty != Ty::UNIT => self.expect(v, ty)?,
+                    Some(_) => return Err(format!("exit {exit} carries nothing")),
+                    None => ensure!(ty == Ty::UNIT, "exit {exit} without the value it carries"),
+                }
                 self.reachable = false;
             }
             _ => return Err("this isn't about control".into()),
@@ -810,10 +919,33 @@ impl Checker<'_> {
         self.regions.push(Region { opener: Some(opener), kind, number: self.numbered, live: self.live.len(), pending: 0 });
     }
 
-    fn open(&mut self, opener: InstId, kind: Kind) {
+    fn open(&mut self, opener: InstId, kind: Kind) -> Check {
         self.push_region(opener, kind);
-        let needs = if kind == Kind::Loop { vec![0; self.holds.yes.len().max(1)] } else { Vec::new() };
-        self.loops.push(Flow { opener, before: self.holds.clone(), needs, to_end: None, to_start: None, out: Vec::new(), handles: None });
+        let live = self.live.len();
+        let needs = if kind == Kind::Loop { vec![0; live.div_ceil(64)] } else { Vec::new() };
+        if kind == Kind::Loop {
+            self.turns.push(self.loops.len());
+        }
+        let before = self.holds.of_first(live);
+        let (to_end, to_start, out) = (None, None, BTreeMap::new());
+        self.loops.push(Flow { opener, live, before, needs, to_end, to_start, out, handles: None, held: 0 });
+        // `before`, `needs`, and a way to the end and to the start.
+        self.hold(self.loops.len() - 1, live.div_ceil(64) * 7)
+    }
+
+    /// Pays for the words that an open region holds.
+    fn hold(&mut self, flow: usize, words: usize) -> Check {
+        self.loops[flow].held += words;
+        self.held += words;
+        self.work(words)?;
+        ensure!(self.held <= MAX_HELD, "too many locals are live in regions nested too deep");
+        Ok(())
+    }
+
+    fn work(&mut self, words: usize) -> Check {
+        self.work += words;
+        ensure!(self.work <= MAX_WORK, "too many locals are live in too many regions");
+        Ok(())
     }
 
     fn flow(&mut self, opener: InstId) -> Check<&mut Flow> {
@@ -822,11 +954,27 @@ impl Checker<'_> {
 
     /// A way out of the innermost region to the end of a loop, or back to its start.
     fn way(&mut self, of: InstId, out: bool) -> Check {
-        ensure!(self.regions.iter().any(|r| r.kind == Kind::Loop && r.opener == Some(of)), "operation {} opened no loop around this", of.0);
-        let way = self.holds.clone();
-        let turn = self.innermost_loop().ok_or("no loop is open")?;
-        turn.leave(of, out, way);
-        Ok(())
+        // Those around are in the order they began.
+        let found = self.turns.binary_search_by_key(&of, |&i| self.loops[i].opener);
+        let to = found.map_err(|_| format!("operation {} opened no loop around this", of.0))?;
+        let way = self.holds.of_first(self.loops[self.turns[to]].live);
+        self.leave(of, out, way)
+    }
+
+    /// Adds a way from inside the innermost loop to the end or the start of a loop, that one or one around it.
+    fn leave(&mut self, of: InstId, out: bool, way: Holds) -> Check {
+        let i = *self.turns.last().ok_or("no loop is open")?;
+        let (f, words) = (&mut self.loops[i], way.yes.len() * 2);
+        if of == f.opener {
+            join(if out { &mut f.to_end } else { &mut f.to_start }, way);
+        } else if let Some(at) = f.out.get_mut(&(of, out)) {
+            at.meet(&way);
+        } else {
+            f.out.insert((of, out), way);
+            // With what an entry takes itself.
+            return self.hold(i, words + 8);
+        }
+        self.work(words)
     }
 
     /// Closes the innermost region.
@@ -837,9 +985,6 @@ impl Checker<'_> {
         if self.reachable {
             ensure!(r.pending == 0, "a value is never used");
             ensure!(self.live.len() == live, "a local is live at the end of its region");
-        }
-        for &l in &self.live[live..] {
-            self.holds.set(l, false);
         }
         self.close_locals(live)?;
         self.regions.pop();
@@ -856,8 +1001,9 @@ impl Checker<'_> {
         ensure!(ends, "operation {} ends elsewhere", of.0);
         self.close(of, kind)?;
         let reached = self.reachable;
-        let holds = self.holds.clone();
         let mut f = self.loops.pop().filter(|f| f.opener == of).ok_or("the regions don't nest")?;
+        self.held -= f.held;
+        let holds = self.holds.of_first(f.live);
         match kind {
             Kind::Then | Kind::Else => {
                 if reached {
@@ -877,12 +1023,16 @@ impl Checker<'_> {
                 self.reachable = true;
                 // Then comes the next exit, or the call has its result.
                 match f.handles.ok_or("no call is before this")? {
-                    h if h.exit < h.of => self.handlers = Some(Handler { exit: h.exit + 1, ..h }),
-                    Handler { to: Some(to), .. } => self.holds.set(to, true),
+                    h if u32::from(h.exit) < h.exits.len => self.handlers = Some(Handler { exit: h.exit + 1, ..h }),
+                    Handler { to: Some(to), .. } => {
+                        let at = self.bit(to)?;
+                        self.holds.set(at, true);
+                    }
                     _ => {}
                 }
             }
             Kind::Loop => {
+                self.turns.pop();
                 if reached {
                     join(&mut f.to_start, holds);
                 }
@@ -895,30 +1045,32 @@ impl Checker<'_> {
 
     /// Turns what is known from the inside of a loop into what it means around it.
     fn end_loop(&mut self, f: Flow) -> Check {
-        let words = self.holds.yes.len();
         // What a turn may leave empty holds nothing at the start of the next.
         let kept: Vec<u64> = match &f.to_start {
-            Some(h) => (0..words).map(|i| h.yes[i] | h.if_before[i]).collect(),
-            None => vec![u64::MAX; words],
+            Some(h) => h.yes.iter().zip(&h.if_before).map(|(yes, before)| yes | before).collect(),
+            None => vec![u64::MAX; f.needs.len()],
         };
-        for i in 0..words {
-            let lost = f.needs[i] & !kept[i];
-            ensure!(
-                lost == 0,
-                "_{} is read in a turn of a loop after another may have left it with nothing",
-                i * 64 + lost.trailing_zeros() as usize
-            );
-        }
-        let around = |inside: Holds| Holds {
-            yes: (0..words).map(|i| inside.yes[i] | (inside.if_before[i] & kept[i] & f.before.yes[i])).collect(),
-            if_before: (0..words).map(|i| inside.if_before[i] & kept[i] & f.before.if_before[i]).collect(),
-        };
-        if let Some(turn) = self.innermost_loop() {
-            for i in 0..words {
-                turn.needs[i] |= f.needs[i] & f.before.if_before[i];
+        for (i, (needs, kept)) in f.needs.iter().zip(&kept).enumerate() {
+            let lost = needs & !kept;
+            if lost != 0 {
+                let l = self.live[i * 64 + lost.trailing_zeros() as usize];
+                return Err(format!("_{} is read in a turn of a loop after another may have left it with nothing", l.0));
             }
-            for (of, out, way) in f.out {
-                turn.leave(of, out, around(way));
+        }
+        // A way to a loop around this one is of fewer locals.
+        let around = |inside: Holds| {
+            let words = 0..inside.yes.len();
+            Holds {
+                yes: words.clone().map(|i| inside.yes[i] | (inside.if_before[i] & kept[i] & f.before.yes[i])).collect(),
+                if_before: words.map(|i| inside.if_before[i] & kept[i] & f.before.if_before[i]).collect(),
+            }
+        };
+        if let Some(&turn) = self.turns.last() {
+            for (to, (needs, before)) in self.loops[turn].needs.iter_mut().zip(f.needs.iter().zip(&f.before.if_before)) {
+                *to |= needs & before;
+            }
+            for ((of, out), way) in f.out {
+                self.leave(of, out, around(way))?;
             }
         }
         self.reachable = f.to_end.is_some();
@@ -929,17 +1081,19 @@ impl Checker<'_> {
     }
 }
 
-impl Flow {
-    /// Adds a way from inside this loop to the end or the start of a loop, this one or one around it.
-    fn leave(&mut self, of: InstId, out: bool, way: Holds) {
-        if of == self.opener {
-            join(if out { &mut self.to_end } else { &mut self.to_start }, way);
-        } else if let Some((.., at)) = self.out.iter_mut().find(|(o, w, _)| (*o, *w) == (of, out)) {
-            at.meet(&way);
-        } else {
-            self.out.push((of, out, way));
-        }
+/// Whether no two are the same. Most tables have a few entries, which are compared faster than hashed.
+fn distinct<T: Eq + Hash>(all: impl ExactSizeIterator<Item = T> + Clone) -> bool {
+    if all.len() <= 8 {
+        return all.clone().enumerate().all(|(i, x)| !all.clone().take(i).any(|y| x == y));
     }
+    let mut seen = HashSet::with_capacity(all.len());
+    all.into_iter().all(|x| seen.insert(x))
+}
+
+/// Refuses types that a definition is given.
+fn plain(of: Instance) -> Check {
+    ensure!(of.args == List::default(), "a definition is given types, and nothing does that yet");
+    Ok(())
 }
 
 /// A scalar or vector that the back ends and the interpreter are written for.
