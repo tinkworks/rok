@@ -367,8 +367,7 @@ fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
 /// Whether rok can read all that the program is written with. What isn't built yet may define names, so without it others
 /// would seem to be missing, or to be something else.
 pub(crate) fn built(view: View<'_>) -> bool {
-    let not_built = |d: &syntax::Diagnostic| d.code == syntax::Code::NotBuilt;
-    !view.files().iter().filter_map(|&f| tree(view, f)).any(|t| t.diagnostics().iter().any(not_built))
+    !view.files().iter().filter_map(|&f| tree(view, f)).any(syntax::Tree::has_unbuilt)
 }
 
 /// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
@@ -382,8 +381,8 @@ pub(crate) fn faults_while(view: View<'_>, whole: bool, go_on: &(dyn Fn() -> boo
     let mut found = Vec::new();
     for &file in view.files() {
         let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
-        let errors = tree.iter().flat_map(|t| t.diagnostics());
-        found.extend(errors.map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
+        let errors = tree.map_or_default(|t| t.errors());
+        found.extend(errors.iter().map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
     }
     if whole && built(view) {
         if !view.check_while(go_on) {
@@ -632,7 +631,7 @@ fn tree(view: View<'_>, file: FileId) -> Option<&syntax::Tree> {
 }
 
 fn has_syntax_errors(view: View<'_>, file: FileId) -> bool {
-    tree(view, file).is_none_or(|t| !t.diagnostics().is_empty())
+    tree(view, file).is_none_or(|t| !t.errors().is_empty())
 }
 
 fn text(view: View<'_>, file: FileId) -> &str {

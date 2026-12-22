@@ -4,7 +4,7 @@
 
 The first subset of rok. [llms.txt](../../llms.txt) has the rules in prose, and [errors.md](errors.md) the errors.
 A word, a token or a string that the grammar below doesn't use is there for a later version: it is an error now, mostly
-[R0026](../errors/R0026.md) or [R0060](../errors/R0060.md).
+[R0026](../errors/R0026.md) or [R0060](../errors/R0060.md). So is what the grammar marks as read and not checked.
 
 ## Keywords
 
@@ -64,7 +64,7 @@ escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u
 char          = "'" (escape | "\'" | any character but "'", '\', '\n' and '\r') "'"
 fstring       = 'f"' text ('{' token* '}' text)* '"'          several tokens, on one line
 text          = (escape | '{{' | '}}' | any character but '"', '\', '{', '}', '\n' and '\r')*
-keyword       = break continue else false fn if let loop mut return struct true while
+keyword       = break continue else enum false fn if let loop mut return struct true while
                 and the reserved words
 punctuation   = ( ) { } [ ] , ; : . .. -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
                 & && &= | || |= ^ ^= ! ?
@@ -76,12 +76,14 @@ punctuation   = ( ) { } [ ] , ; : . .. -> = == != < <= > >= << >> <<= >>= + - * 
 
 ```text
 file       = item*
-item       = fn | struct
+item       = fn | struct | enum
 fn         = 'fn' ident '(' (param (',' param)* ','?)? ')' ('->' type)? contract block
 contract   = ('requires' cond)* ('ensures' cond)*       names anywhere else (contracts.md)
 param      = 'mut'? ident ':' type
 struct     = 'struct' ident '{' (field (',' field)* ','?)? '}'
 field      = ident ':' type
+enum       = 'enum' ident '{' (case (',' case)* ','?)? '}'                 read, not checked: R0060
+case       = ident ('(' (field (',' field)* ','?)? ')')?
 
 type       = ident                         i64, u64, bool, a struct
            | '[' type ';' expr ']'         fixed array
@@ -93,7 +95,7 @@ stmt       = 'let' 'mut'? ident (':' type)? ('=' expr)? ';'
            | block_like ';'?               ends at its `}`, as in Rust
            | expr ';'
            | ';'
-block_like = if | while | loop | block
+block_like = if | while | loop | when | block
 
 expr       = assign
 assign     = or (assign_op assign)?        right-associative
@@ -119,9 +121,22 @@ atom       = int | float | string | 'true' | 'false'
            | '[' expr ';' expr ']'
            | block_like
            | 'break' expr? | 'continue' | 'return' expr?
-if         = 'if' cond block ('else' (if | block))?
-while      = 'while' cond block
+if         = 'if' (cond | iflet) block ('else' (if | block))?       no `else` that has a `->` behind it
+while      = 'while' (cond | iflet) block
+iflet      = 'let' 'mut'? ident '=' cond                       read, not checked: R0060; no `&&`, `||` or `=` outside brackets
 loop       = 'loop' block
 cond       = expr, without a struct literal outside parentheses: `if x {` opens the body;
              in a contract it doesn't start with `{` either
+
+when       = 'when' cond? '{' arm* '}'                         read, not checked: R0060
+arm        = patterns ('if' expr)? '->' expr                   each on a new line, but the first and an `else`
+           | expr '->' expr                                    in a `when` without a value
+           | 'else' '->' expr                                  the last
+patterns   = pattern ('|' pattern)*
+pattern    = '_'                                               not alone in an arm: that is `else`
+           | ident                                             a case, if it has a capital first letter, or a new name
+           | (ident '.')* ident '(' (patterns (',' patterns)* ','?)? ')'      a case with parts
+           | ident ('.' ident)+                                a case
+           | '(' patterns ')'
+           | '-'? int | 'true' | 'false' | 'none'
 ```

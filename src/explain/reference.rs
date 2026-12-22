@@ -82,7 +82,7 @@ fn language_page() -> String {
         "# rok: language reference\n\n{NOTE}
 The first subset of rok. [llms.txt](../../llms.txt) has the rules in prose, and [errors.md](errors.md) the errors.
 A word, a token or a string that the grammar below doesn't use is there for a later version: it is an error now, mostly
-[R0026](../errors/R0026.md) or [R0060](../errors/R0060.md).
+[R0026](../errors/R0026.md) or [R0060](../errors/R0060.md). So is what the grammar marks as read and not checked.
 
 ## Keywords
 

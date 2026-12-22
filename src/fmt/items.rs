@@ -1,15 +1,15 @@
-//! Items, and the lines of a block or of a struct.
+//! Items, and the lines of a block, a struct, an enum or a `when`.
 
 use super::{Kind, LINE, Layout, NEEDS_COMMA, NodeId, POP, PUSH};
 
 /// The kinds of the root's children, which are found nowhere else.
 #[inline]
 pub(super) fn is_item(k: Kind) -> bool {
-    matches!(k, Kind::Fn | Kind::Struct)
+    matches!(k, Kind::Enum | Kind::Fn | Kind::Struct)
 }
 
 impl Layout<'_> {
-    /// Marks the lines of a block or a struct's fields, tokens `start..=last`. Whether there are any.
+    /// Marks the lines of a block, a struct's fields, an enum's cases or a `when`'s arms, tokens `start..=last`. Whether there are any.
     #[inline]
     pub(super) fn mark_block(&mut self, id: NodeId, start: usize, last: usize) -> bool {
         let tree = self.tree;
@@ -27,7 +27,7 @@ impl Layout<'_> {
         }
         if any {
             self.mark(last, LINE);
-            if tree.kind(id) == Kind::FieldList && self.kind(last.saturating_sub(1)) != Kind::Comma {
+            if matches!(tree.kind(id), Kind::CaseList | Kind::FieldList) && self.kind(last.saturating_sub(1)) != Kind::Comma {
                 self.mark(last, NEEDS_COMMA);
             }
         }

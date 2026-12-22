@@ -1,6 +1,6 @@
 //! Lexes and parses one text in pieces, on several threads, into the tree that one thread gives.
 //!
-//! A text is cut only where a line begins with `fn` or `struct`. Such a line starts an item unless it is
+//! A text is cut only where a line begins with `fn`, `struct` or `enum`. Such a line starts an item unless it is
 //! inside a block comment, or the parser was already as deep as it goes and takes the keyword as an
 //! error. Nothing else may run past the end of its line: a token that could, such as a string with a
 //! raw line break, would need a check like the comment's. An item's keyword elsewhere in a line, which a
@@ -63,22 +63,25 @@ fn cuts(text: &str, threads: usize, work: &mut usize) -> Vec<usize> {
     cuts
 }
 
-/// The `fn` or `struct` that begins a line at `at`: its kind and length.
+/// The `fn`, `struct` or `enum` that begins a line at `at`: its kind and length.
 pub(super) fn item_keyword(b: &[u8], at: usize) -> Option<(Kind, u32)> {
     if b.get(at.checked_sub(1)?) != Some(&b'\n') {
         return None;
     }
     let rest = b.get(at..)?;
-    let (kind, len, after) = if let Some(after) = rest.strip_prefix(b"fn") {
-        (Kind::FnKw, 2, after)
-    } else {
-        (Kind::StructKw, 6, rest.strip_prefix(b"struct")?)
+    // One look at the first byte: most lines begin with none of the three.
+    let (kind, word): (_, &[u8]) = match rest.first()? {
+        b'e' => (Kind::EnumKw, b"enum"),
+        b'f' => (Kind::FnKw, b"fn"),
+        b's' => (Kind::StructKw, b"struct"),
+        _ => return None,
     };
+    let after = rest.strip_prefix(word)?;
     let whole = after.first().is_none_or(|&c| lexer::class(c) & IDENT == 0);
-    whole.then_some((kind, len))
+    whole.then_some((kind, u32::try_from(word.len()).ok()?))
 }
 
-/// Parses `text` cut at `cuts`, a thread for each piece. A cut that isn't at a line's `fn` or `struct`, or
+/// Parses `text` cut at `cuts`, a thread for each piece. A cut that isn't at such a keyword, or
 /// not after the one before it, is ignored: any `cuts` give the same tree. Adds to `work` the bytes it
 /// read, once for each time.
 pub(super) fn parse_cut(text: &str, cuts: &[usize], work: &mut usize) -> Result<Tree, TooLarge> {
@@ -164,6 +167,8 @@ pub(super) struct Piece {
     pub(super) open: Option<usize>,
     /// The parser took the next piece's keyword as part of an item of this one.
     pub(super) overran: bool,
+    /// Whether a node [is unchecked](Kind::is_unchecked).
+    pub(super) unchecked: bool,
 }
 
 impl Piece {
@@ -181,14 +186,14 @@ impl Piece {
         let open = open.map(|e| from.saturating_add(e.span.start as usize));
         let mut p = Parser::new(&tokens, own);
         p.items();
-        let overran = p.overran;
+        let (overran, unchecked) = (p.overran, p.unchecked);
         let nodes = std::mem::take(&mut p.nodes);
         let parsed = std::mem::take(&mut p.diagnostics);
         let mut diagnostics = std::mem::take(&mut tokens.errors);
         diagnostics.extend(parsed);
         diagnostics.sort_by_key(|d| d.span.start);
         let omitted = limit(&mut diagnostics);
-        Ok(Piece { tokens, nodes, diagnostics, omitted, open, overran })
+        Ok(Piece { tokens, nodes, diagnostics, omitted, open, overran, unchecked })
     }
 
     /// The tree of a piece that is a whole text.
@@ -197,7 +202,7 @@ impl Piece {
             return Err(TooLarge);
         };
         self.nodes.push(Node { kind: Kind::File, start: 0, end, first: 0 });
-        Ok(Tree { tokens: self.tokens, nodes: self.nodes, diagnostics: self.diagnostics, omitted: self.omitted })
+        Ok(Tree { tokens: self.tokens, nodes: self.nodes, diagnostics: self.diagnostics, omitted: self.omitted, unchecked: self.unchecked })
     }
 
     /// Empty, with room for a text of `len` bytes: at most a token a byte, and Eof. Only address space
@@ -232,6 +237,7 @@ impl Piece {
         }));
         // In order as they are: only the last errors of a piece can be at its end, on the keyword.
         self.diagnostics.extend(next.diagnostics.iter().map(|d| Diagnostic { span: moved(d.span), ..*d }));
+        self.unchecked |= next.unchecked;
         self.omitted = self.omitted.saturating_add(next.omitted).saturating_add(limit(&mut self.diagnostics));
     }
 }
@@ -259,7 +265,7 @@ mod tests {
     use super::super::parse;
     use super::*;
 
-    /// Cuts at every line that begins with `fn` or `struct`.
+    /// Cuts at every line that begins with an item's keyword.
     fn all_cuts(text: &str) -> Vec<usize> {
         (0..text.len()).filter(|&at| item_keyword(text.as_bytes(), at).is_some()).collect()
     }
@@ -274,9 +280,9 @@ mod tests {
 
     #[test]
     fn cuts_only_where_a_line_begins_with_an_item() {
-        let b = b"fn a\nfn b\n fn c\nfnord\nstruct\nstructs\nfn(\nfn";
+        let b = b"fn a\nfn b\n fn c\nfnord\nstruct\nstructs\nfn(\nfn\nenum\n enum E\nenums\nenum{";
         let at: Vec<usize> = (0..=b.len()).filter(|&i| item_keyword(b, i).is_some()).collect();
-        assert_eq!(at, [5, 22, 37, 41]);
+        assert_eq!(at, [5, 22, 37, 41, 44, 63]);
     }
 
     /// One cut and two at every byte: in names, keywords, operators, comments and characters.

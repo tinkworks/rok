@@ -8,6 +8,7 @@
 mod exprs;
 mod first_line;
 mod items;
+mod patterns;
 mod types;
 
 use super::code::{Code, Problem};
@@ -19,6 +20,7 @@ use items::ends_garbage;
 /// next token goes in an `Error` node: random input can nest a million parentheses, and the stack can't.
 pub(super) const MAX_DEPTH: u32 = 256;
 
+#[expect(clippy::struct_excessive_bools, reason = "each is one thing about where the parser is")]
 pub(super) struct Parser<'t> {
     kinds: &'t [Kind],
     tokens: &'t Tokens,
@@ -28,11 +30,13 @@ pub(super) struct Parser<'t> {
     passed: usize,
     /// The current token, at most `eof`. Everything before it is consumed.
     pos: usize,
-    /// The last token: `Eof`, or the `fn` or `struct` that starts the next piece, seen but not taken.
+    /// The last token: `Eof`, or the keyword that starts the next piece, seen but not taken.
     eof: usize,
     depth: u32,
     /// The last token was taken though it isn't `Eof`: it belongs to the next piece of the text.
     pub(super) overran: bool,
+    /// There is a node that [is unchecked](Kind::is_unchecked).
+    pub(super) unchecked: bool,
     pub(super) nodes: Vec<Node>,
     pub(super) diagnostics: Vec<Diagnostic>,
     /// One more than the last token with an error of the parser, or 0.
@@ -41,6 +45,8 @@ pub(super) struct Parser<'t> {
     bare: bool,
     /// The operand being read is a range's: another `..` belongs to the same mistake, and has no error of its own.
     in_range: bool,
+    /// In an arm of a `when`, and in no bracket inside it: a line break may end the expression (`patterns.rs`).
+    by_line: bool,
     /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
     if_marks: Vec<Mark>,
 }
@@ -52,7 +58,7 @@ struct Mark {
 }
 
 fn starts_item(kind: Kind) -> bool {
-    matches!(kind, Kind::FnKw | Kind::StructKw)
+    matches!(kind, Kind::EnumKw | Kind::FnKw | Kind::StructKw)
 }
 
 /// Tokens a failed expression or type leaves for its caller instead of wrapping them as errors.
@@ -76,11 +82,13 @@ impl<'t> Parser<'t> {
             eof,
             depth: 0,
             overran: false,
+            unchecked: false,
             nodes,
             diagnostics: Vec::new(),
             reported: 0,
             bare: false,
             in_range: false,
+            by_line: false,
             if_marks: Vec::new(),
         }
     }
@@ -91,6 +99,7 @@ impl<'t> Parser<'t> {
             match self.current() {
                 Kind::FnKw => self.fn_item(),
                 Kind::StructKw => self.struct_item(),
+                Kind::EnumKw => self.enum_item(),
                 _ if self.at_unbuilt_item() => self.unbuilt_item(),
                 _ if self.clause_word().is_some() => self.error_until(ends_garbage, Problem::MisplacedClause),
                 _ => self.error_until(ends_garbage, Problem::ExpectedItem),
@@ -296,6 +305,7 @@ impl<'t> Parser<'t> {
     /// error, and stops early at a token that `stop` accepts.
     fn list(&mut self, close: Kind, starts: fn(Kind) -> bool, stop: fn(Kind) -> bool, elem: fn(&mut Self), problem: Problem) {
         self.bump();
+        let outer = std::mem::replace(&mut self.by_line, false);
         while !self.at(close) && !self.at(Kind::Eof) && !stop(self.current()) {
             if starts(self.current()) {
                 elem(self);
@@ -314,6 +324,7 @@ impl<'t> Parser<'t> {
                 self.missing(Problem::MissingComma);
             }
         }
+        self.by_line = outer;
         self.expect(close, missing_close(close));
     }
 
@@ -395,7 +406,7 @@ impl<'t> Parser<'t> {
         self.text.get(span.start as usize..span.end as usize)
     }
 
-    /// An `fn` or `struct` that starts an item here. Where a type may be, `fn (` is one, unless it begins a line: there it
+    /// An `fn`, `struct` or `enum` that starts an item here. Where a type may be, `fn (` is one, unless it begins a line: there it
     /// is an item, so that nobody has to look past the keyword that a piece of the text ends with.
     fn at_item(&self) -> bool {
         starts_item(self.current()) && !self.at_fn_type()

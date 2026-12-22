@@ -44,6 +44,13 @@ impl Tokens {
         let start = i.checked_sub(1).map_or(0, |p| self.span(p).end);
         Span { start: start.min(end), end }
     }
+
+    /// Whether a line ends between token `i` and the one before it, perhaps in a comment. `text` is what the spans are in.
+    #[inline]
+    pub(crate) fn breaks_line(&self, text: &[u8], i: usize) -> bool {
+        let gap = self.trivia_before(i);
+        text.get(gap.start as usize..gap.end as usize).is_some_and(|gap| gap.contains(&b'\n'))
+    }
 }
 
 /// Splits `text` into tokens. Fails only for a text of 4 GiB or more, whose offsets don't fit in `u32`.

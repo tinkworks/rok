@@ -2,11 +2,13 @@
 //! token but a list's trailing comma and every comment, and leaves a file with errors alone.
 #![expect(clippy::arithmetic_side_effects, reason = "test code on small numbers")]
 
+use std::collections::HashSet;
+
 use super::exprs::level;
 use super::print::INDENT;
 use super::*;
 use crate::query::{ContentHash, Db, FileId, QueryKind};
-use crate::testgen::{PIECES, Rng, damaged, program};
+use crate::testgen::{Gap, PIECES, Rng, cases as with_cases, damaged, damaged_cases, gaps, program};
 
 /// 1,000 cases a test, or `ROK_FMT_CASES`: a long run by hand.
 fn cases() -> u64 {
@@ -56,12 +58,22 @@ fn comments(text: &str) -> Vec<String> {
 }
 
 /// Whether a line may break before token `t`, from docs/fmt.md and the tokens around it alone.
-fn may_break(tree: &Tree, starts: &[usize], t: usize) -> bool {
+/// `names` are the tokens of the names of cases in patterns, whose `.` stay on the line.
+fn may_break(tree: &Tree, starts: &[usize], names: &HashSet<usize>, t: usize) -> bool {
     let ts = tree.tokens();
     let (p, k) = (ts.kind(t - 1), ts.kind(t));
     let operand = matches!(
         p,
-        Kind::Ident | Kind::Int | Kind::Float | Kind::Str | Kind::TrueKw | Kind::FalseKw | Kind::RParen | Kind::RBracket | Kind::RBrace
+        Kind::Ident
+            | Kind::Int
+            | Kind::Float
+            | Kind::Str
+            | Kind::TrueKw
+            | Kind::FalseKw
+            | Kind::NoneKw
+            | Kind::RParen
+            | Kind::RBracket
+            | Kind::RBrace
     ) || matches!(p, Kind::BreakKw | Kind::ContinueKw | Kind::ReturnKw)
         && !matches!(k, Kind::Minus | Kind::Star | Kind::Amp | Kind::AmpAmp);
     let assigns = level(p) == 0
@@ -79,7 +91,11 @@ fn may_break(tree: &Tree, starts: &[usize], t: usize) -> bool {
                 | Kind::ShlEq
                 | Kind::ShrEq
         );
-    (operand && level(k) > 0) || k == Kind::Dot || assigns || matches!(p, Kind::Comma | Kind::Semi) || starts.contains(&t)
+    (operand && level(k) > 0)
+        || (k == Kind::Dot && !names.contains(&t))
+        || assigns
+        || matches!(p, Kind::Comma | Kind::Semi)
+        || starts.contains(&t)
 }
 
 /// No line that could be broken is over the width, but for a comment at its end. A break before an
@@ -92,9 +108,22 @@ fn check_width(out: &str) {
     let ts = tree.tokens();
     // The first elements of lists, and what is in blocks.
     let mut starts = Vec::new();
+    let mut names = HashSet::new();
     for id in (0..u32::try_from(tree.len()).unwrap()).map(NodeId) {
-        if matches!(tree.kind(id), Kind::ArgList | Kind::ParamList | Kind::ArrayExpr | Kind::StructExpr | Kind::Block) {
-            starts.extend(tree.children_rev(id).map(|c| tree.token_range(c).0));
+        let kids = || tree.children_rev(id).map(|c| tree.token_range(c).0);
+        match tree.kind(id) {
+            Kind::ArgList | Kind::ParamList | Kind::ArrayExpr | Kind::StructExpr | Kind::Block | Kind::PartList | Kind::PatList => {
+                starts.extend(kids());
+            }
+            // Its value, unless that is a block, and its condition.
+            Kind::Arm => starts.extend(
+                kids().take(2).filter(|&t| ts.kind(t) == Kind::IfKw || ts.kind(t - 1) == Kind::Arrow && ts.kind(t) != Kind::LBrace),
+            ),
+            Kind::CasePat => {
+                let (from, to) = tree.token_range(id);
+                names.extend(from..kids().next().unwrap_or(to));
+            }
+            _ => {}
         }
     }
     let mut at = 0usize;
@@ -115,7 +144,7 @@ fn check_width(out: &str) {
                     let label = syntax::trivia(out, ts.trivia_before(t)).find(|&(kind, _)| element && kind == Kind::BlockComment);
                     let gains = col(label.map_or(ts.span(t), |l| l.1).start) > indent + INDENT.len();
                     assert!(
-                        !(gains && may_break(&tree, &starts, t)),
+                        !(gains && may_break(&tree, &starts, &names, t)),
                         "over the width, and token {t} could start a line:\n{line}\nin:\n{out}"
                     );
                 }
@@ -125,13 +154,22 @@ fn check_width(out: &str) {
     }
 }
 
-/// The same tokens and no comments, with other spaces and line breaks between them, and with or
-/// without the trailing commas of lists.
+/// The same tokens and no comments, with other spaces and line breaks between them, and without the trailing commas of
+/// lists. A line break stays where it begins an arm, and there is none where it would end one.
 fn respaced(text: &str, rng: &mut Rng) -> String {
+    let tree = syntax::parse(text).unwrap();
     let mut out = String::new();
-    for (_, t) in tokens(text) {
-        out.push_str(t);
-        out.push_str(rng.pick(&[" ", " ", "\n", "\r\n    ", "\t", "  "]));
+    for (t, gap) in gaps(text, &tree).into_iter().enumerate() {
+        let ts = tree.tokens();
+        if ts.kind(t) == Kind::Comma && matches!(ts.kind(t + 1), Kind::RParen | Kind::RBracket | Kind::RBrace) {
+            continue;
+        }
+        out.push_str(match gap {
+            Gap::Any => rng.pick(&[" ", " ", "\n", "\r\n    ", "\t", "  "]),
+            Gap::Line => rng.pick(&["\n", "\r\n    "]),
+            Gap::NoLine => rng.pick(&[" ", "\t", "  "]),
+        });
+        out.push_str(tree.token_text(text, t));
     }
     out
 }
@@ -190,6 +228,35 @@ fn a_generated_program_formats_to_a_fixed_point_and_keeps_its_tokens() {
 }
 
 #[test]
+fn a_program_with_cases_formats_to_a_fixed_point_and_keeps_its_arms() {
+    let mut rng = Rng(0xF2);
+    // Patterns on a second line, conditions on one of their own and values below their `->`.
+    let mut seen = [0usize; 3];
+    let mut refused = 0u64;
+    for seed in 0..cases() {
+        let text = with_cases(seed, seed % 2 == 0);
+        if !holds_however_spaced(&text, &mut rng) {
+            refused += 1;
+            continue;
+        }
+        let out = format(&text).unwrap();
+        // The tokens are the same: so are the arms, and all else in the tree.
+        let kinds = |text: &str| {
+            let tree = syntax::parse(text).unwrap();
+            (0..tree.root().0).map(|n| tree.kind(NodeId(n))).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&out), kinds(&text), "{out}\nfrom:\n{text}");
+        let line = |f: fn(&str) -> bool| out.lines().any(|l| f(l.trim_start()));
+        let found = [line(|l| l.starts_with("| ")), line(|l| l.starts_with("if ") && l.contains(" ->")), line(|l| l.ends_with(" ->"))];
+        for (n, f) in seen.iter_mut().zip(found) {
+            *n += usize::from(f);
+        }
+    }
+    assert!(refused * 500 <= cases(), "{refused} programs have errors");
+    assert!(seen.iter().all(|&n| n > 10), "of each kind of break: {seen:?}");
+}
+
+#[test]
 fn a_program_with_long_names_breaks_its_lines_and_still_holds() {
     let mut rng = Rng(0xF1);
     // Lists, operators, chains, values after `=` and `if`s on one line.
@@ -241,8 +308,8 @@ const STAGES: [QueryKind; 5] = [QueryKind::Resolve, QueryKind::TypeCheck, QueryK
 fn formatting_changes_no_definitions_hash_and_nothing_is_checked_again() {
     let (mut definitions, mut parsed) = (0u64, 0u64);
     for seed in 0..cases() {
-        for wide in [false, true] {
-            let text = program(seed, wide);
+        for (wide, with) in [(false, program as fn(u64, bool) -> String), (true, program), (seed % 2 == 0, with_cases)] {
+            let text = with(seed, wide);
             let Ok(out) = format(&text) else { continue };
             let mut db = Db::new();
             db.set_threads(1);
@@ -257,7 +324,9 @@ fn formatting_changes_no_definitions_hash_and_nothing_is_checked_again() {
             definitions += before.len() as u64;
             parsed += executed(QueryKind::DefForm);
             // The count sees a change: another name for the first definition.
-            if let Some(at) = out.find("fn ").filter(|_| seed % 50 == 0) {
+            // At the start of a line: a string may hold `fn ` too.
+            let first = if out.starts_with("fn ") { Some(0) } else { out.find("\nfn ").map(|at| at + 1) };
+            if let Some(at) = first.filter(|_| seed % 50 == 0) {
                 let ran = db.stats();
                 let mut changed = out.clone();
                 changed.insert_str(at + "fn ".len(), "other_");
@@ -279,7 +348,8 @@ fn any_number_of_threads_gives_the_same_text() {
         // Items with every kind of comment before, between and after them, and with none.
         let mut text = String::new();
         for i in 0..8 {
-            let next = program(case * 8 + i, rng.chance(50));
+            let make = if rng.chance(30) { with_cases } else { program };
+            let next = make(case * 8 + i, rng.chance(50));
             if format(&next).is_ok() {
                 text.push_str(&next);
                 text.push_str(rng.pick(&["", "/* label */ ", "// é\n", "\n\n\n", "/* a\nb */", "\n// own\n\n"]));
@@ -341,7 +411,8 @@ fn a_damaged_program_is_formatted_or_left_alone() {
     let mut rng = Rng(0x00DA_3A6E);
     let (mut formatted, mut refused) = (0usize, 0usize);
     for seed in 0..cases() {
-        if holds(&damaged(seed, &mut rng)) {
+        let text = if seed % 2 == 0 { damaged(seed, &mut rng) } else { damaged_cases(seed, &mut rng) };
+        if holds(&text) {
             formatted = formatted.saturating_add(1);
         } else {
             refused = refused.saturating_add(1);

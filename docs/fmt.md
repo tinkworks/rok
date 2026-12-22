@@ -52,7 +52,8 @@ A byte-order mark (U+FEFF) at the start of a file is removed, so there is still 
 - **Braces** open on the line of what they belong to (`fn f() {`, `if x {`, `} else {`) and close on a
   line of their own. An empty block or struct is `{}`. After a condition or a header whose last line is
   indented, the `{` is on a line of its own, to set the block apart from it.
-- **One per line:** items, statements, the value at the end of a block and a struct's fields.
+- **One per line:** items, statements, the value at the end of a block, a struct's fields, an enum's cases, with a comma after the last, and the
+  arms of a `when`.
 - **Items** are one blank line apart. Elsewhere a run of blank lines becomes one, and none follows a `{`
   or precedes a `}`.
 - **Strings** are printed as they are written, never changed or split over lines.
@@ -133,6 +134,37 @@ fn f() -> i64 {
 }
 ```
 
+An enum's case is one line if it fits, and else its parts are broken as a list. **In a `when`** every arm starts a line, and:
+
+- **Patterns** joined with `|` are filled, as short values are: a new line begins with `|`, one level deeper.
+- **`if` and its condition** stay on the patterns' last line if they fit there whole. If not, they go on lines of their own, one level deeper.
+- **The value** after `->` is laid out as one after `=`: it goes on the next line, one level deeper, only if it fits there whole. A block's `{` stays with
+  the `->`, or stands on a line of its own if the line of the `->` is indented deeper than the arm.
+
+```rok
+enum Token {
+    Number(value: i64, base: i64),
+    Plus,
+    Minus,
+}
+
+fn weight(token: Token, limit: i64) -> i64 {
+    when token {
+        Number(value, 10) if value < limit -> value
+        Number(value, _) -> {
+            print("another base");
+            value * 2
+        }
+        Plus | Minus | Star | Slash | Percent | Less | LessEqual | Greater | GreaterEqual | Equal
+            | NotEqual | And | Or -> 2
+        Name(first_letter, number_of_letters)
+            if first_letter == underscore && number_of_letters > the_longest_name_allowed -> 3
+        else ->
+            the_weight_of_what_is_left(limit, first_argument_value, second_argument_value, 12345)
+    }
+}
+```
+
 What has none of these places, such as a long name alone in `()` or `[]`, a long type or a long comment, is
 left long.
 
@@ -209,13 +241,13 @@ names long enough to break lines and comments of every kind, and damaged, and ov
 elements: short ones, tables with comments and long numbers, and arguments with labels (`ROK_FMT_CASES=200000 cargo test --release --lib fmt` for a long run):
 
 - `fmt(fmt(x)) == fmt(x)`;
-- the tokens are the same, but for a list's trailing comma;
+- the tokens are the same, but for a list's trailing comma, and so is the tree: an arm still begins where it did;
 - no definition's hash changes ([query.md](query.md) leaves out trivia and that comma), and after formatting
   no definition is resolved, checked (types and borrows), lowered to MIR or compiled again, by the query engine's
   own counts;
 - the result is the same on any number of threads;
 - the comments are the same, in the same order, but for the two changes above;
-- without comments, the result is the same whatever spaces and line breaks were between the tokens;
+- without comments, the result is the same whatever spaces and line breaks were between the tokens, but for those that end an arm;
 - a label is on the line of its element, and one that started a line anywhere is on that of its code;
 - a comment that ended a line is on that of what was before it;
 - a line of a filled list has no room for the next element, unless a comment ends it or a label starts the next;

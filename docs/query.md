@@ -93,7 +93,8 @@ crosses files, changes from run to run and forms cycles.
 
 **The hash is of the form**: the text of each token in order, and where each ends. A token's kind follows from its text. It leaves out what `rok fmt` may change
 (#26, docs/fmt.md): whitespace, comments, and the comma after a list's last element. The
-tree's shape follows from the tokens, so it isn't hashed. In a definition with a syntax error (one in a
+tree's shape follows from the tokens, so it isn't hashed, but for one thing: an arm of a `when` ends at a line break, so which tokens begin one is hashed too, in a
+definition that has any. With a mistake in it every token that begins a line is. In a definition with a syntax error (one in a
 comment is left out with the comment) every comma counts, since `f(,)` is not `f()`, and `rok fmt` leaves such a file alone. If rok gets tuples, the comma in
 `(x,)` has a meaning and must count.
 

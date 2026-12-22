@@ -48,7 +48,7 @@ mod tests {
     use super::store::tests::MemStore;
     use super::*;
     use crate::syntax::{Event, Kind, NodeId, Tree, lex, parse};
-    use crate::testgen::typed;
+    use crate::testgen::{self, cases, damaged_cases, typed};
 
     mod moves;
 
@@ -669,6 +669,62 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
         let span = file.span(same.nth(key.nth as usize).unwrap());
         assert_eq!(span.end - span.start, tree.span(tree.root()).end);
         text[span.start as usize..span.end as usize].to_string()
+    }
+
+    /// Where an arm begins is in the form and its hash, for the tokens alone don't say. Equal forms are equal trees with
+    /// equal errors, or a result made from one would be shown for the other.
+    #[test]
+    fn a_form_changes_with_where_an_arm_begins_and_with_nothing_else_between_tokens() {
+        // Of each function: its hash, and its tree and errors.
+        let forms = |text: &str| {
+            let (mut db, defs) = one_file(text);
+            let view = db.sync();
+            let of = |&def: &DefId| {
+                let form = view.def_form(def).unwrap();
+                let errors: Vec<_> = form.ast().unwrap().errors().map(|d| d.message).collect();
+                let kinds: Vec<_> = (0..=form.root().unwrap().0).map(|n| form.kind(NodeId(n))).collect();
+                (view.content_key(&ResultKey::Resolve(def)).unwrap(), kinds, errors)
+            };
+            defs.iter().map(of).collect::<Vec<_>>()
+        };
+        let form = |text: &str| forms(text).remove(0);
+        let when = |arms: &str| form(&format!("fn f() {{ when x {{ {arms} }} }}\n"));
+        let two = when("A -> f\n(b) -> 1");
+        assert_ne!(two.0, when("A -> f(b) -> 1").0);
+        for same in ["A -> f // c\n    (b) -> 1", "\n A ->\nf\n\n (b)\n -> 1", "A -> f /* \n */ (b) -> 1\n"] {
+            assert_eq!(when(same), two, "{same}");
+        }
+        // One with a mistake, whose lines say how far that goes.
+        assert_ne!(when("A -> 1, B\n C -> 2").0, when("A -> 1, B C -> 2").0);
+        let mut rng = testgen::Rng(0xF0A2);
+        let mut seen = [0; 2];
+        for seed in 0..600 {
+            let text = if seed % 2 == 0 { cases(seed, false) } else { damaged_cases(seed, &mut rng) };
+            let tree = parse(&text).unwrap();
+            let clean = tree.diagnostics().is_empty();
+            // Every gap another one: where a line begins or doesn't, only by chance.
+            let mut other = String::new();
+            for t in 0..tree.tokens().len() {
+                let gap = tree.tokens().trivia_before(t);
+                let old = &text[gap.start as usize..gap.end as usize];
+                let line = old.contains('\n') != rng.chance(5);
+                other.push_str(if old.is_empty() {
+                    ""
+                } else if line {
+                    "\n "
+                } else {
+                    " "
+                });
+                other.push_str(tree.token_text(&text, t));
+            }
+            for (a, b) in forms(&text).into_iter().zip(forms(&other)) {
+                if a.0 == b.0 {
+                    assert_eq!((a.1, a.2), (b.1, b.2), "{text:?}\n{other:?}");
+                    seen[usize::from(clean)] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
     }
 
     #[test]

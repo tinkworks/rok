@@ -1,7 +1,8 @@
 # rok: values with cases
 
-One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Of it only the
-check that a `when` covers every case is built, and nothing calls it yet. They are one design because the compiler needs one thing for all of them: to know which case a value is in,
+One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Of it the
+check that a `when` covers every case is built, which nothing calls yet, and the grammar of enums, `when` and `if let`: they are read and formatted, and are `R0060` until they
+are checked ([syntax.md](syntax.md) has the grammar as built). They are one design because the compiler needs one thing for all of them: to know which case a value is in,
 branch on it, and use the parts of that case only there.
 
 ```rok
@@ -63,7 +64,8 @@ later without breaking a program). *(owner)* stands behind what design.md alread
    - **`|` is never in doubt.** Between the start of an arm and its `if` or `->` it separates patterns: `1 | 2 -> …` fits 1 and 2, not 3. After `if`, after `->` and in a `when` without a value it is the
      operator on bits and `bool`s. So a condition is for all the patterns before it, and it runs once, with the names of the pattern that fitted, even if another fits too. *Ours.*
    - **What an arm may begin with:** a name, `_`, `none`, `true`, `false`, a number or `(`; without a value, whatever may begin an expression. Not with `|`, `-`, `*`, `&` or another sign that is also an
-     operator between two values, for that goes on with the value of the arm above. So `(-1) -> …`, and no `|` before the first pattern, as Rust allows: that is an error with a fix. *Ours, from design.md's rule on line breaks.*
+     operator between two values, for that goes on with the value of the arm above. So `(-1) -> …`, and no `|` before the first pattern, as Rust allows: that is an error, with a fix once J6 is built. *Ours, from design.md's rule on line breaks.*
+   - **Also *ours*:** an arm's value may stand on the line below its `->`, `_ ->` without a condition is an error (`else` takes what is left), and a condition holds no assignment.
    - **Long ones** `rok fmt` fills up to 100 characters, as a list of short values. A new line begins with `|`, one level deeper, as with other operators; `if` and its condition go on a line of their own if they don't fit:
 
      ```rok
@@ -311,7 +313,7 @@ otherwise = or ('else' otherwise)?       not when `->` follows the `else`
 postfix  = … | '?'
 atom     = … | when | 'none' | 'throw' expr
 cond     = expr | 'let' 'mut'? ident '=' expr
-when     = 'when' cond? '{' arm* '}'
+when     = 'when' expr? '{' arm* '}'     a `let` here is a refusal: what it names would be there in every arm
 arm      = (patterns ('if' expr)? | expr | 'else') '->' expr
 patterns = pattern ('|' pattern)*
 pattern  = '_' | ident | (ident '.')* ident ('(' patterns (',' patterns)* ','? ')')? | '(' patterns ')' | '-'? int | 'true' | 'false' | 'none'
@@ -377,7 +379,7 @@ checking and lowering, E MIR, F `quick`, J tools. These are the ones this docume
 | A1 | The words and `?`, with those of the other designs | `syntax/{kind,lexer,string}.rs` | #126 |
 | A3, A4, A5 | `enum`; `throws`; `T?` and `(T)` | `syntax/parser/` and `fmt/`: `items.rs`; `first_line.rs`; `types.rs` | A1, and A2, which splits the parser |
 | A6 | `else`, `throw`, `?` after a call | `parser/exprs.rs`, `fmt/exprs.rs` | A2 |
-| A7 | `when`, patterns, `if let`; where arms begin, in the form's hash | `parser/patterns.rs`, `fmt/patterns.rs`, `query/text.rs` | A2 |
+| A7 | `when`, patterns, `if let`; where arms begin, in the form's hash | `parser/patterns.rs`, `fmt/patterns.rs`, `query/queries.rs` | A2 |
 | B1 | The walk that checks covering, with its bound and the test against every value | `check/cover.rs` | |
 | B5 | Enums in signatures, making one, `when` | `check/signature.rs`, `check/checker/{cases,when}.rs` | A7, B1, B4 (`needs`) |
 | B6 | `throws`, then `T?` | `check/signature.rs`, `check/checker/{throws,missing,settle}.rs` | A6, B5 |

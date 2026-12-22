@@ -161,6 +161,9 @@ R0033: a list or a block doesn't start with its bracket
 R0034: a bracket isn't closed
 R0040: a struct literal in a condition without parentheses
 R0041: code is nested more than 256 levels deep
+R0042: an arm of a `when` isn't written as rok reads it
+R0043: `match`, which rok writes `when`
+R0044: an `if let` that doesn't give one value one name
 R0050: a `requires` or `ensures` that isn't between a function's signature and its body
 R0051: the return type, `requires` and `ensures` are in another order
 R0052: something in a contract that belongs to no clause

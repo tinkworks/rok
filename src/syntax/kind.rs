@@ -32,6 +32,7 @@ pub enum Kind {
     BreakKw,
     ContinueKw,
     ElseKw,
+    EnumKw,
     FalseKw,
     FnKw,
     IfKw,
@@ -43,10 +44,9 @@ pub enum Kind {
     TrueKw,
     WhileKw,
 
-    // Keywords that nothing but an error uses yet: `is_reserved`.
+    // The newer keywords, of which most are in no form that is built yet: `is_reserved`.
     ConstKw,
     DynKw,
-    EnumKw,
     ExternKw,
     ForKw,
     ImplKw,
@@ -130,6 +130,12 @@ pub enum Kind {
     Struct,
     FieldList,
     FieldDef,
+    Enum,
+    /// The braces of an `enum` and its cases.
+    CaseList,
+    CaseDef,
+    /// The parentheses after a case's name, each part a `FieldDef`.
+    PartList,
     NameType,
     ArrayType,
     SliceType,
@@ -158,6 +164,28 @@ pub enum Kind {
     BreakExpr,
     ContinueExpr,
     ReturnExpr,
+    /// `let name = value` as the condition of an `if` or a `while`.
+    LetCond,
+    WhenExpr,
+    /// The braces of a `when` and its arms.
+    ArmList,
+    /// A pattern, a condition or `else`; perhaps a `Guard`; and the value.
+    Arm,
+    /// `if` and its condition, after an arm's pattern.
+    Guard,
+    /// `_`
+    AnyPat,
+    /// A new variable: its name begins with a small letter.
+    NamePat,
+    /// A number, `true`, `false` or `none`.
+    LiteralPat,
+    /// A case, perhaps after the name of its enum, and the patterns of its parts.
+    CasePat,
+    /// The parentheses of a `CasePat`.
+    PatList,
+    ParenPat,
+    /// Two or more patterns joined by `|`.
+    OrPat,
     /// Tokens the parser could not place, kept so that no byte is lost.
     Error,
 }
@@ -168,9 +196,14 @@ impl Kind {
         matches!(self, Kind::Whitespace | Kind::LineComment | Kind::BlockComment)
     }
 
-    /// A keyword that later steps give a meaning (docs/syntax.md, "Words").
+    /// A keyword that is an error of its own where a name goes (docs/syntax.md, "Words").
     pub fn is_reserved(self) -> bool {
         (Kind::ConstKw..=Kind::WithKw).contains(&self)
+    }
+
+    /// A form that is parsed and formatted, but that nothing after the parser knows yet: [`Tree::errors`](super::Tree::errors).
+    pub(super) fn is_unchecked(self) -> bool {
+        matches!(self, Kind::Enum | Kind::WhenExpr | Kind::LetCond)
     }
 
     /// A node kind rather than a token kind.

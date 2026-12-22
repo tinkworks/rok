@@ -38,21 +38,31 @@ impl<'a> Ast<'a> {
         Ast { tree, text }
     }
 
-    /// The syntax errors that a definition's form shows: the parser's and those in tokens. One in a comment
+    /// The syntax errors that a definition's form shows: the parser's, those in tokens, and one for a form that nothing
+    /// checks yet, so that no definition with one passes for right. One in a comment
     /// is left out, as the comment is, or a result would change with something that it doesn't read. The
     /// file's parse has them all, and whoever builds refuses a file with any.
-    pub(crate) fn errors(self) -> impl Iterator<Item = &'a syntax::Diagnostic> {
+    pub(crate) fn errors(self) -> impl Iterator<Item = syntax::Diagnostic> {
+        let errors = self.tree.errors();
+        (0..errors.len()).filter_map(move |i| errors.get(i).copied()).filter(move |d| self.in_code(d))
+    }
+
+    /// Whether `rok fmt` would format the definition: nothing is wrong with it but, at most, a comment.
+    pub(crate) fn is_formattable(self) -> bool {
+        !self.tree.diagnostics().iter().any(|d| self.in_code(d))
+    }
+
+    /// Whether an error is about a token, and not about a comment before one.
+    fn in_code(self, d: &syntax::Diagnostic) -> bool {
         let tokens = self.tree.tokens();
-        self.tree.diagnostics().iter().filter(move |d| {
-            // The first token that ends after the error starts: around it, or after the comment that it is in.
-            let (mut from, mut to) = (0, tokens.len());
-            while from < to {
-                let at = usize::midpoint(from, to);
-                if tokens.span(at).end <= d.span.start { from = at + 1 } else { to = at }
-            }
-            // What is missing at the end of the text is at its last token, which is empty.
-            from == tokens.len() || tokens.span(from).start <= d.span.start
-        })
+        // The first token that ends after the error starts: around it, or after the comment that it is in.
+        let (mut from, mut to) = (0, tokens.len());
+        while from < to {
+            let at = usize::midpoint(from, to);
+            if tokens.span(at).end <= d.span.start { from = at + 1 } else { to = at }
+        }
+        // What is missing at the end of the text is at its last token, which is empty.
+        from == tokens.len() || tokens.span(from).start <= d.span.start
     }
 
     pub(super) fn kind(self, node: NodeId) -> Kind {
