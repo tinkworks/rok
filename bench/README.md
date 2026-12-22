@@ -688,7 +688,9 @@ of the 100k-line program with a `main`, and 100 edits of it. Each writes its fil
   program costs as much as the first.
 - **Since then the functions are sorted by their keys before they are linked,** so that moving one to another file changes no byte. That
   costs about 0.8 ms of this program: "Link" took 4.7 to 5.3 ms without it and 5.6 to 6.2 ms with it, and all of an edit 11.6 to 12.3 ms and
-  12.4 to 12.7 ms, in three runs of each in turn on 2026-12-22 at 14:07 UTC, 1-minute load 13 to 14.
+  12.4 to 12.7 ms, in three runs of each in turn on 2026-12-22 at 14:07 UTC, 1-minute load 13 to 14. Comparing the first 16 bytes of
+  the names first, as one number, saves about half of that: for an edit "Link" took 5.8 to 6.3 ms before and 5.3 to 5.7 ms with it, in three
+  runs of each in turn at 15:30 UTC, load 13 to 14.
 - **The whole process takes longer than its parts:** memory that is used for the first time, reading the file, and the start.
   Before 2026-12-22 it also gave all memory back at its end, 9 of 37 ms.
 - **Next for a large program**, from a profile of the build on one thread: parsing runs on one thread although `parse_on` can use several

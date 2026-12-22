@@ -159,6 +159,7 @@ isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` he
 - **File names** start differently for any two properties, also where `A` and `a` are the same name. They end in `.txt`,
   because many projects tell Git to ignore names such as `bank.o`. The start has at most 150 bytes: a longer one is cut and
   ends with a hash of the property's name, as in `=h0123456789abcdef=`. The whole name is in the file.
+  Before 2026-12-22 it wasn't cut: such a file is now an error of its property, which says how the name has to start.
 - **A file that someone renamed still runs,** if its name starts as the property's do and ends in `.txt`, as
   `shop.total_is_small.2.txt` or `shop.total_is_small.TXT` does. If the name says one property and the file another, it runs
   for neither: it is an error of one of them or of both, or among the files that no property gets. A damaged file is an error
@@ -166,6 +167,7 @@ isn't reported as fixed. A change that keeps the case, such as `i64` to `u64` he
 - **What no property gets is named.** `Folder::unused` lists the files that belong to no property, as after a property was
   renamed; saved failures whose names don't end in `.txt`; and what can't be read, such as a folder. `rok test` must report
   them. Other files, such as a README, are the project's own.
+- **No folder is no failures,** but a `rok-failures` that is a link to nothing, as when a disk isn't there, is an error.
 
 `saved_model.rs` runs this code on a file system in memory and tries thousands of orders in which runs save, list the folder,
 are killed or are stopped for a minute. `tests/testing.rs` does it with real processes.
