@@ -1,7 +1,7 @@
 # rok: generics, traits, methods, closures and iterators
 
 A design, nothing of it built: generics and traits (#109), methods (#105), closures and iteration (#110), and iterators with `next()`
-(#121). Each rule is the **owner's**, **ours** (the owner can change it) or **open** (a question at the end).
+(#121). Each rule is the **owner's**, **ours** (the owner can change it) or **open** (a question at the end). "Refused" can be allowed later.
 
 | What costs Rust time | What rok does |
 |---|---|
@@ -30,7 +30,7 @@ move. MIR has no indirect call yet, so direct calls stand in for them: real tabl
 - **A chain costs nothing in a dev build** if each call is replaced by its body in MIR, even when nothing is cleaned up after:
   `users.filter(…).map(…).sum()` takes 19.4 to 20.1 ms so, and 19.5 to 19.7 ms as a loop written by hand. With a real call for each closure
   it takes 72.3 to 72.7 ms, and misses #110's limit of 3 times.
-- Not measured: a release build, which doesn't exist yet, and real tables. So we ask to change design.md: **question 1**.
+- Not measured: a release build, which doesn't exist yet, and real tables. So the owner chose one copy for each shape.
 
 ## Generics
 
@@ -49,14 +49,14 @@ fn largest<T: Ordered + Copy>(items: &[T]) -> T? {
 struct Pair<A, B> { first: A, second: B }
 ```
 
-1. **Written as in Rust** (*owner's*): `<T: Ordered>`, more bounds with `+`. A long list goes in a `where`, after `fails` and before
+1. **Written as in Rust** (*owner's*): `<T: Ordered>`, more bounds with `+`. A long list goes in a `where`, after `throws` and before
    `requires`. (*Ours.*)
 2. **A body is checked once, for every type** (*ours*). It may use of a `T` only what the bounds say. So a mistake is reported in the
    generic, never at a call, and a call is checked against the signature alone.
 3. **A `T` is always moved** (*ours*). The body can't know whether a type is small enough to be copied by itself, and may not depend on it.
    `x.copy()` needs the bound `Copy`, which a type has by itself if it owns no memory and holds no `&mut` and no `fn`: a copied view would
-   give the same `&mut` twice. A `T: Number` is copied as numbers are. The owner's example, `largest<T: Ordered>(items: &[T]) -> T?`, takes
-   a value out of a borrowed list, so it needs that bound: **question 6**.
+   give the same `&mut` twice. A `T: Number` is copied as numbers are. `largest` takes a value out of a borrowed list, so it says that
+   it copies. Without that bound it returns a `&T?`, a `&T` that may be missing. (*Owner's.*)
 4. **A `T` is a type that can be stored,** so not a reference, a view or a function. `<view T>` allows a `&` and a view of `&`s too, never a
    `&mut` or a `fn`, and then the body may not store it in a list (*ours*). `Seq<view T>` below needs it. `&T` where `T` is itself a
    reference is just that reference, read only: there is no `&&User`.
@@ -64,7 +64,7 @@ struct Pair<A, B> { first: A, second: B }
    (*ours*). Each parameter's type is laid over its argument's, once: nothing is solved. A `User` given for a `T?` makes `T` a `User`. A
    type that nothing gives is an error on that line: `let mut v = Vec.new();` asks for `let mut v: Vec<i64> = Vec.new();`. So is the owner's
    rule for `let x = 0;`.
-6. **Type arguments can be written at a call:** `Vec<i64>.new()`, `largest<i64>(&[])`. **Question 4.**
+6. **Type arguments can be written at a call** (*owner's*): `parse<u64>(text)`, `Vec<i64>.new()`. The rare `f(a<b, c>(d))` is read as a call.
 7. **Arithmetic on a `T`** needs `T: Number`, which only the built-in numbers have (*ours*). A whole number from 0 to 127 is a literal of
    any of them. `==` and `<` on a `T` or a struct call `Equal` and `Ordered`. Other operators for your own types can be added later.
 8. **No endless types.** `fn f<T>(x: T) { f(Pair { first: x, second: 0 }); }` would need a new instance for ever. An instance whose types
@@ -98,19 +98,27 @@ list of different shapes, can come later (`dyn` is kept free).
   T)` do it.
 - So there is **at most one impl for each trait and head**. The row `(Show, Vec)` holds it. Whether `Vec<Pair<User>>` can be shown is one
   row for each type written in it. Each looks at a smaller type, so it ends.
-- **It stands in the folder of the trait or of the type,** as modules.md has it: `rok build` reads only folders that are used, and a program
-  that needs the impl uses both. **Question 2.**
+- **It stands in the folder of the trait or of the type** (*owner's*), where the type is the one before its `<`: `impl Show for Vec<User>` is
+  refused in `User`'s folder, for its type is `Vec`. `rok build` reads only folders that are used, and a program that needs the impl uses both.
 
-**`==`, printing and map keys** (`Equal`, `Ordered`, `Show`, `Key`), and `Copy` for what owns memory, have to be asked for, in the struct's
-or enum's first line: **questions 7 and 8**.
+### What a type can do by itself
 
-```rok
-struct Point: Equal, Show { x: i64, y: i64 }
-```
+**A struct or an enum has `==`, printing in `f"…"` and use as a map's key by itself, if every part has them** (*owner's*): the traits `Equal`,
+`Show` and `Key`. The rest is *ours*:
 
-rok then writes the impl from the fields in order, or the cases. A field whose type lacks the trait is an error at that field, and in a
-generic struct each `T` needs it. `Show` refuses a `secret` field. What was asked for is in the struct's signature. An impl written by hand
-takes the place of the word. `debug(x)` and the debugger should show any struct without it (for #113).
+- **So has `.copy()`** (`Copy`), which is always written out for what owns memory. **`Ordered` is never automatic:** which field counts first
+  is a choice, so `<` needs an `impl`.
+- **`Pair<A, B>` has `==` when `A` and `B` have it,** as if `impl<A: Equal, B: Equal> Equal for Pair<A, B>` stood there. A type that contains
+  itself has what its other parts have.
+- **What takes them away:** a `secret` part takes `==`, printing and use as a key. Two secrets are compared by themselves, which gives a
+  `secret bool`. A `fn`, an open file and the like have none of the four, a `&mut` no `Copy`, a float no `Key`.
+- **An impl written by hand wins,** also where a part takes the automatic one away. An own `Equal` ends the automatic `Key`, for equal keys
+  have to be found in one place.
+- **The error names the part,** since a new field can break a `==` far away: ``this needs `==`, and `User` has none: its field `login` is a
+  `Login`, whose field `key` is `secret` (src/login.rok:4)``.
+- **Printed as the code that makes it,** with all fields (**question 1**) and texts in quotes: `User { name: "Ann", age: 17 }`,
+  `Payment.Card(number: 42, bank: Bank.Home)`. So `Show` has a second method, `show_part`, which is `show` unless a type says otherwise; texts add the quotes in it.
+- **`debug(x)` and the debugger need no `Show`:** they show any value, and write `secret` for such a part.
 
 ## Methods
 
@@ -130,7 +138,7 @@ ann.birthday();
 2. **A function of the type is called with a dot,** `User.new(…)`, as the owner chose for `u64.wrap(x)`. `Self` is the block's type.
 3. **`x.f()` is found in this order** (*ours*): a method that `x`'s type has of its own; else the one trait that has an `f` and an impl for
    the type. If two do, it is an error, and the fix writes `Show.f(&x)`. References are read through first; nothing else is tried. For a
-   `T`, only its bounds count, and a private trait of another folder never does. Whether the trait has to be imported: **question 5**.
+   `T`, only its bounds count, and a private trait of another folder never does. A trait needs no `use` for this (*owner's*).
 4. **One name once for each type,** whatever the bounds, and only in the folder that defines the type. (*Ours.*)
 5. **`items.push(items.len())` is right** (*ours*). A receiver that is a variable, or a field of one, is borrowed when the call begins,
    after the arguments. With an index in it, as in `rows[i].push(rows.len())`, it is borrowed first and this is an error: the index was
@@ -140,8 +148,6 @@ ann.birthday();
 ## Closures
 
 ```rok
-
-
 fn first_adult(users: &[User]) -> i64? {
     users.each(|u| {
         if !u.is_adult() { continue; }      // the next user
@@ -153,8 +159,8 @@ fn first_adult(users: &[User]) -> i64? {
 
 1. **`|u| u.age > 18`, and `return` leaves the function around it; `continue` goes to the next item** (*owner's*). `break` ends the call
    that the closure was given to, here `each`, and `?` leaves the function as `return` does (*ours*).
-2. **In a parameter, a closure's type is `fn(&T) -> bool`:** **question 3.** A function's name can be given too: `names.map(shout)` means
-   `names.map(|x| shout(x))`, so what `shout` needs counts here, and one that can fail is an error that suggests `|x| shout(x)?`.
+2. **In a parameter, a closure's type is `fn(&T) -> bool`** (*owner's*). A function's name can be given too: `names.map(shout)` means
+   `names.map(|x| shout(x))`, so what `shout` needs counts here, and one that can throw is an error that suggests `|x| shout(x)?`.
 3. **A `fn` parameter is lent, and calling it uses it as a `&mut`** (*ours*). It is never copied, and a view that holds one counts as a view
    that holds a `&mut`. So a `fn` can't be called while a call of it still runs:
 
@@ -177,7 +183,7 @@ fn first_adult(users: &[User]) -> i64? {
 7. **`break` and `continue` are errors in a closure that has to give a value,** such as `filter`'s: say `true` or `false`, or use
    `take_while`. So is `break` if the call it ends has to give a value. (*Ours.*)
 8. **Calling a `fn` parameter may leave the function that calls it,** for the closure may `return`. Its values are dropped on the way.
-9. **A closure needs no `needs` or `fails` of its own:** it uses what the function around it has. An owned one lists them in its type:
+9. **A closure needs no `needs` or `throws` of its own:** it uses what the function around it has. An owned one lists them in its type:
    `Box<fn(&Request) -> Reply needs Net>`, in parentheses if more type arguments follow.
 
 ## Iteration
@@ -205,9 +211,23 @@ impl<view T> Seq<T> {
 - `users.filter(|u| u.is_adult()).map(|u| u.age)` is a `Seq<i64>`, however long the chain is. Nothing runs until `each`, `sum`, `fold`,
   `count`, `find`, `any` or `to_vec`. `sum` of floats adds in fixed groups.
 - **Where a chain starts:** `trait Sequence { view type Item; fn seq(&self) -> Seq<Self.Item>; }`, in which `each`, `filter` and the rest
-  have bodies that call `self.seq()`. Arrays, slices and lists have it and give `&T`, and `(0..n)` should, for counting. `each_mut(f:
+  have bodies that call `self.seq()`. Arrays, slices and lists have it and give `&T`; a range `0..n` has it and gives numbers. `each_mut(f:
   fn(&mut T))` is a method of its own and starts no chain. A `Map` has its own `each(|key, value| …)`; `entries()` gives views with both.
 - `|x| *x > 5` needs its `*`. We recommend that operators read through a reference to a number or a `bool` (types.md refuses it), with #110.
+
+### `for`
+
+```rok
+for user in users { if user.age > 99 { break; } print(user.name); }     // `user` is a `&User`
+for i in 0..10 { print(f"{i}"); }                                       // 0 to 9
+```
+
+- **`for x in e { … }` means `e.each(|x| { … })`** (*owner's*). So it takes whatever has an `each` for one item: lists, ranges, a `Seq` such as
+  `users.filter(…)`, and an iterator, which goes on where `next()` stopped. For a `Map` write `for entry in counts.entries()`. (*Ours.*)
+- **Its body is checked as a loop's body** (*ours*), and `break`, `continue`, `return`, `?` and `throw` do in it what they do in a loop. A view
+  made from what this turn holds, put in a variable outside, is `R0307`. `users` is lent until the loop ends, so `users.push(…)` in it is
+  `R0306`. As in every closure, a variable from outside can't be given away.
+- `x` is a new name or `_`. The loop gives no value. How it changes the items is **question 2**. `rok fmt` turns neither form into the other (*ours*).
 
 ### How a chain becomes one loop
 
@@ -219,7 +239,7 @@ functions](https://kotlinlang.org/docs/inline-functions.html) do this, and their
   The chain above is 48 operations fused and 27 by hand: copies of locals, which a release build removes.
 - **When it isn't fused:** a function that calls itself, as a walk over a tree does, or one of more than 200 operations (to be measured).
   The editor says where. It is compiled once for all closures. A closure is then two words, its code and the address of a record with the
-  addresses of its variables, and a call of it is indirect. It leaves by one exit, which carries nothing and comes after those of `fails`;
+  addresses of its variables, and a call of it is indirect. It leaves by one exit, which carries nothing and comes after those of `throws`;
   which `return` or `break` it was, and the value, are in that record. A task that makes such a call has no proven stack size.
 - A function that returns a `Seq` is always fused, so it may not call itself: that is an error (*ours*). If a `Seq` may be one of two, as
   after an `if`, its closure is called indirectly.
@@ -252,7 +272,7 @@ fn merge(a: &[i64], b: &[i64], out: &mut Vec<i64>) {
 ```
 
 - **Use `each` and its family to go through one thing. Use `next()` for two things at once, or to stop and go on later.** (*Owner's.*)
-- An iterator is a view (borrow.md). `&T?` takes one word: 0 is `none` (#104 decides layouts, and we assume this one).
+- An iterator is a view (borrow.md). `&T?` takes one word: 0 is `none` (cases.md).
 - `next` is an ordinary call in a dev build, and inlined in a release build. Whether the merge is then as fast as with positions has to be
   measured (#115).
 - An `Item` borrows what the iterator borrows, never the iterator itself. What has a buffer of its own, such as a reader, has an `each(f:
@@ -260,7 +280,7 @@ fn merge(a: &[i64], b: &[i64], out: &mut Vec<i64>) {
 
 ## What it means at each stage
 
-**Syntax.** New items `trait` and `impl`; new words `trait`, `where`, `self`, `Self`, `move`, `type`, `for` and `dyn`, to be reserved before
+**Syntax.** New items `trait` and `impl`; new words `trait`, `where`, `self`, `Self`, `move`, `type`, `for`, `in` and `dyn`, to be reserved before
 milestone 1 ends with those in design.md. In types: `Name<A, B>`, `fn(A) -> B`, `T.Item`.
 
 - `>>` stays one token. Where it closes two lists the outer one has it, as `&&` is two references already. The definition's hash writes it
@@ -279,7 +299,7 @@ is part of the key. Its form is the block's header and its own tokens, so an edi
 | `impls` (input) | trait's and head's names | the headers, in a sync | such an impl comes or goes |
 | `methods` (input) | head's name, method's name | blocks without a trait | such a method comes or goes |
 | `trait_methods` (input) | method's name | traits | a trait gains or loses it |
-
+| `abilities` | struct or enum | `signature`s of its parts, rows of `impls` | it gains or loses one of the four, or a condition |
 | `fused_mir` | definition | its `mir`, and that of each callee it fuses | either does |
 | `instances` | definition | its `fused_mir` | what it calls with which types |
 | `codegen` | definition and **shape** | its `fused_mir`, `signature`s | see below |
@@ -316,7 +336,7 @@ ms at 100,000 lines ([bench](../bench/README.md#link)). **Release builds** make 
 Fused code has source marks of both definitions, so stepping into a closure works. **Language server.** A `T`'s methods come from its
 bounds. Another type's need an index of its impls that only the server keeps.
 
-**Errors.** New ones, from `R0601` on, but for `R0306` and `R0307`: a type that lacks a trait (shows the condition that failed); a generic
+**Errors.** New ones, from `R0601` on, but for `R0306` and `R0307`: a type that lacks a trait (shows the condition or the part that failed); a generic
 body that uses what no bound gives (the bound, as a fix); two traits with the method (a fix for each); two impls for one trait and head, or
 one in the wrong folder, or a blanket one; an impl whose methods differ from the trait's (a fix that adds them); nothing says what `T` is
 (the `let`, with the type to fill in); a `break` where a value is needed; a `Seq` function that calls itself, or types without end (the
@@ -324,6 +344,8 @@ chain of calls).
 
 ## What it costs
 
+- **What types can do by themselves** is asked only where it is used, and its code is made only then, once for each shape. Types that contain
+  each other are worked out in one walk over their signatures.
 - **Checking:** generics are checked once, so nothing grows with their use. Each call adds a substitution, each bound a lookup. To be
   measured on the 100,000-line program with a tenth of its functions generic; the limit we propose is 10% more time for checking.
 - **An edit in a generic body** checks and lowers it once, and makes code for each shape in use, about 1 µs each, so 0.5 ms if there are 500
@@ -340,14 +362,14 @@ In the one order for this milestone's five designs. A letter is a lane with file
 
 | Step | What | Files | After |
 |---|---|---|---|
-| A1, A3, A5, A6 | Words; then `trait` and `impl`, with the cuts; types; closures and type arguments | `src/syntax`, `src/fmt` | |
+| A1, A3, A5, A6 | Words; then `trait` and `impl`, with the cuts; types; closures, type arguments, `for` and `a..b` | `src/syntax`, `src/fmt` | |
 | E1 | MIR: type arguments, filling in the tables, `copy` and `make` of any type | `src/mir`, `src/check/types.rs` | |
 | H1 | MIR: fusing a call, by hand-written MIR against the interpreter | `src/mir/fuse.rs` | E1 |
 | C3 | Methods as definitions, the `methods` row, receivers | `src/query/{db,names}.rs`, `src/check/methods.rs` | A3, folders |
-| B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `checker/calls.rs` | E1, `fails` and `T?` |
-| B9 | Traits and bounds, `Copy`, `Number`; those that are asked for; trait bodies, `type Item` | `src/check/traits.rs`, `src/query/names.rs` | B7, C3 |
+| B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `checker/calls.rs` | E1, `throws` and `T?` |
+| B9 | Traits and bounds, `Copy`, `Number`; what types can do by themselves; trait bodies, `type Item` | `src/check/traits.rs`, `src/query/names.rs` | B7, C3 |
 | C6 | Instances and shapes | `src/query/{instances,codegen}.rs` | B9, drops |
-| B10, D7 | Closures that are passed down, fused, with their exits | `src/check/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1 |
+| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1, #123 |
 | E5, F4 | Closures that aren't fused | `src/mir`, `src/codegen/quick/call.rs` | the exit number leaves x8 |
 | J3 | `Seq`, `Sequence`, then `Iterator`, `Items`, merging | `std/{seq,iter}.rs` | views, H1 |
 
@@ -358,43 +380,21 @@ off, the interpreter has to stop at the programs that rules 3 and 4 of Closures 
 ## What we assume of the other topics
 
 **Memory (#111):** `drop` is an operation on a local with a type; a type that owns memory has one drop function; owned closures are a `Box`.
-`Copy` for a `Vec` is its impl; keys use `Key`. **Enums (#104):** `T?` is a generic enum; one of a view is a view; `&T?` takes one word.
+`Copy` for a `Vec` is its impl; keys use `Key`. **Enums (#104):** `T?` is a generic enum; one of a view is a view.
 **Views (#120):** a view may hold a `fn`, and `view T` counts as a reference in every rule there. A function that returns a view may return
-one with a `move` closure. **Modules (#108):** a project-wide row by plain names, and no aliases in an impl's header. **Macros (#30):** a
-trait of your own can be asked for in the same way once a macro can write its impl.
+one with a `move` closure. **Modules (#108):** a project-wide row by plain names, and no aliases in an impl's header.
+
+## What the owner decided on 2026-12-22
+
+Code for each shape of type; an impl in the folder of its trait or type; `fn(T)`; a type at a call; no import for a trait's methods;
+`Ordered + Copy` or a reference; `for`. On one point they chose against our recommendation: `==`, printing and use as a map key come by themselves.
 
 ## Questions for the owner
 
-1. **May we change how a dev build compiles a generic function?** design.md says once, with tables. This changes no program, only speed.
-   - (a) **One copy for each kind of type that differs in memory or functions. Recommended.** A millionth of a second each, and full speed.
-   - (b) One copy for all, with tables. An edit recompiles one function, but generic code took 1 to 2.2 times as long in our tests.
-   - (c) Tables, with (a) for modules that you pick. Two ways to build and test.
-2. **Where may `impl Show for User` stand?** Hard to make stricter later.
-   - (a) Anywhere in the project that defines `Show` or `User`. But rok reads only the folders a program uses, so an impl in a third folder
-     would be there for one command and missing for another.
-   - (b) **In the folder of `Show` or of `User`. Recommended:** you know where to look, and it can become (a) later.
-   - (c) Anywhere. But two libraries with the same impl stop your build, and you can fix neither.
-3. **How is the type of a closure parameter written?**
-   - (a) **`fn each(self, f: fn(T))`. Recommended:** short, and a function's name fits there too.
-   - (b) `f: |T|`, `keep: |&T| -> bool`: looks like the closure itself.
-   - (c) `<F: Fn(&T) -> bool>(keep: F)`, as in Rust: familiar, but long, and it says there is a copy for each closure.
-4. **How do you write a type at a call,** when nothing else says it?
-   - (a) **`Vec<i64>.new()`, `largest<i64>(items)`. Recommended;** as in Kotlin and C#. The rare `f(a<b, c>(d))` is read as a call.
-   - (b) `largest::<i64>(items)`, as in Rust: never unclear, but one more sign to learn, and rok uses `.` where Rust has `::`.
-   - (c) Not at all: `let list: Vec<i64> = Vec.new();`. Simplest, but needs its own line.
-5. **Must a file import a trait before it uses its methods?** For example `user.show()`, with `Show` from another folder.
-   - (a) **No. Recommended:** the method is found from the type. If two traits have a `show`, you write which one.
-   - (b) Yes, as in Rust: a file says all it uses, but "method not found, import the trait" is a common error there.
-6. **Your example `largest<T: Ordered>(items: &[T]) -> T?` hands out a copy of an element.** For a `User` with a name, that copies memory.
-   - (a) **`largest<T: Ordered + Copy>(…) -> T?`. Recommended:** the first line says that it copies. Returning `&T?` avoids the copy.
-   - (b) As you wrote it, copying silently: shorter, but a slow copy can hide in any generic function.
-   - (c) As you wrote it, but only for small types: then the error is at the call.
-7. **Does a struct get `==`, printing in `f"…"` and use as a map's key by itself?** Hard to change: programs come to rely on it.
-   - (a) **No, it asks for each. Recommended:** no password is printed by accident, and a new field that can't be compared is an error
-     there.
-   - (b) Yes, if all its fields can. But adding a field can take `==` away, and the errors are where it was used.
-   - (c) `==` by itself, the others by asking. Two rules to remember, and the same surprise for `==`.
-8. **How does it ask?**
-   - (a) **`struct Point: Equal, Show { x: i64, y: i64 }`. Recommended:** reads like `T: Equal`, and fits on the first line.
-   - (b) `#[derive(Equal, Show)]` on the line above, as in Rust: familiar, but a new kind of sign, and nothing else needs it yet.
-   - (c) `impl Equal for Point;` for each: nothing new to learn, but a line for every one.
+1. **Does printing by itself show private fields in another folder?** `f"{user}"` works for every struct that can be printed.
+   - (a) **Yes, all fields. Recommended;** as Kotlin's data classes do. Only `secret` hides a value from a person, and whoever wants to show
+     less writes their own `Show`. The text above follows this.
+   - (b) Only `pub` fields. Then two values that differ can look the same when printed.
+2. **How does a `for` loop change the items?** `for user in users` only reads them. Until this is decided it is an error that names `each_mut`.
+   - (a) **`for user in &mut users { user.age += 1; }`. Recommended:** it shows the change, as `sort(&mut items)` does. It means `each_mut`.
+   - (b) Not at all: only `users.each_mut(|user| user.age += 1)`. One form less, but Rust programmers will write (a).
