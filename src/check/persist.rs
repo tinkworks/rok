@@ -8,7 +8,7 @@ use super::body::{BinOp, Body, Builtin, Checked, Expr, ExprId, ExprKind, Init, L
 use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related, Unknown};
 use super::resolve::{Res, Resolved};
 use super::signature::{Sig, SigKind};
-use super::types::{Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types, index};
+use super::types::{Args, Instance, Marks, Scalar, ScalarKind, Space, Ty, TypeData, TypeKind, Types, index};
 use crate::query::{DefId, Namespace};
 use crate::syntax::NodeId;
 
@@ -75,7 +75,8 @@ fields! {
     Marks { 0 }
     Scalar { kind, bits, lanes }
     TypeData { kind, marks }
-    Types { more }
+    Args { 0 }
+    Instance { def, args }
     Place { node, part }
     Related { def, at, message }
     Unknown { ns, name, near }
@@ -129,10 +130,11 @@ variants!(TypeKind {
     2 => Unit,
     3 => Scalar(scalar),
     4 => Str,
-    5 => Struct(def),
+    5 => Struct(of),
     6 => Array { elem, len },
     7 => Slice { elem },
     8 => Ref { space, mutable, to },
+    9 => Param(n),
 });
 variants!(ExprKind {
     0 => Error,
@@ -232,6 +234,30 @@ impl Bytes for Box<str> {
         let (head, rest) = r.rest.split_at_checked(n)?;
         r.rest = rest;
         std::str::from_utf8(head).ok().map(Into::into)
+    }
+}
+
+impl Bytes for Types {
+    fn put(&self, w: &mut Writer) {
+        self.more.put(w);
+        (self.arg_lists().len() as u64).put(w);
+        self.arg_lists().iter().for_each(|args| args.put(w));
+    }
+
+    fn take(r: &mut Reader<'_>) -> Option<Self> {
+        let more = Vec::take(r)?;
+        Some(Types::from_made(more, Vec::take(r)?))
+    }
+}
+
+impl Bytes for Box<[Ty]> {
+    fn put(&self, w: &mut Writer) {
+        (self.len() as u64).put(w);
+        self.iter().for_each(|ty| ty.put(w));
+    }
+
+    fn take(r: &mut Reader<'_>) -> Option<Self> {
+        Vec::take(r).map(Into::into)
     }
 }
 

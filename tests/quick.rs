@@ -91,12 +91,14 @@ fn emulated(image: &Image) -> Ended {
     })
 }
 
+/// The programs of tests/mir, but for those with type parameters, which there is no code for yet.
 fn files() -> Vec<(String, Program)> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mir");
     let mut all: Vec<_> = fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).collect();
     all.sort();
     let name = |p: &PathBuf| p.file_stem().unwrap().to_str().unwrap().to_owned();
-    all.iter().map(|p| (name(p), parse(&fs::read_to_string(p).unwrap()).unwrap())).collect()
+    let all = all.iter().map(|p| (name(p), parse(&fs::read_to_string(p).unwrap()).unwrap()));
+    all.filter(|(_, p)| p.bodies.iter().all(|(_, b)| b.type_params == 0)).collect()
 }
 
 /// The MIR of a program that has no error, from its text.
@@ -240,38 +242,47 @@ fn troubles(seeds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, String, P
 
 /// How many programs it makes, 1,500 or `ROK_TROUBLE`: for a longer search, `ROK_TROUBLE=100000 cargo test --release
 /// --test quick trouble_do_the_same_in`.
-#[test]
-fn programs_that_aim_at_trouble_do_the_same_in_the_emulator() {
-    const THREADS: u64 = 4;
-    let count = std::env::var("ROK_TROUBLE").ok().and_then(|n| n.parse().ok()).unwrap_or(1_500);
-    let search = |first: u64| {
-        let mut ends = [0; 2];
-        for (seed, text, p, expected) in troubles(count / THREADS * first..count / THREADS * (first + 1)) {
+///
+/// In four tests, so that a slow machine has 30 s for each part and not for all: they took from 4 s to over 30 s in CI.
+mod programs_that_aim_at_trouble_do_the_same_in_the_emulator {
+    #[test]
+    fn part_1() {
+        super::same_in_the_emulator(0);
+    }
+
+    #[test]
+    fn part_2() {
+        super::same_in_the_emulator(1);
+    }
+
+    #[test]
+    fn part_3() {
+        super::same_in_the_emulator(2);
+    }
+
+    #[test]
+    fn part_4() {
+        super::same_in_the_emulator(3);
+    }
+}
+
+/// One of four parts of the programs that aim at trouble.
+fn same_in_the_emulator(part: u64) {
+    let count = std::env::var("ROK_TROUBLE").ok().and_then(|n| n.parse().ok()).unwrap_or(1_500) / 4;
+    let mut ends = [0; 2];
+    for (seed, text, p, expected) in troubles(count * part..count * (part + 1)) {
+        let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
+        if ended.as_ref().ok() != Some(&expected) {
+            eprintln!("seed {seed} is wrong; making it smaller");
+            let small = trouble::shrink(&text, &differs);
+            let p = parse(&small).unwrap();
             let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
-            if ended.as_ref().ok() != Some(&expected) {
-                eprintln!("seed {seed} is wrong; making it smaller");
-                let small = trouble::shrink(&text, &differs);
-                let p = parse(&small).unwrap();
-                let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
-                panic!("seed {seed}: {ended:?}\nand not {:?}\n{small}", interpreted(&p));
-            }
-            ends[usize::from(expected.how == How::Exit(0))] += 1;
+            panic!("seed {seed}: {ended:?}\nand not {:?}\n{small}", interpreted(&p));
         }
-        ends
-    };
-    let ends = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..THREADS)
-            .map(|t| {
-                scope.spawn({
-                    let search = &search;
-                    move || search(t)
-                })
-            })
-            .collect();
-        threads.into_iter().map(|t| t.join().unwrap()).fold([0; 2], |all, e| [all[0] + e[0], all[1] + e[1]])
-    });
+        ends[usize::from(expected.how == How::Exit(0))] += 1;
+    }
     println!("{} stopped and {} returned", ends[0], ends[1]);
-    assert!(ends[0] > 100 && ends[1] > 500, "{ends:?}");
+    assert!(ends[0] > 25 && ends[1] > 125, "{ends:?}");
 }
 
 /// Makes every function of a program anew in stores that hold other things, on several threads.

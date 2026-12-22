@@ -6,6 +6,7 @@
 //! in registers and is used exactly once, in the region it was made in. Everything else is in a **local**.
 
 mod builder;
+mod fill;
 mod interp;
 mod layout;
 mod memory;
@@ -22,11 +23,13 @@ mod validate;
 
 use std::fmt;
 
+pub use crate::check::{Args, Instance};
 use crate::check::{ScalarKind, Space, Ty, TypeKind, Types};
 use crate::query::DefId;
 use crate::syntax::NodeId;
 
 pub use builder::{Arg, Builder, Defs, Label, Proj};
+pub use fill::{Bounds, Endless, Filled, Instances, Key, Made, Site, Unfit, fill};
 pub use interp::{CallSite, Code, Limits, MAX_CALLS, Run, Stop, Why, run, run_within};
 pub use layout::Layouts;
 pub use parse::{ParseError, Program, parse};
@@ -234,7 +237,8 @@ pub enum Op {
         to: PlaceId,
         value: Operand,
     },
-    /// From place to place, for a type that is no value.
+    /// From place to place, for a type that can be a field: mostly one that is no value, or a type parameter. What is
+    /// given for that may be a value.
     Copy {
         to: PlaceId,
         from: PlaceId,
@@ -305,7 +309,7 @@ pub enum Op {
         callee: CalleeId,
         args: ArgsId,
     },
-    /// Calls one whose result is no value. It is written when the function returns.
+    /// Calls one whose result can be a field: mostly no value, as for [`Op::Copy`]. It is written when the function returns.
     CallInto {
         callee: CalleeId,
         args: ArgsId,
@@ -416,21 +420,6 @@ pub struct Const {
     pub bits: u64,
 }
 
-/// A definition as it is used: with the types it is given. Nothing gives it any yet, and [`validate`] refuses
-/// them, but the bytes have them already.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Instance {
-    pub def: DefId,
-    /// In [`Body::tys`].
-    pub args: List,
-}
-
-impl From<DefId> for Instance {
-    fn from(def: DefId) -> Instance {
-        Instance { def, args: List::default() }
-    }
-}
-
 /// What a call calls. A function that is only known when the program runs will be another case here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Called {
@@ -457,10 +446,11 @@ pub struct Callee {
 }
 
 impl Callee {
-    /// The definition that is called; `None` once it may be known only when the program runs.
+    /// The definition that is called, if that alone says what runs: `None` for one that is given types, which a back end
+    /// has no code for yet, and later for what is only known when the program runs.
     pub fn def(&self) -> Option<DefId> {
         let Called::Fn(of) = self.of;
-        Some(of.def)
+        of.args.is_none().then_some(of.def)
     }
 }
 
@@ -484,6 +474,8 @@ pub struct Body {
     pub structs: Vec<Struct>,
     pub callees: Vec<Callee>,
     pub tys: Vec<Ty>,
+    /// How many type parameters the function has. If any, [`fill`] makes what can run from it.
+    pub type_params: u32,
     /// How many of the locals are parameters.
     pub params: u32,
     pub ret: Ty,
@@ -512,6 +504,11 @@ pub struct PlaceInfo {
 /// Whether a type's values fit in registers: a scalar, a vector, a reference or a string.
 pub fn is_value(types: &Types, ty: Ty) -> bool {
     matches!(types.kind(ty), TypeKind::Scalar(_) | TypeKind::Str | TypeKind::Ref { .. })
+}
+
+/// Whether it is a type that a field, an element, or a type parameter can have.
+fn is_storable(types: &Types, ty: Ty) -> bool {
+    types.has(ty) && matches!(types.kind(ty), TypeKind::Scalar(_) | TypeKind::Struct(_) | TypeKind::Array { .. } | TypeKind::Param(_))
 }
 
 /// Whether it is an integer, or a vector of them.
@@ -574,8 +571,8 @@ impl Body {
 
     /// The struct that a type is. Ask by type and not by definition: two instances of one have two entries.
     pub fn struct_of(&self, ty: Ty) -> Option<&Struct> {
-        let TypeKind::Struct(def) = self.types.kind(ty) else { return None };
-        self.structs.iter().find(|s| s.of.def == def)
+        let TypeKind::Struct(of) = self.types.kind(ty) else { return None };
+        self.structs.iter().find(|s| s.of == of)
     }
 
     /// The types of a struct's fields.
@@ -618,6 +615,7 @@ impl Body {
         }
         size_of::<Body>()
             + size_of_val(self.types.made())
+            + self.types.arg_lists().iter().map(|a| size_of_val(a) + size_of_val(&**a)).sum::<usize>()
             + of(&self.structs)
             + of(&self.callees)
             + of(&self.tys)
@@ -630,6 +628,85 @@ impl Body {
             + of(&self.strings)
             + self.strings.iter().map(|s| s.len()).sum::<usize>()
     }
+}
+
+/// The most type parameters a function has, and so the most types that a definition is given.
+const MAX_TYPE_PARAMS: usize = 256;
+
+/// What an instance is given nests at most this deep, and names at most this many types in all (docs/generics.md): what
+/// needs more would mostly need more for ever.
+const MAX_GIVEN_DEPTH: u32 = 32;
+const MAX_GIVEN_NAMES: u32 = 256;
+
+/// How deep any type nests at most, as deep as the parser lets anyone write one, so that a reader may recurse. How many
+/// types one names is then limited too: only what a struct is given is more than one.
+const MAX_TYPE_DEPTH: u32 = 256;
+
+/// How deep a type nests, counting the arrays, references and structs, and how many types it names, itself included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Extent {
+    depth: u32,
+    names: u32,
+}
+
+impl Extent {
+    /// Of a type that is made of no other.
+    const LEAF: Extent = Extent { depth: 0, names: 1 };
+
+    /// Of a type made of these.
+    fn around(self) -> Extent {
+        Extent { depth: self.depth.saturating_add(1), names: self.names.saturating_add(1) }
+    }
+
+    /// Of types beside each other.
+    fn beside(self, other: Extent) -> Extent {
+        Extent { depth: self.depth.max(other.depth), names: self.names.saturating_add(other.names) }
+    }
+
+    fn can_be_given(self) -> bool {
+        self.depth <= MAX_GIVEN_DEPTH && self.names <= MAX_GIVEN_NAMES
+    }
+}
+
+/// Whether what a definition is given still has a type parameter in it; `None` if it nests too deep or names too many
+/// types. It stops there, so it takes no longer for a type that is made of itself many times.
+fn can_be_given(types: &Types, given: &[Ty]) -> Option<bool> {
+    fn look(types: &Types, ty: Ty, above: u32, names: &mut u32) -> Option<bool> {
+        *names += 1;
+        if *names > MAX_GIVEN_NAMES {
+            return None;
+        }
+        let kind = types.kind(ty);
+        if above == MAX_GIVEN_DEPTH
+            && match kind {
+                TypeKind::Struct(of) => !of.args.is_none(),
+                kind => matches!(kind, TypeKind::Array { .. } | TypeKind::Slice { .. } | TypeKind::Ref { .. }),
+            }
+        {
+            return None;
+        }
+        match kind {
+            TypeKind::Array { elem: to, .. } | TypeKind::Slice { elem: to } | TypeKind::Ref { to, .. } => look(types, to, above + 1, names),
+            TypeKind::Struct(of) => all(types, types.args(of.args), above + 1, names),
+            kind => Some(matches!(kind, TypeKind::Param(_))),
+        }
+    }
+    fn all(types: &Types, given: &[Ty], above: u32, names: &mut u32) -> Option<bool> {
+        given.iter().try_fold(false, |open, &ty| Some(open | look(types, ty, above, names)?))
+    }
+    all(types, given, 0, &mut 0)
+}
+
+/// The extent of a type, from those of the types that the table made before it. `None` if it is made of any other.
+fn extent(types: &Types, before: &[Extent], kind: TypeKind) -> Option<Extent> {
+    let of = |ty: Ty| ty.made_index().map_or(Some(Extent::LEAF), |i| before.get(i).copied());
+    Some(match kind {
+        TypeKind::Array { elem: to, .. } | TypeKind::Slice { elem: to } | TypeKind::Ref { to, .. } => of(to)?.around(),
+        TypeKind::Struct(given) if !given.args.is_none() => {
+            types.args(given.args).iter().try_fold(Extent::default(), |all, &ty| Some(all.beside(of(ty)?)))?.around()
+        }
+        _ => Extent::LEAF,
+    })
 }
 
 /// An index as it is stored.

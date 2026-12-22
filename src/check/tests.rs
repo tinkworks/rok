@@ -59,7 +59,7 @@ fn verify(view: View<'_>, body: &Body) {
             ExprKind::Str(i) => e.ty == Ty::STR && body.string(i).len() < 1000,
             ExprKind::Local(l) => body.locals[l.0 as usize].ty == e.ty,
             ExprKind::Field { base, index } => match t.kind(ty(base)) {
-                TypeKind::Struct(def) => {
+                TypeKind::Struct(Instance { def, .. }) => {
                     let sig = view.signature(def).unwrap();
                     theirs(sig, sig.fields()[index as usize].ty) == shown(e.ty)
                 }
@@ -122,7 +122,7 @@ fn verify(view: View<'_>, body: &Body) {
             }
             ExprKind::Convert { of, .. } => (int(ty(of)) || ty(of) == Ty::NEVER) && int(e.ty),
             ExprKind::Struct { inits } => {
-                let TypeKind::Struct(def) = t.kind(e.ty) else { panic!("a struct has a struct's type") };
+                let TypeKind::Struct(Instance { def, .. }) = t.kind(e.ty) else { panic!("a struct has a struct's type") };
                 let sig = view.signature(def).unwrap();
                 let mut given: Vec<u32> = body.inits(inits).iter().map(|i| i.field).collect();
                 given.sort_unstable();

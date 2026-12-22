@@ -14,7 +14,8 @@ use std::rc::Rc;
 use super::memory::{Addr, BufId, Memory, MemoryError, Val, size};
 use super::number::{Int, from_words, words};
 use super::{
-    ArgsId, BinOp, Body, Builtin, CalleeId, Fit, Inst, Layouts, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo, Step, Use, is_value,
+    ArgsId, BinOp, Body, Builtin, Called, CalleeId, Fit, Inst, Instance, Key, Layouts, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo,
+    Step, Use, is_value,
 };
 use crate::check::{Scalar, ScalarKind, Space, Ty, TypeKind};
 use crate::query::DefId;
@@ -25,6 +26,12 @@ use crate::target::Target;
 pub trait Code {
     /// A function's body, which has to be valid. `None` if it has none.
     fn body(&self, def: DefId) -> Option<&Body>;
+
+    /// The body of a function that is given types, with these filled in ([`super::fill`]), for one that is called so.
+    /// `None` if there is none.
+    fn instance(&self, _of: &Key) -> Option<&Body> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +251,7 @@ struct Interp<'c> {
     target: &'c Target,
     loaded: Vec<Rc<Loaded<'c>>>,
     by_def: HashMap<DefId, u32>,
+    by_key: HashMap<Key, u32>,
     frames: Vec<Frame>,
     /// A place for the value of every operation of each frame.
     vals: Vec<Val>,
@@ -264,6 +272,7 @@ impl<'c> Interp<'c> {
             target,
             loaded: Vec::new(),
             by_def: HashMap::new(),
+            by_key: HashMap::new(),
             frames: Vec::new(),
             vals: Vec::new(),
             slots: Vec::new(),
@@ -317,7 +326,29 @@ impl<'c> Interp<'c> {
         if let Some(&i) = self.by_def.get(&def) {
             return Ok(i);
         }
-        let body = self.code.body(def).ok_or(Halt::NoBody(def))?;
+        let i = self.load_body(def, self.code.body(def).ok_or(Halt::NoBody(def))?)?;
+        self.by_def.insert(def, i);
+        Ok(i)
+    }
+
+    /// The same for a function that `body` gives types.
+    fn load_instance(&mut self, body: &Body, of: Instance) -> Do<u32> {
+        self.work(body.structs.len() as u64 * 16)?;
+        let key = Key::of(body, of).map_err(|_| Halt::Wrong("a function is given types that it can't have"))?;
+        self.work(key.entries() as u64 * 16)?;
+        if let Some(&i) = self.by_key.get(&key) {
+            return Ok(i);
+        }
+        let i = self.load_body(of.def, self.code.instance(&key).ok_or(Halt::NoBody(of.def))?)?;
+        self.memory.charge(256 + key.entries() as u64 * PER_ENTRY)?;
+        self.by_key.insert(key, i);
+        Ok(i)
+    }
+
+    fn load_body(&mut self, def: DefId, body: &'c Body) -> Do<u32> {
+        if body.type_params > 0 {
+            return Err(Halt::Wrong("a function runs before its type parameters are filled in"));
+        }
         self.work(body.insts.len() as u64 * 16)?;
         let types = body.structs.len() + body.types.made().len() + body.tys.len();
         let entries = body.locals.len() + body.consts.len() + body.callees.len() + types;
@@ -343,7 +374,6 @@ impl<'c> Interp<'c> {
         let i = super::index(self.loaded.len());
         let callees = vec![Cell::new(None); body.callees.len()];
         self.loaded.push(Rc::new(Loaded { def, body, layouts, locals, consts, callees }));
-        self.by_def.insert(def, i);
         Ok(i)
     }
 
@@ -565,9 +595,16 @@ impl<'c> Interp<'c> {
                 return Ok(next);
             }
             Op::Copy { to, from } => {
-                let (to, size) = self.place_at(c, f, to)?;
-                let (from, _) = self.place_at(c, f, from)?;
-                self.write(to, size, Source::Bytes(from))?;
+                // Either may be a whole local that is kept as a value.
+                let (target, source) = (self.place(c, f, to)?, self.place(c, f, from)?);
+                let source = match source.at {
+                    Some(at) => Source::Bytes(at),
+                    None => Source::Val(*self.slot(f, c.body.places[from.index()].local)?),
+                };
+                match target.at {
+                    Some(at) => self.write(at, size(c.layouts.of(c.body, target.ty))?, source)?,
+                    None => self.set(c, f, c.body.places[to.index()].local, source)?,
+                }
                 return Ok(next);
             }
             Op::Make { to, parts } => {
@@ -805,7 +842,10 @@ impl<'c> Interp<'c> {
         let known = &c.callees[callee.index()];
         let code = match known.get() {
             Some(i) => i,
-            None => self.load(it.def().ok_or(INVALID)?)?,
+            None => match it.of {
+                Called::Fn(of) if of.args.is_none() => self.load(of.def)?,
+                Called::Fn(of) => self.load_instance(c.body, of)?,
+            },
         };
         known.set(Some(code));
         let l = Rc::clone(&self.loaded[code as usize]);

@@ -2,7 +2,7 @@
 
 A compile-time function is an ordinary rok function that the compiler runs while it builds a program, to get a value:
 a table, a hash, a length (#31). `src/comptime/` runs one call and `src/query/comptime.rs` is the query over it.
-**Nothing in the language asks for one yet:** how that is written is the owner's to choose, [below](#how-a-constant-could-be-written).
+**Nothing in the language asks for one yet:** how a constant is written is decided, [below](#how-a-constant-is-written), and not built.
 Until then only the compiler's own code, tests and the benchmark call it.
 
 ```text
@@ -123,6 +123,7 @@ once; and **10,000 functions** inside each other. They are `LIMITS` in `src/comp
 
 None of this is built.
 
+- **Libraries that read an `f"…"`,** such as SQL and HTML: they check the fixed text while compiling ([text-libraries.md](text-libraries.md)).
 - **Macros that run code (#30).** A template stays a pattern, filled in without running anything. Where one has to compute, such as a
   name's hash, it calls a compile-time function on pieces that are values. The expansion runs it as a part of its own query, so it
   expands again when that function changes. An expansion is done before names are resolved, and a function's MIR needs its names: so a macro
@@ -134,50 +135,39 @@ None of this is built.
   number if that is the same. Signatures are shared between targets, so what differs by target, as the size of a type may one day,
   has to be an error in a length.
 
-## How a constant could be written
+## How a constant is written
 
-The owner's to choose, so the parser knows none of these. The engine is the same for all three.
+**Owner,** 2026-12-22. Not built yet.
 
-**A. A definition of its own (recommended).**
-
-```text
+```rok
 const SIZE: i64 = 256;
 const TABLE: [u64; 256] = checksums();
 ```
 
-- A name for the value, its type written out as for every public item, and any function on the right. Whether the function
-  can run while compiling follows from what it does and later from its `needs`, so nothing is marked on it.
+- A name for the value, its type written out as for every public item, and any function on the right that prints nothing and touches no file, network or
+  clock. Whether the function can run while compiling follows from what it does and later from its `needs`, so nothing is marked on it.
 - For the compiler it is a definition like a function without parameters: a key of its own, its MIR, and a value for each
   target. It is checked when it is defined, not only where it is used.
 - Against: a library's function that starts to print breaks a constant elsewhere. `needs Out` in the signature will make that
   visible as the change that it is.
-
-**B. The same, but only functions marked `const fn`,** as in Rust. The author promises that the function will stay usable. But every
-helper needs the mark too, and the promise that matters, no `needs`, will be in the signature anyway.
-
-**C. At the place of use,** as in Zig: `let table = comptime checksums();`. Nothing to name, and it fits inside a generic function.
-But a value used twice is written twice or passed along, and a reader can't tell from the top of a file what is computed
-while compiling.
+- **The limits are the same for everyone, and a constant that needs more says so where it is written** (**owner**). So a slow build has a visible reason.
+- **`debug(x)` is let through** (**owner**): it is a note of the build that runs the call. A build that finds the value saved doesn't run it and shows
+  nothing, unless a compiler option asks for the lines in every build. `print` stays refused.
+- **Timing** (**owner**): the compiler can measure how long code takes while compiling, and that code can't read the time, so a value stays the same in every build.
 
 **A constant that needs itself,** directly or through a function, such as `const N: i64 = f();` where `f` uses `N`, has no
 value: the query engine finds the circle on any number of threads, and the error names each constant and function in it.
 
-We propose A first, and C later as a block (`const { checksums() }`) if a value without a name turns out to be wanted often.
+Not chosen: only functions marked `const fn`, as in Rust, where every helper needs the mark too; and a value at the place of use, as in Zig
+(`let table = comptime checksums();`), which could be added later for a value without a name.
 
 ## Open
 
-For the owner:
-
-1. The form of a constant, above.
-2. **The limits,** and who may raise them. Proposed: the numbers above for everyone, and later a higher limit written at the constant that
-   needs it, so that a slow build has a visible reason; not in `rok.toml`, where it would hide it.
-3. **`debug(x)` while compiling,** once it exists. Proposed: let through, and shown as a note of the build
-   that runs the call. A build that finds the value saved doesn't run it and shows nothing, unless we keep the lines with
-   the value. `print` stays refused.
+- How a constant writes a higher limit, and what the option for `debug` is called.
 
 Later:
 
-- The syntax, and constant data in MIR and in the artifacts, so that a program can use a table.
+- The grammar of `const`, and constant data in MIR and in the artifacts, so that a program can use a table.
 - Texts, slices, `Vec` and `Map` as values, once a signature or a field can have them.
 - Compiling a hot function with `quick` instead of interpreting it, as design.md leaves open.
 - **Calls are kept** for as long as the `Db` is, with their arguments, as names are. A language server in which someone types an argument

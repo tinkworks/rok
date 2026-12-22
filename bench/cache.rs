@@ -5,10 +5,16 @@
 //!
 //! With `lookups <bytes a result> <misses> <hits>` it does that many in a cache of 2 GiB and nothing else, to be run under
 //! `/usr/bin/time -l` for its memory. The first such run makes that cache, and `clean` removes it.
+//!
+//! With `processes` it starts 1, 4 and 16 copies of itself at once, each a process that checks the 100k-line program on one
+//! thread, without a cache, with an empty one they all write, and with a full one, and times them from the start
+//! together to the end of the last.
 
 use std::fs;
 use std::hint::black_box;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -151,7 +157,9 @@ fn main() {
             let [len, misses, hits] = [len, misses, hits].map(|n| n.parse().expect("a number"));
             return lookups(&large, len, misses, hits);
         }
-        _ => panic!("not `clean`, nor `lookups` and three numbers"),
+        ["processes"] => return processes(),
+        ["process", dir] => return process(dir),
+        _ => panic!("not `clean`, `processes`, nor `lookups` and three numbers"),
     }
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache-bench");
     let clean = || {
@@ -233,4 +241,87 @@ fn main() {
 fn walk(dir: &Path) -> u64 {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     entries.map(|e| if e.path().is_dir() { walk(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()
+}
+
+/// One of the processes that [`processes`] starts: it checks the program on one thread, with the cache in `dir` unless it
+/// is `-`, once its input ends, and says how long that took.
+fn process(dir: &str) {
+    let text = program();
+    let cache = (dir != "-").then(|| Arc::new(open(Path::new(dir))));
+    println!("ready");
+    std::io::stdin().read_line(&mut String::new()).expect("a line, or the end");
+    let ((), took) = timed(|| {
+        let mut db = Db::new();
+        db.set_threads(1);
+        if let Some(cache) = &cache {
+            db.set_store(cache.clone());
+        }
+        db.set_source("src/main.rok", text).expect("a path in the workspace");
+        db.sync().check();
+        if let Some(cache) = &cache {
+            cache.flush().expect("the bench's folder can be written");
+        }
+    });
+    println!("took {}", took.as_nanos());
+}
+
+/// Processes at once on one cache: how long until the last is done, and the median of their own times.
+fn processes() {
+    const ROUNDS: usize = 7;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache-bench-processes");
+    let clean = || {
+        let _ = fs::remove_dir_all(&dir);
+    };
+    let exe = std::env::current_exe().expect("this program");
+    // Started and ready, so that they begin at once.
+    let round = |n: usize, dir: &str| {
+        let mut children: Vec<_> = (0..n)
+            .map(|_| {
+                let mut child = Command::new(&exe)
+                    .args(["process", dir])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("a copy of this program");
+                let mut out = BufReader::new(child.stdout.take().expect("piped"));
+                let mut line = String::new();
+                out.read_line(&mut line).expect("it says it is ready");
+                assert_eq!(line.trim(), "ready");
+                (child, out)
+            })
+            .collect();
+        let start = Instant::now();
+        for (child, _) in &mut children {
+            child.stdin.take().expect("piped").write_all(b"go\n").expect("it reads");
+        }
+        let mut own = Vec::new();
+        for (mut child, mut out) in children {
+            let mut line = String::new();
+            out.read_line(&mut line).expect("it says how long it took");
+            let ns = line.trim().strip_prefix("took ").and_then(|n| n.parse().ok()).expect("a time");
+            own.push(Duration::from_nanos(ns));
+            assert!(child.wait().expect("it ends").success());
+        }
+        (start.elapsed(), median(own))
+    };
+    let path = dir.to_str().expect("a path in UTF-8").to_string();
+    for n in [1, 4, 16] {
+        for (what, cache) in [("no cache", "-"), ("an empty cache", path.as_str()), ("a full cache", path.as_str())] {
+            let runs: Vec<_> = (0..ROUNDS)
+                .map(|_| {
+                    if what == "an empty cache" {
+                        clean();
+                    } else if what == "a full cache" && !dir.exists() {
+                        round(1, cache);
+                    }
+                    round(n, cache)
+                })
+                .collect();
+            let all = median(runs.iter().map(|r| r.0).collect());
+            let each = median(runs.iter().map(|r| r.1).collect());
+            let size = if cache == "-" { String::new() } else { format!(", the cache {} bytes", walk(&dir)) };
+            println!("{n:>2} processes, {what:<14}: all done after {all:>10.3?}, each {each:>10.3?}{size}");
+        }
+    }
+    clean();
 }

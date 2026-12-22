@@ -65,6 +65,7 @@ pub(super) fn relocate(
                 Err(Refused::Wrong("a pointer's page offset must be an `ldr` of 8 bytes"))
             }
             RelocKind::PointerPageOffset => page_offset(old, pointer()?),
+            RelocKind::PcRel32 => Err(Refused::Wrong("`PcRel32` is x86-64's: arm64 reaches data by `Page` and `PageOffset`")),
         };
         let new = new.map_err(|why| Failed::At(r.offset, why))?;
         put(code, r.offset, &new.to_le_bytes()).ok_or(bad("it is outside the code"))?;
@@ -178,6 +179,7 @@ mod tests {
             (Reloc { offset: u32::MAX, ..r }, 8, 8),
             (Reloc { addend: -12, ..r }, 0, 8),
             (Reloc { addend: i32::MAX, ..r }, 0, u32::MAX),
+            (Reloc { kind: RelocKind::PcRel32, ..r }, 0, 8),
         ] {
             assert!(matches!(run(r, at, Some(to)), Err(Failed::At(..))), "{r:?}");
         }

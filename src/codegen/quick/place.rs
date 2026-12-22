@@ -10,7 +10,7 @@ use crate::check::{Ty, TypeKind};
 use crate::codegen::arm64::asm::{Int, Operand as By, Trap};
 use crate::codegen::arm64::encode::{Cond, Extend, Load, Mem, Shift, Store, W64, add, add_extended, cmp, ldp, load, madd, mul, store, stp};
 use crate::codegen::arm64::reg::{Reg, RegZr, X16, X17};
-use crate::mir::{ArgsId, InstId, LocalId, Operand, PlaceId, Step};
+use crate::mir::{ArgsId, InstId, LocalId, Operand, PlaceId, Step, is_value};
 
 /// An address.
 #[derive(Clone, Copy, Debug)]
@@ -257,6 +257,10 @@ impl Emit<'_, '_> {
 
     pub(super) fn copy(&mut self, to: PlaceId, from: PlaceId) {
         let ty = self.body.place(from).map_or(Ty::ERROR, |p| p.ty);
+        if is_value(&self.body.types, ty) {
+            // Only what was a type parameter is copied so. Either place may be a local in registers.
+            return self.fail(Error::Unsupported("a copy of a value from place to place"));
+        }
         let size = self.size(ty);
         let (to, from) = (self.address(to), self.address(from));
         self.move_bytes(to, from, size);
