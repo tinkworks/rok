@@ -329,6 +329,31 @@ impl Room {
     }
 }
 
+/// About how long it takes to look at all that a way changed.
+fn weight(way: &Way) -> usize {
+    way.iter().map(|(_, _, now)| 1 + now.refs.as_ref().map_or(0, |r| r.weight())).sum()
+}
+
+/// Which of `to` are usable and overlap one of `places`. Both are in the order of their roots, so they are walked together. Adds
+/// to `work` how much was compared.
+fn overlapping(places: &[(Root, PathId)], to: &[Referred], paths: &Paths, work: &Shared<usize>) -> Vec<usize> {
+    let (mut hit, mut first, mut done) = (Vec::new(), 0, to.len());
+    for (i, t) in to.iter().enumerate().filter(|(_, t)| t.lost.is_none()) {
+        while places.get(first).is_some_and(|p| p.0 < t.root) {
+            first += 1;
+        }
+        for p in places[first..].iter().take_while(|p| p.0 == t.root) {
+            done += 1 + paths.apart(t.path, p.1);
+            if paths.overlap(t.path, p.1) {
+                hit.push(i);
+                break;
+            }
+        }
+    }
+    work.set(work.get() + done + first);
+    hit
+}
+
 struct Checker<'c, E> {
     body: &'c Body,
     env: &'c mut E,
@@ -558,16 +583,24 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     fn touch(&mut self, places: &[(Root, PathId)], by: Option<Slot>, lost: Lost) {
         let reads = matches!(lost.how, How::Read | How::Updated | How::Borrowed { mutable: false });
         let paths = std::mem::take(&mut self.room.paths);
-        let hit = |t: &Referred| t.lost.is_none() && places.iter().any(|p| t.root == p.0 && paths.overlap(t.path, p.1));
+        // What was compared counts, found or not, and nothing more is once that is too much.
+        let (left, work) = (self.room.left, Shared::new(0usize));
         self.change_refs(|_, refs| {
-            if reads && !refs.mutable || by.is_some_and(|b| !refs.from.contains(b)) || !refs.to.iter().any(hit) {
+            if reads && !refs.mutable || by.is_some_and(|b| !refs.from.contains(b)) || work.get() > left {
+                return None;
+            }
+            let hit = overlapping(places, &refs.to, &paths, &work);
+            if hit.is_empty() {
                 return None;
             }
             let mut refs = refs.clone();
-            refs.to.iter_mut().filter(|t| hit(t)).for_each(|t| t.lost = Some(lost));
+            for i in hit {
+                refs.to[i].lost = Some(lost);
+            }
             Some(refs)
         });
         self.room.paths = paths;
+        self.spend(work.get());
     }
 
     /// The variable has a value to use here.
@@ -589,6 +622,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             return None;
         }
         let refs = self.room.state.refs(slot)?.clone();
+        self.spend(refs.to.len());
         let Some((t, lost)) = refs.to.iter().find_map(|t| Some((t, t.lost?))) else { return Some(refs) };
         let elements = self.room.paths.has_element(t.path);
         self.wrong(Found::Lost { lost, made: t.made.unwrap_or(lost.at), at, root: t.root, mutable: refs.mutable, elements });
@@ -894,9 +928,9 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
                 if let Some(v) = value {
                     self.eval(v, into);
                 }
-                self.leave(e, |l, way| l.breaks = either(l.breaks.take(), way));
+                self.leave(e, |l| &mut l.breaks);
             }
-            ExprKind::Continue => self.leave(e, |l, way| l.nexts = either(l.nexts.take(), way)),
+            ExprKind::Continue => self.leave(e, |l| &mut l.nexts),
             ExprKind::Return(value) => {
                 if let Some(v) = value {
                     self.eval(v, to);
@@ -1096,9 +1130,16 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
         let mut state = std::mem::take(&mut self.room.state);
         let way = state.changes(mark, |slot| self.room.stays(slot, scope, to));
         self.room.state = state;
-        let work = way.iter().flatten().map(|(_, _, now)| 1 + now.refs.as_ref().map_or(0, |r| r.weight())).sum();
-        self.spend(work);
+        self.spend(way.as_ref().map_or(0, weight));
         way
+    }
+
+    /// Both ways, and the work of joining them.
+    fn either(&mut self, one: Option<Way>, other: Option<Way>) -> Option<Way> {
+        if one.is_some() && other.is_some() {
+            self.spend(one.iter().chain(&other).map(weight).sum());
+        }
+        either(one, other)
     }
 
     fn undo(&mut self, mark: usize, reachable: bool) {
@@ -1118,7 +1159,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             let (mark, here) = (self.room.state.mark(), self.room.state.reachable);
             self.eval(then, to);
             let way = self.changes(start, scope, to);
-            taken = either(taken, way);
+            taken = self.either(taken, way);
             self.undo(mark, here);
             let Some(other) = other else { break };
             e = other;
@@ -1128,7 +1169,7 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
             }
         }
         let way = self.changes(start, scope, to);
-        taken = either(taken, way);
+        taken = self.either(taken, way);
         self.undo(start, was);
         if was {
             self.room.state.go(taken);
@@ -1136,14 +1177,16 @@ impl<'a, E: Env<'a>> Checker<'_, E> {
     }
 
     /// Leaves the innermost loop, or this round of it.
-    fn leave(&mut self, at: ExprId, join: impl FnOnce(&mut Loop, Option<Way>)) {
+    fn leave(&mut self, at: ExprId, ways: impl Fn(&mut Loop) -> &mut Option<Way>) {
         let Some(l) = self.room.loops.last() else { return };
         let (mark, (scope, temps), to) = (l.mark, l.scope, l.to);
         self.lose_temps(temps, at);
         self.end_scope(scope, at);
         let way = self.changes(mark, scope, to);
+        let before = self.room.loops.last_mut().and_then(|l| ways(l).take());
+        let both = self.either(before, way);
         if let Some(l) = self.room.loops.last_mut() {
-            join(l, way);
+            *ways(l) = both;
         }
         self.room.state.reachable = false;
     }

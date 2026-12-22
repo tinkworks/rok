@@ -165,6 +165,16 @@ fn rotating(n: usize, mutable: bool) -> String {
     text + "r0 = t;\n}\n" + &(0..n).map(|i| format!("print_i64(*r{i});\n")).collect::<Vec<_>>().concat()
 }
 
+/// `r` may refer to `n` things, and what it refers to is changed `m` times while `k` references to another part are needed.
+fn two_fields(n: usize, k: usize, m: usize) -> String {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<Vec<_>>().concat();
+    "let mut r = &mut *q;\n".to_string()
+        + &lines(n, &|i| format!("let mut x{i} = P {{ a: 1, b: 1, c: [1, 1] }}; if c {{ r = &mut x{i}; }}\n"))
+        + &lines(k, &|i| format!("let s{i} = &r.a;\n"))
+        + &lines(m, &|_| "r.b = 1;\n".into())
+        + &lines(k, &|i| format!("print_i64(*s{i});\n"))
+}
+
 #[test]
 fn a_function_that_takes_too_long_to_check_says_so() {
     assert_eq!(body("c: bool", &rotating(60, false)), NONE);
@@ -172,6 +182,9 @@ fn a_function_that_takes_too_long_to_check_says_so() {
     for mutable in [false, true] {
         assert_eq!(body("c: bool", &rotating(600, mutable)), ["R0309 f"]);
     }
+    // Looking and finding nothing is work, too: one field is read through many references to many things, and another changed.
+    assert_eq!(body("c: bool, q: &mut P", &two_fields(50, 10, 50)), NONE);
+    assert_eq!(body("c: bool, q: &mut P", &two_fields(700, 50, 700)), ["R0309 f"]);
     // One after the other is no work, however many.
     let one: String = (0..20_000).map(|i| format!("let r{i} = &mut p[{i}]; *r{i} += 1;\n")).collect::<Vec<_>>().concat();
     assert_eq!(body("p: &mut [i64]", &one), NONE);
@@ -400,6 +413,9 @@ fn what_a_reference_was_made_from_is_known_on_every_way() {
         ("let mut a = 1; let r = &mut a; *r = { *r = 0; print_i64(a); 2 };", &["R0306 a"]),
         ("let mut a = [1, 2]; let r = &mut a; r[{ r[0] = 0; print_i64(a[0]); 1 }] = 3;", &["R0306 a[0]"]),
         ("let mut a = [1, 2]; let r = &mut a; print_i64(r[{ r[0] = 0; a[0] = 1; 1 }]);", &["R0306 a[0]"]),
+        // What is needed in an inner loop is needed again when the outer one comes round.
+        ("let mut a = 1; let r = &a; while c { while c { print_i64(*r); } a = 2; }", &["R0306 a"]),
+        ("let mut a = 1; while c { let r = &a; while c { print_i64(*r); } a = 2; }", &NONE),
         // An index that gives the variable another reference.
         (
             "let mut a = [1]; let mut b = [2]; let mut r = &mut a; r[{ r = &mut b; 0 }] = 1; print_i64(r[0]);",

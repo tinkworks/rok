@@ -80,8 +80,9 @@ order of whatever can be seen: calls, prints and stops.
   forms are for a later operator such as `+%`, and wrap in every build. Neither is undefined, ever.
 - **What stops in every build:** dividing by zero, the smallest number by -1, for `rem` as for `div`, `bounds`, and
   `checked_convert`.
-- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 wraps in the wrapping form. The
-  reason a stop gives for it is `Why::Overflow`, the same as for an addition, which a release build doesn't stop at.
+- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 wraps in the wrapping form. A
+  stop there has a reason of its own, `Why::DivideOverflow`, "the smallest number of its type is divided by -1", since it isn't the overflow
+  that a release build lets pass.
 - A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
 - **A bounds check is an operation of its own,** and a place's index is taken as checked. Where the compiler proves an
   index, it leaves the `bounds` out. A constant index past the end of a fixed array is refused: that proof is wrong.

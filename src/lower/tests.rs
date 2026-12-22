@@ -413,6 +413,8 @@ fn what_does_not_fit_stops_the_program_after_what_came_before() {
     for (body, before, why) in [
         ("p(p(1) + 9223372036854775807);", "1\n", Why::Overflow),
         ("p(1) / (p(2) - 2);", "1\n2\n", Why::DivideByZero),
+        ("p(-9223372036854775808) / p(-1);", "-9223372036854775808\n-1\n", Why::DivideOverflow),
+        ("let mut x = p(-9223372036854775808); x %= p(-1); p(x);", "-9223372036854775808\n-1\n", Why::DivideOverflow),
         ("-(p(-9223372036854775808));", "-9223372036854775808\n", Why::Overflow),
         ("p(1) << p(64);", "1\n64\n", Why::Shift),
         ("u64(p(-1));", "-1\n", Why::Conversion),

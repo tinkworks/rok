@@ -449,6 +449,16 @@ don't have:
 
 The program has 33,554 bytes, and rustc's 471,736 to 472,264.
 
+**These are from before `rok build` checked borrows.** With it and without it (`3d1419c`), one after the other, 2026-12-22, 05:22 to 05:23 UTC,
+beside more builds than above (1-minute load 14.9 to 15.7), medians of the same numbers of runs (4 to warm up for the 100k lines), three times:
+
+| Command | Without | With |
+|---|---|---|
+| `rok build hello.rok`, with no `build/` yet | 5.65 to 6.00 ms | 5.53 to 6.11 ms: no difference to see |
+| `rok build` of the 100k-line program with a `main` | 35.4 to 37.2 ms | 37.9 to 39.5 ms: 2.1 to 2.5 ms more |
+
+Compare the columns, not these with the table above: the machine was busier. On a quiet one it is still to measure.
+
 ```bash
 cd "$(mktemp -d)" && cp ~/rok/tests/fixtures/hello.rok . # rok is ~/rok/target/release/rok
 hyperfine -N --warmup 20 --runs 300 --prepare 'rm -rf build' 'rok build hello.rok'

@@ -101,6 +101,11 @@ impl Paths {
         self.first(a, n) == self.first(b, n)
     }
 
+    /// How many steps longer one is than the other: what it takes to compare them.
+    pub(super) fn apart(&self, a: PathId, b: PathId) -> usize {
+        self.len(a).abs_diff(self.len(b)) as usize
+    }
+
     fn first(&self, mut path: PathId, n: u32) -> PathId {
         while let Some((before, _, len)) = self.last(path)
             && len > n

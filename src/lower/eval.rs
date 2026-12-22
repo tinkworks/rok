@@ -87,8 +87,10 @@ fn operate(op: BinOp, ty: Ty, a: u64, by: Ty, b: u64) -> Result<u64, Why> {
         BinOp::Sub => whole(Some(x - y)),
         BinOp::Mul => whole(x.checked_mul(y)),
         BinOp::Div | BinOp::Rem if y == 0 => Err(Why::DivideByZero),
-        BinOp::Div => whole(Some(x / y)),
-        BinOp::Rem => whole(Some(x / y)).and_then(|_| whole(Some(x % y))),
+        BinOp::Div | BinOp::Rem => {
+            let quotient = bits(ty, x / y).ok_or(Why::DivideOverflow)?;
+            if op == BinOp::Div { Ok(quotient) } else { whole(Some(x % y)) }
+        }
         BinOp::Shl | BinOp::Shr if !(0..64).contains(&y) => Err(Why::Shift),
         BinOp::Shl => Ok(a << y),
         BinOp::Shr => whole(Some(x >> y)),

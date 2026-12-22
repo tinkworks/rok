@@ -2,8 +2,8 @@
 
 What borrow checking accepts (#5): which variables hold a value, which may be changed, and what may happen to
 something while a reference to it is still needed. It runs after type checking ([types.md](types.md)), on one function at a
-time. The code is `src/borrow/`, the query `borrow_check` ([query.md](query.md)), and the errors are `R0301` to `R0308` in
-`src/check/code.rs`, each with a program in `tests/check/err/borrow_*.rok`.
+time. The code is `src/borrow/`, the query `borrow_check` ([query.md](query.md)), and the errors are `R0301` to `R0309` in
+`src/check/code.rs`, each with a program in `tests/check/err/borrow_*.rok`, but for `R0309`, which takes a program too large for that.
 
 The rules are marked as in types.md: **settled** by the owner, **open**, a **refusal** that can be lifted later
 without breaking a program, or **proposed**.
@@ -305,7 +305,7 @@ around that, so those that come one after the other cost nothing. An access look
 to the end, that is quadratic. A loop that passes *n* references round, each to the next, takes *n* walks, for each learns one more step, and is
 about the cube of *n*.
 
-So **the work for one function has a limit,** counted in references looked at and never in time, so that the answer is the same everywhere. Past it the
+So **the work for one function has a limit,** counted in references and places that are compared, whether anything is found or not, and never in time, so that the answer is the same everywhere. Past it the
 error is `R0309`: split the function. The limit is about half a second. 300 references passed round one loop, or 4,000 all needed at once, are below it.
 
 ## How it is tested
