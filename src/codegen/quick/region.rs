@@ -160,7 +160,7 @@ impl Emit<'_, '_> {
     /// The call returned, after the regions of all its exits.
     fn returned(&mut self, p: Pending) {
         self.a.bind(p.returned);
-        self.results(p.call);
+        self.results(p.call, p.result);
     }
 
     /// Puts what the function returns where its caller looks for it.

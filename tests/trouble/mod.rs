@@ -48,6 +48,8 @@ struct Gen<'r> {
     now: Function,
     vars: Vec<Var>,
     locals: usize,
+    /// Those that didn't end, by number.
+    live: Vec<usize>,
     values: usize,
     labels: usize,
     loops: Vec<usize>,
@@ -68,7 +70,7 @@ pub(crate) fn program(rng: &mut Rng, size: usize) -> String {
     }
     let now = Function { params: Vec::new(), ret: None, exits: 0 };
     let mut g =
-        Gen { rng, out, functions: Vec::new(), now, vars: Vec::new(), locals: 0, values: 0, labels: 0, loops: Vec::new(), room: 0, calls: 0 };
+        Gen { rng, out, functions: Vec::new(), now, vars: Vec::new(), locals: 0, live: Vec::new(), values: 0, labels: 0, loops: Vec::new(), room: 0, calls: 0 };
     let n = 1 + g.rng.below(4);
     for i in 0..n {
         let params = if g.rng.below(3) == 0 { 6 + g.rng.below(9) } else { g.rng.below(6) };
@@ -131,6 +133,7 @@ impl Gen<'_> {
 
     fn local(&mut self, ty: &'static str) -> String {
         let name = format!("_{}", self.locals);
+        self.live.push(self.locals);
         self.locals += 1;
         self.line(&format!("live {name}: {}", type_name(ty)));
         name
@@ -155,6 +158,7 @@ impl Gen<'_> {
         let params: Vec<String> = self.now.params.iter().enumerate().map(|(i, t)| format!("_{i}: {}", type_name(t))).collect();
         self.vars.extend(self.now.params.iter().enumerate().map(|(i, &ty)| Var { name: format!("_{i}"), ty, fixed: false }));
         self.locals = params.len();
+        self.live.clear();
         let ret = self.now.ret.map_or(String::new(), |t| format!(" -> {t}"));
         let exits = if self.now.exits > 0 { format!(" exits {}", self.now.exits) } else { String::new() };
         writeln!(self.out, "fn {name}({}){ret}{exits} {{", params.join(", ")).unwrap();
@@ -393,8 +397,12 @@ impl Gen<'_> {
     }
 
     fn index(&mut self, len: &str) -> String {
-        let i = if self.chance(95) { format!("{}u64", self.rng.below(2)) } else { self.operand("u64", 3) };
-        let i = if let (true, Some(v)) = (self.chance(40), self.var("u64")) { self.value(&format!("and {v}, 1u64")) } else { i };
+        let var = self.var("u64");
+        let i = match (var, self.rng.below(20)) {
+            (Some(v), 0..8) => self.value(&format!("and {v}, 1u64")),
+            (_, 8) => self.operand("u64", 3),
+            _ => format!("{}u64", self.rng.below(2)),
+        };
         self.value(&format!("bounds {i}, {len}"))
     }
 
@@ -418,15 +426,16 @@ impl Gen<'_> {
     /// A region's: the variables it makes end with it, unless it is left.
     fn block(&mut self, depth: usize, leave: bool) {
         let first = self.vars.len();
-        let before = self.locals;
+        let before = self.live.len();
         self.statements(depth + 1);
         if leave {
             self.jump();
         } else {
-            for i in (before..self.locals).rev() {
+            for i in self.live.split_off(before).into_iter().rev() {
                 self.line(&format!("dead _{i}"));
             }
         }
+        self.live.truncate(before);
         self.vars.truncate(first);
     }
 
@@ -645,6 +654,26 @@ pub(crate) fn shrink(text: &str, fails: &dyn Fn(&str) -> bool) -> String {
                         lines = less;
                     }
                 }
+            }
+        }
+        // A value for a constant.
+        let mut at = 0;
+        while at < lines.len() {
+            let made = lines[at].trim_start().split_once(" = ").filter(|(name, _)| name.starts_with('%')).map(|(name, _)| name.to_owned());
+            let smaller = made.and_then(|name| {
+                let same = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_digit());
+                INTS.iter().map(|ty| format!("1{ty}")).chain(["true".into()]).find_map(|constant| {
+                    let mut less = lines.clone();
+                    less.remove(at);
+                    // Its use is after it, in the same function, and there is one.
+                    let user = less[at..].iter_mut().find(|l| l.match_indices(&name).any(|(i, _)| same(l[i + name.len()..].chars().next())))?;
+                    *user = user.replacen(&name, &constant, 1);
+                    fails(&(less.join("\n") + "\n")).then_some(less)
+                })
+            });
+            match smaller {
+                Some(less) => lines = less,
+                None => at += 1,
             }
         }
         if lines.len() == before {

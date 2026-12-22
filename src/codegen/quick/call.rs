@@ -194,10 +194,19 @@ impl Emit<'_, '_> {
             }
             self.done();
         }
+        let mut result = None;
         if let Some(to) = to
             && in_memory(self.size(c.ret))
         {
-            let at = self.home(to);
+            let at = if self.body.locals[to.index()].addressed {
+                // The callee may see it through a reference, and may write the result before it is done.
+                let size = self.size(c.ret);
+                let slot = self.room(size);
+                result = Some(slot);
+                At { base: Base::Stack, offset: slot.offset() }
+            } else {
+                self.home(to)
+            };
             self.a.add_imm(W64, RESULT, at.base, at.offset);
         }
         match (self.symbols)(self.store, c.def) {
@@ -209,9 +218,9 @@ impl Emit<'_, '_> {
         if c.exits > 0 {
             let returned = self.a.label();
             self.a.cbz(W64, EXIT, returned);
-            self.s.pending.push(Pending { call: id, returned, exits: c.exits });
+            self.s.pending.push(Pending { call: id, returned, exits: c.exits, result });
         } else {
-            self.results(id);
+            self.results(id, result);
         }
     }
 
@@ -253,8 +262,8 @@ impl Emit<'_, '_> {
         }
     }
 
-    /// Takes over what the call at `id` returned, right after it.
-    pub(super) fn results(&mut self, id: InstId) {
+    /// Takes over what the call at `id` returned, right after it. `result`: where it is, if not yet in its local.
+    pub(super) fn results(&mut self, id: InstId, result: Option<Slot>) {
         let (callee, to) = match self.body.insts[id.index()].op {
             Op::Call { callee, .. } => (callee, None),
             Op::CallInto { callee, to, .. } => (callee, Some(to)),
@@ -273,6 +282,11 @@ impl Emit<'_, '_> {
             (Shape::Two, _) => self.give_pair(id),
             (Shape::Memory, Some(to)) => {
                 let size = self.size(ty);
+                if let Some(slot) = result {
+                    let to = self.home(to);
+                    self.move_bytes(to, At { base: Base::Stack, offset: slot.offset() }, size);
+                    self.a.release(slot);
+                }
                 if size == 0 || in_memory(size) {
                     return;
                 }

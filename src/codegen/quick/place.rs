@@ -352,27 +352,30 @@ impl Emit<'_, '_> {
         if len == 0 || size == 0 {
             return;
         }
-        let one = |e: &mut Self, at: At| match (whole, v) {
+        let one = |e: &mut Self, at: At, whole: Option<At>| match (whole, v) {
             (Some(from), _) => e.move_bytes(at, from, size),
             (None, Some(v)) => e.store_words(at, shape, v),
             (None, None) => {}
         };
         if len <= FEW && size.saturating_mul(len) <= INLINE {
             for i in 0..len {
-                one(self, At { offset: at.offset + (i * size).cast_signed(), ..at });
+                one(self, At { offset: at.offset + (i * size).cast_signed(), ..at }, whole);
             }
             return;
         }
         let (Some(total), Ok(step)) = (size.checked_mul(len).and_then(|n| i64::try_from(n).ok()), i64::try_from(size)) else {
             return self.fail(Error::TooLarge);
         };
+        let whole = whole.map(|from| self.lea(from));
         let start = self.lea(at);
         let Base::In(p) = start.base else { return };
         let end = self.temp();
         self.a.add_imm(W64, end, p, total);
+        // What `move_bytes` takes for a large element.
+        self.reserve(3);
         let again = self.a.label();
         self.a.bind(again);
-        one(self, start);
+        one(self, start, whole);
         self.a.add_imm(W64, p, p, step);
         self.a.put(cmp(W64, p, end));
         self.a.b_if(Cond::Ne, again);

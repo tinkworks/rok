@@ -99,6 +99,8 @@ pub(super) struct Pending {
     /// Where the call goes on if it returned.
     pub(super) returned: Label,
     pub(super) exits: u32,
+    /// Where its result is until then, if not where it is wanted.
+    pub(super) result: Option<Slot>,
 }
 
 /// What the pass knows at an operation. The buffers stay from function to function.
@@ -212,6 +214,23 @@ impl Emit<'_, '_> {
             }
         }
         pop(&mut self.s.values).unwrap_or(X17)
+    }
+
+    /// Makes room for this many registers now, so that no value goes to the frame in the middle of a loop: it would go
+    /// there again in each turn, when its register has something else.
+    pub(super) fn reserve(&mut self, registers: u32) {
+        let mut taken = 0;
+        while self.s.values.count_ones() < registers {
+            let r = self.alloc();
+            if self.error.is_some() {
+                return;
+            }
+            taken |= bit(r);
+            if taken.count_ones() >= registers {
+                break;
+            }
+        }
+        self.s.values |= taken;
     }
 
     /// A register until the operation is done.

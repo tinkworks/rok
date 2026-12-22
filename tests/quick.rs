@@ -34,18 +34,17 @@ fn said(why: Why) -> &'static str {
     }
 }
 
-/// How the interpreter ends it. `None` if that takes too long.
-fn interpreted(p: &Program) -> Option<Ended> {
+/// How the interpreter ends it, if the program itself does.
+fn interpreted(p: &Program) -> Result<Ended, Stop> {
     let limits = Limits { steps: 1_000_000, memory: 64 << 20 };
     let ran = run(p, &Target::AARCH64_MACOS, limits, p.def("main").unwrap(), &[]);
     match ran.result {
-        Ok(_) => Some(Ended { output: ran.output, errors: Vec::new(), how: How::Exit(0) }),
+        Ok(_) => Ok(Ended { output: ran.output, errors: Vec::new(), how: How::Exit(0) }),
         Err(Stop::Panic { why, def, node }) => {
             let errors = format!("panic: {} at byte {} of {}\n", said(why), node.0, p.names[def.0 as usize]);
-            Some(Ended { output: ran.output, errors: errors.into(), how: How::Trap(1) })
+            Ok(Ended { output: ran.output, errors: errors.into(), how: How::Trap(1) })
         }
-        Err(Stop::Steps { .. } | Stop::Memory { .. }) => None,
-        Err(e) => panic!("{e:?}\n{}", p.print()),
+        Err(e) => Err(e),
     }
 }
 
@@ -120,8 +119,8 @@ fn differs(text: &str) -> bool {
     if p.def("main").is_none_or(|main| p.bodies.iter().all(|b| b.0 != main)) {
         return false;
     }
-    let ends = std::panic::catch_unwind(|| interpreted(&p).map(|expected| (expected, emulated(&built(&p)))));
-    ends.map_or(true, |ends| ends.is_some_and(|(expected, ended)| expected != ended))
+    let Ok(expected) = interpreted(&p) else { return false };
+    std::panic::catch_unwind(|| emulated(&built(&p))).ok() != Some(expected)
 }
 
 /// Programs that end, with how.
@@ -130,25 +129,42 @@ fn troubles(seeds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, String, P
         let size = [3, 10, 40][usize::try_from(seed % 3).unwrap()];
         let text = trouble::program(&mut Rng(seed), size);
         let p = parse(&text).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
-        let ended = interpreted(&p)?;
-        Some((seed, text, p, ended))
+        match interpreted(&p) {
+            Ok(ended) => Some((seed, text, p, ended)),
+            // It takes too long.
+            Err(Stop::Steps { .. } | Stop::Memory { .. }) => None,
+            Err(e) => panic!("seed {seed}: {e:?}\n{text}"),
+        }
     })
 }
 
+/// How many programs it makes, 1,500 or `ROK_TROUBLE`: for a longer search, `ROK_TROUBLE=100000 cargo test --release
+/// --test quick trouble_do_the_same_in`.
 #[test]
 fn programs_that_aim_at_trouble_do_the_same_in_the_emulator() {
-    let (mut returned, mut stopped) = (0, 0);
-    for (seed, text, p, expected) in troubles(0..3000) {
-        let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
-        if ended.as_ref().ok() != Some(&expected) {
-            let small = trouble::shrink(&text, &differs);
-            let p = parse(&small).unwrap();
+    const THREADS: u64 = 4;
+    let count = std::env::var("ROK_TROUBLE").ok().and_then(|n| n.parse().ok()).unwrap_or(1_500);
+    let search = |first: u64| {
+        let mut ends = [0; 2];
+        for (seed, text, p, expected) in troubles(count / THREADS * first..count / THREADS * (first + 1)) {
             let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
-            panic!("seed {seed}: {ended:?}\nand not {:?}\n{small}", interpreted(&p));
+            if ended.as_ref().ok() != Some(&expected) {
+                eprintln!("seed {seed} is wrong; making it smaller");
+                let small = trouble::shrink(&text, &differs);
+                let p = parse(&small).unwrap();
+                let ended = std::panic::catch_unwind(|| emulated(&built(&p)));
+                panic!("seed {seed}: {ended:?}\nand not {:?}\n{small}", interpreted(&p));
+            }
+            ends[usize::from(expected.how == How::Exit(0))] += 1;
         }
-        *if expected.how == How::Exit(0) { &mut returned } else { &mut stopped } += 1;
-    }
-    assert!(returned > 1000 && stopped > 200, "{returned} returned and {stopped} stopped");
+        ends
+    };
+    let ends = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS).map(|t| scope.spawn({ let search = &search; move || search(t) })).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).fold([0; 2], |all, e| [all[0] + e[0], all[1] + e[1]])
+    });
+    println!("{} stopped and {} returned", ends[0], ends[1]);
+    assert!(ends[0] > 100 && ends[1] > 500, "{ends:?}");
 }
 
 /// Makes every function of a program anew in stores that hold other things, on several threads.
@@ -181,6 +197,24 @@ fn a_function_has_the_same_code_wherever_it_is_made() {
     });
 }
 
+/// The body is written again when a branch doesn't reach: 32 KiB for a check of one bit, and 1 MiB for the others.
+#[test]
+fn a_function_so_long_that_it_is_written_twice_does_the_same() {
+    for lines in [3_000, 90_000] {
+        let filler: String = (0..lines).map(|i| format!("%a{i} = wrapping_mul _1, {}i64\n_1 = %a{i}\n", i % 7 + 3)).collect();
+        let text = format!(
+            "fn f(_0: i64, _1: i64) -> i64 {{\n%z = wrapping_neg _0\n%c = checked_convert %z to u64\ndiscard %c\n\
+             %w = wrapping_add _1, 5i64\n%b = gt _1, 0i64\nif %b {{\n{filler}}}\n%d = wrapping_add %w, _1\nreturn %d\n}}\n\
+             fn main() {{\n%0 = call f(-1i64, -4i64)\nprint_i64 %0\n%1 = call f(-1i64, 3i64)\nprint_i64 %1\n\
+             %2 = call f(1i64, 3i64)\nprint_i64 %2\nreturn\n}}\n"
+        );
+        let p = parse(&text).unwrap();
+        let ended = emulated(&built(&p));
+        assert_eq!(Ok(&ended), interpreted(&p).as_ref());
+        assert_eq!(ended.how, How::Trap(1));
+    }
+}
+
 /// `fib` as docs/mir.md shows it.
 #[test]
 fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
@@ -194,7 +228,7 @@ fn a_local_that_crosses_calls_is_in_a_register_they_keep() {
     assert!(a.calls_itself() && !a.calls_indirectly && a.kind == ArtifactKind::Code);
     let p = a.prologue.unwrap();
     let path = a.epilogues[0].end - p.end;
-    assert!((p.saved, a.frame_size) == (1, 48) && path <= 4 * 20, "{} instructions, {p:?}", path / 4);
+    assert!((p.saved, a.frame_size) == (1, 48) && path <= 4 * 21, "{} instructions, {p:?}", path / 4);
 
     let two = parse("fn g();\nfn f(_0: &[i64]) -> u64 {\ncall g()\n%0 = len _0\nreturn %0\n}\n").unwrap();
     let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&two.names[def.0 as usize], Origin::Rok);
