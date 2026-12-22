@@ -2,8 +2,8 @@
 
 rok writes its executables itself, and changes functions in an executable without linking it again (#7).
 A back end (#6) hands over artifacts; `src/link/` places them, fills in addresses, and writes and signs the
-file. arm64 macOS only so far. The back end doesn't exist yet: the tests use hand-assembled functions
-(`tests/program/`).
+file. arm64 macOS only so far. The back end's machine layer is in [codegen.md](codegen.md); its emitter doesn't exist yet. The
+linker's own tests use hand-assembled functions (`tests/program/`).
 
 ## Artifacts (`src/artifact.rs`)
 
@@ -77,20 +77,9 @@ format is #13's work.
 12. `Image::link` all ids, in the definitions' order. After an edit, `Image::patch` with the changed ids and `write`; on
     `Relink`, link all.
 
-**The runtime, proposed for milestone 1:** a few functions the compiler adds as artifacts of its own, hand-assembled as
-in `tests/program/`, in one store that is made once. They are linked after the program's, only when used, and need no
-second language, no file and no change to the linker.
-
-| Symbol | Given | Does |
-|---|---|---|
-| `rok.rt.start` | C's `main` arguments | calls the program's `main`, returns 0. The entry |
-| `rok.rt.print` | x0, x1: a string's address and length | writes it and a newline to the output, repeating `_write` until all is out |
-| `rok.rt.print_i64` | x0: the number | writes it in decimal and a newline |
-| `rok.rt.panic` | x0, x1: the message's address and length | writes it to the error output, then `brk #1`. Doesn't return |
-
-`brk` ends the program by a signal, as docs/design.md wants of a panic, so crash reporters see the stack, and no
-import beyond `_write` is needed. The message is a constant, one for each kind of failure; where it
-happened is in the source map.
+**The runtime** is a few functions the compiler adds as artifacts of its own, only those a program uses, linked after the
+program's: `src/codegen/arm64/runtime.rs`, described in [codegen.md](codegen.md). They need no second language, no file and no
+change to the linker.
 
 ## The file (`src/link/macho.rs`)
 
