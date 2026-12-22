@@ -2,7 +2,7 @@
 
 A design; nothing of it is built. What the library offers is in the documents on [modules](modules.md), generics (#109), memory (#111) and
 capabilities (#113). Here is where its source lies, how it is compiled, and what it costs a program. Everything is **ours** and can still change, but for the
-**question** at the end and what is marked as the owner's.
+what is marked as the owner's.
 
 ## Where it lies
 
@@ -22,9 +22,10 @@ capabilities (#113). Here is where its source lies, how it is compiled, and what
 ## What a program can name
 
 5. **`use std.json;`, then `json.parse(text)`,** as with any project (*the form is the owner's*).
-6. **A short list of names needs no `use`** (*open*): `Box`, `Vec`, `Map`, `Set`, `String`, `Range`, `Seq`, `Iterator`, `Sequence`, the traits `Equal`,
-   `Ordered`, `Show`, `Key`, `Copy` and `Number`, functions such as `parse` and `print`, and the capabilities with their error types. The list says for each
-   name which definition it is, since a folder can't re-export. It stands in one file in the compiler, and a test compares it with this text.
+6. **A short list of names needs no `use`** (*the owner's choice, 2026-12-22; what is on it is ours*): `Box`, `Vec`, `Map`, `Set`, `String`, `Range`, `Seq`,
+   `Iterator`, `Sequence`, the traits `Equal`, `Ordered`, `Show`, `Key`, `Copy` and `Number`, functions such as `parse` and `print`, and the capabilities
+   with their error types. The list says for each name which definition it is, since a folder can't re-export. It stands in one file in the compiler, and a
+   test compares it with this text.
 7. **A program's own definition wins over a name on that list,** so a new name there breaks no program. `i64`, `bool` and the other types that the compiler
    itself knows stay an error, as modules.md says.
 
@@ -53,12 +54,3 @@ capabilities (#113). Here is where its source lies, how it is compiled, and what
 In the common order of this milestone (modules.md): first a step of lane C, after C1 and B3, which gives `std` its key, puts the files into `rok` and has the
 list with one name on it, in `src/std.rs`, `build.rs` and `src/check/resolve.rs`. I1 (`Vec`) needs it. A test builds hello world and finds no function of the
 library in it; another adds a definition to the library and sees that no result of a program that doesn't use it changes.
-
-## Question for the owner
-
-**Which names of the library work without a `use`?** Hard to change: taking a name away later breaks programs.
-
-- (a) **A short, fixed list: lists, maps, text, the basic traits, and `Fs` and its like. Recommended.** Everything else is written `use std.json;`. Small
-  programs need no first lines, and a reader has about thirty names to know.
-- (b) None but `i64` and the like: every file writes `use std.map;` and `map.Map`. Nothing is hidden, but nearly every file begins with the same lines.
-- (c) All of the library: nothing to write, but one can't see where a name comes from, and each new one can be confused with a program's own.
