@@ -1,0 +1,240 @@
+// Levenshtein distance, the bit-parallel row: Myers' algorithm, 64 cells at a time. README.md defines the task.
+
+/// `a + b` that wraps, which is to be `a +% b`: the low 63 bits can't overflow, and the top one is added without a
+/// carry.
+fn add_wrapping(a: u64, b: u64) -> u64 {
+    let low = 0x7fff_ffff_ffff_ffffu64;
+    ((a & low) + (b & low)) ^ ((a ^ b) & !low)
+}
+
+/// Marks, for each byte, the positions in the pattern that hold it, as bits: 256 numbers for each 64 bytes.
+fn mark(text: &[u8], pattern: i64, m: i64, positions: &mut [u64]) {
+    let mut j = 0;
+    while j < m {
+        let byte: i64 = text[pattern + j];
+        positions[j / 64 * 256 + byte] |= 1u64 << (j % 64);
+        j += 1;
+    }
+}
+
+fn clear(text: &[u8], pattern: i64, m: i64, positions: &mut [u64]) {
+    let mut j = 0;
+    while j < m {
+        let byte: i64 = text[pattern + j];
+        positions[j / 64 * 256 + byte] = 0;
+        j += 1;
+    }
+}
+
+/// The distance for a pattern of `m` bytes, 1 to 64, and a text of `n`. `positions` is all zeros, and is again on
+/// return.
+fn one_block(text: &[u8], pattern: i64, m: i64, long: i64, n: i64, positions: &mut [u64]) -> i64 {
+    mark(text, pattern, m, positions);
+    let last = m - 1;
+    // Bit `j` says that the cell below row `j` of this column is one more (`up`) or one less (`down`) than the one
+    // above it.
+    let mut up = !0u64;
+    let mut down = 0u64;
+    let mut score = u64(m);
+    let mut i = 0;
+    while i < n {
+        let byte: i64 = text[long + i];
+        let equal = positions[byte];
+        let diagonal = (add_wrapping(equal & up, up) ^ up) | equal | down;
+        // The same for each row's cell against the one to its left.
+        let right_up = down | !(diagonal | up);
+        let right_down = up & diagonal;
+        score = score + (right_up >> last & 1) - (right_down >> last & 1);
+        let right_up = right_up << 1 | 1;
+        up = right_down << 1 | !(diagonal | right_up);
+        down = right_up & diagonal;
+        i += 1;
+    }
+    clear(text, pattern, m, positions);
+    i64(score)
+}
+
+/// The same for a longer pattern: a column is a row of blocks, and each hands its last row's change to the next.
+fn blocks(
+    text: &[u8],
+    pattern: i64,
+    m: i64,
+    long: i64,
+    n: i64,
+    positions: &mut [u64],
+    ups: &mut [u64],
+    downs: &mut [u64],
+) -> i64 {
+    mark(text, pattern, m, positions);
+    let count = (m + 63) / 64;
+    let mut k = 0;
+    while k < count {
+        ups[k] = !0u64;
+        downs[k] = 0;
+        k += 1;
+    }
+    let last = (m - 1) % 64;
+    let mut score = u64(m);
+    let mut i = 0;
+    while i < n {
+        let byte: i64 = text[long + i];
+        // The row above the first grows by one with every byte of the text.
+        let mut carry_up = 1u64;
+        let mut carry_down = 0u64;
+        let mut last_up = 0u64;
+        let mut last_down = 0u64;
+        let mut k = 0;
+        while k < count {
+            let up = ups[k];
+            let down = downs[k];
+            let equal = positions[k * 256 + byte];
+            let vertical = equal | down;
+            let equal = equal | carry_down;
+            let diagonal = (add_wrapping(equal & up, up) ^ up) | equal;
+            let right_up = down | !(diagonal | up);
+            let right_down = up & diagonal;
+            last_up = right_up;
+            last_down = right_down;
+            let shifted_up = right_up << 1 | carry_up;
+            let shifted_down = right_down << 1 | carry_down;
+            carry_up = right_up >> 63;
+            carry_down = right_down >> 63;
+            ups[k] = shifted_down | !(vertical | shifted_up);
+            downs[k] = shifted_up & vertical;
+            k += 1;
+        }
+        score = score + (last_up >> last & 1) - (last_down >> last & 1);
+        i += 1;
+    }
+    clear(text, pattern, m, positions);
+    i64(score)
+}
+
+/// The distance between `m` bytes from `short` on and `n` from `long` on, with `m` at most `n`.
+fn distance(
+    text: &[u8],
+    short: i64,
+    m: i64,
+    long: i64,
+    n: i64,
+    positions: &mut [u64],
+    ups: &mut [u64],
+    downs: &mut [u64],
+) -> i64 {
+    if m == 0 {
+        n
+    } else if m <= 64 {
+        one_block(text, short, m, long, n, positions)
+    } else {
+        blocks(text, short, m, long, n, positions, ups, downs)
+    }
+}
+
+fn round(
+    count: i64,
+    text: &[u8],
+    ends: &[i64],
+    positions: &mut [u64],
+    ups: &mut [u64],
+    downs: &mut [u64],
+) -> i64 {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < count {
+        let a = ends[2 * i];
+        let b = ends[2 * i + 1];
+        let end = ends[2 * i + 2];
+        let d = if b - a < end - b {
+            distance(text, a, b - a, b, end - b, positions, ups, downs)
+        } else {
+            distance(text, b, end - b, a, b - a, positions, ups, downs)
+        };
+        sum += (i + 1) * d;
+        i += 1;
+    }
+    sum
+}
+
+/// Park and Miller's generator. It never overflows 64 bits.
+fn below(random: &mut u64, n: u64) -> u64 {
+    *random = *random * 48271 % 2147483647;
+    *random % n
+}
+
+fn letter(random: &mut u64) -> u8 {
+    u8(97 + below(random, 26))
+}
+
+/// Writes letters from `at` on and gives the end: `least` to `most` of them.
+fn letters(random: &mut u64, least: u64, most: u64, text: &mut [u8], at: i64) -> i64 {
+    let end = at + i64(least + below(random, most - least + 1));
+    let mut k = at;
+    while k < end {
+        text[k] = letter(random);
+        k += 1;
+    }
+    end
+}
+
+/// Writes an edited copy of the letters before `at`, from `start` on, and gives the end.
+fn edited(random: &mut u64, text: &mut [u8], start: i64, at: i64) -> i64 {
+    let mut end = at;
+    let mut k = start;
+    while k < at {
+        // Of ten letters, one is replaced, one gets a new letter before it and one is left out.
+        let edit = below(random, 10);
+        if edit < 2 {
+            text[end] = letter(random);
+            end += 1;
+        }
+        if edit != 0 && edit != 2 {
+            text[end] = text[k];
+            end += 1;
+        }
+        k += 1;
+    }
+    end
+}
+
+/// Pair `i` is the bytes from `ends[2 * i]` to `ends[2 * i + 1]`, and from there to `ends[2 * i + 2]`.
+fn generate(count: i64, least: u64, most: u64, text: &mut [u8], ends: &mut [i64]) {
+    let mut random = 42u64;
+    let mut at = 0;
+    let mut i = 0;
+    while i < count {
+        let start = at;
+        at = letters(&mut random, least, most, text, start);
+        ends[2 * i + 1] = at;
+        if i % 2 == 0 {
+            at = letters(&mut random, least, most, text, at);
+        } else {
+            at = edited(&mut random, text, start, at);
+        }
+        ends[2 * i + 2] = at;
+        i += 1;
+    }
+}
+
+fn run(count: i64, least: u64, most: u64, rounds: i64) -> i64 {
+    // An edited copy has at most twice the letters.
+    let text: &mut [u8] = alloc_array(count * 3 * i64(most));
+    let ends: &mut [i64] = alloc_array(2 * count + 1);
+    generate(count, least, most, text, ends);
+    // The shorter string of a pair has at most `most` letters.
+    let blocks = i64(most) / 64 + 1;
+    let positions: &mut [u64] = alloc_array(256 * blocks);
+    let ups: &mut [u64] = alloc_array(blocks);
+    let downs: &mut [u64] = alloc_array(blocks);
+    let mut sum = 0;
+    let mut r = 0;
+    while r < rounds {
+        sum += round(count, text, ends, positions, ups, downs);
+        r += 1;
+    }
+    sum
+}
+
+/// The words. The long strings are `run(32, 1000, 4000, 100)`.
+fn main() {
+    print_i64(run(8192, 4, 64, 500));
+}

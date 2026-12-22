@@ -2,6 +2,7 @@
 
 pub mod artifact;
 pub mod cache;
+pub mod cli;
 pub mod files;
 pub mod fmt;
 pub mod link;
