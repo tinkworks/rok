@@ -42,8 +42,9 @@ Each rule below is marked:
    returns nothing, or never returns, is fine. *Settled 2026-12-21.* Any other value that a `;` drops, as in
    `x + 1;`, is the same error; an assignment gives no value. An `if`, a `loop` or a block with a value is one value:
    `let _ = if … { 1 } else { 2 };`. Without a `;` it has to be `()` as a statement (rule 20), and the error, a
-   mismatch, says how to ignore the value but has no fix, for that takes two edits. When a body's last `;` drops just what
-   the function should return, that is the one error, and its fix takes the `;` out. *Proposed.*
+   mismatch, says how to ignore the value but has no fix, for that takes two edits. When a `;` drops just what
+   the block around it should give, as in `fn f() -> i64 { 1; }` or in each half of an `if`, that is the one error, and
+   its fix takes each such `;` out. *Proposed.*
 8. **`_` is no name.** `let _ = …;` computes a value that nothing can read, as often as you like in one function.
    *Settled 2026-12-21.* `_` anywhere else is an error: read, assigned to (`_ = f()`), after `mut`, as the name of a
    parameter, a field, a function or a struct, as a type, and in a `let` without a value. *Refusal.* `_x` and `__`
@@ -57,9 +58,13 @@ Each rule below is marked:
      used for that call. That is at most eight places. What only several unused variables use together is told with
      the last of them.
    - The fix removes it with all that is only for it, every edit at once. A call, or anything else that does more than
-     give a value, stays, as `let _ = …`, and so does what it needs. That a sum or an index would have stopped the
-     program is no reason to keep it. Where that can't be written, as for `x += f()`, the fix names it `_name` in each
-     place.
+     give a value, stays, as `let _ = …`, and so does what it needs. That it could have stopped the program is no reason
+     to keep the rest: arithmetic and shifts, `/` and `%`, an index, a conversion such as `u64(x)`, and `alloc_array(n)`
+     go, and so does the stop. Nothing else that the program does changes. Where that can't be written, as for `x += f()`,
+     the fix names it `_name` in each place.
+   - There is no fix if anything else is wrong in what it would take out or change: what that does isn't known.
+   - The fixes of two errors can be about the same text, when one variable is in the value of another. Apply one and check
+     again.
    - A parameter is a variable too. The fix names it `_name`, so no caller changes.
    - Giving a variable a value, or a part of it, isn't using it: neither is `x = 1`, `x += 1`, `p.x = 1` or `xs[i] = 1`.
      `x = x + 1` does read it, and so does writing through a reference: `r.x = 1` changes what `r` points to.

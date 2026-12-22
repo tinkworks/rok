@@ -9,7 +9,7 @@ use super::body::{Body, Builtin, ExprId, ExprKind, LocalId};
 use super::code::{Code, Diagnostic, Edit, Fix, Part, Place, Related};
 use super::flaw::first;
 use super::resolve::Resolved;
-use super::types::{Ty, index};
+use super::types::{Ty, TypeKind, index};
 use crate::query::DefId;
 use crate::syntax::{Kind, NodeId};
 
@@ -35,17 +35,31 @@ struct Given {
     by_assigning: Vec<usize>,
 }
 
+/// What is known of a body before any of its variables is looked at.
+struct Known<'k> {
+    /// By variable.
+    given: Vec<Given>,
+    /// The names there that begin with `_`.
+    taken: HashSet<&'k str>,
+    /// The tokens that the other errors start at, in order.
+    errors: Vec<usize>,
+}
+
 /// What goes with one variable.
 #[derive(Default)]
 struct Gone {
     /// Of each variable, how many of its reads went.
     reads: HashMap<LocalId, u32>,
+    /// Those reads: a statement may be inside another.
+    counted: HashSet<usize>,
     vars: HashSet<LocalId>,
     /// Something goes besides the variable itself.
     others: bool,
     notes: Vec<Related>,
     /// What takes it all out; `None` if that can't be written.
     edits: Option<Vec<Edit>>,
+    /// There is another error in it, so what it does isn't known.
+    unclear: bool,
 }
 
 /// The variable that all or a part of is assigned to: that is no use of it. What a reference points to is another's.
@@ -95,6 +109,9 @@ impl<'a> Unread<'_, 'a> {
         // Those of `main` have to go, which was said of the first.
         let entry = wrong.iter().any(|d| d.code == Code::MainSignature);
         let from = wrong.len();
+        let mut errors: Vec<usize> = wrong.iter().map(|d| ast.tokens(d.at).0).collect();
+        errors.sort_unstable();
+        let known = Known { given, taken, errors };
         let mut all = Gone::default();
         for (i, l) in self.body.locals.iter().enumerate().filter(|&(i, _)| self.reads[i] == 0) {
             let Some(name) = ast.name(l.node).filter(|n| !n.starts_with('_')) else { continue };
@@ -104,8 +121,8 @@ impl<'a> Unread<'_, 'a> {
                 continue;
             }
             let local = LocalId(index(i));
-            wrong.push(self.one(local, name, &given, &taken));
-            self.follow(&mut all, &given, &taken, local, false);
+            wrong.push(self.one(local, name, &known));
+            self.follow(&mut all, &known, local, false);
         }
         if wrong.len() - from > 1 {
             self.shared(&all, &mut wrong[from..]);
@@ -120,9 +137,9 @@ impl<'a> Unread<'_, 'a> {
         self.ast.name(self.body.locals[local.0 as usize].node).unwrap_or_default()
     }
 
-    fn one(&self, local: LocalId, name: &str, given: &[Given], taken: &HashSet<&str>) -> Diagnostic {
+    fn one(&self, local: LocalId, name: &str, known: &Known<'_>) -> Diagnostic {
         let node = self.body.locals[local.0 as usize].node;
-        let writes = &given[local.0 as usize].by_assigning;
+        let writes = &known.given[local.0 as usize].by_assigning;
         let other = format!("_{name}");
         let what = if writes.is_empty() { "is never used" } else { "is given values, but nothing reads them" };
         let message = format!("`{name}` {what}: remove it, or name it `{other}` if that is meant");
@@ -132,22 +149,28 @@ impl<'a> Unread<'_, 'a> {
         bound(&mut d.related, PLACES / 2);
         let mut gone = Gone { edits: Some(Vec::new()), ..Gone::default() };
         // Taking out a parameter would change its callers.
-        if given[local.0 as usize].by_let.is_some() {
-            self.follow(&mut gone, given, taken, local, true);
+        if known.given[local.0 as usize].by_let.is_some() {
+            self.follow(&mut gone, known, local, true);
             d.related.append(&mut gone.notes);
         } else {
             gone.edits = None;
+            gone.unclear = writes.iter().any(|&i| self.is_unclear(i, known));
         }
-        d.fix = if let Some(edits) = gone.edits {
+        d.fix = if gone.unclear {
+            None
+        } else if let Some(edits) = gone.edits {
             let message = if gone.others { format!("remove `{name}` and what only it uses") } else { format!("remove `{name}`") };
             Some(Fix { message, edits: self.outermost(edits) })
-        } else if taken.contains(&*other) {
+        } else if known.taken.contains(&*other) {
             // It would mean the one that is there already.
             None
         } else {
             let targets = writes.iter().filter_map(|&i| self.target(i));
             let places = std::iter::once(Place::name(node)).chain(targets.map(|e| Place::name(self.body.expr(e).node)));
-            Some(Fix { message: format!("name it `{other}`"), edits: places.map(|at| Edit { at, with: other.clone() }).collect() })
+            Some(Fix {
+                message: format!("name it `{other}`"),
+                edits: self.outermost(places.map(|at| Edit { at, with: other.clone() }).collect()),
+            })
         };
         bound(&mut d.related, PLACES);
         d
@@ -164,7 +187,7 @@ impl<'a> Unread<'_, 'a> {
 
     /// Takes a variable out, and all that is unused then. What does more than give a value stays, with nothing
     /// reading its value; with `beyond`, what would follow if that went too is noted as well.
-    fn follow(&self, gone: &mut Gone, given: &[Given], taken: &HashSet<&str>, root: LocalId, beyond: bool) {
+    fn follow(&self, gone: &mut Gone, known: &Known<'_>, root: LocalId, beyond: bool) {
         let mut todo = VecDeque::from([root]);
         gone.vars.insert(root);
         let mut kept: VecDeque<usize> = VecDeque::new();
@@ -177,19 +200,23 @@ impl<'a> Unread<'_, 'a> {
                 self.reads_gone(gone, i, &mut todo, "`{}` is used only there: it is unused if that goes too");
                 continue;
             };
-            let Given { by_let, by_assigning } = &given[local.0 as usize];
+            let Given { by_let, by_assigning } = &known.given[local.0 as usize];
             let name = self.name(local);
             gone.others |= stays && local != root;
             if by_let.is_none() && stays {
                 // A parameter keeps its place.
                 let other = format!("_{name}");
-                if taken.contains(&*other) {
+                if known.taken.contains(&*other) {
                     gone.edits = None;
                 }
                 gone.edit(Place::name(self.body.locals[local.0 as usize].node), &other);
             }
             for &i in by_let.iter().chain(by_assigning) {
-                let effect = self.effect(i, given);
+                if self.is_unclear(i, known) {
+                    gone.unclear = true;
+                    continue;
+                }
+                let effect = self.effect(i, &known.given);
                 if let Some(e) = effect {
                     gone.notes.push(self.left(e));
                     if stays {
@@ -218,7 +245,7 @@ impl<'a> Unread<'_, 'a> {
         }
         for at in inside {
             let ExprKind::Local(l) = self.body.exprs()[at].kind else { continue };
-            if written.contains(&at) {
+            if written.contains(&at) || !gone.counted.insert(at) {
                 continue;
             }
             let n = gone.reads.entry(l).or_default();
@@ -229,6 +256,14 @@ impl<'a> Unread<'_, 'a> {
                 todo.push_back(l);
             }
         }
+    }
+
+    /// Whether there is an error in the statement `i`. Nothing in it is taken out then: what it is meant to do isn't
+    /// known, and may be in no expression.
+    fn is_unclear(&self, i: usize, known: &Known<'_>) -> bool {
+        let e = self.body.exprs()[i];
+        let (start, end) = self.ast.tree.token_range(e.node);
+        known.errors.get(known.errors.partition_point(|&t| t < start)).is_some_and(|&t| t < end)
     }
 
     /// The last thing in what a variable is given that does more than give a value: a call, first of all.
@@ -292,16 +327,22 @@ impl<'a> Unread<'_, 'a> {
         let e = self.body.exprs()[i];
         match e.kind {
             ExprKind::Let { .. } => gone.edit(Place { node: e.node, part: Part::Binding }, "_"),
-            ExprKind::Assign { to, .. }
+            ExprKind::Assign { to, value }
                 if matches!(self.body.expr(to).kind, ExprKind::Local(_)) && self.ast.kind(NodeId(e.node.0 + 1)) == Kind::ExprStmt =>
             {
-                gone.edit(Place::whole(self.body.expr(to).node), "let _");
+                // The variable said of which type the value is; a function says so itself.
+                let types = &self.body.types;
+                let ty = self.body.expr(to).ty;
+                let plain = matches!(self.body.expr(value).kind, ExprKind::Call { .. })
+                    || matches!(types.kind(ty), TypeKind::Unit | TypeKind::Str | TypeKind::Never);
+                let with = if plain { "let _".into() } else { format!("let _: {}", types.show(ty, self.def_name)) };
+                gone.edit(Place::whole(self.body.expr(to).node), &with);
             }
             _ => gone.edits = None,
         }
     }
 
-    /// Without the edits of what others take out.
+    /// In the order of the text, and without the edits of what others take out.
     fn outermost(&self, mut edits: Vec<Edit>) -> Vec<Edit> {
         edits.sort_by_key(|e| {
             let (start, end) = self.ast.tokens(e.at);

@@ -579,6 +579,25 @@ fn a_fix_makes_the_error_go_away() {
             "fn f(_p: i64, c: bool) {     if c { let _ = c; } else {  } }",
         ),
         ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x = g(); }", "fn g() -> i64 { 1 } fn f() {  let _ = g(); }"),
+        // `n` is still read, though what is taken out reads it, and is in something else that is.
+        (
+            "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; last = if n > 1 { let d = last - n; n } else { 0 }; n }",
+            "fn f(n: i64) -> i64 { let n = n * 2;   n }",
+        ),
+        // The type that the variable said stays.
+        (
+            "fn g() {} fn f() { let mut x: u64 = 0; x = { g(); 18446744073709551615 }; }",
+            "fn g() {} fn f() {  let _: u64 = { g(); 18446744073709551615 }; }",
+        ),
+        ("fn g() {} fn f() { let mut x: &[u64] = &[1]; x = { g(); &[] }; }", "fn g() {} fn f() {  let _: &[u64] = { g(); &[] }; }"),
+        ("fn f(c: bool) -> i64 { if c { 1; } else { 2; } }", "fn f(c: bool) -> i64 { if c { 1 } else { 2 } }"),
+        (
+            "fn f(c: bool) -> u64 { let x: u64 = if c { 1; } else { return 2; }; x }",
+            "fn f(c: bool) -> u64 { let x: u64 = if c { 1 } else { return 2; }; x }",
+        ),
+        ("fn f(c: bool) -> i64 { let x = if c { 1; } else { 2 }; x }", "fn f(c: bool) -> i64 { let x = if c { 1 } else { 2 }; x }"),
+        ("fn f(c: bool) -> i64 { let x = if c { 1 } else { 2; }; x }", "fn f(c: bool) -> i64 { let x = if c { 1 } else { 2 }; x }"),
+        ("fn f() -> u64 { 1 + 2; }", "fn f() -> u64 { 1 + 2 }"),
         // There is no other way to write these.
         ("fn g() -> i64 { 1 } fn f() { let mut x = 0; x += g(); }", "fn g() -> i64 { 1 } fn f() { let mut _x = 0; _x += g(); }"),
         ("fn f() { let mut x = 0; let _ = { let _a = x = 1; }; }", "fn f() { let mut _x = 0; let _ = { let _a = _x = 1; }; }"),
@@ -595,6 +614,52 @@ fn a_fix_makes_the_error_go_away() {
         assert_eq!(after, fixed);
         db.set_source("m0.rok", after).unwrap();
         assert_eq!(errors(db.sync()), []);
+    }
+}
+
+/// What a piece of code with an error in it does isn't known, so nothing takes it out.
+#[test]
+fn there_is_no_fix_where_something_else_is_wrong() {
+    let load = "fn load() -> i64 { print(\"\"); 1 } ";
+    for body in [
+        "let big = if load().length() > 2 { 1 } else { 0 };",
+        "let mut x = 1; x = if load() { 1 } else { 0 };",
+        "let mut x = 1; x += load().y;",
+        "let y = load(); let x = [y, true][0] == 1 && load();",
+        "let x = { load(); 2 };",
+    ] {
+        let mut db = db(&[format!("{load}fn f() {{ {body} }}")]);
+        let view = db.sync();
+        let def = defs(view).nth(1).unwrap();
+        let found = &view.type_check(def).unwrap().diagnostics;
+        let unused: Vec<_> = found.iter().filter(|d| d.code == Code::UnusedVariable).collect();
+        assert!(found.len() > unused.len(), "{body}");
+        assert!(
+            unused.iter().all(|d| d.fix.is_none() && !d.related.iter().any(|r| r.message.contains("used only"))),
+            "{unused:?} in {body}"
+        );
+    }
+}
+
+/// What is read in a statement inside another is read once.
+#[test]
+fn nothing_that_is_used_is_said_to_be_unused() {
+    for text in [
+        "fn f(a: i64, b: i64) -> i64 { let x = if a > b { let diff = a - b; a } else { b }; a + b }",
+        "fn f(y: i64) -> i64 { let mut b = 0; let a = if y > 0 { b = y; b } else { f(1) }; y }",
+        "fn f(n: i64) -> i64 { let y = n + 1; let mut x = y; x = { let t = x + y; 5 }; y }",
+        "fn f(n: i64) -> i64 { let n = n * 2; let mut last = n; let mut i = 0; while i < 3 { last = if i > 1 { let d = last - n; i } else { 0 }; i += 1; } n }",
+    ] {
+        let mut db = db(&[text]);
+        let view = db.sync();
+        let def = defs(view).next().unwrap();
+        for d in &view.type_check(def).unwrap().diagnostics {
+            assert_eq!(d.code, Code::UnusedVariable);
+            let wrong = |r: &Related| {
+                ["`y`", "`n`", "`b` is used only by"].iter().any(|n| r.message.starts_with(n)) || r.message.starts_with("`a`")
+            };
+            assert!(!d.related.iter().any(wrong), "{d:?} in {text}");
+        }
     }
 }
 
@@ -618,7 +683,7 @@ fn many_unused_variables_are_one_error_for_each_cause() {
 /// Each error looks at what came before it, so this is the worst there is.
 #[test]
 fn many_variables_of_the_wrong_type_are_each_reported_once() {
-    let n = 1000;
+    let n = 4000;
     let (mut lets, mut uses) = (String::new(), String::new());
     for i in 0..n {
         write!(lets, "let v{i} = 0; ").unwrap();

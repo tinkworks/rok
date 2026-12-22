@@ -1,7 +1,7 @@
 fn no_value(x: i64) -> i64 {
 //                  ------ expected because of this return type
     x + 1;
-//       - without this `;` the value before it is returned
+//       - without this `;` the block gives the value before it
 //       +
 }
 //^ R0202 the body ends without a value: expected `i64`

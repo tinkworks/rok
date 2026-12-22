@@ -98,7 +98,7 @@ fn one_semicolon_too_many(n: i64) -> i64 {
 //                                ------ expected because of this return type
     nothing();
     compute(n);
-//            - without this `;` the value before it is returned
+//            - without this `;` the block gives the value before it
 //            +
 }
 //^ R0202 the body ends without a value: expected `i64`
