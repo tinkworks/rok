@@ -33,6 +33,8 @@ pub(super) struct Parser<'t> {
     reported: usize,
     /// The condition being read has a struct literal without its parentheses: `condition`.
     bare: bool,
+    /// The operand being read is a range's: another `..` belongs to the same mistake, and has no error of its own.
+    in_range: bool,
     /// The marks of an `else if` chain, kept between chains so that an `if` allocates nothing.
     if_marks: Vec<Mark>,
 }
@@ -162,6 +164,7 @@ impl<'t> Parser<'t> {
             diagnostics: Vec::new(),
             reported: 0,
             bare: false,
+            in_range: false,
             if_marks: Vec::new(),
         }
     }
@@ -656,6 +659,7 @@ impl<'t> Parser<'t> {
                 }
             }
             Kind::FnKw if self.at_fn_type() => self.unbuilt_type(self.start(), self.pos),
+            Kind::LParen => self.type_in_parens(),
             k if k.is_reserved() => self.reserved_type(),
             k if recovers(k) => self.error(Problem::ExpectedType),
             Kind::ErrorToken => self.type_after_unknown(),
@@ -845,7 +849,10 @@ impl<'t> Parser<'t> {
             return false;
         }
         self.error(Problem::NotBuilt);
-        self.bump();
+        if !self.eat(Kind::Bang) {
+            // `x??` is one mistake, not two.
+            while self.eat(Kind::Question) {}
+        }
         self.finish(m, Kind::Error);
         true
     }
@@ -1197,6 +1204,26 @@ impl<'t> Parser<'t> {
         if self.at_fn_type() {
             self.bump();
         }
+        self.skip_type(at);
+        self.finish(m, Kind::Error);
+    }
+
+    /// `(T)`, as in `(&i64)?`, which isn't built yet. rok has no `()` and no `(A, B)`: there a type is missing.
+    #[cold]
+    #[inline(never)]
+    fn type_in_parens(&mut self) {
+        let (m, at) = (self.start(), self.pos);
+        let several = self.skip_type(at);
+        let inside = at.saturating_add(1);
+        let empty = self.pos == inside || self.kinds.get(inside) == Some(&Kind::RParen);
+        self.error_at(at, if several || empty { Problem::ExpectedType } else { Problem::NotBuilt });
+        self.finish(m, Kind::Error);
+    }
+
+    /// Takes what a type that isn't built is made of, up to what can follow a type. Whether it has a `,` in just one
+    /// pair of brackets, but for those of a list as in `(fn() needs Fs, Net)`.
+    fn skip_type(&mut self, at: usize) -> bool {
+        let (mut several, mut listed) = (false, false);
         let mut open = 0usize;
         while !self.at(Kind::Eof) && !self.at_item() {
             match self.current() {
@@ -1205,11 +1232,12 @@ impl<'t> Parser<'t> {
                 Kind::LBrace | Kind::RBrace | Kind::Semi | Kind::Eq => break,
                 Kind::RParen | Kind::RBracket | Kind::Comma | Kind::Pipe | Kind::ThrowsKw | Kind::WhereKw if open == 0 => break,
                 _ if open == 0 && self.pos > at && self.at_clause() => break,
-                _ => {}
+                Kind::Comma => several |= open == 1 && !listed,
+                _ => listed |= self.at_clause(),
             }
             self.skip();
         }
-        self.finish(m, Kind::Error);
+        several
     }
 
     /// What may go on after a type: `T?`, or the type that `secret` was before.
@@ -1304,10 +1332,14 @@ impl<'t> Parser<'t> {
     #[cold]
     #[inline(never)]
     fn unbuilt_range(&mut self, m: Mark, structs: Structs) {
-        self.error(Problem::NotBuilt);
+        if !self.in_range {
+            self.error(Problem::NotBuilt);
+        }
+        let outer = std::mem::replace(&mut self.in_range, true);
         while self.eat(Kind::DotDot) {
             self.operand(RANGE, structs);
         }
+        self.in_range = outer;
         self.finish(m, Kind::Error);
     }
 

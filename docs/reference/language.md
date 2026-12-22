@@ -3,15 +3,17 @@
 <!-- Made by src/explain/reference.rs: don't edit. tests/reference.rs says how to make it again. -->
 
 The first subset of rok. [llms.txt](../../llms.txt) has the rules in prose, and [errors.md](errors.md) the errors.
+A word, a token or a string that the grammar below doesn't use is there for a later version: it is an error now, mostly
+[R0026](../errors/R0026.md) or [R0060](../errors/R0060.md).
 
 ## Keywords
 
-`break` `continue` `else` `false` `fn` `if` `let` `loop` `mut` `return` `struct` `true` `while`
+`break` `const` `continue` `dyn` `else` `enum` `extern` `false` `fn` `for` `if` `impl` `in` `let` `loop` `move` `mut` `none` `pub` `return` `Self` `self` `struct` `throw` `throws` `trait` `true` `type` `use` `when` `where` `while` `with`
 
 ## Punctuation
 
 ```text
-! % & ( ) * + , - . / : ; < = > [ ] ^ { | } != %= && &= *= += -= -> /= << <= == >= >> ^= |= || <<= >>=
+! % & ( ) * + , - . / : ; < = > ? [ ] ^ { | } != %= && &= *= += -= -> .. /= << <= == >= >> ^= |= || <<= >>=
 ```
 
 ## Operators
@@ -58,9 +60,13 @@ float         = digit (digit | '_')* '.' digit (digit | '_')* suffix?
 suffix        = (letter | digit | '_')+                  such as `i64`, judged by the type checker
 string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
 escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'     one to six hex digits
+char          = "'" (escape | "\'" | any character but "'", '\', '\n' and '\r') "'"
+fstring       = 'f"' text ('{' token* '}' text)* '"'          several tokens, on one line
+text          = (escape | '{{' | '}}' | any character but '"', '\', '{', '}', '\n' and '\r')*
 keyword       = break continue else false fn if let loop mut return struct true while
-punctuation   = ( ) { } [ ] , ; : . -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
-                & && &= | || |= ^ ^= !
+                and the reserved words
+punctuation   = ( ) { } [ ] , ; : . .. -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
+                & && &= | || |= ^ ^= ! ?
 ```
 
 ## Grammar

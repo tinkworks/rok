@@ -812,6 +812,10 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
                 assert_eq!(codes(&format!("fn f() {{ g(); {item} g(); let = 1; }}")), [Code::NotBuilt, Code::ExpectedName], "{item}");
             }
         }
+    }
+
+    #[test]
+    fn each_form_in_a_signature_or_a_body_that_is_not_built_yet_is_one_error() {
         for signature in [
             "() throws IoError",
             "() -> i64 throws IoError, NetError",
@@ -827,6 +831,12 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
             "(a: impl Show, b: i64)",
             "(a: i64?) -> i64",
             "(a: [i64; 2]?, b: i64)",
+            "(a: (&i64)?, b: i64)",
+            "(a: &(i64?), b: i64)",
+            "(b: [(i64); 2])",
+            "(a: i64??)",
+            "() -> (&i64)?",
+            "(a: (fn(i64, i64) needs Fs, Net), b: i64)",
             "() -> i64?",
             "() -> Self",
             "() -> secret String",
@@ -849,6 +859,11 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
             "g(a[1..]);",
             "g(a[..2]);",
             "g(a[..]);",
+            "g(a..b..c, 1);",
+            "g(..a..f(b..c)..);",
+            "let a = b??;",
+            "g(b? ?.c, 1);",
+            "break | x | x;",
             "for i in 0..n { g(i); }",
             "for x in &xs { if x { break; } }",
             "when x { A -> 1, B(y) | C -> { y } else -> 2 }",
@@ -868,6 +883,17 @@ fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
             assert_eq!(codes(&format!("fn f() {{ g(); {body} let = 1; }}\nfn h() {{}}")), [Code::NotBuilt, Code::ExpectedName], "{body}");
         }
         assert_eq!(codes("struct S { pub a: i64, b: i64?, c: i64 }"), [Code::NotBuilt, Code::NotBuilt]);
+    }
+
+    #[test]
+    fn two_forms_that_are_not_built_yet_are_two_errors() {
+        for body in ["g(a..b, c..d);", "g(a?, b?);", "g(a?.b?);", "g(a..b?);", "{ a..b } c..d;"] {
+            assert_eq!(codes(&format!("fn f() {{ {body} }}")), [Code::NotBuilt, Code::NotBuilt], "{body}");
+        }
+        // rok has no tuples, so these are no promise.
+        for ty in ["()", "(i64, i64)", "(i64, i64)?", "((i64), &i64)"] {
+            assert_eq!(codes(&format!("fn f(a: {ty}, b: i64) {{ a }}")), [Code::ExpectedType], "{ty}");
+        }
     }
 
     /// `->` with a clause where the type should be, whichever clause it is.

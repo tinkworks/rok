@@ -1,8 +1,6 @@
 # rok
 
-> rok is a small language that looks like Rust and compiles to native code. This page is all you need to write programs in its first subset. If it doesn't mention something, rok doesn't have it, even if Rust does.
-
-The compiler is unfinished. This describes the language it is being built to accept first.
+> rok is a small language that looks like Rust and compiles to native code. This page is all you need for its first subset: what it doesn't mention, rok doesn't have, even if Rust does.
 
 ### An example
 
@@ -56,7 +54,7 @@ fn main() {
 
 ### Definitions
 
-- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with, from 0 to 255: any other number stops the program with an error.
+- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return its exit code, an `i64` from 0 to 255: any other stops the program with an error.
 - All files of a program share one set of names. There are no imports.
 - Every parameter, field and result has a type. A function that returns nothing has no `->`.
 - Between the signature and the `{`, `requires a > 0` and then `ensures result > a`, each with one condition, are a contract. Nothing checks it yet.
@@ -81,11 +79,11 @@ Inside a function a `let` can leave out the type. A plain number is then an `i64
 - `if` gives a value when it has an `else`. `loop` gives the value of its `break x;`. `while` gives none.
 - An index is an `i64` or a `u64`.
 - A value that nothing uses is an error: write `let _ = f();` to ignore one.
-- A variable or a parameter that nothing reads is always an error: remove it, or name it `_x`.
+- A variable or a parameter that nothing reads is an error: remove it, or name it `_x`.
 - `.` and `[]` read through a reference. Operators don't: write `*x + 1`.
 - Strings are literals only, on one line, with the escapes `\n \r \t \0 \\ \" \x41 \u{1F600}`.
 - Division by zero and an index out of bounds stop the program in every build. Overflow and a shift by 64 or more stop it in a dev build and in `rok test`; in a release build overflow wraps around.
-- Everything runs from left to right as written.
+- Everything runs from left to right.
 
 ### Values and references
 
@@ -118,10 +116,12 @@ Both sides have the same type, except of a shift. Arithmetic, shifts and `<` tak
 
 ### Error codes
 
+```text
 {{errors}}
+```
 
 ## Documentation
 
 - [Language reference](docs/reference/language.md): the tokens and the whole grammar
-- [Error codes](docs/reference/errors.md): a page for each, with a wrong and a right example
+- [Error codes](docs/reference/errors.md): a page for each, with examples
 - [Formatting](docs/fmt.md): the one layout of `rok fmt`

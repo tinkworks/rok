@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use super::code::{Code, Problem};
-use super::lexer::{IDENT, at, class, span, utf8_len};
+use super::lexer::{IDENT, at, class, span, utf8_len, work};
 use super::{Diagnostic, Kind, Span};
 
 /// The end of the string whose opening quote is at `i`: after its closing quote or, unfinished, at the
@@ -101,7 +101,9 @@ pub(super) fn character(b: &[u8], i: usize, errors: &mut Vec<Diagnostic>) -> usi
     errors.truncate(known);
     // Finds no quote at most once a line: any other quote before the line's end would be found.
     let rest = b.get(after..).unwrap_or_default();
-    let stop = rest.iter().position(|c| matches!(c, b'\'' | b'\n' | b'\r')).filter(|&n| rest.get(n) == Some(&b'\''));
+    let stop = rest.iter().position(|c| matches!(c, b'\'' | b'\n' | b'\r'));
+    work(stop.unwrap_or(rest.len()));
+    let stop = stop.filter(|&n| rest.get(n) == Some(&b'\''));
     let (end, problem) = match stop {
         Some(n) => (after.saturating_add(n).saturating_add(1), Problem::ManyCharacters),
         None if b.get(first..after).and_then(<[u8]>::last).is_some_and(|&c| class(c) & IDENT != 0) => {

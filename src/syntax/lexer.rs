@@ -136,13 +136,13 @@ pub fn lex(text: &str) -> Result<Tokens, TooLarge> {
 
 /// Counts bytes looked at, for `the_work_grows_with_the_text`. Nothing outside tests.
 #[cfg(not(test))]
-fn work(_: usize) {}
+pub(super) fn work(_: usize) {}
 
 #[cfg(test)]
 thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(test)]
-fn work(n: usize) {
+pub(super) fn work(n: usize) {
     WORK.set(WORK.get().saturating_add(n));
 }
 
@@ -388,7 +388,7 @@ fn scan(b: &[u8], i: usize, c: u8, errors: &mut Vec<Diagnostic>) -> (Kind, usize
             (Kind::LineComment, end)
         }
         b'/' if next == b'*' => {
-            let (end, closed) = block_comment(b, two);
+            let (end, closed) = block_comment::<false>(b, two);
             // Before the error of an open comment, which is always the last (`pieces.rs`).
             string::comment_directions(b, i, end, errors);
             if !closed {
@@ -497,10 +497,8 @@ fn format_string(b: &[u8], kinds: &mut Vec<Kind>, spans: &mut Vec<Span>, errors:
                     (Kind::LBrace, one)
                 }
                 Some(b'/') if matches!(at(b, one), b'/' | b'*') => {
-                    let mut end = same_line_end(b, i);
-                    if at(b, one) == b'*' {
-                        end = block_comment(b.get(..end).unwrap_or_default(), one.saturating_add(1)).0;
-                    }
+                    // Never the line's end first and then the comment's: a line can hold many comments.
+                    let end = if at(b, one) == b'*' { block_comment::<true>(b, one.saturating_add(1)).0 } else { same_line_end(b, i) };
                     string::comment_directions(b, i, end, errors);
                     errors.push(Diagnostic::new(span(i, end), Problem::CommentInBraces));
                     (Kind::ErrorToken, end)
@@ -550,7 +548,9 @@ fn format_string(b: &[u8], kinds: &mut Vec<Kind>, spans: &mut Vec<Span>, errors:
 /// The first line break of either kind from `i`, or the end.
 fn same_line_end(b: &[u8], i: usize) -> usize {
     let rest = b.get(i..).unwrap_or_default();
-    i.saturating_add(rest.iter().position(|c| matches!(c, b'\n' | b'\r')).unwrap_or(rest.len()))
+    let n = rest.iter().position(|c| matches!(c, b'\n' | b'\r')).unwrap_or(rest.len());
+    work(n);
+    i.saturating_add(n)
 }
 
 /// The first line break from `i`, or the end: 16 bytes at a time, which the compiler vectorizes, then one
@@ -723,14 +723,17 @@ pub const BYTE_ORDER_MARK: &str = "\u{FEFF}";
 
 /// Where the block comment that starts at `i` ends.
 pub(super) fn comment_end(b: &[u8], i: usize) -> usize {
-    block_comment(b, i.saturating_add(2)).0
+    block_comment::<false>(b, i.saturating_add(2)).0
 }
 
 /// A block comment that nests, as in Rust, and whether it was closed. Unterminated, it runs to the end
-/// of the text.
-fn block_comment(b: &[u8], mut i: usize) -> (usize, bool) {
+/// of the text, or of its line if it has to end on `ONE_LINE`.
+fn block_comment<const ONE_LINE: bool>(b: &[u8], mut i: usize) -> (usize, bool) {
     let mut depth = 1u32;
     while let Some(&c) = b.get(i) {
+        if ONE_LINE && matches!(c, b'\n' | b'\r') {
+            break;
+        }
         let next = at(b, i.saturating_add(1));
         if c == b'*' && next == b'/' {
             i = i.saturating_add(2);
@@ -865,6 +868,20 @@ mod tests {
             "f\"{x}\" ",
             "f\"{ /* c */ }",
             "f\"{ /*\n",
+            "/**/",
+            "/* /* */ */",
+            "*/",
+            "//",
+            "f\"{/**/",
+            "f\"{x /* /* */",
+            "f\"{//\n",
+            "\"\\",
+            "\\u{",
+            "\\u{41",
+            "'\\u{4",
+            "f\"{'",
+            "f\"{'\\",
+            "f\"{r#\"",
             "f\"{\"a",
             "{",
             "}}",

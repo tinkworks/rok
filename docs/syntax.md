@@ -33,10 +33,10 @@ suffix        = (letter | digit | '_')+                  such as `i64`, judged b
 string        = '"' (escape | any character but '"', '\', '\n' and '\r')* '"'
 escape        = '\' ('n' | 'r' | 't' | '0' | '\' | '"')  |  '\x' hex hex  |  '\u{' hex+ '}'     one to six hex digits
 char          = "'" (escape | "\'" | any character but "'", '\', '\n' and '\r') "'"
-fstring       = 'f"' text ('{' token* '}' text)* '"'          several tokens, on one line: "Strings with values"
+fstring       = 'f"' text ('{' token* '}' text)* '"'          several tokens, on one line
 text          = (escape | '{{' | '}}' | any character but '"', '\', '{', '}', '\n' and '\r')*
 keyword       = break continue else false fn if let loop mut return struct true while
-                and the reserved words, below
+                and the reserved words
 punctuation   = ( ) { } [ ] , ; : . .. -> = == != < <= > >= << >> <<= >>= + - * / % += -= *= /= %=
                 & && &= | || |= ^ ^= ! ?
 ```
@@ -209,6 +209,7 @@ The other ranges, as the designs give them, so that branches side by side don't 
 | `R08` | kernels | [gpu.md](gpu.md) |
 | `R0901` | a mistake in the compiler | |
 | `R10` | memory and text | [memory.md](memory.md) |
+| `R11` | projects: `rok.toml` and folders | [modules.md](modules.md) |
 
 The parser never stops. At an error it records a diagnostic and goes on:
 
@@ -243,19 +244,20 @@ So every token is in the tree whatever the input, and printing the tree gives th
 
 A form that the designs have and the parser doesn't is one error, `R0060`, at the word or token that starts it, and an
 `Error` node over the form. What is around it is parsed as ever. If a file of a program has this error, `rok check` reports
-only the errors of syntax: such a form may define names, and without them others would seem to be missing. `rok fmt`
-leaves the file alone, as with every error of syntax.
+only the errors of syntax, in all of the program's files, and as text says so at the end; `rok fix` changes nothing. Such a
+form may define names, and without them others would seem to be missing. `rok fmt` leaves the file alone, as with every
+error of syntax.
 
 - **Items**: `enum`, `trait`, `impl`, `extern`, `use`, `const`, `type`, `macro`, `property`, `model`, and an item after `pub`,
   `view`, `kernel` or `extern`. One node, from its first word to the end of its block or its `;`, or up to the next item if it
   has neither. An item in a block belongs to the block's node: braces are counted.
 - **On a function's first line**: `throws`, `needs` and `where`, up to the next contract or the body; `self`, `&self`
   and `&mut self`.
-- **Types**: `T?`, `dyn T`, `impl T`, `Self`, `secret T`, and `fn (…)`, unless the `fn` begins a line. That one always
-  starts an item, since nobody may look past the keyword a piece ends with.
+- **Types**: `T?`, `(T)` as in `(&i64)?`, `dyn T`, `impl T`, `Self`, `secret T`, and `fn (…)`, unless the `fn` begins a
+  line. That one always starts an item, since nobody may look past the keyword a piece ends with.
 - **Expressions**: `f"…"`, `'a'`, `none`, `self`, `Self`, `when`, `for` and `with` with their block, `throw`, `a..b` with
-  either end left out, `x?`, `name!(…)`, and closures, which `|` or `||` starts where an expression can. So `return || x` is
-  a closure and no longer an "or".
+  either end left out, `x?`, `name!(…)`, and closures, which `|` or `||` starts where an expression can. So `|` and `||`
+  right after `return` or `break` start a closure and are no longer an "or".
 
 Forms with no new word or token keep the errors they had: type arguments (`Vec<T>`), `if let`, `x else y`, named
 arguments and default values. The step that builds a form takes its case out of the parser's functions named `unbuilt_…`.
