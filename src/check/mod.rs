@@ -5,6 +5,7 @@ mod ast;
 mod body;
 mod checker;
 mod code;
+mod cover;
 mod flaw;
 mod infer;
 mod literal;

@@ -731,6 +731,25 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 `rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
 case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).
 
+### Covering a `when`
+
+The check in the compiler, `src/check/cover.rs`, which also gives a reason for each arm that never runs and the order to test in.
+Median of 200, two runs, 2026-12-22, 11:03 UTC, on an Apple M3 Max with rustc 1.100.1, load 13:
+
+```bash
+cargo test --release --lib check::cover -- --ignored --nocapture
+```
+
+| `when` | Steps | Time |
+|---|---|---|
+| 10 cases, one arm each; 100; 1,000 | 60; 600; 6,000 | 4.2 µs; 29 to 30 µs; 281 to 287 µs |
+| 100 cases with 2 parts, each also with a condition; 1,000 | 1,600; 16,000 | 49 to 50 µs; 480 to 486 µs |
+| 10 cases inside each other, 3 deep; 20 deep | 370; 11,641 | 15 to 16 µs; 316 to 319 µs |
+| two values of 100 cases, the 100 equal pairs, and `else`; without the `else` | 2,002; 1,600 | 92 µs; 663 to 671 µs |
+| 30 parts, each `x \| y` of 3 cases, and `else` | 2,066 | 41 µs |
+| made to be hard: 16 `bool`s compared in pairs | 20,066 | 591 to 595 µs |
+| the same with 40; 20 parts, each `x(a) \| y(a)` | the limit, 100,000 | 2.7 ms; 3.1 ms |
+
 ## Sums
 
 `sums.rs` times `sum` and `dot` in the fixed groups of [docs/numbers.md](../docs/numbers.md) for several group and block sizes,
