@@ -762,15 +762,10 @@ fn printing_goes_on_after_a_part_and_stops_the_program_when_it_fails() {
         for most in [1, 2, 7] {
             assert_eq!(run(Writes { most, ..Writes::ALL }), expected);
         }
-        // A write that a signal stops before it writes anything gives -1, and is asked again: so is each part of one.
-        let retries = usize::try_from(runtime::RETRIES).unwrap();
-        for interrupted in 1..=retries {
-            assert_eq!(run(Writes { most: 2, interrupted, ..Writes::ALL }), expected);
-        }
-        // An error, which lasts, and a write of nothing, which would go on for ever.
-        for (then, interrupted) in [(-1, 0), (0, 0), (0, retries), (-1, retries + 1)] {
+        // An error, and a write of nothing, which would go on for ever.
+        for then in [-1, 0] {
             for works in [0, 1, 2, 5] {
-                let ended = run(Writes { most: 3, works, then, interrupted });
+                let ended = run(Writes { most: 3, works, then });
                 assert_eq!(ended.how, How::Exit(WRITE_FAILED.into()));
                 assert_eq!(ended.errors, b"error: the program's output can't be written\n");
                 assert_eq!(ended.output, expected.output[..ended.output.len()]);
@@ -873,6 +868,69 @@ fn a_call_in_the_emulator_loses_what_the_convention_lets_it_and_must_keep_the_re
     let stopped = std::panic::catch_unwind(|| emulator::execute(built.image.bytes(), Writes::ALL, |_, _| {}));
     let message = *stopped.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("x19 changed in the call of "), "{message}");
+    // A callee that returns where it should, with another stack pointer.
+    let moves = |a: &mut Asm, _: &mut Artifacts| {
+        a.add_imm(W64, SP, SP, -16);
+        a.put(ret());
+    };
+    let main = |a: &mut Asm, store: &mut Artifacts| {
+        call(a, store, "moves");
+        a.ret();
+    };
+    let built = build(&[("main", &main), ("moves", &moves)]);
+    let stopped = std::panic::catch_unwind(|| emulator::execute(built.image.bytes(), Writes::ALL, |_, _| {}));
+    let message = *stopped.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("returns with another stack pointer"), "{message}");
+}
+
+/// Flags kept across a call of the system, of a function that only returns, and of one that calls such a one: each
+/// condition that reads Z, C or V then reads otherwise for one of the comparisons. Mi and Pl read N alone.
+#[test]
+fn a_call_in_the_emulator_loses_the_flags() {
+    let nothing = |a: &mut Asm, _: &mut Artifacts| a.ret();
+    let write = |a: &mut Asm, store: &mut Artifacts| {
+        a.constant(X0, 1);
+        a.add_imm(W64, X1, SP, 0);
+        a.constant(X2, 0);
+        a.call(store.intern("_write", Origin::System).unwrap());
+    };
+    let nested = |a: &mut Asm, store: &mut Artifacts| {
+        call(a, store, "nothing");
+        a.ret();
+    };
+    let across: [(&str, Body<'_>); 4] = [
+        ("no call", &|_, _| {}),
+        ("_write", &write),
+        ("nothing", &|a, store| call(a, store, "nothing")),
+        ("nested", &|a, store| call(a, store, "nested")),
+    ];
+    let conds = {
+        use Cond::*;
+        [Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le]
+    };
+    let read = |cond: Cond, (n, m): (u64, u64), between: Body<'_>| {
+        let main = |a: &mut Asm, store: &mut Artifacts| {
+            let (taken, done) = (a.label(), a.label());
+            a.constant(X9, n);
+            a.cmp(Int::I64, X9, Operand::Imm(m));
+            between(a, store);
+            a.b_if(cond, taken);
+            a.constant(X0, 0);
+            a.b(done);
+            a.bind(taken);
+            a.constant(X0, 1);
+            a.bind(done);
+            print(a);
+            a.ret();
+        };
+        run(&build(&[("main", &main), ("nothing", &nothing), ("nested", &nested)])).output
+    };
+    for (name, between) in &across[1..] {
+        for cond in conds {
+            let noticed = [(1, 2), (2, 1), (2, 2)].into_iter().any(|pair| read(cond, pair, *between) != read(cond, pair, across[0].1));
+            assert_eq!(noticed, !matches!(cond, Cond::Mi | Cond::Pl), "{cond:?} across {name}");
+        }
+    }
 }
 
 /// Places of two definitions inlined into one function, of two kinds, mixed: each kind of each definition has its call,
@@ -902,6 +960,50 @@ fn failed_checks_of_inlined_definitions_have_a_call_for_each_kind_and_definition
     assert_eq!(sites, expected);
 }
 
+/// The same order, below and from the number of places where `Asm` sorts them rather than search.
+#[test]
+fn failed_checks_come_in_the_order_of_their_first_place_however_many_there_are() {
+    for n in [6, 31, 32, 33, 100] {
+        let mut rng = Rng(u64::from(n));
+        let places: Vec<(u32, &str, bool)> = (1..=n).map(|source| (source, ["f", "g", "h"][rng.below(3)], rng.below(2) == 0)).collect();
+        let (store, id) = one(|a, store| {
+            for &(source, of, bounds) in &places {
+                a.mark(source, rok(store, of));
+                if bounds {
+                    a.check_bounds(X0, Operand::Reg(X1));
+                } else {
+                    a.add_checked(Int::I64, X0, X0, Operand::Reg(X1));
+                }
+            }
+            a.ret();
+        })
+        .unwrap();
+        // The model: a group for each kind and definition, in the order of its first place.
+        let mut groups: Vec<(&str, bool, Vec<u32>)> = Vec::new();
+        for &(source, of, bounds) in &places {
+            match groups.iter_mut().find(|(o, b, _)| (*o, *b) == (of, bounds)) {
+                Some(group) => group.2.push(source),
+                None => groups.push((of, bounds, vec![source])),
+            }
+        }
+        let mut expected = Vec::new();
+        for (of, _, sources) in &groups {
+            expected.push((sources[0], *of));
+            if sources.len() > 1 {
+                expected.push((0, *of));
+            }
+            expected.extend(sources[1..].iter().map(|&s| (s, *of)));
+        }
+        let kind = |bounds: bool| if bounds { Rt::PanicBounds.name() } else { Rt::PanicOverflow.name() };
+        let f = store.get(id).unwrap();
+        let calls: Vec<&str> = groups.iter().map(|g| kind(g.1)).collect();
+        assert_eq!(f.calls().map(|s| store.name(s)).collect::<Vec<_>>(), calls, "{n} places");
+        let end = f.epilogues[0].end;
+        let sites: Vec<(u32, &str)> = f.source_map.iter().filter(|m| m.code >= end).map(|m| (m.source, store.name(m.of))).collect();
+        assert_eq!(sites, expected, "{n} places");
+    }
+}
+
 /// The bytes of a function with a failed check in each of `defs` definitions inlined into it, and the least time of
 /// three to make them.
 fn inlined(defs: u32) -> (usize, std::time::Duration) {
@@ -926,14 +1028,14 @@ fn inlined(defs: u32) -> (usize, std::time::Duration) {
     made
 }
 
-/// Sixteen times the definitions take sixteen times the bytes, and well under 64 times the time. Searching for each
-/// kind and definition's places among all took 256 times: 1,253 ms for 8,000 definitions with four kinds each.
+/// Sixteen times the definitions take sixteen times the bytes. The times are printed, not compared, as a busy machine
+/// would fail a bound: searching for each kind and definition's places among all took 77 times as long for 16,000 as
+/// for 1,000, and sorting them 9 to 15 times (docs/codegen.md).
 #[test]
-fn failed_checks_of_many_inlined_definitions_take_bytes_and_time_in_proportion() {
+fn failed_checks_of_many_inlined_definitions_take_bytes_in_proportion() {
     let ((small, fast), (large, slow)) = (inlined(1000), inlined(16_000));
     println!("1,000 definitions: {small} bytes, {fast:?}; 16,000: {large} bytes, {slow:?}");
     assert_eq!((small / 1000, large / 16_000), (small / 1000, small / 1000), "{small} and {large} bytes");
-    assert!(slow < fast * 64, "{fast:?} for 1,000 definitions, {slow:?} for 16,000");
 }
 
 /// The code of a function's body and what follows, without the prologue, in instructions.

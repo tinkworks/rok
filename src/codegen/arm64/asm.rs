@@ -111,7 +111,12 @@ struct Site {
     trap: Trap,
     source: u32,
     of: SymbolId,
+    /// In a group of `end_sites` already.
+    grouped: bool,
 }
+
+/// From how many places of failed checks on `end_sites` sorts them, rather than search; measured in docs/codegen.md.
+const SORT_SITES: usize = 32;
 
 /// How far a conditional branch to a place not yet written is assumed to go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +154,10 @@ pub struct Asm {
     /// `sites` in the order their code is written, and where each kind and definition starts in that.
     order: Vec<u32>,
     groups: Vec<(u32, usize, usize)>,
-    /// Where the name of a definition was last written, for the messages of failed checks.
-    names: HashMap<SymbolId, u32>,
+    /// Where the name of a definition was last written, for the messages of failed checks: searched from the end
+    /// below `SORT_SITES` places, as there are few, and looked up in `named` from there on.
+    names: Vec<(SymbolId, u32)>,
+    named: HashMap<SymbolId, u32>,
     pool: Vec<u8>,
     data: Vec<Data>,
     /// Every return goes here.
@@ -184,7 +191,8 @@ impl Asm {
             sites: Vec::new(),
             order: Vec::new(),
             groups: Vec::new(),
-            names: HashMap::new(),
+            names: Vec::new(),
+            named: HashMap::new(),
             pool: Vec::new(),
             data: Vec::new(),
             exit: Label(0),
@@ -238,6 +246,7 @@ impl Asm {
         self.bound = 0;
         self.sites.clear();
         self.names.clear();
+        self.named.clear();
         self.pool.clear();
         self.data.clear();
         self.exit = self.label();
@@ -636,7 +645,7 @@ impl Asm {
             return s.label;
         }
         let label = self.label();
-        self.sites.push(Site { label, trap, source, of });
+        self.sites.push(Site { label, trap, source, of, grouped: false });
         label
     }
 
@@ -826,9 +835,14 @@ impl Asm {
     /// stands before the first call that needs it: a length in 4 bytes, and the text. The kinds and definitions come
     /// in the order of their first place.
     ///
-    /// The places are sorted into those groups, so the time grows with their number and its logarithm: a search
-    /// for each group's places would grow with its square once many definitions are inlined into one function.
+    /// From `SORT_SITES` places on, they are sorted into those groups, so the time grows with their number and its
+    /// logarithm: a search for each group's places, as `end_few_sites` does, would grow with its square once many
+    /// definitions are inlined into one function.
     fn end_sites(&mut self, store: &Artifacts) {
+        if self.sites.len() < SORT_SITES {
+            self.end_few_sites(store);
+            return;
+        }
         let (mut order, mut groups) = (std::mem::take(&mut self.order), std::mem::take(&mut self.groups));
         let sites = &self.sites;
         order.clear();
@@ -852,18 +866,39 @@ impl Asm {
                 if n == 0 {
                     (shared, call) = self.first_site(store, s);
                 } else {
-                    if n == 1 {
-                        // A stack trace can't tell the places apart that share the call, so it isn't given one of them.
-                        self.marks.push(SourceMark { code: call, source: 0, of: s.of });
-                    }
-                    self.bind(s.label);
-                    self.mark(s.source, s.of);
-                    self.constant(if s.trap == Trap::Message { X3 } else { X1 }, s.source.into());
-                    self.b(shared);
+                    self.other_site(s, shared, call, n == 1);
                 }
             }
         }
         (self.order, self.groups) = (order, groups);
+    }
+
+    /// `end_sites` for a few places: for each kind and definition, its places are searched for among the rest.
+    fn end_few_sites(&mut self, store: &Artifacts) {
+        for i in 0..self.sites.len() {
+            let Some(&first) = self.sites.get(i).filter(|s| !s.grouped) else { continue };
+            let (shared, call) = self.first_site(store, first);
+            let mut alone = true;
+            for k in i + 1..self.sites.len() {
+                let Some(s) = self.sites.get_mut(k).filter(|s| (s.trap, s.of) == (first.trap, first.of)) else { continue };
+                s.grouped = true;
+                let s = *s;
+                self.other_site(s, shared, call, alone);
+                alone = false;
+            }
+        }
+    }
+
+    /// A place after the first of its kind and definition, which goes back to its call.
+    fn other_site(&mut self, s: Site, shared: Label, call: u32, second: bool) {
+        if second {
+            // A stack trace can't tell the places apart that share the call, so it isn't given one of them.
+            self.marks.push(SourceMark { code: call, source: 0, of: s.of });
+        }
+        self.bind(s.label);
+        self.mark(s.source, s.of);
+        self.constant(if s.trap == Trap::Message { X3 } else { X1 }, s.source.into());
+        self.b(shared);
     }
 
     /// The first place of a kind and definition, and the call that the others go back to, which is here already,
@@ -886,7 +921,12 @@ impl Asm {
     /// Where a definition's name is, near enough for `adr`. Writes it here if it isn't yet.
     fn name(&mut self, store: &Artifacts, of: SymbolId) -> u32 {
         let at = self.at();
-        if let Some(&there) = self.names.get(&of).filter(|there| at - **there < 0xf_ff00) {
+        let there = if self.sites.len() < SORT_SITES {
+            self.names.iter().rev().find(|(symbol, _)| *symbol == of).map(|&(_, there)| there)
+        } else {
+            self.named.get(&of).copied()
+        };
+        if let Some(there) = there.filter(|there| at - there < 0xf_ff00) {
             return there;
         }
         // Another store's symbol has no name here, and `push` refuses the function for it.
@@ -895,7 +935,11 @@ impl Asm {
         self.code.extend_from_slice(&u32::try_from(name.len()).unwrap_or(0).to_le_bytes());
         self.code.extend_from_slice(name);
         self.align();
-        self.names.insert(of, at);
+        if self.sites.len() < SORT_SITES {
+            self.names.push((of, at));
+        } else {
+            self.named.insert(of, at);
+        }
         at
     }
 

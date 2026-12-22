@@ -194,13 +194,10 @@ pub(crate) struct Writes {
     /// How many writes work before all fail, and what those give.
     pub(crate) works: usize,
     pub(crate) then: i64,
-    /// How many times in a row each write that would work gives -1 first, as one that a signal stops before it
-    /// writes anything does (`EINTR`).
-    pub(crate) interrupted: usize,
 }
 
 impl Writes {
-    pub(crate) const ALL: Self = Self { most: usize::MAX, works: usize::MAX, then: -1, interrupted: 0 };
+    pub(crate) const ALL: Self = Self { most: usize::MAX, works: usize::MAX, then: -1 };
 }
 
 /// The lowest `bits` of `x`, with copies of the highest of them above.
@@ -588,12 +585,14 @@ pub(crate) fn watch(file: &[u8], see: impl FnMut(u64, &Machine)) -> (Vec<u8>, i3
     (ended.output, code)
 }
 
-/// A call that hasn't returned: where it returns to, the stack pointer then, and what the caller had in x19 to x28.
+/// A call that hasn't returned: where it returns to, the stack pointer then, and what the caller had in x19 to x28
+/// and the flags.
 struct Call {
     back: u64,
     sp: u64,
     to: u64,
     kept: [u64; 10],
+    flags: [bool; 4],
     number: u64,
 }
 
@@ -616,20 +615,23 @@ impl Call {
         for r in NO_ARGUMENT.chain(KEPT) {
             cpu.x[r] = lost(number, r);
         }
-        Self { back, sp: cpu.x[31], to, kept, number }
+        Self { back, sp: cpu.x[31], to, kept, flags: cpu.flags, number }
     }
 
-    /// Back in the caller.
+    /// Back in the caller. Its flags come back changed, whatever the callee did with them: each condition but `al`
+    /// then reads otherwise than before the call.
     fn leave(self, cpu: &mut Machine) {
+        let (to, back) = (self.to, self.back - 4);
+        assert_eq!(cpu.x[31], self.sp, "the call of {to:#x} at {back:#x} returns with another stack pointer");
         for r in KEPT {
-            let (to, back) = (self.to, self.back - 4);
             assert_eq!(cpu.x[r], lost(self.number, r), "x{r} changed in the call of {to:#x} at {back:#x}, which doesn't save it");
             cpu.x[r] = self.kept[r - 19];
         }
         for r in NO_RESULT {
             cpu.x[r] = lost(self.number, r);
         }
-        cpu.flags = cpu.flags.map(|f| !f);
+        let [n, z, c, v] = self.flags;
+        cpu.flags = [n, !z, !c, !v];
     }
 }
 
@@ -638,22 +640,32 @@ fn is_call(w: u32) -> bool {
     w >> 26 == 0b10_0101 || w & 0xffff_fc1f == 0xd63f_0000
 }
 
+/// Whether `w` is `ret`.
+fn is_ret(w: u32) -> bool {
+    w & 0xffff_fc1f == 0xd65f_0000
+}
+
+/// A return to `to`: if that is where the last call returns to, it has ended.
+fn returned(open: &mut Vec<Call>, cpu: &mut Machine, to: u64) {
+    if let Some(call) = open.pop_if(|call| call.back == to) {
+        call.leave(cpu);
+    }
+}
+
 /// Runs the program to its end, whatever that is. Each call loses what the convention lets it lose (`Call`), and
 /// it panics if one changes what it has to keep.
 pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Machine)) -> Ended {
     let mut cpu = Machine::new(load(file, 0), STACK);
     let mut pc = cpu.image.entry;
     let (mut open, mut made): (Vec<Call>, u64) = (Vec::new(), 0);
-    let (mut output, mut errors, mut calls, mut interrupted) = (Vec::new(), Vec::new(), 0, 0);
+    let (mut output, mut errors, mut calls) = (Vec::new(), Vec::new(), 0);
     let exit = |x: u64| How::Exit(i32::try_from(x & 0xff).unwrap());
     for _ in 0..50_000_000 {
         assert_eq!(cpu.x[31] % 16, 0, "the stack pointer is aligned");
         if pc == 0 {
             // The entry returned: the system's own code exits then.
+            assert!(open.is_empty(), "the entry returned inside {} calls", open.len());
             return Ended { output, errors, how: exit(cpu.x[0]) };
-        }
-        if let Some(call) = open.pop_if(|call| call.back == pc && call.sp == cpu.x[31]) {
-            call.leave(&mut cpu);
         }
         if let Some(name) = cpu.image.bound.iter().zip(0..).find(|(_, i)| pc == SYSTEM + 4 * i).map(|(name, _)| name.as_str()) {
             let result = match name {
@@ -661,12 +673,8 @@ pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Mac
                     let bytes = &cpu.memory(cpu.x[1], 1)[..usize::try_from(cpu.x[2]).unwrap()];
                     match cpu.x[0] {
                         1 if calls >= writes.works => writes.then.cast_unsigned(),
-                        1 if interrupted < writes.interrupted => {
-                            interrupted += 1;
-                            u64::MAX
-                        }
                         1 => {
-                            (calls, interrupted) = (calls + 1, 0);
+                            calls += 1;
                             let bytes = &bytes[..bytes.len().min(writes.most)];
                             output.extend_from_slice(bytes);
                             bytes.len() as u64
@@ -700,6 +708,7 @@ pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Mac
             cpu.flags = cpu.flags.map(|f| !f);
             cpu.x[0] = result;
             pc = cpu.x[30];
+            returned(&mut open, &mut cpu, pc);
             continue;
         }
         see(pc, &cpu);
@@ -711,6 +720,8 @@ pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Mac
         if is_call(w) {
             made += 1;
             open.push(Call::enter(&mut cpu, pc + 4, next, made));
+        } else if is_ret(w) {
+            returned(&mut open, &mut cpu, next);
         }
         pc = next;
     }

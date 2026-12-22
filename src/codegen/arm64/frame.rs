@@ -20,7 +20,7 @@ const UNROLLED: u32 = 3;
 pub(super) const LARGEST: u32 = 1 << 30;
 
 /// A place in the frame, reserved until it is released. It belongs to the function it was taken in, and no
-/// other function's `release` takes it.
+/// other function's `release` in the same assembler takes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Slot {
     offset: u32,
