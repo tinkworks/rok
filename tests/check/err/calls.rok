@@ -1,4 +1,4 @@
-fn two(a: i64, b: bool) {}
+fn two(_a: i64, _b: bool) {}
 // --- defined here
 
 fn f(n: i64) {
@@ -10,10 +10,10 @@ fn f(n: i64) {
 //     ^^ R0204 `two` takes 2 arguments, found 0
     print();
 //       ^^ R0204 `print` takes 1 argument, found 0
-    alloc_array(1, 2);
-//             ^^^^^^ R0204 `alloc_array` takes 1 argument, found 2
-    u64();
-//     ^^ R0204 `u64` takes 1 argument, found 0
+    let _ = alloc_array(1, 2);
+//                     ^^^^^^ R0204 `alloc_array` takes 1 argument, found 2
+    let _ = u64();
+//             ^^ R0204 `u64` takes 1 argument, found 0
     n(1);
 //  ^ R0205 only a function can be called, found `i64`
     1(2);
@@ -26,10 +26,10 @@ fn f(n: i64) {
     let h = [two, print];
 //           ^^^ R0206 `two` is a function, and functions aren't values yet: call it, `two(…)`
 //                ^^^^^ R0206 `print` is a function, and functions aren't values yet: call it, `print(…)`
-    i64(true);
-//      ^^^^ R0201 what is converted is an integer, found `bool`
-    u64("a");
-//      ^^^ R0201 what is converted is an integer, found a string literal
-    alloc_array(false);
-//              ^^^^^ R0201 an array's length is an integer, found `bool`
+    let _ = i64(true);
+//              ^^^^ R0201 what is converted is an integer, found `bool`
+    let _ = u64("a");
+//              ^^^ R0201 what is converted is an integer, found a string literal
+    let _ = alloc_array(false);
+//                      ^^^^^ R0201 an array's length is an integer, found `bool`
 }
