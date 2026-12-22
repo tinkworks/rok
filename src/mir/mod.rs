@@ -15,6 +15,7 @@ mod persist;
 mod print;
 #[cfg(test)]
 mod sample;
+mod seen;
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -134,7 +135,7 @@ macro_rules! named {
 named! {
     /// What happens when a result doesn't fit its type. Neither is ever undefined.
     Overflow {
-        /// The program stops there.
+        /// The program stops there, in the interpreter and in dev builds. A release build may wrap (docs/mir.md).
         Stops = "checked",
         /// The bits that fit are kept.
         Wraps = "wrapping",
