@@ -369,7 +369,7 @@ In the one order for this milestone's five designs. A letter is a lane with file
 | B7 | Generics without bounds: arguments from a call, `Param`, moves | `src/check/{signature,infer}.rs`, `checker/calls.rs` | E1, `throws` and `T?` |
 | B9 | Traits and bounds, `Copy`, `Number`; what types can do by themselves; trait bodies, `type Item` | `src/check/traits.rs`, `src/query/names.rs` | B7, C3 |
 | C6 | Instances and shapes | `src/query/{instances,codegen}.rs` | B9, drops |
-| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1, #123 |
+| B10, D7 | Closures that are passed down, fused, with their exits; `for` | `src/check/closure.rs`, `src/borrow`, `src/lower/closure.rs` | B9, H1 |
 | E5, F4 | Closures that aren't fused | `src/mir`, `src/codegen/quick/call.rs` | the exit number leaves x8 |
 | J3 | `Seq`, `Sequence`, then `Iterator`, `Items`, merging | `std/{seq,iter}.rs` | views, H1 |
 
