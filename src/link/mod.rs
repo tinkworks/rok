@@ -42,7 +42,8 @@ pub struct Options<'a> {
 /// What a program takes from the system besides libSystem's functions, and what it asks to be allowed.
 #[derive(Clone, Debug, Default)]
 pub struct System {
-    /// Where its imports come from. A symbol that isn't listed is taken for a function of libSystem.
+    /// What the libraries of its imports have. A symbol of libSystem that isn't listed is taken for a function; one of
+    /// another library has to be listed.
     pub libraries: Libraries,
     pub entitlements: Entitlements,
 }
@@ -158,6 +159,8 @@ pub enum LinkError {
         offset: u32,
         why: &'static str,
     },
+    /// The table doesn't have this import of this library.
+    NotListed(String),
     /// More system libraries than the format can number: 240.
     TooManyLibraries,
     /// More than the format's 32-bit offsets hold.
@@ -177,6 +180,7 @@ impl fmt::Display for LinkError {
             Self::Duplicate(name) => write!(f, "`{name}` is defined twice"),
             Self::Alignment(name) => write!(f, "`{name}` asks for more alignment than a page"),
             Self::Relocation { of, offset, why } => write!(f, "relocation at byte {offset} of `{of}`: {why}"),
+            Self::NotListed(name) => write!(f, "`{name}` is not in the table of libraries"),
             Self::TooManyLibraries => f.write_str("the program uses more than 240 system libraries"),
             Self::TooLarge => f.write_str("the executable is too large"),
             Self::Broken(why) => write!(f, "the linker wrote a file it can't read: {why}"),

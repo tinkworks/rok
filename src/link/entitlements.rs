@@ -19,13 +19,14 @@ pub enum Entitlement {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entitlements(BTreeMap<String, Entitlement>);
 
-/// An entitlement without a name, given twice, or with a control character, which XML can't hold.
+/// An entitlement without a name, given twice, or with a character that XML can't hold. All control characters are
+/// refused, a tab and a new line too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BadEntitlement(pub String);
 
 impl fmt::Display for BadEntitlement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the entitlement {:?} has no name, a control character or two values", self.0)
+        write!(f, "the entitlement {:?} has no name, two values or a character that XML can't hold", self.0)
     }
 }
 
@@ -41,7 +42,7 @@ const ENTITLEMENTS: u8 = 0x70;
 
 impl Entitlements {
     pub fn add(&mut self, name: &str, value: Entitlement) -> Result<(), BadEntitlement> {
-        let plain = |s: &str| !s.contains(char::is_control);
+        let plain = |s: &str| !s.contains(|c: char| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'));
         let fits = match &value {
             Entitlement::Bool(_) | Entitlement::Integer(_) => true,
             Entitlement::Text(s) => plain(s),
@@ -72,6 +73,7 @@ impl Entitlements {
                 Entitlement::Bool(b) => out += &format!("\t<{b}/>\n"),
                 Entitlement::Integer(n) => out += &format!("\t<integer>{n}</integer>\n"),
                 Entitlement::Text(s) => out += &format!("\t<string>{}</string>\n", escaped(s)),
+                Entitlement::List(all) if all.is_empty() => out += "\t<array/>\n",
                 Entitlement::List(all) => {
                     out += "\t<array>\n";
                     for s in all {

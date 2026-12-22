@@ -28,13 +28,16 @@ impl SymbolId {
     }
 }
 
+/// The library that `Origin::System` alone means on macOS.
+pub(crate) const LIB_SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
+
 /// Where a symbol's definition comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     /// An artifact.
     Rok,
-    /// A function or data of a system library: the C library, libSystem on macOS, unless the linker is given
-    /// a table that says otherwise (`link::Libraries`).
+    /// A function or data of a system library: the C library, libSystem on macOS, unless `Artifacts::import` names
+    /// another.
     System,
 }
 
@@ -46,7 +49,8 @@ struct Symbol {
     origin: Origin,
 }
 
-/// A store's names. The names are one array.
+/// A store's names, in one array. An import from another library than libSystem has the library's path after its
+/// name, with a NUL between: the same name in two libraries is two symbols. `split` takes them apart.
 #[derive(Debug, Default)]
 pub(crate) struct Symbols {
     text: Vec<u8>,
@@ -59,6 +63,10 @@ impl Symbols {
         if name.is_empty() || name.contains('\0') {
             return Err(ArtifactError::BadName);
         }
+        self.add(name, origin)
+    }
+
+    fn add(&mut self, name: &str, origin: Origin) -> Result<u32, ArtifactError> {
         let hash = hash_name(name.as_bytes());
         if let Some(i) = self.index.find(hash, |i| self.name(i) == Some(name.as_bytes())) {
             return if self.origin(i) == Some(origin) { Ok(i) } else { Err(ArtifactError::TwoOrigins) };
@@ -89,6 +97,19 @@ impl Symbols {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, Origin)> + '_ {
         self.rows.iter().map(|s| (s.hash, s.origin))
     }
+}
+
+/// `Symbols`' name of a symbol, for an error.
+pub(crate) fn readable(symbol: &[u8]) -> String {
+    let (name, library) = split(symbol);
+    let name = String::from_utf8_lossy(name).into_owned();
+    library.map_or(name.clone(), |library| format!("{name} from {}", String::from_utf8_lossy(library)))
+}
+
+/// A symbol's name in the file, and the path of the library it is from, if `Symbols` holds one.
+pub(crate) fn split(symbol: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut parts = symbol.splitn(2, |b| *b == 0);
+    (parts.next().unwrap_or(symbol), parts.next())
 }
 
 pub(crate) fn hash_name(name: &[u8]) -> u64 {
@@ -489,6 +510,19 @@ impl Artifacts {
         Ok(SymbolId { store: self.number, index: self.symbols.intern(name, origin)? })
     }
 
+    /// The id of what the library at `library`, its install name, calls `name`. An import is this pair: the same name in
+    /// another library is another symbol. From libSystem it is what `intern` gives for `Origin::System`.
+    pub fn import(&mut self, library: &str, name: &str) -> Result<SymbolId, ArtifactError> {
+        if library == LIB_SYSTEM {
+            return self.intern(name, Origin::System);
+        }
+        if [library, name].iter().any(|s| s.is_empty() || s.contains('\0')) {
+            return Err(ArtifactError::BadName);
+        }
+        let index = self.symbols.add(&format!("{name}\0{library}"), Origin::System)?;
+        Ok(SymbolId { store: self.number, index })
+    }
+
     /// Adds constant bytes, such as a string's, and gives their symbol. It is named by their content and
     /// alignment, so equal constants are one, in this store and in the file. Link the id too, wherever it was
     /// made: `link` keeps the first of equal constants.
@@ -515,10 +549,19 @@ impl Artifacts {
         Ok((symbol, id))
     }
 
-    /// A symbol's name, or `"?"` for an id of another store.
+    /// A symbol's name, or `"?"` for an id of another store. An import's is without its library.
     pub fn name(&self, id: SymbolId) -> &str {
-        let name = if id.store == self.number { self.symbols.name(id.index) } else { None };
-        name.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
+        self.key(id).map(|key| split(key).0).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("?")
+    }
+
+    /// The name as `Symbols` holds it.
+    pub(crate) fn key(&self, id: SymbolId) -> Option<&[u8]> {
+        if id.store == self.number { self.symbols.name(id.index) } else { None }
+    }
+
+    /// The name for an error, with an import's library.
+    pub(crate) fn text(&self, id: SymbolId) -> String {
+        readable(self.key(id).unwrap_or(b"?"))
     }
 
     pub(crate) fn origin(&self, id: SymbolId) -> Option<Origin> {
@@ -694,6 +737,21 @@ mod tests {
         assert_eq!(s.intern("f7", Origin::System), Err(ArtifactError::TwoOrigins));
         assert_eq!(s.intern("", Origin::Rok), Err(ArtifactError::BadName));
         assert_eq!(s.intern("a\0b", Origin::Rok), Err(ArtifactError::BadName));
+    }
+
+    #[test]
+    fn an_import_is_a_library_and_a_name() {
+        let mut s = store();
+        let a = s.import("/a", "_f").unwrap();
+        let [again, b, system] = ["/a", "/b", LIB_SYSTEM].map(|library| s.import(library, "_f").unwrap());
+        assert_eq!(a, again);
+        assert!(a != b && b != system && a != system);
+        assert_eq!(s.intern("_f", Origin::System), Ok(system));
+        assert_eq!([a, b, system].map(|id| s.name(id)), ["_f"; 3]);
+        assert_eq!([a, system].map(|id| s.text(id)), ["_f from /a", "_f"]);
+        for (library, name) in [("", "_f"), ("/a", ""), ("/a\0b", "_f"), ("/a", "_f\0/b")] {
+            assert_eq!(s.import(library, name), Err(ArtifactError::BadName));
+        }
     }
 
     #[test]

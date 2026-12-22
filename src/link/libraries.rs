@@ -1,4 +1,4 @@
-//! The table that says which system library or framework a symbol comes from, and what a link takes from it.
+//! The table of what system libraries and frameworks have, and what a link takes from it.
 //! See docs/link.md.
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
@@ -6,10 +6,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::LinkError;
+use crate::artifact::{LIB_SYSTEM, readable, split};
 use crate::target::Version;
 
-/// Every program loads it first, and a function that the table doesn't have comes from it.
-const LIB_SYSTEM: &str = "/usr/lib/libSystem.B.dylib";
 /// The loader reads a library's number from one byte, and gives those above another meaning.
 const MOST: usize = 240;
 
@@ -21,7 +20,8 @@ pub struct Library<'a> {
     /// Its install name: `/System/Library/Frameworks/Metal.framework/Versions/A/Metal`. The file needn't exist
     /// where the program is linked, and on macOS it doesn't: the system keeps its libraries in one cache.
     pub path: &'a str,
-    /// The oldest version of the library that will do, and the one the program was made for: both from the SDK.
+    /// The oldest version of the library that will do, and the one the program was made for. 1.0.0 does for both when
+    /// they aren't known: macOS 26 starts a program whatever they say, but a library may look at the second.
     pub compatibility: Version,
     pub current: Version,
 }
@@ -49,42 +49,45 @@ struct Known {
     path: String,
     compatibility: Version,
     current: Version,
+    imports: HashMap<Vec<u8>, Row>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
-    library: usize,
     kind: ImportKind,
     since: Version,
 }
 
-/// Which library each symbol comes from. It may list far more than a program uses: a link looks up only the
-/// imports in use, and only they and their libraries reach the file.
+/// What each library has. It may list far more than a program uses, a name in several libraries included: a link
+/// looks up only the imports in use, each a library and a name, and only they and their libraries reach the file.
 #[derive(Clone, Debug)]
 pub struct Libraries {
     /// libSystem first.
     known: Vec<Known>,
-    symbols: HashMap<Vec<u8>, Row>,
+    /// Each library's place in `known`.
+    by_path: HashMap<String, usize>,
 }
 
 impl Default for Libraries {
     /// libSystem's functions, and nothing else.
     fn default() -> Self {
-        Self { known: vec![Known { path: LIB_SYSTEM.to_string(), compatibility: ONE, current: ONE }], symbols: HashMap::new() }
+        let system = Known { path: LIB_SYSTEM.to_string(), compatibility: ONE, current: ONE, imports: HashMap::new() };
+        Self { known: vec![system], by_path: HashMap::from([(LIB_SYSTEM.to_string(), 0)]) }
     }
 }
 
 impl Libraries {
-    /// Adds symbols of a library, all of them or none. More of the same library may follow. libSystem can be
-    /// listed, for its data and for symbols that came later. Its versions are always written as 1.0.0.
+    /// Adds symbols of a library, all of them or none. More of the same library may follow, and a symbol may be listed
+    /// again in the same way, as when two files declare it. libSystem can be listed, for its data and for symbols that came
+    /// later. Its versions are always written as 1.0.0.
     pub fn add(&mut self, library: &Library<'_>, imports: &[Import<'_>]) -> Result<(), LibraryError> {
         let Library { path, compatibility, current } = *library;
         if !path.starts_with('/') || path.contains('\0') || path.len() > 1023 {
             return Err(LibraryError::BadPath(path.to_string()));
         }
-        let known = self.known.iter().position(|known| known.path == path);
-        let versions = known.and_then(|i| self.known.get(i)).map(|known| (known.compatibility, known.current));
-        if path != LIB_SYSTEM && versions.is_some_and(|versions| versions != (compatibility, current)) {
+        let place = self.by_path.get(path).copied();
+        let known = place.and_then(|i| self.known.get_mut(i));
+        if path != LIB_SYSTEM && known.as_ref().is_some_and(|k| (k.compatibility, k.current) != (compatibility, current)) {
             return Err(LibraryError::OtherVersion(path.to_string()));
         }
         let mut new = HashMap::with_capacity(imports.len());
@@ -93,16 +96,29 @@ impl Libraries {
             if name.is_empty() || name.contains(&0) {
                 return Err(LibraryError::BadName);
             }
-            let row = Row { library: known.unwrap_or(self.known.len()), kind: import.kind, since: import.since };
-            if self.symbols.contains_key(name) || new.insert(name.to_vec(), row).is_some() {
-                return Err(LibraryError::Twice(import.name.to_string()));
+            let row = Row { kind: import.kind, since: import.since };
+            let listed = known.as_ref().and_then(|known| known.imports.get(name)).copied();
+            if listed.or(new.insert(name.to_vec(), row)).is_some_and(|listed| listed != row) {
+                return Err(LibraryError::Differs(import.name.to_string()));
             }
         }
-        if known.is_none() {
-            self.known.push(Known { path: path.to_string(), compatibility, current });
+        if let Some(known) = known {
+            known.imports.extend(new);
+        } else {
+            self.by_path.insert(path.to_string(), self.known.len());
+            self.known.push(Known { path: path.to_string(), compatibility, current, imports: new });
         }
-        self.symbols.extend(new);
         Ok(())
+    }
+
+    /// The library's place in `known`, and what it says of a symbol as a store names it. A name without a library is
+    /// libSystem's, and a function if that isn't listed.
+    fn find(&self, symbol: &[u8], min_os: Version) -> Option<(usize, Row)> {
+        let (name, path) = split(symbol);
+        let place = path.map_or(Some(0), |path| self.by_path.get(std::str::from_utf8(path).ok()?).copied())?;
+        let row = self.known.get(place)?.imports.get(name).copied();
+        let function = Row { kind: ImportKind::Function, since: min_os };
+        Some((place, row.or(path.is_none().then_some(function))?))
     }
 }
 
@@ -114,8 +130,8 @@ pub enum LibraryError {
     /// The library is listed with other versions.
     OtherVersion(String),
     BadName,
-    /// The symbol is listed already, from this library or another.
-    Twice(String),
+    /// The library's symbol is listed already, as of another kind or system version.
+    Differs(String),
 }
 
 impl fmt::Display for LibraryError {
@@ -124,7 +140,7 @@ impl fmt::Display for LibraryError {
             Self::BadPath(path) => write!(f, "`{path}` is not a library's absolute path"),
             Self::OtherVersion(path) => write!(f, "`{path}` is listed with two versions"),
             Self::BadName => f.write_str("an import's name is empty or holds a NUL"),
-            Self::Twice(name) => write!(f, "`{name}` is imported twice"),
+            Self::Differs(name) => write!(f, "`{name}` is listed twice for one library, and not the same way"),
         }
     }
 }
@@ -144,6 +160,7 @@ pub(super) struct Loaded<'a> {
 pub(super) struct Used<'a> {
     /// As `Stores` numbers it.
     pub(super) symbol: u32,
+    /// Without its library.
     pub(super) name: &'a [u8],
     /// Its library's number in the file, from 1.
     pub(super) library: u8,
@@ -163,20 +180,20 @@ pub(super) struct Uses<'a> {
 }
 
 impl<'a> Uses<'a> {
-    /// Looks up the symbols a program for `min_os` and later uses.
+    /// Looks up the symbols a program for `min_os` and later uses, named as in their stores.
     pub(super) fn new(table: &'a Libraries, symbols: Vec<(u32, &'a [u8])>, min_os: Version) -> Result<Self, LinkError> {
         // For each library of the table: a strong symbol of it is used, or only weak ones, or none.
         let mut strong: Vec<Option<bool>> = vec![None; table.known.len()];
         if let Some(system) = strong.first_mut() {
             *system = Some(true);
         }
-        let default = Row { library: 0, kind: ImportKind::Function, since: min_os };
-        let rows: Vec<_> =
-            symbols.into_iter().map(|(symbol, name)| (symbol, name, table.symbols.get(name).copied().unwrap_or(default))).collect();
-        for (_, _, row) in &rows {
-            if let Some(strong) = strong.get_mut(row.library) {
+        let mut rows = Vec::with_capacity(symbols.len());
+        for (symbol, key) in symbols {
+            let (library, row) = table.find(key, min_os).ok_or_else(|| LinkError::NotListed(readable(key)))?;
+            if let Some(strong) = strong.get_mut(library) {
                 *strong = Some(strong.unwrap_or(false) || row.since <= min_os);
             }
+            rows.push((symbol, split(key).0, library, row));
         }
         let mut loaded: Vec<_> = table.known.iter().zip(strong).enumerate().filter_map(|(i, (k, s))| Some((i, k, s?))).collect();
         loaded.sort_unstable_by_key(|(i, known, _)| (*i != 0, known.path.as_str()));
@@ -192,10 +209,10 @@ impl<'a> Uses<'a> {
 
         let used = |kind| {
             let numbers = &numbers;
-            rows.iter().filter(move |(_, _, row)| row.kind == kind).map(move |(symbol, name, row)| Used {
+            rows.iter().filter(move |(.., row)| row.kind == kind).map(move |(symbol, name, library, row)| Used {
                 symbol: *symbol,
                 name,
-                library: numbers.get(row.library).copied().unwrap_or(0),
+                library: numbers.get(*library).copied().unwrap_or(0),
                 weak: row.since > min_os,
             })
         };

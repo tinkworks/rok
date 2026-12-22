@@ -2,6 +2,7 @@
 //! Every part of the file is at the same offset in memory from the image's start, so one offset names both.
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use super::bytes::{array, le32, le64, put, round_up, slice, slice_mut, within};
 use super::libraries::{Loaded, Used, Uses};
 use super::stores::Stores;
 use super::{LinkError, Malformed, Options, System, Times, sign};
-use crate::artifact::{ArtifactId, ArtifactKind, Artifacts, NameIndex, Origin, SymbolId, hash_name};
+use crate::artifact::{ArtifactId, ArtifactKind, Artifacts, LIB_SYSTEM, NameIndex, Origin, SymbolId, hash_name};
 use crate::target::{Arch, Environment, ObjectFormat, Os, Target, Version};
 
 /// Where the image is loaded, before the system slides it.
@@ -441,8 +442,12 @@ impl<'a> Placed<'a> {
     fn rest(&mut self, cursor: &mut Cursor, identifier: &str, blobs: &[Vec<u8>]) -> Option<()> {
         // The empty name first.
         self.names.push(0);
-        for symbol in self.parts.iter().map(|part| part.symbol).chain(self.uses.imports.iter().map(|import| import.symbol)) {
-            self.names.extend_from_slice(self.stores.name(symbol)?);
+        for part in &self.parts {
+            self.names.extend_from_slice(self.stores.name(part.symbol)?);
+            self.names.push(0);
+        }
+        for import in &self.uses.imports {
+            self.names.extend_from_slice(import.name);
             self.names.push(0);
         }
         let p = &mut self.plan;
@@ -559,7 +564,7 @@ pub(super) fn explain(e: Failed, store: &Artifacts, of: String) -> LinkError {
         Failed::Undefined(offset, id) if store.origin(id) == Some(Origin::System) => {
             LinkError::Relocation { of, offset, why: "imported data is reached only through its pointer" }
         }
-        Failed::Undefined(_, id) => LinkError::Undefined(store.name(id).to_string()),
+        Failed::Undefined(_, id) => LinkError::Undefined(store.text(id)),
         Failed::At(offset, Refused::Far(why) | Refused::Wrong(why)) => LinkError::Relocation { of, offset, why },
     }
 }
@@ -598,9 +603,9 @@ fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
     };
     // Where the next symbol's name is among the names, which are in the same order.
     let mut name = 1u32;
-    let mut next = |id| {
+    let mut next = |text: &[u8]| {
         let at = name;
-        name = at.checked_add(u32::try_from(stores.name(id)?.len()).ok()?)?.checked_add(1)?;
+        name = at.checked_add(u32::try_from(text.len()).ok()?)?.checked_add(1)?;
         Some(at)
     };
     for Part { symbol: id, kind, place, .. } in &placed.parts {
@@ -608,11 +613,11 @@ fn tables(out: &mut [u8], placed: &Placed<'_>) -> Option<()> {
             table.extend_from_slice(&word.to_le_bytes());
         }
         let section = if *kind == ArtifactKind::Code { TEXT_SECTION } else { CONST_SECTION };
-        symbol(next(*id)?, LOCAL, section, 0, address(place.start));
+        symbol(next(stores.name(*id)?)?, LOCAL, section, 0, address(place.start));
     }
     for import in &placed.uses.imports {
         let description = (u16::from(import.library) << 8) | if import.weak { WEAK } else { 0 };
-        symbol(next(import.symbol)?, UNDEFINED, 0, description, 0);
+        symbol(next(import.name)?, UNDEFINED, 0, description, 0);
     }
     put(out, p.table.start, &table)?;
     put(out, p.symtab.start, &nlist)?;
@@ -649,6 +654,8 @@ pub(super) struct Map {
     pub(super) free: u32,
     symtab: u32,
     strtab: Range<u32>,
+    /// The libraries' paths, in the order of their numbers.
+    libraries: Vec<Range<u32>>,
     pub(super) signature: sign::Layout,
 }
 
@@ -670,6 +677,7 @@ struct Found {
     uuid: Option<u32>,
     version: Option<[u32; 4]>,
     signature: Option<[u32; 2]>,
+    libraries: Vec<Range<u32>>,
 }
 
 fn words<const N: usize>(b: &[u8], at: u32) -> Option<[u32; N]> {
@@ -678,6 +686,14 @@ fn words<const N: usize>(b: &[u8], at: u32) -> Option<[u32; N]> {
         *w = le32(b, i.checked_mul(4)?.checked_add(at)?)?;
     }
     Some(out)
+}
+
+/// Where the path is in the file that a command at `at` to load a library names.
+fn path(command: &[u8], at: u32) -> Option<Range<u32>> {
+    let start = le32(command, 8)?;
+    let size = command.get(start as usize..)?.iter().position(|b| *b == 0)?;
+    let start = at.checked_add(start)?;
+    Some(start..start.checked_add(u32::try_from(size).ok()?)?)
 }
 
 impl Found {
@@ -698,6 +714,7 @@ impl Found {
                 LC_SYMTAB => found.symtab = Some(words(body, 8).ok_or(SHORT)?),
                 LC_UUID if size == 24 => found.uuid = at.checked_add(8),
                 LC_BUILD_VERSION => found.version = Some(words(body, 8).ok_or(SHORT)?),
+                LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB => found.libraries.push(path(body, at).ok_or(SHORT)?),
                 LC_CODE_SIGNATURE => found.signature = Some(words(body, 8).ok_or(SHORT)?),
                 _ => {}
             }
@@ -766,7 +783,9 @@ impl Map {
             return Err(odd);
         }
         let (table, got) = (table.start, got.start);
-        let map = Self { text, stubs, constants, got, table, defined, imports, functions, spare, free, symtab, strtab, signature };
+        let libraries = f.libraries;
+        let map =
+            Self { text, stubs, constants, got, table, defined, imports, functions, spare, free, symtab, strtab, libraries, signature };
         map.check_entries(b).ok_or(Malformed("`__rok_link` and the symbols don't agree"))?;
         Ok(map)
     }
@@ -852,19 +871,32 @@ impl Map {
         if i < self.defined { Origin::Rok } else { Origin::System }
     }
 
-    pub(super) fn name<'b>(&self, b: &'b [u8], i: u32) -> Option<&'b [u8]> {
+    fn name<'b>(&self, b: &'b [u8], i: u32) -> Option<&'b [u8]> {
         let start = self.strtab.start.checked_add(le32(b, self.nlist(i)?)?)?;
         let rest = b.get(start as usize..self.strtab.end as usize)?;
         rest.get(..rest.iter().position(|c| *c == 0)?)
     }
 
+    /// The name of symbol `i` as a store holds it: with its library, if that isn't libSystem.
+    pub(super) fn key<'b>(&self, b: &'b [u8], i: u32) -> Option<Cow<'b, [u8]>> {
+        let name = self.name(b, i)?;
+        if i < self.defined {
+            return Some(name.into());
+        }
+        // From 1, in the symbol's last byte before its address.
+        let [.., number] = array::<4>(b, self.nlist(i)?.checked_add(4)?)?;
+        let at = self.libraries.get(usize::from(number).checked_sub(1)?)?;
+        let library = slice(b, at.start, len(at))?;
+        Some(if library == LIB_SYSTEM.as_bytes() { name.into() } else { [name, &[0], library].concat().into() })
+    }
+
     pub(super) fn names(&self, b: &[u8]) -> Result<NameIndex, Malformed> {
         let mut index = NameIndex::default();
         for i in 0..self.defined.saturating_add(self.imports) {
-            let name = self.name(b, i).ok_or(Malformed("a symbol's name lies outside the names"))?;
-            let hash = hash_name(name);
+            let name = self.key(b, i).ok_or(Malformed("a symbol's name or library is outside its table"))?;
+            let hash = hash_name(&name);
             // Also what keeps this linear, whatever the file says.
-            if index.find(hash, |other| self.name(b, other) == Some(name)).is_some() {
+            if index.find(hash, |other| self.key(b, other).as_ref() == Some(&name)).is_some() {
                 return Err(Malformed("two symbols have one name"));
             }
             index.insert(hash, i);

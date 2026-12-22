@@ -1,7 +1,7 @@
 //! Imports from any system library: functions and data, strong and weak.
 
 use rok::artifact::{Artifact, ArtifactId, Artifacts, Origin, Reloc, RelocKind, SymbolId};
-use rok::link::{Image, Import, ImportKind, Libraries, Library, LibraryError, LinkError, Options, PatchError, Relink, System, write};
+use rok::link::{Image, Import, ImportKind, Libraries, Library, LibraryError, LinkError, PatchError, Relink, System, write};
 use rok::target::Version;
 use std::path::Path;
 use std::process::Command;
@@ -9,7 +9,8 @@ use std::process::Command;
 use crate::program::{Code, MAIN, Program, Rng, movz, rok};
 use crate::{BL, BODY, NOP, PINNED, TARGET, check, emulator, folder, framed, macho, options, patch, plain, run_signed, sha256, small};
 
-const CORE_FOUNDATION: &str = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+pub(crate) const CORE_FOUNDATION: &str = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+pub(crate) const SECURITY: &str = "/System/Library/Frameworks/Security.framework/Versions/A/Security";
 const METAL: &str = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal";
 /// No system has it.
 const MISSING: &str = "/System/Library/Frameworks/RokMissing.framework/Versions/A/RokMissing";
@@ -21,6 +22,7 @@ const fn version(major: u16, minor: u8, patch: u8) -> Version {
 
 /// Older than any target, and later than any system.
 const ALWAYS: Version = version(10, 0, 0);
+const OLDEST: Version = TARGET.min_os;
 const LATER: Version = version(999, 0, 0);
 
 pub(crate) fn library(path: &str) -> Library<'_> {
@@ -44,7 +46,18 @@ fn weak(import: Import<'_>) -> Import<'_> {
     Import { since: LATER, ..import }
 }
 
-/// What the test programs use, and more. `_missing` is for none of them.
+/// The library of each name the programs use, unless it is libSystem.
+fn library_of(name: &str) -> &'static str {
+    match name {
+        "_MTLCreateSystemDefaultDevice" | "_MTLCopyAllDevices" | "_missing_metal" => METAL,
+        "_missing_library" | "_missing_variable" => MISSING,
+        "_SecTaskCreateFromSelf" | "_SecTaskCopyValueForEntitlement" => SECURITY,
+        name if name.starts_with("_CF") || name.starts_with("_kCF") => CORE_FOUNDATION,
+        _ => LIB_SYSTEM,
+    }
+}
+
+/// What the test programs use, and more.
 fn table() -> [(&'static str, Vec<Import<'static>>); 4] {
     [
         (METAL, vec![function("_MTLCreateSystemDefaultDevice"), function("_MTLCopyAllDevices")]),
@@ -63,7 +76,7 @@ pub(crate) fn system(table: &[(&str, Vec<Import<'_>>)]) -> System {
 }
 
 pub(crate) fn import(to: &mut Artifacts, name: &str) -> SymbolId {
-    to.intern(name, Origin::System).unwrap()
+    to.import(library_of(name), name).unwrap()
 }
 
 /// Loads an import's address into x0.
@@ -226,9 +239,9 @@ fn a_missing_library_or_symbol_stops_the_program_by_name_on_macos() {
     assert!(said.contains("Library not loaded") && said.contains(MISSING), "{said}");
     let said = run("_missing_metal");
     assert!(said.contains("Symbol not found: _missing_metal") && said.contains(METAL), "{said}");
-    // A name the table doesn't have is looked for in libSystem.
-    let said = run("_MTLCreateSystemDefaultDevice");
-    assert!(said.contains("Symbol not found: _MTLCreateSystemDefaultDevice") && said.contains(LIB_SYSTEM), "{said}");
+    // A name without a library is looked for in libSystem.
+    let said = run("_missing_system");
+    assert!(said.contains("Symbol not found: _missing_system") && said.contains(LIB_SYSTEM), "{said}");
 }
 
 #[test]
@@ -276,8 +289,13 @@ fn a_patch_uses_the_imports_of_the_file_and_a_new_one_needs_a_link() {
     };
     let new = |name: &str| PatchError::Relink(Relink::NewSymbol(name.to_string()));
     // Listed in the table, but not in use.
-    assert_eq!(refuse(&|to, c| c.call(import(to, "_MTLCopyAllDevices"))), new("_MTLCopyAllDevices"));
-    assert_eq!(refuse(&has("_kCFBooleanFalse")), new("_kCFBooleanFalse"));
+    assert_eq!(refuse(&|to, c| c.call(import(to, "_MTLCopyAllDevices"))), new(&format!("_MTLCopyAllDevices from {METAL}")));
+    assert_eq!(refuse(&has("_kCFBooleanFalse")), new(&format!("_kCFBooleanFalse from {CORE_FOUNDATION}")));
+    // A name the file has, from another library.
+    let other = |to: &mut Artifacts, c: &mut Code| address(c, to.import(METAL, "_kCFBooleanTrue").unwrap());
+    assert_eq!(refuse(&other), new(&format!("_kCFBooleanTrue from {METAL}")));
+    let system = |to: &mut Artifacts, c: &mut Code| address(c, to.intern("_kCFBooleanTrue", Origin::System).unwrap());
+    assert_eq!(refuse(&system), new("_kCFBooleanTrue"));
     let wrong = |e| matches!(e, PatchError::Link(LinkError::Relocation { .. }));
     assert!(wrong(refuse(&|to, c| c.call(import(to, "_kCFBooleanTrue")))), "a call of data");
     assert!(wrong(refuse(&|to, c| address(c, rok(to, MAIN)))), "a pointer to a function of rok's");
@@ -338,8 +356,8 @@ fn many(libraries: usize, imports: usize) -> Result<Image, LinkError> {
     }
     let (mut all, entry) = small().build();
     let mut c = Code::new();
-    for name in &names {
-        address(&mut c, import(&mut all, name));
+    for (i, name) in names.iter().enumerate() {
+        address(&mut c, all.import(&paths[i % libraries], name).unwrap());
     }
     let user = rok(&mut all, "user");
     c.push(&mut all, user);
@@ -396,15 +414,70 @@ fn a_wrong_use_of_an_import_is_an_error() {
         assert!(matches!(e, LinkError::Relocation { offset: BODY, .. }), "{e}");
     }
 
-    // A name that is data of the system's in one store and rok's in another.
-    let (mut a, mut b) = (Artifacts::new(TARGET), Artifacts::new(TARGET));
-    let main = digit(&mut a, MAIN, core_foundation);
-    let own = rok(&mut b, "_kCFBooleanTrue");
-    let ids = [main, b.push(plain(own, &framed(&[]))).unwrap()];
-    let options = Options { ..options(rok(&mut a, MAIN)) };
-    for stores in [[&a, &b], [&b, &a]] {
-        let e = Image::link_with(&stores, &ids, &options, &system).map(|_| ()).unwrap_err();
-        assert_eq!(e, LinkError::Duplicate("_kCFBooleanTrue".to_string()));
+    // An import that its library isn't listed with, or of a library that isn't listed.
+    for (path, name) in [(METAL, "_kCFBooleanTrue"), ("/usr/lib/other.dylib", "_kCFBooleanTrue"), (CORE_FOUNDATION, "_CFBooleanGetvalue")] {
+        let e = link(&system, |all| {
+            digit(all, MAIN, |to, c| address(c, to.import(path, name).unwrap()));
+        });
+        assert_eq!(e.map(|_| ()).unwrap_err(), LinkError::NotListed(format!("{name} from {path}")));
+    }
+}
+
+#[test]
+fn one_name_of_several_libraries_is_an_import_of_each() {
+    // Three libraries and rok itself have the name, of two kinds; the program uses it from two and its own.
+    let name = "_missing_shared";
+    let paths = ["/usr/lib/a.dylib", "/usr/lib/b.dylib", "/usr/lib/c.dylib"];
+    let mut libraries = Libraries::default();
+    libraries.add(&library(paths[0]), &[weak(function(name))]).unwrap();
+    libraries.add(&library(paths[1]), &[weak(data(name))]).unwrap();
+    libraries.add(&library(paths[2]), &[function(name)]).unwrap();
+    let system = System { libraries, ..System::default() };
+    let image = link(&system, |all| {
+        digit(all, MAIN, |to, c| {
+            for path in [paths[1], paths[0], paths[1]] {
+                address(c, to.import(path, name).unwrap());
+            }
+            c.call(rok(to, name));
+            c.word(movz(0, 4));
+        });
+        let own = rok(all, name);
+        all.push(plain(own, &framed(&[]))).unwrap();
+    });
+    let mut image = image.unwrap();
+    assert_eq!(emulator::run(image.bytes()), (b"4".to_vec(), 0));
+    let imports = |image: &Image| {
+        let tables = macho::tables(image.bytes());
+        let row = |i: &macho::Import| (i.name.clone(), tables.libraries[i.library - 1].path.clone());
+        tables.imports.iter().map(row).filter(|(n, _)| n == name).map(|(_, path)| path).collect::<Vec<_>>()
+    };
+    assert_eq!(imports(&image), paths[..2]);
+
+    // A patch tells them apart too: a stub is only there for the first, which is the function.
+    let mut patched = |path: &str| {
+        patch(&mut image, |a| {
+            digit(a, MAIN, |to, c| {
+                c.word(0x1400_0002); // b .+8: over the call
+                c.call(to.import(path, name).unwrap());
+                c.word(movz(0, 5));
+            })
+        })
+    };
+    patched(paths[0]).unwrap();
+    let e = patched(paths[1]).unwrap_err();
+    assert!(matches!(e, PatchError::Link(LinkError::Relocation { .. })), "{e}");
+    assert_eq!(patched(paths[2]).unwrap_err(), PatchError::Relink(Relink::NewSymbol(format!("{name} from {}", paths[2]))));
+    assert_eq!(emulator::run(image.bytes()), (b"5".to_vec(), 0));
+}
+
+#[test]
+fn a_symbol_as_old_as_the_oldest_system_is_strong_and_a_later_one_weak() {
+    let after = Version { patch: OLDEST.patch + 1, ..OLDEST };
+    for (since, expected) in [(ALWAYS, false), (OLDEST, false), (after, true)] {
+        let system = system(&[(METAL, vec![Import { since, ..function("_MTLCreateSystemDefaultDevice") }])]);
+        let tables = macho::tables(printing(&system, metal).bytes());
+        let import = tables.imports.iter().find(|i| i.library == 2).unwrap();
+        assert_eq!((import.weak, tables.libraries[1].weak), (expected, expected), "{since:?}");
     }
 }
 
@@ -413,10 +486,13 @@ fn a_table_with_a_wrong_line_is_refused_and_unchanged() {
     let mut libraries = Libraries::default();
     let metal = library(METAL);
     libraries.add(&metal, &[function("_a")]).unwrap();
-    let twice = |name: &str| Err(LibraryError::Twice(name.to_string()));
-    assert_eq!(libraries.add(&metal, &[function("_b"), data("_a")]), twice("_a"));
-    assert_eq!(libraries.add(&library(CORE_FOUNDATION), &[function("_a")]), twice("_a"));
-    assert_eq!(libraries.add(&metal, &[function("_b"), function("_b")]), twice("_b"));
+    let differs = |name: &str| Err(LibraryError::Differs(name.to_string()));
+    assert_eq!(libraries.add(&metal, &[function("_b"), data("_a")]), differs("_a"));
+    assert_eq!(libraries.add(&metal, &[weak(function("_a"))]), differs("_a"));
+    assert_eq!(libraries.add(&metal, &[function("_b"), data("_b")]), differs("_b"));
+    // The same line again, as from two files, and another library with the name are right.
+    libraries.add(&metal, &[function("_a"), function("_a")]).unwrap();
+    libraries.add(&library(CORE_FOUNDATION), &[data("_a")]).unwrap();
     for name in ["", "a\0b"] {
         assert_eq!(libraries.add(&metal, &[function("_b"), function(name)]), Err(LibraryError::BadName));
     }
@@ -426,7 +502,7 @@ fn a_table_with_a_wrong_line_is_refused_and_unchanged() {
     let newer = Library { current: LATER, ..metal };
     assert_eq!(libraries.add(&newer, &[function("_b")]), Err(LibraryError::OtherVersion(METAL.to_string())));
     // None of them left `_b` behind.
-    libraries.add(&metal, &[function("_b")]).unwrap();
+    libraries.add(&metal, &[data("_b")]).unwrap();
 }
 
 #[test]
@@ -447,7 +523,7 @@ fn a_damaged_file_with_imports_is_an_error_and_never_a_panic() {
 }
 
 #[test]
-fn a_name_the_table_does_not_have_is_a_function_of_libsystem() {
+fn a_name_without_a_library_is_a_function_of_libsystem() {
     let (all, entry) = Program::print("hello");
     let ids: Vec<ArtifactId> = all.ids().collect();
     let (image, _) = Image::link_with(&[&all], &ids, &options(entry), &system(&table()[..2])).unwrap();

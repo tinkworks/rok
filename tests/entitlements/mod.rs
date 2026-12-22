@@ -7,15 +7,12 @@ use rok::artifact::{Artifacts, RelocKind};
 use rok::link::{BadEntitlement, Entitlement, Entitlements, Image, System, write};
 use sha2::{Digest as _, Sha256};
 
-use crate::imports::{IS_ANY, digit, function, import, printing, system};
+use crate::imports::{CORE_FOUNDATION, IS_ANY, SECURITY, digit, function, import, printing, system};
 use crate::program::{Code, MAIN, movz};
 use crate::{TARGET, emulator, folder, macho, patch, run_signed};
 
 /// Lets a program make memory executable, and an ad-hoc signature may carry it. The test's program doesn't do it.
 const ALLOW_JIT: &str = "com.apple.security.cs.allow-jit";
-
-const CORE_FOUNDATION: &str = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
-const SECURITY: &str = "/System/Library/Frameworks/Security.framework/Versions/A/Security";
 
 /// Every kind of value, in names that macOS doesn't know and so won't run, whoever signed them ad hoc; and the lengths where DER writes a length or a number another way.
 fn every_kind() -> Entitlements {
@@ -82,10 +79,10 @@ fn entitled(entitlements: Entitlements) -> Image {
     printing(&system, |_, c| c.word(movz(0, 7)))
 }
 
-/// SHA-256 of the blobs that `codesign` of macOS 26.6.2 made of `every_kind`'s XML: the XML and the DER one.
+/// SHA-256 of the blobs that `codesign` of macOS 26.6.2 made of `every_kind`, as `plutil` writes it: the XML and the DER one.
 /// `codesign_writes_the_same_blobs_and_slots_on_macos` says that it still does.
 const CODESIGN: [&str; 2] = [
-    "251c949f997bcbabee2b6d1ebdeba052c4d29b7a715a6ea813ed67648aba35fa",
+    "46b7e4c85aee2b920462859ec5680d4d806c43456fc3baddc1163d80f403692b",
     "06da78c2d1127fd0e0ac1a766f5fc4b28977e847b3d77a4bed7edd9efa04d065",
 ];
 
@@ -115,6 +112,12 @@ fn codesign_writes_the_same_blobs_and_slots_on_macos() {
         let image = entitled(entitlements.clone());
         write(&path, &image).unwrap();
         fs::write(&plist, entitlements.xml()).unwrap();
+        // `codesign` copies the XML it is given, so give it the system's own: through the binary form, which
+        // keeps the values and nothing of how we wrote them.
+        for form in ["binary1", "xml1"] {
+            let out = Command::new("plutil").args(["-convert", form]).arg(&plist).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        }
         // `-` is an ad-hoc signature: no identity and no keychain.
         let sign = ["--force", "--sign", "-", "--identifier", "test", "--pagesize", "4096", "--entitlements"];
         let out = Command::new("codesign").args(sign).args([&plist, &path]).output().unwrap();
@@ -174,6 +177,8 @@ fn an_entitlement_that_xml_cannot_hold_or_that_comes_twice_is_refused() {
         ("", Entitlement::Bool(true)),
         ("a\0", Entitlement::Bool(true)),
         ("a", text("\u{1b}")),
+        ("a", text("\u{fffe}")),
+        ("a\u{ffff}", Entitlement::Bool(true)),
         ("a", Entitlement::List(vec!["b".to_string(), "\n".to_string()])),
         (ALLOW_JIT, Entitlement::Bool(false)),
     ] {
