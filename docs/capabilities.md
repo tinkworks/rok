@@ -243,7 +243,8 @@ no way to the system and gets none.
 `Duration` is nanoseconds in an `i64`, up to 292 years: `Duration.seconds(2)`. Dates as text and time zones are not here.
 
 **`IoError` is an enum.** `NotFound`, `Denied`, `Exists`, `WrongKind` (a folder where a file was wanted, or the reverse), `NotEmpty`, `NoSpace`,
-`NotText` and `BadPath` have one part, `path: Box<String>`, so the message can be "`in/a.txt`: no such file"; Rust's leaves it out. `Other` has a `code: i32`
+`NotText` and `BadPath` have one part, `path: Box<String>`, so the message names the file; Rust's leaves it out. It has no `Show` of its own: it
+prints as the code that makes it, `IoError.NotFound(path: "in/a.txt")`, in `f"{e}"` as when it leaves `main` (cases.md, rule 24). `Other` has a `code: i32`
 too, and `Cancelled` has no part. With the `Box` it stays at 16 bytes, which is what fits in registers (#104). It is made only when something fails. A new
 case would break each `when` without an `else`, so the list is meant to be complete, and `Other` takes what the system adds.
 
@@ -294,10 +295,12 @@ whatever waits already has the capability it waits by and can fail with `Cancell
   trait's method, how every `impl` is. So the signature of a method in an `impl` reads the trait's.
 - **Borrow checking.** The hidden record is a `&` that every call with a list reads. `with` begins a variable that ends with its block.
 - **MIR: no new operation.** The record is an ordinary last parameter, `&Needs`, a struct that the compiler defines. A call passes it on, or a
-  local of zeros (rule 17).
+  local of zeros (rule 17), which nothing reads, `Log`'s word included.
   `with` is `live`, `copy`, a store and `ref`. `print` becomes a call that takes the record.
-- **Layout.** `Needs` is 8 words, 64 bytes: one for each capability with a value. 0 is the system's own; anything else is the address of a value
-  whose first word says which kind it is. The system's record is 64 zeros in the constant data. The layout is internal to one version of rok.
+- **Layout.** `Needs` is 8 words, 64 bytes, for `Out`, `In`, `Fs`, `Env`, `Clock`, `Random`, `Gpu` and `Log`. `Net`, `Tasks` and `Run` add theirs when they come, and
+  `Native` has no value to pass. 0 is the system's own; anything else is the address of a value whose first word says which kind it is. **`Log` is the exception:** its
+  word is always an address, in the system's record too, where the level is read (secrets.md, #146). So the system's record is 64 zeros in the constant data in a
+  program that never logs; in one that does it lies in the data, and the start function writes that address before `main`. The layout is internal to one version of rok.
 - **Code generation.** Nothing is new for `quick`. **The library compares and branches; it never calls through a table:** the kinds are known
   (the system's, a folder, read-only, and in tests the fakes). An indirect call would hide the size of the stack below it, and then no task that
   touches a file could have a small one (#57). It is also why a program can't bring an `Fs` of its own.
@@ -347,19 +350,19 @@ The search of rule 10 reads every definition's calls, once, when an error is sho
 One order holds for the five designs of this milestone. These are its steps for this topic, by the lanes' names there: A grammar, B checker, D lowering,
 G runtime, I library, J library and tools. Inside a lane they go one after the other.
 
-| | What | Files, under `src/` | Waits for |
+| | What | Files, under `src/`, but for `std/` | Waits for |
 |---|---|---|---|
 | A1 | Reserve `with` and the rest; the ranges of codes | `syntax/{kind,lexer,string}.rs`, docs/syntax.md | #126 |
 | A4, A6 | `needs` on the first line; `with` among the expressions; both formatted | `parser/`, `fmt/`: `first_line.rs`, `exprs.rs` | A2, the split of the parser |
 | B4 | The set in the signature; R0501 to R0503; `print` needs `Out`, `main` has it | `check/{signature,needs}.rs` | A4, B3 (folders) |
 | D1 | `debug(x)` for numbers, `bool`s and literals | `lower/function.rs`, `check/checker/calls.rs` | B2, the split of the checker |
-| G2 | The start function's record; `Clock.now`, `Clock.date`, `Random.u64`, `Env.cores` | `arm64/runtime.rs`, `std/clock.rs` | G1 (`alloc`) |
+| G2 | The start function's record; `Clock.now`, `Clock.date`, `Random.u64`, `Env.cores` | `arm64/runtime.rs`, `std/clock.rok` | G1 (`alloc`) |
 | D2 | The hidden parameter, and `print` through it | `lower/needs.rs`, `arm64/runtime.rs` | B4, G2 |
 | J1 | The one fix for a whole chain, and the chain on hovering | `cli/fix`, `lsp/` | B4, #130 |
 | G3 | The stubs for files | `arm64/runtime.rs`, `tests/emulator` | G2 |
-| I4 | `Fs` and `IoError`, whose path needs `String`; then `Env`, `In` | `std/{fs,env}.rs` | I2 (`String`), D5 (failures), G3, #40 |
-| I5 | `with`, `Fs.folder`, `Fs.read_only` | `check/with.rs`, `lower/with.rs`, `std/fs.rs` | I4, A6 |
-| J5 | Fakes under `rok test`, `Fs.scratch`, `Fs.fixture`; then reuse of results | `std/fake.rs`, the test runner | I5, J2 (`Map`) |
+| I4 | `Fs` and `IoError`, whose path needs `String`; then `Env`, `In` | `std/{fs,env}.rok` | I2 (`String`), D5 (failures), G3, #40 |
+| I5 | `with`, `Fs.folder`, `Fs.read_only` | `check/with.rs`, `lower/with.rs`, `std/fs.rok` | I4, A6 |
+| J5 | Fakes under `rok test`, `Fs.scratch`, `Fs.fixture`; then reuse of results | `std/fake.rok`, the test runner | I5, J2 (`Map`), D7 (closures, `for`) |
 | B11 | Closures and kept functions; traits; `needs W` last | `check/needs.rs` | B10 (closures) |
 | last | `needs` on `extern`, and the key in `rok.toml`: not in the common order yet | `check/needs.rs`, `project.rs` | B4, C1 (`rok.toml`), #41 |
 
