@@ -1,6 +1,7 @@
 //! Where an entry of a table is that is only ever added to. Most tables have a few entries, which are compared one by
 //! one. A longer one is hashed, from when it is first asked for.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -29,6 +30,21 @@ impl<K: Eq + Hash> Seen<K> {
             self.places.insert(at(i), i);
         }
         self.places.get(&key).copied()
+    }
+
+    /// The same by reference, for what costs something to copy.
+    pub(super) fn find_as<'t, Q>(&mut self, key: &Q, len: usize, at: impl Fn(usize) -> &'t K) -> Option<usize>
+    where
+        K: Borrow<Q> + Clone + 't,
+        Q: Eq + Hash + ?Sized,
+    {
+        if len <= FEW {
+            return (0..len).find(|&i| at(i).borrow() == key);
+        }
+        for i in self.places.len()..len {
+            self.places.insert(at(i).clone(), i);
+        }
+        self.places.get(key).copied()
     }
 
     /// For another table. Its memory goes too, because clearing it would cost every later table as much.

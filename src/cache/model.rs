@@ -93,8 +93,8 @@ enum Fault {
     Fail,
     /// The process stops in the middle of it: nothing it does from then on happens.
     Stop,
-    /// The disk is full from then on: a write leaves half its file.
-    Full,
+    /// The disk or the user's quota is full from then on, which this error says: a write leaves half its file.
+    Full(io::ErrorKind),
 }
 
 /// One process's view of the disk.
@@ -192,8 +192,10 @@ impl Files for Process {
             Ok(())
         };
         let half = &bytes[..bytes.len() / 2];
-        if self.fault.is_some_and(|(at, fault)| fault == Fault::Full && at <= *lock(&self.steps)) {
-            return self.step(|disk| write(disk, half).and(Err(io::ErrorKind::StorageFull.into())), |_| {});
+        if let Some((at, Fault::Full(full))) = self.fault
+            && at <= *lock(&self.steps)
+        {
+            return self.step(|disk| write(disk, half).and(Err(full.into())), |_| {});
         }
         self.step(|disk| write(disk, bytes), |disk| _ = write(disk, half))
     }
@@ -643,27 +645,30 @@ fn a_failed_write_leaves_the_packs_in_order() {
     for n in [100, 101] {
         assert!(run(process(&disk), 0, Limits { small: 0, pack: 120_000, ..LIMITS }, &[n, n - 90]));
     }
-    let cache = open(Process { fault: Some((0, Fault::Full)), ..process(&disk) }, Limits { small: 1 << 20, ..LIMITS });
+    let cache =
+        open(Process { fault: Some((0, Fault::Full(io::ErrorKind::StorageFull))), ..process(&disk) }, Limits { small: 1 << 20, ..LIMITS });
     cache.put(name(1), b"1:0:");
     assert_eq!(cache.flush().unwrap_err().kind(), io::ErrorKind::StorageFull);
     assert_eq!(cache.packs().len(), 3);
     assert!(cache.packs().is_sorted_by_key(|p| std::cmp::Reverse(p.len())));
 }
 
-/// A full disk: this run writes no more, half the cache goes, and nothing half-written stays.
+/// A full disk or quota: this run writes no more, half the cache goes, and nothing half-written stays.
 #[test]
 fn a_full_disk_gets_room_and_no_more_writes() {
-    let disk = disk();
-    fill(&disk, 6, 10, 1000);
-    let cache = open(Process { fault: Some((0, Fault::Full)), ..process(&disk) }, LIMITS);
-    cache.put(name(1000), b"new");
-    assert!(cache.flush().is_err());
-    // It would be an hour until the next sweep.
-    assert_eq!(lock(&disk).packs().len(), 3);
-    assert!(lock(&disk).files.keys().all(|p| p.extension().is_none_or(|e| e != "tmp")));
-    cache.put(name(1001), b"new");
-    cache.flush().unwrap();
-    assert_eq!(cache.get(name(1001)), None);
+    for full in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        let disk = disk();
+        fill(&disk, 6, 10, 1000);
+        let cache = open(Process { fault: Some((0, Fault::Full(full))), ..process(&disk) }, LIMITS);
+        cache.put(name(1000), b"new");
+        assert_eq!(cache.flush().unwrap_err().kind(), full);
+        // It would be an hour until the next sweep.
+        assert_eq!(lock(&disk).packs().len(), 3, "{full:?}");
+        assert!(lock(&disk).files.keys().all(|p| p.extension().is_none_or(|e| e != "tmp")));
+        cache.put(name(1001), b"new");
+        cache.flush().unwrap();
+        assert_eq!(cache.get(name(1001)), None);
+    }
 }
 
 /// A damaged file may have any size.

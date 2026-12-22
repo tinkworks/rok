@@ -210,7 +210,7 @@ impl Emit<'_, '_> {
         match c.def().map(|def| (self.symbols)(self.store, def)) {
             Some(Ok(symbol)) => self.a.call(symbol),
             Some(Err(e)) => self.fail(e.into()),
-            None => self.fail(Error::Unsupported("calls of what is only known when the program runs")),
+            None => self.fail(Error::Unsupported("calls of a function that is given types")),
         }
         for slot in copies {
             self.a.release(slot);

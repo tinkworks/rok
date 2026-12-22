@@ -5,9 +5,11 @@
 //! up to the end of the region is not made, and what is asked for gives [`Arg::Unreachable`]. So whoever
 //! lowers a body needn't know what is reached, but may ask ([`Builder::reachable`]) to save the work.
 
+use std::collections::HashSet;
+
 use super::{
-    ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, Invalid, List, Local, LocalId, Op,
-    Operand, Overflow, Place, PlaceId, Step, Struct, Use, index, is_value, seen::Seen,
+    Args, ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, Instance, Invalid, List, Local,
+    LocalId, Op, Operand, Overflow, Place, PlaceId, Step, Struct, Use, can_be_given, index, is_value, seen::Seen,
 };
 use crate::check::{Marks, ScalarKind, Ty, TypeData, TypeKind, Types};
 use crate::query::DefId;
@@ -25,7 +27,30 @@ pub trait Defs {
     fn exit(&self, _def: DefId, _i: usize) -> Option<Ty> {
         None
     }
+    /// The definition to ask about instead for one that is given types of `types`, if its types are filled in already.
+    /// Otherwise the types above are those of the definition, with its type parameters.
+    fn filled(&self, _of: Instance, _types: &Types) -> Option<DefId> {
+        None
+    }
 }
+
+/// Whose type parameters are in a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Params {
+    /// Those of the function that is made.
+    Own,
+    /// Those of a definition that is given these types.
+    Given(Args),
+}
+
+/// More structs that are given types than one body can need, unless they are made of each other without end.
+const MAX_GIVEN_STRUCTS: usize = 1 << 14;
+
+const CONTAINS_ITSELF: &str = "a struct contains itself through what it is given";
+const NOT_KNOWN: &str = "a definition that is given types isn't known";
+const NOT_GIVEN: &str = "a definition is given fewer types than it has parameters";
+const GIVEN_TOO_MUCH: &str = "the types that a definition is given nest too deep or name too many types";
+const TOO_MANY_STRUCTS: &str = "the structs that a function names are given types in too many ways";
 
 /// An operand for the builder, constants by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,8 +138,15 @@ pub struct Builder {
     tys: Vec<Ty>,
     // Where the entries of the body's tables are.
     seen_types: Seen<TypeData>,
-    seen_structs: Seen<DefId>,
+    seen_args: Seen<Box<[Ty]>>,
+    seen_structs: Seen<Instance>,
     seen_callees: Seen<Called>,
+    /// Structs that a definition is given, which may not be in the table yet. Nothing holds them, so they come last.
+    later: Vec<Instance>,
+    /// How many structs are given types.
+    given_structs: usize,
+    /// Why there will be no body.
+    fault: Option<&'static str>,
 }
 
 impl Default for Builder {
@@ -131,6 +163,7 @@ impl Builder {
                 structs: Vec::new(),
                 callees: Vec::new(),
                 tys: Vec::new(),
+                type_params: 0,
                 params: 0,
                 ret: Ty::UNIT,
                 exits: List::default(),
@@ -150,8 +183,12 @@ impl Builder {
             calls: 0,
             tys: Vec::new(),
             seen_types: Seen::default(),
+            seen_args: Seen::default(),
             seen_structs: Seen::default(),
             seen_callees: Seen::default(),
+            later: Vec::new(),
+            given_structs: 0,
+            fault: None,
         }
     }
 
@@ -169,69 +206,214 @@ impl Builder {
 
     /// This table's type for one of another's. Ask when an operation needs it: a type nothing uses is an error.
     pub fn ty(&mut self, from: &Types, ty: Ty, defs: &dyn Defs) -> Ty {
+        self.ty_with(from, ty, Params::Own, defs)
+    }
+
+    fn ty_with(&mut self, from: &Types, ty: Ty, params: Params, defs: &dyn Defs) -> Ty {
         if ty.made_index().is_none() {
             return ty;
         }
         if !self.reachable {
             return Ty::ERROR;
         }
-        if let Some(def) = self.missing(from, ty) {
-            self.add_struct(def, defs);
+        if let Some(of) = self.missing(from, ty, params) {
+            self.add_struct(of, defs);
         }
-        self.import(from, ty)
+        let ty = self.import(from, ty, params);
+        if !self.later.is_empty() {
+            self.add_later(defs);
+        }
+        ty
+    }
+
+    /// A definition that is given types of this table, to call it. As [`Builder::ty`], only when it is needed.
+    pub fn instance(&mut self, def: DefId, given: &[Ty]) -> Instance {
+        Instance { def, args: if self.reachable { self.add_args(given) } else { Args::NONE } }
+    }
+
+    /// The type of a struct that is given types of this table. As [`Builder::ty`], only when it is needed.
+    pub fn struct_ty(&mut self, def: DefId, given: &[Ty], defs: &dyn Defs) -> Ty {
+        if !self.reachable {
+            return Ty::ERROR;
+        }
+        let of = self.instance(def, given);
+        if !self.has_struct(of) {
+            self.add_struct(of, defs);
+        }
+        self.add_later(defs);
+        self.kind(TypeKind::Struct(of))
+    }
+
+    /// Why there will be no body, if a definition can't be given the types that it is. [`Builder::try_finish`] says it too.
+    pub fn fault(&self) -> Option<&'static str> {
+        self.fault
+    }
+
+    fn has_struct(&mut self, of: Instance) -> bool {
+        let structs = &self.body.structs;
+        self.seen_structs.find(of, structs.len(), |i| structs[i].of).is_some()
     }
 
     /// The struct that a type is or is made of, if the table doesn't have it.
-    fn missing(&mut self, from: &Types, mut ty: Ty) -> Option<DefId> {
+    fn missing(&mut self, from: &Types, mut ty: Ty, params: Params) -> Option<Instance> {
         loop {
             match from.kind(ty) {
                 TypeKind::Array { elem: of, .. } | TypeKind::Slice { elem: of } | TypeKind::Ref { to: of, .. } => ty = of,
-                TypeKind::Struct(def) => {
-                    let structs = &self.body.structs;
-                    let found = self.seen_structs.find(def, structs.len(), |i| structs[i].of.def);
-                    return if found.is_none() { Some(def) } else { None };
+                TypeKind::Struct(of) => {
+                    let of = self.import_instance(from, of, params);
+                    return if self.has_struct(of) { None } else { Some(of) };
                 }
+                TypeKind::Param(n) => return if let Params::Given(args) = params { self.missing_own(self.given(args, n)) } else { None },
                 _ => return None,
             }
         }
     }
 
+    /// The same for a type of this table.
+    #[cold]
+    fn missing_own(&mut self, mut ty: Ty) -> Option<Instance> {
+        loop {
+            match self.body.types.kind(ty) {
+                TypeKind::Array { elem: of, .. } | TypeKind::Slice { elem: of } | TypeKind::Ref { to: of, .. } => ty = of,
+                TypeKind::Struct(of) => return if self.has_struct(of) { None } else { Some(of) },
+                _ => return None,
+            }
+        }
+    }
+
+    /// The type given for a parameter.
+    fn given(&self, args: Args, n: u32) -> Ty {
+        self.body.types.args(args).get(n as usize).copied().unwrap_or(Ty::ERROR)
+    }
+
     /// Adds a struct, after those it holds. Not by recursion: structs may be in each other as deep as a program is long.
-    /// The type checker refuses one that holds itself.
-    fn add_struct(&mut self, def: DefId, defs: &dyn Defs) {
-        // Each with how many of its fields are done, and where their types begin in `self.tys`.
-        let mut open = vec![(def, 0, self.tys.len())];
-        while let Some((def, done, first)) = open.last_mut() {
-            let field = defs.types(*def).zip(defs.part(*def, *done));
-            if let Some((from, ty)) = field {
-                if let Some(inner) = self.missing(from, ty) {
-                    open.push((inner, 0, self.tys.len()));
-                } else {
-                    let ty = self.import(from, ty);
+    /// The type checker refuses one that holds itself, but for one that does so only with what it is given.
+    fn add_struct(&mut self, of: Instance, defs: &dyn Defs) {
+        // Each with whom to ask about it, how many of its fields are done, and where their types begin in `self.tys`.
+        let mut open = Vec::new();
+        // Those in `open`, once one of them is given types.
+        let mut opened: HashSet<Instance> = HashSet::new();
+        let mut next = Some(of);
+        loop {
+            if let Some(of) = next.take() {
+                if !of.args.is_none() {
+                    self.given_structs += 1;
+                    if self.given_structs > MAX_GIVEN_STRUCTS {
+                        self.fail(TOO_MANY_STRUCTS);
+                    }
+                    if opened.is_empty() {
+                        opened.extend(open.iter().map(|&(of, ..): &(Instance, _, _, _, _)| of));
+                    }
+                }
+                if (!opened.is_empty() || !of.args.is_none()) && !opened.insert(of) {
+                    self.fail(CONTAINS_ITSELF);
+                }
+                let (def, params) = self.whom(of, defs);
+                open.push((of, def, params, 0, self.tys.len()));
+            }
+            let Some((of, def, params, done, first)) = open.last_mut() else { return };
+            if self.fault.is_some() {
+                self.tys.truncate(open[0].4);
+                return;
+            }
+            if let Some((from, ty)) = defs.types(*def).zip(defs.part(*def, *done)) {
+                next = self.missing(from, ty, *params);
+                if next.is_none() {
+                    let ty = self.import(from, ty, *params);
                     self.tys.push(ty);
                     *done += 1;
                 }
             } else {
                 let fields = self.list(*first);
-                self.body.structs.push(Struct { of: (*def).into(), fields });
+                self.body.structs.push(Struct { of: *of, fields });
+                opened.remove(of);
                 open.pop();
             }
         }
     }
 
+    /// Adds the structs that something was given, and those that these are given.
+    fn add_later(&mut self, defs: &dyn Defs) {
+        while let Some(of) = self.later.pop() {
+            if self.fault.is_none() && !self.has_struct(of) {
+                self.add_struct(of, defs);
+            }
+        }
+    }
+
+    /// The definition that says what an instance is made of, and what the type parameters in that are.
+    fn whom(&mut self, of: Instance, defs: &dyn Defs) -> (DefId, Params) {
+        if of.args.is_none() {
+            return (of.def, Params::Given(Args::NONE));
+        }
+        let (def, params) = match defs.filled(of, &self.body.types) {
+            Some(def) => (def, Params::Own),
+            None => (of.def, Params::Given(of.args)),
+        };
+        if defs.types(def).is_none() {
+            self.fail(NOT_KNOWN);
+        }
+        (def, params)
+    }
+
+    /// The first reason is the one that is given.
+    fn fail(&mut self, why: &'static str) {
+        self.fault.get_or_insert(why);
+    }
+
     /// This table's type for one of another's whose struct is in the table. Types nest no deeper than the parser allows.
-    fn import(&mut self, from: &Types, ty: Ty) -> Ty {
+    fn import(&mut self, from: &Types, ty: Ty, params: Params) -> Ty {
         if ty.made_index().is_none() {
             return ty;
         }
         let TypeData { kind, marks } = from.get(ty);
         let kind = match kind {
-            TypeKind::Array { elem, len } => TypeKind::Array { elem: self.import(from, elem), len },
-            TypeKind::Slice { elem } => TypeKind::Slice { elem: self.import(from, elem) },
-            TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.import(from, to) },
+            TypeKind::Array { elem, len } => TypeKind::Array { elem: self.import(from, elem, params), len },
+            TypeKind::Slice { elem } => TypeKind::Slice { elem: self.import(from, elem, params) },
+            TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.import(from, to, params) },
+            TypeKind::Struct(of) => TypeKind::Struct(self.import_instance(from, of, params)),
+            TypeKind::Param(n) => match params {
+                Params::Own => TypeKind::Param(n),
+                Params::Given(args) => return self.import_param(args, n),
+            },
             kind => kind,
         };
         self.add_type(TypeData { kind, marks })
+    }
+
+    #[cold]
+    fn import_param(&mut self, args: Args, n: u32) -> Ty {
+        let ty = self.given(args, n);
+        if ty == Ty::ERROR {
+            self.fail(NOT_GIVEN);
+        }
+        ty
+    }
+
+    /// The same for a struct with what it is given. The structs in that are added later.
+    fn import_instance(&mut self, from: &Types, of: Instance, params: Params) -> Instance {
+        if of.args.is_none() { of } else { self.import_given(from, of, params) }
+    }
+
+    #[cold]
+    fn import_given(&mut self, from: &Types, of: Instance, params: Params) -> Instance {
+        let args: Vec<Ty> = from.args(of.args).iter().map(|&ty| self.import(from, ty, params)).collect();
+        for &ty in &args {
+            let missing = self.missing_own(ty);
+            self.later.extend(missing);
+        }
+        Instance { args: self.add_args(&args), ..of }
+    }
+
+    fn add_args(&mut self, args: &[Ty]) -> Args {
+        let lists = self.body.types.arg_lists();
+        let found = if args.is_empty() { None } else { self.seen_args.find_as(args, lists.len(), |i| &lists[i]) };
+        if found.is_none() && can_be_given(&self.body.types, args).is_none() {
+            // Not in the table: what is made of it would be deeper still.
+            self.fail(GIVEN_TOO_MUCH);
+            return Args::NONE;
+        }
+        self.body.types.add_args_at(args, found)
     }
 
     fn add_type(&mut self, data: TypeData) -> Ty {
@@ -262,11 +444,11 @@ impl Builder {
     }
 
     /// The types of a definition that `part` gives, up to the first `None`, in a list.
-    fn parts(&mut self, def: DefId, defs: &dyn Defs, part: impl Fn(usize) -> Option<Ty>) -> List {
+    fn parts(&mut self, def: DefId, params: Params, defs: &dyn Defs, part: impl Fn(usize) -> Option<Ty>) -> List {
         let first = self.tys.len();
         if let Some(from) = defs.types(def) {
             for ty in (0..).map_while(part) {
-                let ty = self.ty(from, ty, defs);
+                let ty = self.ty_with(from, ty, params, defs);
                 self.tys.push(ty);
             }
         }
@@ -284,6 +466,11 @@ impl Builder {
     }
 
     // The function.
+
+    /// How many type parameters it has: its types may name those below.
+    pub fn type_params(&mut self, n: u32) {
+        self.body.type_params = n;
+    }
 
     /// The next parameter. All of them come before anything else.
     pub fn param(&mut self, ty: Ty, node: NodeId) -> LocalId {
@@ -315,7 +502,7 @@ impl Builder {
     }
 
     /// The same, for code that may be of any size: an error if the body is too large to check
-    /// ([`Invalid::is_limit`]). Only debug builds check it, so others never give one.
+    /// ([`Invalid::is_limit`]), which only debug builds find, or if a definition can't be given the types that it is.
     ///
     /// # Panics
     /// If a region is open, and in debug builds if the body isn't valid.
@@ -324,7 +511,11 @@ impl Builder {
         if self.body.ret == Ty::UNIT {
             self.ret(None);
         }
+        let fault = self.fault;
         let body = self.take();
+        if let Some(why) = fault {
+            return Err(Invalid { at: None, why: why.into() });
+        }
         #[cfg(debug_assertions)]
         if let Err(e) = super::validate(&body) {
             if e.is_limit() {
@@ -345,7 +536,7 @@ impl Builder {
         b.structs.clear();
         b.callees.clear();
         b.tys.clear();
-        (b.params, b.ret, b.exits) = (0, Ty::UNIT, List::default());
+        (b.type_params, b.params, b.ret, b.exits) = (0, 0, Ty::UNIT, List::default());
         b.locals.clear();
         b.insts.clear();
         b.places.clear();
@@ -353,8 +544,11 @@ impl Builder {
         b.args.clear();
         b.consts.clear();
         self.seen_types.clear();
+        self.seen_args.clear();
         self.seen_structs.clear();
         self.seen_callees.clear();
+        self.later.clear();
+        (self.given_structs, self.fault) = (0, None);
         self.node = NodeId(0);
         self.regions.clear();
         (self.skipped, self.reachable, self.calls) = (0, true, 0);
@@ -420,7 +614,7 @@ impl Builder {
         }
     }
 
-    /// From place to place, of a type that is no value. One of them is a part of a local, or behind a reference.
+    /// From place to place, of a type that is no value or may turn out to be none. One of them is a part of a local, or behind a reference.
     pub fn copy(&mut self, to: LocalId, path: &[Proj], from: LocalId, from_path: &[Proj]) {
         if self.reachable {
             let to = self.place(to, path);
@@ -524,20 +718,21 @@ impl Builder {
     // Calls.
 
     /// Calls a function that returns nothing or a value. `None` if it returns nothing.
-    pub fn call(&mut self, def: DefId, defs: &dyn Defs, args: &[Arg]) -> Option<Arg> {
+    pub fn call(&mut self, of: impl Into<Instance>, defs: &dyn Defs, args: &[Arg]) -> Option<Arg> {
+        let of = of.into();
         let value = self.value(|b| {
-            let callee = b.callee(def, defs);
+            let callee = b.callee(of, defs);
             b.calls += 1;
             Op::Call { callee, args: b.args(args) }
         });
-        let Arg::Value(id) = value else { return (defs.ret(def) != Ty::UNIT).then_some(value) };
+        let Arg::Value(id) = value else { return (defs.ret(of.def) != Ty::UNIT).then_some(value) };
         self.body.value_ty(id).map(|_| value)
     }
 
-    /// Calls a function whose result goes to a local, because it is no value.
-    pub fn call_into(&mut self, to: LocalId, def: DefId, defs: &dyn Defs, args: &[Arg]) {
+    /// Calls a function whose result goes to a local, because it is no value or may turn out to be none.
+    pub fn call_into(&mut self, to: LocalId, of: impl Into<Instance>, defs: &dyn Defs, args: &[Arg]) {
         if self.reachable {
-            let callee = self.callee(def, defs);
+            let callee = self.callee(of.into(), defs);
             let args = self.args(args);
             self.push(Op::CallInto { callee, args, to });
             self.calls += 1;
@@ -573,16 +768,17 @@ impl Builder {
         })
     }
 
-    fn callee(&mut self, def: DefId, defs: &dyn Defs) -> CalleeId {
-        let of = Called::Fn(def.into());
+    fn callee(&mut self, of: Instance, defs: &dyn Defs) -> CalleeId {
+        let called = Called::Fn(of);
         let callees = &self.body.callees;
-        if let Some(i) = self.seen_callees.find(of, callees.len(), |i| callees[i].of) {
+        if let Some(i) = self.seen_callees.find(called, callees.len(), |i| callees[i].of) {
             return CalleeId(index(i));
         }
-        let params = self.parts(def, defs, |i| defs.part(def, i));
-        let ret = defs.types(def).map_or(Ty::ERROR, |from| self.ty(from, defs.ret(def), defs));
-        let exits = self.parts(def, defs, |i| defs.exit(def, i));
-        self.body.callees.push(Callee { of, params, ret, exits });
+        let (def, given) = self.whom(of, defs);
+        let params = self.parts(def, given, defs, |i| defs.part(def, i));
+        let ret = defs.types(def).map_or(Ty::ERROR, |from| self.ty_with(from, defs.ret(def), given, defs));
+        let exits = self.parts(def, given, defs, |i| defs.exit(def, i));
+        self.body.callees.push(Callee { of: called, params, ret, exits });
         CalleeId(index(self.body.callees.len() - 1))
     }
 

@@ -19,25 +19,25 @@ pub struct Layouts {
 }
 
 impl Layouts {
-    /// `None` if a struct doesn't fit in the address space.
+    /// `None` if a struct doesn't fit in the address space, or has a type parameter in it.
     pub fn new(body: &Body, target: &Target) -> Option<Layouts> {
         let pointer_bytes = match target.arch {
             Arch::Aarch64 | Arch::X86_64 => 8,
         };
         let sizes = Sizes { pointer_bytes };
-        let (mut by_def, mut structs, mut offsets) = (HashMap::new(), Vec::new(), Vec::new());
+        let (mut by_instance, mut structs, mut offsets) = (HashMap::new(), Vec::new(), Vec::new());
         for (i, s) in body.structs.iter().enumerate() {
             structs.push(index(offsets.len()));
             // Those of the structs it holds are known: they come first.
-            let of = |ty| Layout::of(&body.types, ty, &sizes, &mut |def| by_def.get(&def).map(|&(l, _)| l)).filter(fits);
+            let of = |ty| Layout::of(&body.types, ty, &sizes, &mut |of| by_instance.get(&of).map(|&(l, _)| l)).filter(fits);
             let fields = body.ty_list(s.fields)?.iter().map(|&f| of(f)).collect::<Option<Vec<_>>>()?;
             let layout = Layout::fields(fields, |at| offsets.push(at))?;
-            by_def.insert(s.of.def, (layout, index(i)));
+            by_instance.insert(s.of, (layout, index(i)));
         }
         let types = body.types.made().iter().enumerate().map(|(i, t)| {
             let ty = Ty::made(i);
-            let layout = Layout::of(&body.types, ty, &sizes, &mut |def| by_def.get(&def).map(|&(l, _)| l)).filter(fits);
-            let of = if let TypeKind::Struct(def) = t.kind { by_def.get(&def).map(|&(_, i)| i) } else { None };
+            let layout = Layout::of(&body.types, ty, &sizes, &mut |of| by_instance.get(&of).map(|&(l, _)| l)).filter(fits);
+            let of = if let TypeKind::Struct(of) = t.kind { by_instance.get(&of).map(|&(_, i)| i) } else { None };
             (layout, of)
         });
         let types = types.collect();

@@ -85,6 +85,12 @@ fn what_the_export_doesnt_cover_is_an_error_that_names_it() {
     assert_eq!(e.what, "strings");
     let e = refused("fn v(_0: i32x4) -> i32x4 {\n  return _0\n}\n", &[]);
     assert_eq!(e.what, "vectors of numbers");
+    let e = refused("fn g<T0>(_0: T0) -> T0 {\n  return _0\n}\n", &[]);
+    assert_eq!((e.function.as_str(), e.what.as_str()), ("g", "a function with type parameters"));
+    let calls = "fn g<T0>(_0: T0) {\n  return\n}\nfn f() {\n  call g<i64>(1i64)\n  return\n}\n";
+    assert_eq!(refused(calls, &["g"]).what, "a call of a generic function");
+    let holds = "struct S<T0> {T0}\nfn f(_0: S<i64>, _1: S<u64>) {\n  return\n}\n";
+    assert_eq!(refused(holds, &[]).what, "a generic struct");
     let set_twice = "fn r(_0: i64) -> i64 {
   live _1: i64
   _1 = _0

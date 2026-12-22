@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::number::Int;
-use super::{Arg, BinOp, Body, Builder, Builtin, CmpOp, Defs, Fit, Label, LocalId, Overflow, Proj, validate, validate_calls};
+use super::{
+    Arg, BinOp, Body, Builder, Builtin, CmpOp, Defs, Fit, Instance, Label, LocalId, MAX_TYPE_PARAMS, Overflow, Proj, validate,
+    validate_calls,
+};
 use crate::check::{Scalar, ScalarKind, Space, Ty, TypeKind, Types};
 use crate::query::DefId;
 use crate::syntax::{NodeId, unescape};
@@ -57,7 +60,7 @@ impl std::error::Error for ParseError {}
 /// Reads functions, and checks that they are valid and agree with each other.
 pub fn parse(text: &str) -> Result<Program, ParseError> {
     let tokens = tokens(text)?;
-    let mut p = Parser { tokens: &tokens, at: 0, decls: Decls::default() };
+    let mut p = Parser { tokens: &tokens, at: 0, decls: Decls::default(), type_params: 0 };
     let starts = p.items()?;
     let mut bodies: Vec<(DefId, Body)> = Vec::new();
     let mut lines_of = Vec::new();
@@ -70,7 +73,8 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
         bodies.push((def, body));
         lines_of.push(lines);
     }
-    let program = Program { names: p.decls.items.into_iter().map(|d| d.name).collect(), bodies };
+    let named = p.decls.items.into_iter().map(|d| d.name).take_while(|n| !n.is_empty());
+    let program = Program { names: named.collect(), bodies };
     for ((_, body), lines) in program.bodies.iter().zip(&lines_of) {
         validate_calls(body, &|d| super::Code::body(&program, d))
             .map_err(|e| ParseError { line: e.at.map_or(1, |i| lines[i.index()]), message: e.why })?;
@@ -127,8 +131,14 @@ fn tokens(text: &str) -> Result<Vec<(Token<'_>, usize)>, ParseError> {
     Ok(out)
 }
 
+/// A definition, or an instance of one that the text says the types of by itself: `struct Pair<i64, u8> {i64, u8}`.
 struct Decl {
+    /// None for an instance.
     name: String,
+    /// How many type parameters it has.
+    type_params: usize,
+    /// Whether the text has it other than as instances.
+    whole: bool,
     /// A struct's fields or a function's parameters.
     parts: Vec<Ty>,
     /// Of a function.
@@ -147,12 +157,25 @@ struct Header {
 #[derive(Default)]
 struct Decls {
     types: Types,
+    /// Those with a name first.
     items: Vec<Decl>,
+    /// The instances, as they are written.
+    filled: HashMap<String, DefId>,
+}
+
+impl Decls {
+    fn instance(&self, of: Instance, types: &Types) -> String {
+        super::print::instance_name(types, of, &|def| self.items[def.0 as usize].name.clone())
+    }
 }
 
 impl Defs for Decls {
-    fn types(&self, _: DefId) -> Option<&Types> {
-        Some(&self.types)
+    fn types(&self, def: DefId) -> Option<&Types> {
+        self.items.get(def.0 as usize).filter(|d| d.whole).map(|_| &self.types)
+    }
+
+    fn filled(&self, of: Instance, types: &Types) -> Option<DefId> {
+        self.filled.get(&self.instance(of, types)).copied()
     }
 
     fn part(&self, def: DefId, i: usize) -> Option<Ty> {
@@ -174,6 +197,8 @@ struct Parser<'t> {
     tokens: &'t [(Token<'t>, usize)],
     at: usize,
     decls: Decls,
+    /// How many type parameters there are here.
+    type_params: usize,
 }
 
 /// An open region of the text.
@@ -274,33 +299,50 @@ impl<'t> Parser<'t> {
                 Token::Word(w @ ("fn" | "struct")) if depth == 0 => {
                     self.at = i + 1;
                     let name = self.word()?;
-                    if self.decls.items.iter().any(|d| d.name == name) {
-                        return self.fail(format!("`{name}` is defined twice"));
+                    if param(name).is_some() {
+                        return self.fail(format!("`{name}` is a type parameter"));
                     }
+                    let type_params = self.count_type_params();
                     let ret = (w == "fn").then_some(Ty::UNIT);
-                    self.decls.items.push(Decl { name: name.into(), parts: Vec::new(), ret, exits: Vec::new() });
+                    match self.decls.items.iter().find(|d| d.name == name) {
+                        Some(d) if d.type_params == 0 || type_params == 0 => return self.fail(format!("`{name}` is defined twice")),
+                        Some(d) if d.type_params != type_params || d.ret != ret => {
+                            return self.fail(format!("`{name}` is another kind of definition above"));
+                        }
+                        Some(_) => {}
+                        None => self.decls.items.push(Decl {
+                            name: name.into(),
+                            type_params,
+                            whole: false,
+                            parts: Vec::new(),
+                            ret,
+                            exits: Vec::new(),
+                        }),
+                    }
                 }
                 _ => {}
             }
         }
         self.at = 0;
         let mut starts = Vec::new();
-        for i in 0.. {
-            if self.peek() == Token::End {
-                break;
-            }
+        while self.peek() != Token::End {
             let start = self.at;
             match self.word()? {
                 "struct" => {
-                    self.word()?;
+                    let i = self.definition()?;
                     self.sign('{')?;
                     self.decls.items[i].parts = self.list('}', |p| p.ty(0))?;
                 }
                 "fn" => {
+                    let i = self.definition()?;
                     let Header { params, ret, exits } = self.header()?;
-                    let name = std::mem::take(&mut self.decls.items[i].name);
-                    self.decls.items[i] = Decl { name, parts: params.into_iter().map(|p| p.0).collect(), ret: Some(ret), exits };
+                    let d = &mut self.decls.items[i];
+                    (d.parts, d.ret, d.exits) = (params.into_iter().map(|p| p.0).collect(), Some(ret), exits);
+                    let instance = d.name.is_empty();
                     if !self.eat(Token::Sign(';')) {
+                        if instance {
+                            return self.fail("only a function with all its type parameters has a body");
+                        }
                         starts.push((DefId(super::index(i)), start));
                         self.skip_body()?;
                     }
@@ -309,6 +351,7 @@ impl<'t> Parser<'t> {
             }
         }
         self.finite()?;
+        starts.sort_unstable_by_key(|s| s.0);
         Ok(starts)
     }
 
@@ -326,17 +369,17 @@ impl<'t> Parser<'t> {
         Ok(())
     }
 
-    /// An error if a struct contains itself.
+    /// An error if a struct contains itself. One that does so through what a struct is given, the builder refuses.
     fn finite(&self) -> Parse {
-        let Decls { types, items } = &self.decls;
+        let Decls { types, items, .. } = &self.decls;
         let inner = |mut ty: Ty| loop {
             match types.kind(ty) {
                 TypeKind::Array { elem, .. } => ty = elem,
-                TypeKind::Struct(def) => return Some(def.0 as usize),
+                TypeKind::Struct(of) => return Some(of.def.0 as usize),
                 _ => return None,
             }
         };
-        let mut done: Vec<bool> = items.iter().map(|d| d.ret.is_some()).collect();
+        let mut done: Vec<bool> = items.iter().map(|d| d.ret.is_some() || d.type_params > 0).collect();
         while let Some(i) = done.iter().position(|d| !d) {
             let next = (i..items.len()).find(|&i| !done[i] && items[i].parts.iter().all(|&t| inner(t).is_none_or(|d| done[d])));
             let Some(next) = next else { return self.fail(format!("`{}` contains itself", items[i].name)) };
@@ -345,9 +388,62 @@ impl<'t> Parser<'t> {
         Ok(())
     }
 
-    /// From a function's name to its result.
+    /// How many types are between `<` and `>` here; 0 without them. It doesn't read them.
+    fn count_type_params(&self) -> usize {
+        if self.peek() != Token::Sign('<') {
+            return 0;
+        }
+        let (mut depth, mut n) = (0, 1);
+        for &(t, _) in &self.tokens[self.at..] {
+            match t {
+                Token::Sign('<') => depth += 1,
+                Token::Sign('>') => depth -= 1,
+                Token::Sign(',') if depth == 1 => n += 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        n
+    }
+
+    /// The name that a definition begins with, and what it is given: `T0, T1` for all its type parameters, or other types
+    /// for an instance. Gives its place in [`Decls::items`].
+    fn definition(&mut self) -> Parse<usize> {
+        let name = self.word()?;
+        let Some(i) = self.decls.items.iter().position(|d| d.name == name) else { return self.fail(format!("`{name}` isn't here")) };
+        // An instance is written with the type parameters of whoever uses it.
+        self.type_params = MAX_TYPE_PARAMS;
+        let given = self.given()?;
+        if given.len() > MAX_TYPE_PARAMS || given.is_empty() != (self.decls.items[i].type_params == 0) {
+            return self.fail(format!("`{name}` has no types between `<` and `>`, or more than {MAX_TYPE_PARAMS}"));
+        }
+        if given.iter().zip(0..).all(|(&ty, n)| self.decls.types.kind(ty) == TypeKind::Param(n)) {
+            self.type_params = given.len();
+            if std::mem::replace(&mut self.decls.items[i].whole, true) {
+                return self.fail(format!("`{name}` is defined twice"));
+            }
+            return Ok(i);
+        }
+        let of = Instance { def: DefId(super::index(i)), args: self.decls.types.add_args(&given) };
+        let (own, at) = (self.decls.instance(of, &self.decls.types), self.decls.items.len());
+        if self.decls.filled.insert(own.clone(), DefId(super::index(at))).is_some() {
+            return self.fail(format!("`{own}` is defined twice"));
+        }
+        let ret = self.decls.items[i].ret;
+        let type_params = given.len();
+        self.decls.items.push(Decl { name: String::new(), type_params, whole: true, parts: Vec::new(), ret, exits: Vec::new() });
+        Ok(at)
+    }
+
+    /// The types between `<` and `>`; none without them.
+    fn given(&mut self) -> Parse<Vec<Ty>> {
+        if self.eat(Token::Sign('<')) { self.list('>', |p| p.ty(1)) } else { Ok(Vec::new()) }
+    }
+
+    /// From after a function's name to its result.
     fn header(&mut self) -> Parse<Header> {
-        self.word()?;
         self.sign('(')?;
         let mut n = 0;
         let params = self.list(')', |p| {
@@ -390,13 +486,13 @@ impl<'t> Parser<'t> {
                 self.sign(']')?;
                 kind
             }
-            Token::Word(w) => return self.named_ty(w),
+            Token::Word(w) => return self.named_ty(w, depth),
             t => return self.fail(format!("expected a type, found {t:?}")),
         };
         Ok(self.decls.types.add_kind(kind))
     }
 
-    fn named_ty(&mut self, name: &str) -> Parse<Ty> {
+    fn named_ty(&mut self, name: &str, depth: usize) -> Parse<Ty> {
         match (name, scalar(name)) {
             ("bool", _) => return Ok(Ty::BOOL),
             ("str", _) => return Ok(Ty::STR),
@@ -405,10 +501,28 @@ impl<'t> Parser<'t> {
             (_, Some(s)) => return Ok(self.decls.types.add_kind(TypeKind::Scalar(s))),
             _ => {}
         }
-        match self.decls.items.iter().position(|d| d.name == name && d.ret.is_none()) {
-            Some(i) => Ok(self.decls.types.add_kind(TypeKind::Struct(DefId(super::index(i))))),
-            None => self.fail(format!("no type is named `{name}`")),
+        if let Some(n) = param(name) {
+            if n as usize >= self.type_params {
+                return self.fail(format!("there is no type parameter `{name}` here"));
+            }
+            return Ok(self.decls.types.add_kind(TypeKind::Param(n)));
         }
+        let Some(i) = self.decls.items.iter().position(|d| d.name == name && d.ret.is_none()) else {
+            return self.fail(format!("no type is named `{name}`"));
+        };
+        let mut given = Vec::new();
+        if self.eat(Token::Sign('<')) {
+            given = self.list('>', |p| p.ty(depth + 1))?;
+        }
+        self.takes(i, given.len())?;
+        let of = Instance { def: DefId(super::index(i)), args: self.decls.types.add_args(&given) };
+        Ok(self.decls.types.add_kind(TypeKind::Struct(of)))
+    }
+
+    /// An error if a definition isn't given as many types as it has parameters.
+    fn takes(&self, i: usize, given: usize) -> Parse {
+        let Decl { name, type_params, .. } = &self.decls.items[i];
+        if given == *type_params { Ok(()) } else { self.fail(format!("`{name}` has {type_params} type parameters, and is given {given}")) }
     }
 
     // Bodies.
@@ -417,6 +531,10 @@ impl<'t> Parser<'t> {
     fn body(&mut self, def: DefId, b: &mut Builder) -> Parse<(Body, Vec<usize>)> {
         *b = Builder::new();
         self.keyword("fn")?;
+        self.word()?;
+        self.type_params = self.decls.items[def.0 as usize].type_params;
+        self.given()?;
+        b.type_params(super::index(self.type_params));
         let Header { params, ret, exits } = self.header()?;
         for (ty, node) in params {
             let ty = b.ty(&self.decls.types, ty, &self.decls);
@@ -427,6 +545,7 @@ impl<'t> Parser<'t> {
         b.returns(ret);
         let exits: Vec<Ty> = exits.into_iter().map(|ty| b.ty(&self.decls.types, ty, &self.decls)).collect();
         b.exits(&exits);
+        self.possible(b)?;
         self.sign('{')?;
         let mut names = Names::default();
         let mut lines = Vec::new();
@@ -448,12 +567,18 @@ impl<'t> Parser<'t> {
             let before = b.count();
             self.line_of(b, &mut names)?;
             self.node()?;
+            self.possible(b)?;
             if b.count() != before + 1 {
                 return self.fail("this does nothing");
             }
             lines.push(line);
         }
         Ok((b.take(), lines))
+    }
+
+    /// An error if something here can't be given the types that it is.
+    fn possible(&self, b: &Builder) -> Parse {
+        b.fault().map_or(Ok(()), |why| self.fail(why))
     }
 
     /// The node at the end of the line of text here.
@@ -674,7 +799,7 @@ impl<'t> Parser<'t> {
         if !fits {
             return self.fail(format!("{n} doesn't fit"));
         }
-        let ty = self.named_ty(&word[digits..])?;
+        let ty = self.named_ty(&word[digits..], 0)?;
         Ok(Arg::Bits(b.ty(&self.decls.types, ty, &self.decls), bits))
     }
 
@@ -684,11 +809,21 @@ impl<'t> Parser<'t> {
         let Some(i) = self.decls.items.iter().position(|d| d.name == name && d.ret.is_some()) else {
             return self.fail(format!("no function is named `{name}`"));
         };
-        let def = DefId(super::index(i));
+        let given = self.given()?;
+        self.takes(i, given.len())?;
+        let given: Vec<Ty> = given.into_iter().map(|ty| b.ty(&self.decls.types, ty, &self.decls)).collect();
+        let def = b.instance(DefId(super::index(i)), &given);
+        self.possible(b)?;
+        let says = if given.is_empty() { None } else { self.decls.filled(def, b.types()) };
+        let says = says.map_or(i, |d| d.0 as usize);
+        if !self.decls.items[says].whole {
+            return self.fail(format!("nothing says what `{}` is", self.decls.instance(def, b.types())));
+        }
         self.sign('(')?;
         let args = self.list(')', |p| p.arg(b, names))?;
-        if args.len() != self.decls.items[i].parts.len() {
-            return self.fail(format!("`{name}` takes {} arguments", self.decls.items[i].parts.len()));
+        let params = self.decls.items[says].parts.len();
+        if args.len() != params {
+            return self.fail(format!("`{name}` takes {params} arguments"));
         }
         Ok(match to {
             Some(to) => {
@@ -778,6 +913,14 @@ impl<'t> Parser<'t> {
         let ty = self.ty(0)?;
         Ok(b.ty(&self.decls.types, ty, &self.decls))
     }
+}
+
+/// The number of a type parameter by its name: `T0`.
+fn param(name: &str) -> Option<u32> {
+    let n = name.strip_prefix('T')?;
+    // One way to write each.
+    let digits = n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
+    if digits { n.parse().ok() } else { None }
 }
 
 /// A scalar or vector by its name: `u8`, `i32x4`.

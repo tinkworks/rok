@@ -8,14 +8,11 @@ use std::fmt;
 use std::hash::Hash;
 
 use super::{
-    ArgsId, BinOp, Body, Builtin, Called, CalleeId, CmpOp, InstId, Instance, List, LocalId, Op, Operand, Overflow, PlaceId, PlaceInfo,
-    Step, Use, index, is_int, is_slice, is_value, part,
+    ArgsId, BinOp, Body, Builtin, Called, CalleeId, CmpOp, Extent, InstId, Instance, List, LocalId, MAX_TYPE_DEPTH, MAX_TYPE_PARAMS, Op,
+    Operand, Overflow, PlaceId, PlaceInfo, Step, Use, can_be_given, extent, index, is_int, is_slice, is_storable, is_value, part,
 };
-use crate::check::{Scalar, ScalarKind, Ty, TypeKind};
+use crate::check::{Marks, Scalar, ScalarKind, Ty, TypeData, TypeKind};
 use crate::query::DefId;
-
-/// How deep types may nest, as deep as the parser lets anyone write one, so that a reader may recurse.
-const MAX_TYPE_DEPTH: u32 = 256;
 
 /// What each open region remembers of the locals that were live when it began, all of them together, in words of
 /// 64 bits: 32 MB. Regions may nest as deep as an `else if` chain is long, and that needs a word or two for each.
@@ -86,6 +83,8 @@ pub fn validate(body: &Body) -> Result<(), Invalid> {
         next: Next::default(),
         handlers: None,
         used: vec![false; body.types.made().len()],
+        used_args: vec![false; body.types.arg_lists().len()],
+        given: HashMap::new(),
     };
     c.tables().map_err(table)?;
     for (i, inst) in body.insts.iter().enumerate() {
@@ -95,16 +94,22 @@ pub fn validate(body: &Body) -> Result<(), Invalid> {
     c.finish().map_err(table)
 }
 
-/// Checks that a set of functions agrees on how they call each other. `body` gives a function's, if it is one of them.
+/// Checks that a set of functions agrees on how they call each other. `of` gives a function's, if it is one of them, with
+/// its type parameters if it has any: what is called has to be that with the types that it is given.
 pub fn validate_calls<'b>(body: &'b Body, of: &dyn Fn(DefId) -> Option<&'b Body>) -> Result<(), Invalid> {
     for (i, c) in body.callees.iter().enumerate() {
-        let Some((def, callee)) = c.def().and_then(|d| Some((d, of(d)?))) else { continue };
-        let same_types = |x: &[Ty], y: &[Ty]| x.len() == y.len() && x.iter().zip(y).all(|(&x, &y)| same_type(body, x, callee, y));
+        let Called::Fn(Instance { def, args }) = c.of;
+        let Some(callee) = of(def) else { continue };
+        let given = body.types.args(args);
+        let same_types = |x: &[Ty], y: &[Ty]| x.len() == y.len() && x.iter().zip(y).all(|(&x, &y)| same_type(body, x, callee, y, given));
+        // Of two structs that are one once the types are filled in, either will do.
+        let same_struct = |x: Instance, y: Instance| x.def == y.def && same_types(body.types.args(x.args), callee.types.args(y.args));
         let types = |b: &Body, l: List| b.ty_list(l).unwrap_or_default().to_vec();
         let params: Vec<Ty> = callee.locals.iter().take(callee.params as usize).map(|l| l.ty).collect();
-        let mut structs = body.structs.iter().filter_map(|s| Some((s, callee.structs.iter().find(|t| t.of.def == s.of.def)?)));
-        let same = same_types(&types(body, c.params), &params)
-            && same_type(body, c.ret, callee, callee.ret)
+        let mut structs = body.structs.iter().filter_map(|s| Some((s, callee.structs.iter().find(|t| same_struct(s.of, t.of))?)));
+        let same = given.len() == callee.type_params as usize
+            && same_types(&types(body, c.params), &params)
+            && same_type(body, c.ret, callee, callee.ret, given)
             && same_types(&types(body, c.exits), &types(callee, callee.exits))
             && structs.all(|(s, t)| same_types(&types(body, s.fields), &types(callee, t.fields)));
         if !same {
@@ -116,15 +121,24 @@ pub fn validate_calls<'b>(body: &'b Body, of: &dyn Fn(DefId) -> Option<&'b Body>
     Ok(())
 }
 
-/// Whether a type of one body is one of another, a struct by its definition alone. Both are valid, so this ends.
-fn same_type(a: &Body, x: Ty, b: &Body, y: Ty) -> bool {
+/// Whether a type of one body is one of another whose type parameters are `given`, types of the first; a struct by its
+/// definition and what that is given. Both are valid, so this ends.
+fn same_type(a: &Body, x: Ty, b: &Body, y: Ty, given: &[Ty]) -> bool {
+    let same_type = |a, x, b, y| same_type(a, x, b, y, given);
     let (tx, ty) = (a.types.get(x), b.types.get(y));
+    if let TypeKind::Param(n) = ty.kind {
+        return given.get(n as usize) == Some(&x);
+    }
     tx.marks == ty.marks
         && match (tx.kind, ty.kind) {
             (TypeKind::Array { elem: x, len: m }, TypeKind::Array { elem: y, len: n }) => m == n && same_type(a, x, b, y),
             (TypeKind::Slice { elem: x }, TypeKind::Slice { elem: y }) => same_type(a, x, b, y),
             (TypeKind::Ref { space: s, mutable: m, to: x }, TypeKind::Ref { space: t, mutable: n, to: y }) => {
                 s == t && m == n && same_type(a, x, b, y)
+            }
+            (TypeKind::Struct(x), TypeKind::Struct(y)) => {
+                let (left, right) = (a.types.args(x.args), b.types.args(y.args));
+                x.def == y.def && left.len() == right.len() && left.iter().zip(right).all(|(&x, &y)| same_type(a, x, b, y))
             }
             (x, y) => x == y,
         }
@@ -277,7 +291,7 @@ struct Checker<'b> {
     held: usize,
     work: usize,
     /// The place of each struct in its table.
-    structs: HashMap<DefId, usize>,
+    structs: HashMap<Instance, usize>,
     regions: Vec<Region>,
     numbered: u32,
     reachable: bool,
@@ -288,45 +302,33 @@ struct Checker<'b> {
     handlers: Option<Handler>,
     /// Of the types this table made.
     used: Vec<bool>,
+    /// Of what definitions are given.
+    used_args: Vec<bool>,
+    /// How many types each definition is given, if any is given some.
+    given: HashMap<DefId, usize>,
 }
 
 impl<'b> Checker<'b> {
     fn tables(&mut self) -> Check {
         let b = self.body;
+        ensure!(b.type_params as usize <= MAX_TYPE_PARAMS, "there are more than {MAX_TYPE_PARAMS} type parameters");
+        // Then two instances are the same if they are equal.
+        ensure!(distinct(b.types.arg_lists().iter()), "types that a definition is given are in the table twice");
         ensure!(distinct(b.types.made().iter()), "a type is in the table twice");
         for (i, s) in b.structs.iter().enumerate() {
-            plain(s.of)?;
-            ensure!(self.structs.insert(s.of.def, i).is_none(), "a struct is in the table twice");
+            self.instance(s.of)?;
+            ensure!(self.structs.insert(s.of, i).is_none(), "a struct is in the table twice");
         }
-        let mut depth: Vec<u32> = Vec::with_capacity(b.types.made().len());
+        let mut extents: Vec<Extent> = Vec::with_capacity(b.types.made().len());
         for t in b.types.made() {
             let inner = |ty: Ty| match ty.made_index() {
-                None => Ok(0),
-                Some(j) => depth.get(j).copied().ok_or("a type is made of one that comes after it"),
+                Some(j) if j >= extents.len() => Err("a type is made of one that comes after it"),
+                _ => Ok(()),
             };
-            let d = match t.kind {
-                TypeKind::Array { elem, .. } | TypeKind::Slice { elem } => {
-                    let d = inner(elem)?;
-                    ensure!(self.storable(elem), "an element can't be stored");
-                    d
-                }
-                TypeKind::Ref { to, .. } => {
-                    let d = inner(to)?;
-                    ensure!(self.sized(to) || is_slice(&b.types, to), "a reference to what has no size");
-                    d
-                }
-                TypeKind::Struct(def) => {
-                    ensure!(self.structs.contains_key(&def), "a struct isn't in the table");
-                    0
-                }
-                TypeKind::Scalar(s) => {
-                    ensure!(known(s), "a scalar of {} bits and {} lanes", s.bits, s.lanes);
-                    0
-                }
-                TypeKind::Error | TypeKind::Never | TypeKind::Unit | TypeKind::Str => return Err("a built-in type is in the table".into()),
-            };
-            ensure!(d < MAX_TYPE_DEPTH, "a type nests more than {MAX_TYPE_DEPTH} deep");
-            depth.push(d + 1);
+            self.type_made(*t, inner)?;
+            let extent = extent(&b.types, &extents, t.kind).ok_or("a type isn't in the table")?;
+            ensure!(extent.depth <= MAX_TYPE_DEPTH, "a type nests more than {MAX_TYPE_DEPTH} deep");
+            extents.push(extent);
         }
 
         // Every list of types belongs to one entry. The fields come after those of the structs they hold.
@@ -351,15 +353,15 @@ impl<'b> Checker<'b> {
                 while let TypeKind::Array { elem, .. } = b.types.kind(of) {
                     of = elem;
                 }
-                if let TypeKind::Struct(def) = b.types.kind(of) {
-                    ensure!(self.structs.get(&def).is_some_and(|&j| j < i), "a struct comes before one it holds");
+                if let TypeKind::Struct(of) = b.types.kind(of) {
+                    ensure!(self.structs.get(&of).is_some_and(|&j| j < i), "a struct comes before one it holds");
                 }
             }
         }
         ensure!(distinct(b.callees.iter().map(|c| c.of)), "a callee is in the table twice");
         for c in &b.callees {
             let Called::Fn(of) = c.of;
-            plain(of)?;
+            self.instance(of)?;
             for &p in b.ty_list(c.params).unwrap_or_default() {
                 self.uses(p)?;
                 ensure!(self.sized(p), "a parameter has no size");
@@ -397,6 +399,48 @@ impl<'b> Checker<'b> {
         Ok(())
     }
 
+    /// What a type is made of, of which `before` says whether each comes before it.
+    fn type_made(&self, t: TypeData, before: impl Fn(Ty) -> Result<(), &'static str>) -> Check {
+        match t.kind {
+            TypeKind::Array { elem, .. } | TypeKind::Slice { elem } => {
+                before(elem)?;
+                ensure!(self.storable(elem), "an element can't be stored");
+            }
+            TypeKind::Ref { to, .. } => {
+                before(to)?;
+                ensure!(self.sized(to) || is_slice(&self.body.types, to), "a reference to what has no size");
+            }
+            TypeKind::Struct(of) => {
+                ensure!(self.structs.contains_key(&of), "a struct isn't in the table");
+                self.body.types.args(of.args).iter().try_for_each(|&ty| before(ty))?;
+            }
+            TypeKind::Scalar(s) => ensure!(known(s), "a scalar of {} bits and {} lanes", s.bits, s.lanes),
+            TypeKind::Param(n) => {
+                ensure!(n < self.body.type_params, "the function has no type parameter {n}");
+                ensure!(t.marks == Marks::default(), "a type parameter has marks");
+            }
+            TypeKind::Error | TypeKind::Never | TypeKind::Unit | TypeKind::Str => return Err("a built-in type is in the table".into()),
+        }
+        Ok(())
+    }
+
+    /// A definition with what it is given.
+    fn instance(&mut self, of: Instance) -> Check {
+        let types = &self.body.types;
+        if types.arg_lists().is_empty() && of.args.is_none() {
+            return Ok(());
+        }
+        let len = types.args(of.args).len();
+        ensure!(*self.given.entry(of.def).or_insert(len) == len, "a definition is given another number of types");
+        let Some(i) = of.args.index() else { return Ok(()) };
+        let args = types.arg_lists().get(i).ok_or("what a definition is given isn't in the table")?;
+        ensure!(!args.is_empty() && args.len() <= MAX_TYPE_PARAMS, "a definition is given no types, or too many");
+        ensure!(args.iter().all(|&ty| self.storable(ty)), "a definition is given a type that can't be stored");
+        ensure!(can_be_given(types, args).is_some(), "what a definition is given nests too deep or names too many types");
+        self.used_args[i] = true;
+        args.iter().try_for_each(|&ty| self.uses(ty))
+    }
+
     /// What the ways to leave a function carry.
     fn exits(&mut self, exits: List) -> Check {
         ensure!(u16::try_from(exits.len).is_ok(), "there are too many exits");
@@ -409,8 +453,8 @@ impl<'b> Checker<'b> {
 
     /// The types of a struct's fields: [`Body::fields`], in the same time however many structs there are.
     fn fields(&self, ty: Ty) -> Option<&'b [Ty]> {
-        let TypeKind::Struct(def) = self.body.types.kind(ty) else { return None };
-        self.body.ty_list(self.body.structs[*self.structs.get(&def)?].fields)
+        let TypeKind::Struct(of) = self.body.types.kind(ty) else { return None };
+        self.body.ty_list(self.body.structs[*self.structs.get(&of)?].fields)
     }
 
     /// Notes that a type is used; an error if it isn't in the table.
@@ -423,7 +467,7 @@ impl<'b> Checker<'b> {
 
     /// A type that a field or an element can have.
     fn storable(&self, ty: Ty) -> bool {
-        self.body.types.has(ty) && matches!(self.body.types.kind(ty), TypeKind::Scalar(_) | TypeKind::Struct(_) | TypeKind::Array { .. })
+        is_storable(&self.body.types, ty)
     }
 
     /// A type that a local can have.
@@ -452,11 +496,12 @@ impl<'b> Checker<'b> {
             }
         }
         for t in b.types.made() {
-            if let TypeKind::Struct(def) = t.kind {
-                self.structs.remove(&def);
+            if let TypeKind::Struct(of) = t.kind {
+                self.structs.remove(&of);
             }
         }
         ensure!(self.structs.is_empty(), "a struct is never used");
+        ensure!(self.used_args.iter().all(|&u| u), "what a definition is given is never used");
         Ok(())
     }
 
@@ -571,7 +616,7 @@ impl<'b> Checker<'b> {
     }
 
     fn show(&self, ty: Ty) -> String {
-        super::print::type_name(self.body, ty, &|d| format!("d{}", d.0))
+        super::print::type_name(&self.body.types, ty, &|d| format!("d{}", d.0))
     }
 
     fn args(&mut self, first: ArgsId, want: &[Ty]) -> Check {
@@ -735,7 +780,7 @@ impl<'b> Checker<'b> {
         let want = self.target(to, true)?;
         let found = self.source(from)?.ty;
         self.same(found, want)?;
-        ensure!(self.sized(want) && !is_value(&self.body.types, want), "only what is no value is copied from place to place");
+        ensure!(self.storable(want), "only what can be stored is copied from place to place");
         let [t, f] = [to, from].map(|p| self.body.places[p.index()]);
         ensure!(t.steps.len + f.steps.len > 0, "a whole local is set, not copied");
         if t.steps.len == 0 {
@@ -838,7 +883,7 @@ impl<'b> Checker<'b> {
             ensure!(value || c.ret == Ty::UNIT, "a call's result is no value and goes nowhere");
             return Ok(value.then_some(c.ret));
         };
-        ensure!(!value && c.ret != Ty::UNIT, "a call into a local returns a value or nothing");
+        ensure!(self.storable(c.ret), "a call into a local returns what can't be stored, or nothing");
         let want = self.write(to)?;
         self.same(c.ret, want)?;
         if c.exits.len > 0 {
@@ -1102,12 +1147,6 @@ fn distinct<T: Eq + Hash>(all: impl ExactSizeIterator<Item = T> + Clone) -> bool
     }
     let mut seen = HashSet::with_capacity(all.len());
     all.into_iter().all(|x| seen.insert(x))
-}
-
-/// Refuses types that a definition is given.
-fn plain(of: Instance) -> Check {
-    ensure!(of.args == List::default(), "a definition is given types, and nothing does that yet");
-    Ok(())
 }
 
 /// A scalar or vector that the back ends and the interpreter are written for.

@@ -65,6 +65,60 @@ peak memory is the whole process's, 2.2 MB without a lookup:
 Before, every pack was read whole after 32 lookups: 40 misses among results of 16 KiB took 193 ms and 2,157 MB
 (2026-12-21, the same machine).
 
+### On Linux
+
+2026-12-22, 15:00 to 15:03 UTC, on a KVM machine of 4 Intel Xeon cores at 2.2 GHz with 3.8 GiB, Linux 6.1, ext4, as root,
+1-minute load 1.3 to 2.0, rustc 1.100.1, three runs of `cargo bench --bench cache` (the release profile; "all" is the
+machine's 4 threads). Medians of 31 runs, the range over the three. The files were in the system's memory:
+
+| 100,000 lines | 1 thread | 4 threads |
+|---|---|---|
+| Check without a cache | 127.7 to 132.7 ms | 87.3 to 90.0 ms |
+| Check with an empty cache, and write it | 278.4 to 286.9 ms | 154.5 to 155.7 ms |
+| Check with everything in the cache | 235.0 to 243.4 ms | 114.9 to 117.5 ms |
+
+| Each kind alone, 10,526 results, 1 thread | `resolve` | `type_check` |
+|---|---|---|
+| Make them, without a cache | 16.4 to 16.7 ms | 39.6 to 40.2 ms |
+| Make them and put them in an empty cache, in memory | 61.6 to 63.8 ms | 116.4 to 119.1 ms |
+| Find them in the cache | 66.9 to 68.1 ms | 107.2 to 108.3 ms |
+| Size of an entry | 380 bytes | 1,126 bytes |
+
+| The store alone, 21,052 results of 200 bytes, 1 thread | |
+|---|---|
+| Put them, in memory | 4.8 to 5.1 ms |
+| Write them: one pack | 12.4 to 13.2 ms |
+| Open the cache | 42 to 46 µs |
+| Get them all | 6.6 to 7.1 ms |
+
+| One function | |
+|---|---|
+| Check without a cache | 25 to 32 µs |
+| With an empty cache: open, check, write | 0.30 to 0.33 ms |
+| With its results in the cache: open, check | 61 to 70 µs |
+| The same, beside the 100,000 lines' results | 68 to 76 µs |
+| One lookup there, in a pack not read yet | 1.0 to 1.1 µs |
+| Hashing an executable of 1.9 MB to name the compiler | 1.1 to 2.0 ms |
+
+So here too finding a result takes longer than making it: 6.4 against 1.6 µs for `resolve`, 10.3 against 3.8 µs for
+`type_check`. This machine is about three times slower than the Mac above at making them.
+
+**Processes at once.** `cargo bench --bench cache -- processes` starts 1, 4 or 16 copies of the benchmark that each check
+the 100,000 lines on one thread, at once, on one cache: none, an empty one they all write, or one with everything in it.
+Medians of 7, two runs, the same machine and day, 15:03 to 15:05 UTC, 1-minute load 1.3 at the start, 8.7 at the end
+(the run's own processes):
+
+| Processes | No cache | Empty cache, all write | Everything in the cache |
+|---|---|---|---|
+| 1 | 0.19 to 0.22 s | 0.39 to 0.40 s | 0.34 to 0.38 s |
+| 4 | 0.22 s | 0.53 to 0.56 s | 0.37 to 0.41 s |
+| 16 | 0.87 to 0.88 s | 2.08 to 2.17 s | 1.45 to 1.62 s |
+
+The time is until the last is done. With 16 on 4 cores each takes four times as long, with a cache or without. Writers
+of the same results at once each write all of them, under the same name, so the cache ends as one pack of 17 MB, not 16.
+A process alone takes longer than a check in the benchmark itself, 50 to 90 ms more without a cache, and 100 to 145 ms more
+with one: a new process starts cold.
+
 ## Parse
 
 `parse.rs` times rok's lexer and parser (#3) on a generated program of exactly 100,000 lines: small
@@ -256,8 +310,9 @@ pass over all tokens that notes the lines without a loop for each, 1.14 ms inste
 
 ## rok against rustc
 
-`cargo bench --bench compare` times rok and rustc on six programs: compile, rebuild after an edit, run,
-size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
+`cargo bench --bench compare` times rok and rustc on seven programs: compile, check, rebuild after an edit, run,
+size and memory, on macOS and on Linux, where `rok build` makes no dev builds yet and its rows say so. Programs, method, the
+baselines of both, where rok spends its time on Linux, and a proposal for a check in CI: [compare/README.md](compare/README.md).
 
 ## Macros
 
@@ -607,6 +662,17 @@ and of 10,000 over one function:
 **It takes 101 bytes a source line in memory,** 10.2 MB, and 22 a line stored. Of an edit's 20 ms, one function's
 MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
 unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 2.1 to 2.3 ms.
+
+**Filling in type parameters** ([../docs/mir.md](../docs/mir.md#type-parameters)): `reverse<T0>`, 31 operations, for 1,000 structs of 32
+bytes, on one thread. 2026-12-22, 16:10 to 16:26 UTC, the same machine and command, 1-minute load 10 to 15, the medians of six runs:
+
+| An instance | Now | [docs/generics.md](../docs/generics.md) hopes for |
+|---|---|---|
+| Fill it in, its types being known | 0.42 µs | 0.1 µs |
+| Find it, name it and fill it in, of 1,000 | 2.5 to 2.6 µs | |
+| Its code by `quick` | 1.0 to 1.1 µs | 0.7 to 1.1 µs |
+
+So filling in takes four times what was hoped for, and finding the instances takes more than twice as long as making their code.
 
 ## Lowering
 

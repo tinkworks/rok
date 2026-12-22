@@ -131,6 +131,9 @@ impl Quick {
 
 /// An error if a type is one there is no code for.
 fn supported(body: &Body) -> Result<(), Error> {
+    if body.type_params > 0 {
+        return Err(Error::Unsupported("a function whose type parameters aren't filled in"));
+    }
     for t in body.types.made() {
         if let TypeKind::Scalar(s) = t.kind {
             if s.lanes != 1 {
