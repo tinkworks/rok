@@ -16,7 +16,7 @@ Each rule below is marked:
 
 1. **Overflow** always stops the program, the same in every build. Wrapping will have an operator of its own later, such
    as `+%`. *Settled 2026-12-21; for the back end (#6) to do.* So do dividing by zero, dividing the least `i64` by
-   -1, and shifting by 64 or more. *Proposed, as following from it; put to the owner.*
+   -1, and shifting by 64 or more. *Settled 2026-12-21.*
 2. **Conversions.** rok converts by itself only when no value can be lost, as from 32 to 64 bits. Any other
    conversion is written out and says what happens to a value that doesn't fit: stop, wrap or clamp. With only `i64`
    and `u64` none is lossless, so mixing them is an error. `i64(x)` and `u64(x)` convert, and stop the program if
@@ -39,16 +39,17 @@ Each rule below is marked:
 7. **An ignored result** is to be an error unless it is written `let _ = compute(x);`, and `_` in a `let` is to be no
    name: never read, and allowed more than once. A call that returns nothing, or never returns, is fine. *Settled
    2026-12-21, not built yet: today a result can be ignored, and `_` is a name like any other.* That `x + 1;` is
-   the same error is proposed. An unused variable is no error, and there are no warnings yet. *Open.*
-8. **Length.** `items.len()` is to give the length of an array or a slice. *Settled 2026-12-21, not built yet.* That it
-   is an `i64` is proposed: `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer
+   the same error is proposed. An unused variable is an error too: *settled 2026-12-21, not
+   built yet.*
+8. **Length.** `items.len()` is to give the length of an array or a slice. It is an `i64`. *Settled 2026-12-21,
+   not built yet.* `let i = 0;` is one, so `while i < items.len()` works as it is, and no array is longer
    than the largest `i64`, since memory isn't.
 9. **Operators.** Both operands have one type. Arithmetic is on integers; `&`, `|`, `^` and `!` are on `bool` too;
    `-x` is not on `u64`; `&&` and `||` are on `bool` alone. How far to shift is of either integer type. *Proposed.*
    `==` and `!=` compare integers and `bool`s, `<` and the like integers: not structs, arrays, strings or
    references. An operator doesn't read through a reference: write `*x`. *Refusal.*
 10. **Indexes** and the length given to `alloc_array` are of either integer type, for the programs in
-    [design.md](design.md) index by `i64`. A negative one stops the program like any out of bounds. *Proposed.*
+    [design.md](design.md) index by `i64`. A negative one stops the program like any out of bounds. *Settled 2026-12-21.*
 11. **References.** `&mut T` is accepted as `&T`, and one to an array as one to a slice. `.` and `[]` read through
     one. A parameter, a result and a `let` can be a reference; a field or an element can't, and neither can what a
     reference points to. `&` of a value that isn't in a variable is allowed. *Proposed; that they aren't stored is
