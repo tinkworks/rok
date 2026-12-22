@@ -185,6 +185,15 @@ fn a_function_that_takes_too_long_to_check_says_so() {
     // Looking and finding nothing is work, too: one field is read through many references to many things, and another changed.
     assert_eq!(body("c: bool, q: &mut P", &two_fields(50, 10, 50)), NONE);
     assert_eq!(body("c: bool, q: &mut P", &two_fields(700, 50, 700)), ["R0309 f"]);
+    // What a call returns may come from each reference that it was given, and they are put together one by one.
+    for (n, want) in [(20, &NONE[..]), (1500, &["R0309 f"][..])] {
+        let each = |one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>();
+        let (own, args) = (each(&|i| format!("let y{i} = {i};\n")).concat(), each(&|i| format!("&y{i}")).join(", "));
+        let text = own + &rotating(60, false).replace("while c {\n", &format!("while c {{\nlet _ = any({args});\n"));
+        let params = each(&|i| format!("p{i}: &i64")).join(", ").replacen("p0", "p", 1).replace(" p", " _p");
+        let mut db = db(&format!("fn any({params}) -> &i64 {{ p }} fn f(c: bool) {{ {text} }}"));
+        assert_eq!(errors(db.sync(), "f"), want, "{n} references");
+    }
     // One after the other is no work, however many.
     let one: String = (0..20_000).map(|i| format!("let r{i} = &mut p[{i}]; *r{i} += 1;\n")).collect::<Vec<_>>().concat();
     assert_eq!(body("p: &mut [i64]", &one), NONE);
@@ -408,6 +417,12 @@ fn what_a_reference_was_made_from_is_known_on_every_way() {
             &["R0306 *s"],
         ),
         ("let mut n = x; let mut l = y; while c { l = &mut *n; if c { *n = 1; } *l = 2; n = l; }", &["R0306 *n"]),
+        // Of the two fields that `r` may refer to, `s` was made from the second.
+        (
+            "let mut p = P { a: 1, b: 2, c: [1, 1] }; let mut z = 0; let mut r = &mut p.a; let mut s = &mut z; \
+             if c { r = &mut p.b; s = &mut *r; } *r = 5; print_i64(*s);",
+            &["R0306 *r"],
+        ),
         // A place is needed after what runs between finding and using it, whatever named its reference last.
         ("let mut a = 1; let r = &mut a; *r += { *r = 0; a };", &["R0306 a"]),
         ("let mut a = 1; let r = &mut a; *r = { *r = 0; print_i64(a); 2 };", &["R0306 a"]),

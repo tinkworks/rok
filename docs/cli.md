@@ -8,7 +8,7 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 |---|---|---|
 | `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
 | `rok run [--timeout <SECONDS>] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
-| `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)) | `file_count` |
+| `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)), and how values and references are used ([borrow.md](borrow.md)) | `file_count` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
 | `rok mcp [--root <PATH>]` | Serves the other commands to an agent | |
 | `rok help [<NAME>]` | What the commands do and take | `commands` |
