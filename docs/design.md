@@ -31,9 +31,10 @@ parameters; built-in `print_i64` and, for string literals only, `print` (#76); a
 as the only heap. No generics, traits, `String` or other heap yet. `f64` comes in if it fits, for `nbody`.
 
 The pipeline: lexer, parser, name resolution, type check, borrow check, MIR, the `quick` back end for
-aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write`, `exit` and, for
-`alloc_array`, `mmap` stubs. Borrow checking and building the MIR are #5's last step, so #6 starts from a finished MIR. Queries, the
-definition store and in-place patching are there from the start, however simple.
+aarch64-apple-darwin, and our own Mach-O writer and linker, calling libc only through `write`, `exit` and `mmap` stubs
+(`alloc_array` never gives memory back in this milestone, #85). Borrow checking and building the MIR are #5's last
+step, so #6 starts from a finished MIR. Queries, the definition store and in-place patching are there from the start,
+however simple.
 
 Programs: hello world, `fib`, `sieve`, `nbody` if `f64` fits, and a generated 100k-line program of many small
 functions for throughput. The milestone is met when, on the same machine and harness as the baseline:
@@ -52,7 +53,7 @@ When anomalyco publishes Blood's compiler, the same programs are written in Bloo
    Blood's published tool numbers are the bar for the ported tools.
 3. Memory safety without a garbage collector and without `unsafe` in user code: unsafe stays in a small,
    audited runtime.
-4. A Rust programmer reads it at once: structs, enums, `match`, traits, modules.
+4. A Rust programmer reads it at once: structs, enums, `when` in place of `match`, traits, modules.
 5. Typed capabilities, so tests and sandboxes swap IO at compile time.
 
 ### More of the owner's requirements, 2026-12-21
@@ -283,8 +284,8 @@ logging rules; and testing `secret` code for timing on the machine code.
     and the MCP tools follow the same rules, so an agent reading them sees no secret either. Logging needs a
     capability, as waiting and starting a task do, so plugins and compile-time functions stay pure.
 
-Not decided yet: what stops two tasks from racing on shared data, how the sampler sees waiting tasks and stays off
-small task stacks, how Cranelift can be held to the rules for secrets, and where TLS's ciphers and hashes come from.
+Not decided yet: how the sampler sees waiting tasks and stays off small task stacks, how Cranelift can be held to the
+rules for secrets, and where TLS's ciphers and hashes come from.
 
 ### Not now
 
@@ -370,6 +371,103 @@ build scripts, full debuginfo, and an external linker.
   (Rattle, Zig, Wild) [A3, O4, O5]. The system linker only links a release.
 - **Deterministic output:** the same store gives the same bytes, so mek can reuse a result by its inputs.
 
+## The language's rules so far
+
+The owner chose these on 2026-12-21, from options we proposed. The one marked **(for now)** may be relaxed later without
+breaking code. The subset under First milestone says what is built first; most of this comes later.
+
+**Numbers**
+
+- **Overflow stops the program,** in every build. So do dividing by zero, the smallest `i64` divided by -1, and a
+  shift by the type's width or more. Code that wants to wrap says so with its own operator, such as `+%`. The cost of
+  the checks is measured, and a check goes away when the compiler can prove it isn't needed.
+- **Dividing a float by zero gives infinity,** as IEEE 754 says.
+- **A conversion is automatic only when no value can be lost,** such as `i32` to `i64`. Any other is written out and
+  says what happens. `u64(x)` stops the program if the value doesn't fit, and `i64(1.9)` stops because of the fraction:
+  `round`, `floor` and `trunc` say how to drop it.
+- **`let x = 0;` is an `i64` from its own line (for now).** Comparing it with a `u64` later is an error that suggests
+  `0u64`.
+- **Lengths and positions are `i64`,** so `let i = 0; while i < items.len()` needs no conversion. A negative position
+  stops the program, like one past the end.
+
+**Expressions and names**
+
+- **Evaluation is left to right, always,** so `a[i()] = v()` calls `i` first, unlike Rust, and `x += v()` reads `x`
+  before it calls `v`.
+- **A name can be reused** in the same function, as in Rust.
+- **An ignored result is an error,** unless written `let _ = compute(x);`.
+- **`items.len()`** is the length of an array or a slice.
+- **Values go into text with `f"Hello, {name}"`.** In a plain string, braces are plain characters. A name that touches
+  a quote is an error, so that prefixes can be added.
+
+**Data**
+
+- **`when` takes a value apart and gives one back.** Leaving out a case is an error, and `else` covers the rest. With
+  nothing after it, `when` is a chain of conditions:
+
+  ```rok
+  let fee = when payment {
+      Card(number, bank) if bank == home -> 0
+      Card(number, bank) -> 3
+      Cash -> 0
+  }
+
+  let size = when {
+      n < 10 -> small
+      n < 100 -> medium
+      else -> large
+  }
+  ```
+
+- **A struct of simple data is copied** when it is passed or assigned, like a number. One that owns memory is moved.
+- **Methods** are written in `impl User { }` blocks.
+- **A call shows what may change:** `sort(&mut items)`.
+- **The compiler refuses data races.** A task gets its own data, data nobody changes, or data behind a lock or channel.
+
+**Errors, missing values and contracts**
+
+- **`fails`, with `?` at the call.** A function's first line lists what can fail, and each call that can fail is marked
+  with `?`, so every exit is visible. A failure is an ordinary return, with no unwinding. It isn't in milestone 1; the
+  MIR leaves room for a function with two ways out.
+- **`User?` is a value that may be missing.** After a check, it is used as a plain `User`.
+- **Contracts are written under the signature,** one condition a line (#18). `result` is what the function returns, and
+  `old(x)` is `x` as it was at the call:
+
+  ```rok
+  fn clamp(x: i64, low: i64, high: i64) -> i64
+      requires low <= high
+      ensures low <= result && result <= high
+  {
+  ```
+
+- **A stopped program says where.** `rok run` shows the file, line and column. Run on its own, a program prints the
+  function and a position, and a `rok` command turns that into a line. So a line added above changes no compiled code.
+
+**Programs and projects**
+
+- **A folder is a module.** Its files see each other with nothing to declare, and other folders are imported by name.
+  In milestone 1 all files share one set of names, and two functions with one name are an error.
+- **A name is private to its module** unless marked `pub`.
+- **A small `rok.toml`** marks a project and holds things like its name and version. A single file, or a folder without
+  one, still builds.
+
+**Commands**
+
+- **Exit codes are the same for every command:** 0 done, 1 the answer is no, 2 wrong usage, 3 the code has errors, 4 a
+  file couldn't be read or written. `rok run` gives the program's own code once it runs, and `--json` tells the two
+  apart.
+- **A column counts characters.** `--json` also has byte offsets, and the language server converts for editors.
+- **`rok build` puts the finished program in a build folder,** or where `-o` says. Apart from a `.gitignore`, nothing
+  else goes there: the cache is per user (goal 1).
+
+Not decided by the owner, but taken as usual unless they object: `<<` drops the bits it shifts out; `let x: f64 = 1;`
+is allowed, because 1 is exact; a contract that doesn't type check is an error in the editor, `rok test` and `rok
+verify`, but `rok build` still builds; and the build folder is `build/` where `rok build` runs.
+
+Not decided yet: the names for wrapping and clamping, whether an unused variable is reported, how a private value
+behaves in `f"…"` (#65), what overflow does in a GPU kernel, which can't stop the program, and whether "foreign" in
+the rule about traits means another module or another project.
+
 ## Benchmarks
 
 **Compile time:**
@@ -424,9 +522,10 @@ The owner, 2026-12-21:
   Compiling (#16, #31).
 - **Lightweight tasks, proven encryption, a `secret` type and logging that hides by default,** the main lines of
   goals 15 to 18. The task design is final only once a benchmark against tokio confirms its speed and memory.
-- **The 2 ms parse goal of #3 is to be met on several cores,** by parsing parts of a program in parallel. It can
-  hold only when other cores are free, so the benchmark reports one core and several, and names the count: it is met
-  from 3 cores on, on an M3 Max ([bench](../bench/README.md)). The tree and the diagnostics are the same however many threads run.
+- **The 2 ms parse goal of #3 is to be met on several cores,** by parsing parts of a program in parallel. It can hold
+  only when other cores are free, so the benchmark reports one core and several, and names the count: it is met from 3
+  cores on, on an M3 Max ([bench](../bench/README.md)). The tree and the diagnostics are the same however many threads
+  run.
 - **The `quick` back end first,** for milestone 1; Cranelift next, for optimized builds that still compile fast.
 - **Thirteen choices made now for GPUs, numeric work, games and mobile,** listed under Designed in now for later
   goals. They add shapes to milestones 1 and 2, not features.
