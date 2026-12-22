@@ -308,6 +308,7 @@ enum Op {
 const OPS: [Op; 7] = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Rem, Op::Shl, Op::Shr];
 
 const OVERFLOW: &str = "integer overflow";
+const DIVIDE_OVERFLOW: &str = "smallest number divided by -1";
 
 impl Op {
     fn emit(self, a: &mut Asm, int: Int, d: Reg, n: Reg, m: Operand) {
@@ -333,9 +334,10 @@ impl Op {
             Self::Sub => n - m,
             Self::Mul => n.checked_mul(m).ok_or(OVERFLOW)?,
             Self::Div | Self::Rem if m == 0 => return Err("division by zero"),
+            // Not an overflow: it has no answer, and stops in every build. As in Rust, `rem` stops too, though the
+            // remainder itself, 0, would fit.
+            Self::Div | Self::Rem if n / m > most => return Err(DIVIDE_OVERFLOW),
             Self::Div => n / m,
-            // As in Rust, though the remainder itself, 0, would fit.
-            Self::Rem if n / m > most => return Err(OVERFLOW),
             Self::Rem => n % m,
             Self::Shl | Self::Shr if !(0..i128::from(bits)).contains(&m) => return Err("shift by too many bits"),
             Self::Shr => n >> m,
