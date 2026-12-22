@@ -4,6 +4,7 @@
 //! There is one state, changed in place. Every change is written down with what was there before, so a branch
 //! costs what it changes and not what the function has.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::check::ExprId;
@@ -12,7 +13,7 @@ use crate::check::ExprId;
 pub(super) type Slot = u32;
 
 /// Memory that something can refer to. Two that differ never overlap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Root {
     Local(Slot),
     /// What a parameter refers to. The caller made sure that no other parameter can change it.
@@ -25,11 +26,11 @@ pub(super) enum Root {
 }
 
 /// A way from some memory to a part of it, in [`Paths`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct PathId(u32);
 
 /// A step of a path. All elements are one: nothing here knows two indexes to differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Step {
     Field(u32),
     Element,
@@ -40,17 +41,34 @@ pub(super) enum Step {
 pub(super) struct Paths {
     /// The path before the last step, that step, and how many there are. The empty path isn't here.
     all: Vec<(PathId, Step, u32)>,
+    /// Where each is, once they are more than [`FEW`].
+    known: HashMap<(PathId, Step), usize>,
 }
+
+/// Up to so many are found by looking through them.
+const FEW: usize = 32;
 
 impl Paths {
     pub(super) fn clear(&mut self) {
         self.all.clear();
+        self.known.clear();
     }
 
     pub(super) fn then(&mut self, path: PathId, step: Step) -> PathId {
-        let i = self.all.iter().position(|p| (p.0, p.1) == (path, step)).unwrap_or_else(|| {
+        let found = if self.all.len() <= FEW {
+            self.all.iter().position(|p| (p.0, p.1) == (path, step))
+        } else {
+            self.known.get(&(path, step)).copied()
+        };
+        let i = found.unwrap_or_else(|| {
+            let i = self.all.len();
             self.all.push((path, step, self.len(path) + 1));
-            self.all.len() - 1
+            if i == FEW {
+                self.known.extend(self.all.iter().enumerate().map(|(i, p)| ((p.0, p.1), i)));
+            } else if i > FEW {
+                self.known.insert((path, step), i);
+            }
+            i
         });
         PathId(u32::try_from(i + 1).expect("a body has fewer than 2^32 places"))
     }
@@ -132,10 +150,9 @@ impl Slots {
         }
     }
 
-    /// Leaves those that are in `other` too.
-    fn keep(&mut self, other: &Slots) {
-        self.first &= other.first;
-        self.more.retain(|&s| other.contains(s));
+    pub(super) fn add(&mut self, other: &Slots) {
+        self.first |= other.first;
+        other.more.iter().for_each(|&s| self.insert(s));
     }
 }
 
@@ -167,36 +184,58 @@ pub(super) struct Lost {
 pub(super) struct Referred {
     pub(super) root: Root,
     pub(super) path: PathId,
-    /// The variables whose references this one was surely made from. Using it leaves those usable: they
-    /// only lent it what they have.
-    pub(super) from: Slots,
     /// The expression that made it; a parameter has none.
     pub(super) made: Option<ExprId>,
     pub(super) lost: Option<Lost>,
 }
 
+impl Referred {
+    fn place(&self) -> (Root, PathId) {
+        (self.root, self.path)
+    }
+}
+
+/// A reference, as far as it is known.
+///
+/// Two that are both usable, one of them a `&mut`, refer to different memory unless one was made from the other: making either
+/// would else have made the other unusable. So whatever is done through a reference only concerns those made
+/// from it, however alike what the two may refer to looks (docs/borrow.md, "How it is checked").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Refs {
     pub(super) mutable: bool,
-    /// Each place once.
+    /// The variables with a `&mut` that this one may have been made from, directly or not.
+    pub(super) from: Slots,
+    /// Each place once, in order.
     pub(super) to: Vec<Referred>,
 }
 
 impl Refs {
+    /// A reference made from no other.
+    pub(super) fn new(mutable: bool, root: Root, path: PathId, made: Option<ExprId>) -> Refs {
+        Refs { mutable, from: Slots::default(), to: vec![Referred { root, path, made, lost: None }] }
+    }
+
     pub(super) fn join(&self, other: &Refs) -> Refs {
-        let mut all = self.clone();
-        all.mutable |= other.mutable;
-        for t in &other.to {
-            match all.to.iter_mut().find(|a| (a.root, a.path) == (t.root, t.path)) {
-                Some(a) => {
-                    a.from.keep(&t.from);
-                    a.made = a.made.or(t.made);
-                    a.lost = a.lost.or(t.lost);
-                }
-                None => all.to.push(t.clone()),
+        let mut from = self.from.clone();
+        from.add(&other.from);
+        let mut to: Vec<Referred> = Vec::with_capacity(self.to.len().max(other.to.len()));
+        let mut others = other.to.iter().peekable();
+        for t in &self.to {
+            while let Some(o) = others.next_if(|o| o.place() < t.place()) {
+                to.push(o.clone());
             }
+            to.push(match others.next_if(|o| o.place() == t.place()) {
+                Some(o) => Referred { made: t.made.or(o.made), lost: t.lost.or(o.lost), ..t.clone() },
+                None => t.clone(),
+            });
         }
-        all
+        to.extend(others.cloned());
+        Refs { mutable: self.mutable || other.mutable, from, to }
+    }
+
+    /// About how long it takes to look at all of it.
+    pub(super) fn weight(&self) -> usize {
+        self.to.len() + self.from.more.len()
     }
 }
 

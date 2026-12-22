@@ -99,6 +99,23 @@ fn many_references(n: usize) -> String {
     out + "}\n"
 }
 
+/// `n` references that a loop gives each to the next: the worst there is, for each round may learn one more step.
+fn passed_round(n: usize) -> String {
+    let mut out = "fn f(c: bool) {\n".to_string();
+    for i in 0..n {
+        let _ = writeln!(out, "let x{i} = {i}; let mut r{i} = &x{i};");
+    }
+    let _ = writeln!(out, "while c {{\nlet t = r{};", n - 1);
+    for i in (1..n).rev() {
+        let _ = writeln!(out, "r{i} = r{};", i - 1);
+    }
+    out.push_str("r0 = t;\n}\n");
+    for i in 0..n {
+        let _ = writeln!(out, "print_i64(*r{i});");
+    }
+    out + "}\n"
+}
+
 fn errors(text: &str) -> usize {
     let mut db = parsed(text, 1);
     let view = db.sync();
@@ -142,6 +159,15 @@ fn main() {
     for (what, text) in [("references", with_more_references(&text)), ("numbers", with_more_numbers(&text))] {
         assert_eq!(errors(&text), 0);
         println!("with two more {what:>10}, 1 thread: {}", time(60, || borrows(&text, 1)));
+    }
+    for n in [100, 300, 600] {
+        let text = passed_round(n);
+        println!("{n:>4} passed round in a loop, {} error(s): {}", errors(&text), time(10, || borrows(&text, 1)));
+    }
+    for n in [10_000, 30_000] {
+        let one: String = (0..n).map(|i| format!("    let r{i} = &mut p[{i}];\n    *r{i} += x;\n")).collect::<Vec<_>>().concat();
+        let text = format!("fn f(p: &mut [i64], x: i64) {{\n{one}}}\n");
+        println!("{n:>4} one after the other, {} error(s): {}", errors(&text), time(10, || borrows(&text, 1)));
     }
     for n in [100, 1000, 4000] {
         let text = many_references(n);

@@ -97,6 +97,88 @@ fn a_large_value_is_moved_and_a_small_one_is_copied() {
     }
 }
 
+/// What runs only sometimes gives nothing for sure, and what always runs takes away for sure.
+#[test]
+fn what_a_condition_does_is_done_on_the_ways_that_run_it() {
+    for (text, want) in [
+        ("let x: i64; if c && { x = 1; true } {} print_i64(x);", &["R0303 x"][..]),
+        ("let x: i64; if c || { x = 1; true } {} print_i64(x);", &["R0303 x"]),
+        ("let x: i64; if { x = 1; c } && c {} print_i64(x);", &NONE),
+        ("let a = 1; let r: &i64; if c || { r = &a; true } {} print_i64(*r);", &["R0303 r"]),
+        ("let mut a = 1; let r = &a; if c && { a = 2; true } {} print_i64(*r);", &["R0306 a"]),
+        ("let o = big(1); if c && eat(o) == 1 {} look(&o);", &["R0304 o"]),
+        // The condition runs even if the body never comes round.
+        ("let o = big(1); while eat(o) == 1 { return; } look(&o);", &["R0304 o"]),
+        ("let x: i64; while { x = 1; c } { return; } print_i64(x);", &NONE),
+        ("let mut a = 1; let r = &a; while { a = 2; c } { return; } print_i64(*r);", &["R0306 a"]),
+    ] {
+        assert_eq!(body("c: bool", text), want, "{text}");
+    }
+}
+
+/// Two `&mut`s that are both in use refer to different things, whichever each of them has.
+#[test]
+fn references_may_trade_places() {
+    let params = "c: bool, n: i64, a: &mut [i64], b: &mut [i64]";
+    let common = "row(x, y); x[0] = 1; y[0] = x[0];";
+    for (text, want) in [
+        (format!("let mut x = a; let mut y = b; let mut i = 0; while i < n {{ {common} let t = x; x = y; y = t; i += 1; }}"), &NONE[..]),
+        (
+            format!("let mut x = alloc_array(n); let mut y = alloc_array(n); while c {{ {common} let t = x; x = y; y = t; }} {common}"),
+            &NONE,
+        ),
+        (format!("let mut x = a; let mut y = b; if c {{ x = b; y = a; }} {common}"), &NONE),
+        (format!("let x: &mut [i64]; let y: &mut [i64]; if c {{ x = a; y = b; }} else {{ x = b; y = a; }} {common}"), &NONE),
+        (
+            format!(
+                "let mut p = [1]; let mut q = [2]; let mut x: &mut [i64] = &mut p; let mut y: &mut [i64] = &mut q; while c {{ {common} let t = x; x = y; y = t; }}"
+            ),
+            &NONE,
+        ),
+        // Each of the two is the other's here on one way.
+        ("let mut x = a; let mut y = b; if c { y = x; } x[0] = 1; y[0] = 1;".into(), &["R0306 x[0]"]),
+        ("let mut x = a; let mut y = b; while c { x[0] = 1; y[0] = 1; y = x; }".into(), &["R0306 x[0]"]),
+        ("let mut x = a; let mut y = b; while c { row(x, y); let t = x; x = y; y = x; t[0] = 1; }".into(), &["R0306 x", "R0306 x"]),
+        // What they refer to is still theirs alone.
+        (
+            "let mut p = [1]; let mut x: &mut [i64] = &mut p; let mut y = b; while c { let t = x; x = y; y = t; p[0] = 1; }".into(),
+            &["R0306 p[0]"],
+        ),
+    ] {
+        let mut db = db(&format!(
+            "{COMMON} fn row(from: &mut [i64], to: &mut [i64]) {{ to[0] = from[0]; from[0] = 1; }} fn f({params}) {{ {text} }}"
+        ));
+        assert_eq!(errors(db.sync(), "f"), want, "{text}");
+    }
+}
+
+/// References passed round in a loop, each to the next.
+fn rotating(n: usize, mutable: bool) -> String {
+    let m = if mutable { "&mut " } else { "&" };
+    let mut text = String::new();
+    for i in 0..n {
+        text += &format!("let mut x{i} = {i}; let mut r{i} = {m}x{i};\n");
+    }
+    text += "while c {\n";
+    text += &format!("let t = r{};\n", n - 1);
+    for i in (1..n).rev() {
+        text += &format!("r{i} = r{};\n", i - 1);
+    }
+    text + "r0 = t;\n}\n" + &(0..n).map(|i| format!("print_i64(*r{i});\n")).collect::<Vec<_>>().concat()
+}
+
+#[test]
+fn a_function_that_takes_too_long_to_check_says_so() {
+    assert_eq!(body("c: bool", &rotating(60, false)), NONE);
+    assert_eq!(body("c: bool", &rotating(60, true)), NONE);
+    for mutable in [false, true] {
+        assert_eq!(body("c: bool", &rotating(600, mutable)), ["R0309 f"]);
+    }
+    // One after the other is no work, however many.
+    let one: String = (0..20_000).map(|i| format!("let r{i} = &mut p[{i}]; *r{i} += 1;\n")).collect::<Vec<_>>().concat();
+    assert_eq!(body("p: &mut [i64]", &one), NONE);
+}
+
 /// Each place that an expression can be in, with one in it that has an error of its own. rok#123 passed over the
 /// whole of a function whose value was weakened.
 #[test]
@@ -178,6 +260,8 @@ fn what_leaves_a_function_weakened_is_looked_at_too() {
     assert_eq!(of("fn f(mut a: i64) -> &i64 { let r = &mut a; r }"), ["R0308 r"]);
     assert_eq!(of("fn f(mut a: [i64; 2]) -> &mut [i64] { let r = &mut a; r }"), ["R0308 r"]);
     assert_eq!(of("fn f(x: &mut [i64; 2]) -> &[i64] { x }"), NONE);
+    // It ends twice, which is one mistake.
+    assert_eq!(of("fn f() -> &i64 { { let x = 1; &x } }"), ["R0308 &x"]);
 }
 
 /// Rule 2 of docs/borrow.md: whether a parameter of this type can be used twice.
@@ -199,6 +283,14 @@ fn what_is_copied_takes_up_to_64_bytes_with_its_padding() {
     for ty in ["[i64; 9]", "[bool; 65]", "Over", "[Tail; 5]", "[Two; 3]", "[Gap; 3]", "[[bool; 9]; 8]", "Owner", "Holds", "[Owner; 1]"] {
         assert!(!copied(ty), "{ty}");
     }
+}
+
+#[test]
+fn a_size_that_no_number_holds_is_said_to_be_large() {
+    let mut db = db("fn f(x: [i64; 18446744073709551615]) { let _a = x; let _b = x; }");
+    let view = db.sync();
+    let found = view.borrow_check(named(view, "f")).unwrap();
+    assert!(found.diagnostics[0].message.contains("takes more than 2^64 bytes"), "{:?}", found.diagnostics);
 }
 
 #[test]
@@ -260,6 +352,11 @@ fn what_a_reference_was_made_from_is_known_on_every_way() {
             &["R0306 *s"],
         ),
         ("let mut n = x; let mut l = y; while c { l = &mut *n; if c { *n = 1; } *l = 2; n = l; }", &["R0306 *n"]),
+        // A place is needed after what runs between finding and using it, whatever named its reference last.
+        ("let mut a = 1; let r = &mut a; *r += { *r = 0; a };", &["R0306 a"]),
+        ("let mut a = 1; let r = &mut a; *r = { *r = 0; print_i64(a); 2 };", &["R0306 a"]),
+        ("let mut a = [1, 2]; let r = &mut a; r[{ r[0] = 0; print_i64(a[0]); 1 }] = 3;", &["R0306 a[0]"]),
+        ("let mut a = [1, 2]; let r = &mut a; print_i64(r[{ r[0] = 0; a[0] = 1; 1 }]);", &["R0306 a[0]"]),
         // An index that gives the variable another reference.
         (
             "let mut a = [1]; let mut b = [2]; let mut r = &mut a; r[{ r = &mut b; 0 }] = 1; print_i64(r[0]);",

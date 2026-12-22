@@ -69,6 +69,7 @@ codes! {
     StillBorrowed = "R0306", "something is used while a reference to it is still needed";
     Outlived = "R0307", "a reference is used after what it refers to is gone";
     ReturnsOwn = "R0308", "a function returns a reference to something of its own";
+    TooManyBorrows = "R0309", "a function uses too many references at once to be checked";
     // The compiler's own.
     Internal = "R0901", "a mistake in the compiler, not in the program";
 }

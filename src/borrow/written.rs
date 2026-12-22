@@ -329,6 +329,18 @@ impl Gen<'_> {
                 let (c, v) = (self.condition(), self.returned());
                 self.put(&format!("if {c} {{ return {v}; }}\n"));
             }
+            // Two references trade places, or are given each other's by a condition.
+            16 if self.rng.chance(60) => {
+                let ty = T::Ref(true, INT);
+                let (Some(a), Some(b)) = (self.var(|t| t == ty), self.var(|t| t == ty)) else { return };
+                let t = self.name();
+                if self.rng.chance(60) {
+                    self.put(&format!("let {t} = {a}; {a} = {b}; {b} = {t};\n"));
+                } else {
+                    let c = self.condition();
+                    self.put(&format!("let {t} = {a}; if {c} {{ {a} = {b}; {b} = {t}; }}\n"));
+                }
+            }
             _ => {
                 self.block(depth - 1);
                 self.put("\n");

@@ -202,18 +202,20 @@ help less and less; what they wait for has not been measured.
 - **Hello world**, from its text to a checked result: 2.4 µs.
 
 These are from before borrow checking ([../docs/borrow.md](../docs/borrow.md)), which the benchmark now includes. With it, 2026-12-22,
-01:44 to 01:46 UTC, on the same machine, 1-minute load 5.4 to 7.3, medians of three runs:
+03:30 to 03:32 UTC, on the same machine, 1-minute load 13 to 15 (other builds running), medians of two runs:
 
 | Threads | 1 | 2 | 4 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|
-| All, ms | 23.4 to 24.2 | 15.4 to 16.8 | 8.9 to 9.2 | 5.1 to 6.9 | 3.6 to 5.2 | 3.2 to 4.1 |
-| Borrow checking alone, ms | 5.6 to 5.9 | 3.1 to 3.3 | 1.7 to 1.9 | 1.3 | 0.9 to 1.3 | 1.0 to 1.3 |
+| All, ms | 23.4 to 24.6 | 17.0 to 18.0 | 8.8 to 9.2 | 5.0 to 5.1 | 4.0 to 4.2 | 3.7 to 4.1 |
+| Borrow checking alone, ms | 6.6 to 6.7 | 3.8 to 4.2 | 2.1 to 2.3 | 1.3 | 1.2 | 1.1 to 1.2 |
 
-- **Hello world** then takes 2.8 to 2.9 µs.
-- **Two more references in each function**, each made, read once and passed to a call: borrow checking alone takes 15.5 to 16.5 ms on
-  one thread, and 6.7 to 7.3 ms with numbers in their place (02:13 to 02:15 UTC, load 6 to 7.5).
-- **Many references in one function**, all needed to its end: 100 take 33 to 34 µs, 1,000 1.6 to 1.7 ms and 4,000 27 to 29 ms,
-  since each access looks at all of them.
+- **Hello world** then takes 3.1 µs.
+- **Two more references in each function**, each made, read once and passed to a call: borrow checking alone takes 11.7 to 12.5 ms on
+  one thread, and 7.8 to 8.2 ms with numbers in their place.
+- **Many references in one function**, all needed to its end: 100 take 31 µs, 1,000 1.0 ms and 4,000 16 ms, since each access
+  looks at all of them. 30,000 that come one after the other take 5.5 ms.
+- **References passed round in a loop**, each to the next, are the worst found: 100 take 7.5 ms and 300 154 ms. 600 are refused
+  (`R0309`) after 0.57 s; before there was a limit they took two minutes.
 
 Without borrow checking:
 

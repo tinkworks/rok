@@ -76,6 +76,7 @@ impl Words<'_, '_> {
             Some(Moves::Large(bytes)) => {
                 let place = self.ast.source(self.at(e));
                 let place = if let ExprKind::Deref(_) = self.body.expr(e).kind { format!("({place})") } else { place.into() };
+                let bytes = bytes.map_or_else(|| "more than 2^64".into(), |b| b.to_string());
                 let reason = format!("`{name}` takes {bytes} bytes, and only up to {COPIED_BYTES} are copied without asking");
                 Why { reason, copy: Some(Fix { at: self.at(e), with: format!("{place}.copy()") }) }
             }
@@ -134,6 +135,10 @@ impl Words<'_, '_> {
                 Diagnostic::new(Code::NotGiven, self.at(at), message).with(None, self.defined(local), "it is defined here without one")
             }
             Found::UsedAfterMove { .. } | Found::CantMove { .. } => unreachable!("these ask why the value is moved"),
+            Found::TooMany => {
+                let message = "too many references are in use at once here to check them: split the function";
+                Diagnostic::new(Code::TooManyBorrows, Place::ITEM, message.into())
+            }
             Found::Rebound { local, at } => {
                 let name = self.name(local);
                 let message = format!("`{name}` is given another reference while this is using the one it had: do that before");

@@ -130,6 +130,36 @@ fn round_and_round() {
     set(&mut y, 6);
 }
 
+fn least(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+// How many letters to change to make one word of another, with two rows of the table that trade places.
+fn distance(a: &[i64], n: i64, b: &[i64], m: i64) -> i64 {
+    let mut before = alloc_array(m + 1);
+    let mut row = alloc_array(m + 1);
+    let mut j = 0;
+    while j <= m {
+        before[j] = j;
+        j += 1;
+    }
+    let mut i = 1;
+    while i <= n {
+        row[0] = i;
+        j = 1;
+        while j <= m {
+            let same = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            row[j] = least(least(before[j] + 1, row[j - 1] + 1), before[j - 1] + same);
+            j += 1;
+        }
+        let t = before;
+        before = row;
+        row = t;
+        i += 1;
+    }
+    before[m]
+}
+
 fn give_back(n: i64) {
     let mut a = alloc_array(n);
     let mut b = alloc_array(n);

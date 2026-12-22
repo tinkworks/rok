@@ -868,7 +868,7 @@ fn generated_programs_do_what_a_walk_over_their_text_does() {
 /// eval.rs says, and nothing in it uses storage that has ended or was moved out of.
 #[test]
 fn what_borrow_checking_accepts_runs_as_written() {
-    with_stack(|| run_accepted(0..1500));
+    with_stack(|| run_accepted(0..2500));
 }
 
 /// The same with many more: `cargo test --release --lib lower -- --ignored --nocapture`.
