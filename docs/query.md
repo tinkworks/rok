@@ -62,7 +62,8 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `signature` | definition | `def_form`, the `name`s of types in it | the types its users see |
 | `resolve` | definition | `def_form`, its own `name` and those it uses | what each name means |
 | `type_check` | definition | `def_form`, `signature`, `resolve`, and the `signature` of what it uses | the typed body and what is wrong ([types.md](types.md)) |
-| `mir` | definition | `type_check`, and the `signature` of what it calls and of the structs it uses | its MIR, or why it has none ([mir.md](mir.md)) |
+| `borrow_check` | definition | `type_check`, the `signature` of the structs in it, and `def_form` to word an error | what is wrong with how it uses values and references ([borrow.md](borrow.md)) |
+| `mir` | definition | `borrow_check`, `type_check`, and the `signature` of what it calls and of the structs it uses | its MIR, or why it has none ([mir.md](mir.md)) |
 | `codegen` | definition | `mir` | its machine code, as an `Object` ([codegen.md](codegen.md)), or why it has none |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
@@ -85,7 +86,7 @@ comment is left out with the comment) every comma counts, since `f(,)` is not `f
 
 | Reads the form | Reads the exact text (`def_parse`) |
 |---|---|
-| `signature`, `resolve`, `type_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
+| `signature`, `resolve`, `type_check`, `borrow_check`, `codegen`, plugins' checks, anything stored under a name | what shows places or comments: debug line tables, documentation, a formatter |
 
 **A result made from the form holds no byte offset.** `Form` doesn't offer one: the query wouldn't run
 again when it moved. A diagnostic points at a `NodeId` of the definition's own tree. Formatting leaves the
