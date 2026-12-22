@@ -1,8 +1,8 @@
 //! Name resolution and type checking (#5): `cargo bench --bench check`. See bench/README.md.
 //!
-//! Times the queries after a definition's own parse (its signature, its names and its types), for every
+//! Times the queries after a definition's own parse (its signature, its names, its types and its borrows), for every
 //! definition of the generated 100k-line program, the parses being done; hello world from its text to a
-//! checked result; and a program whose names nobody defines. Prints the minimum and median.
+//! checked result; borrow checking alone; and a program whose names nobody defines. Prints the minimum and median.
 
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -49,10 +49,83 @@ fn check(text: &str, threads: usize) -> Duration {
     t.elapsed()
 }
 
+/// Borrow checking alone, of definitions that are type checked.
+fn borrows(text: &str, threads: usize) -> Duration {
+    let mut db = parsed(text, threads);
+    let view = db.sync();
+    for def in view.files().iter().flat_map(|&f| view.items(f).defs.iter()) {
+        assert!(!view.type_check(*def).expect("no cycle").broken);
+    }
+    let t = Instant::now();
+    black_box(view.check());
+    t.elapsed()
+}
+
+/// The program with two more references in every function, each made once, used once and lent to a call once: about
+/// what a view of two would add (docs/borrow.md, "Short-lived views").
+fn with_more_references(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some((start, rest)) = line.split_once("let mut x = a * 3 + ") {
+            let _ =
+                writeln!(out, "{start}let s = &b[0];\n{start}let t = &b[1];\n{start}let mut x = a * 3 + *s + *t + least(s, t) + {rest}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out + "fn least(a: &i64, b: &i64) -> i64 {\n    if *a < *b { *a } else { *b }\n}\n"
+}
+
+/// The same lines without any reference in them.
+fn with_more_numbers(text: &str) -> String {
+    with_more_references(text)
+        .replace("= &b[0]", "= b[0]")
+        .replace("= &b[1]", "= b[1]")
+        .replace("*s + *t", "s + t")
+        .replace("(a: &i64, b: &i64)", "(a: i64, b: i64)")
+        .replace("if *a < *b { *a } else { *b }", "if a < b { a } else { b }")
+}
+
+/// One function with `n` references that are all still needed at its end, and a change to what each refers to
+/// a part of, so that every access looks at every reference.
+fn many_references(n: usize) -> String {
+    let mut out = "fn f(p: &mut [i64]) {\n    let mut x = 1;\n".to_string();
+    for i in 0..n {
+        let _ = writeln!(out, "    let r{i} = &p[{i}];\n    x += *r{i};");
+    }
+    for i in 0..n {
+        let _ = writeln!(out, "    x += *r{i};");
+    }
+    out + "    print_i64(x);\n}\n"
+}
+
+/// `n` references that a loop gives each to the next: the worst there is, for each round may learn one more step.
+fn passed_round(n: usize) -> String {
+    let mut out = "fn f(c: bool) {\n".to_string();
+    for i in 0..n {
+        let _ = writeln!(out, "let x{i} = {i}; let mut r{i} = &x{i};");
+    }
+    let _ = writeln!(out, "while c {{\nlet t = r{};", n - 1);
+    for i in (1..n).rev() {
+        let _ = writeln!(out, "r{i} = r{};", i - 1);
+    }
+    out.push_str("r0 = t;\n}\n");
+    for i in 0..n {
+        let _ = writeln!(out, "print_i64(*r{i});");
+    }
+    out + "}\n"
+}
+
 fn errors(text: &str) -> usize {
     let mut db = parsed(text, 1);
     let view = db.sync();
-    let of = |&file| view.items(file).defs.iter().map(|&d| view.type_check(d).expect("no cycle").diagnostics.len()).sum::<usize>();
+    let of = |&file| {
+        view.items(file)
+            .defs
+            .iter()
+            .map(|&d| view.type_check(d).expect("no cycle").diagnostics.len() + view.borrow_check(d).expect("no cycle").diagnostics.len())
+            .sum::<usize>()
+    };
     view.files().iter().map(of).sum()
 }
 
@@ -78,6 +151,28 @@ fn main() {
     println!("{} lines, {} definitions", text.lines().count(), parsed(&text, 1).sync().check());
     for threads in [1, 2, 4, 8, 12, 16] {
         println!("check, {threads:>2} threads:             {}", time(60, || check(&text, threads)));
+    }
+
+    for threads in [1, 2, 4, 8, 12, 16] {
+        println!("borrow check alone, {threads:>2} threads: {}", time(60, || borrows(&text, threads)));
+    }
+    for (what, text) in [("references", with_more_references(&text)), ("numbers", with_more_numbers(&text))] {
+        assert_eq!(errors(&text), 0);
+        println!("with two more {what:>10}, 1 thread: {}", time(60, || borrows(&text, 1)));
+    }
+    for n in [100, 300, 600] {
+        let text = passed_round(n);
+        println!("{n:>4} passed round in a loop, {} error(s): {}", errors(&text), time(10, || borrows(&text, 1)));
+    }
+    for n in [10_000, 30_000] {
+        let one: String = (0..n).map(|i| format!("    let r{i} = &mut p[{i}];\n    *r{i} += x;\n")).collect::<Vec<_>>().concat();
+        let text = format!("fn f(p: &mut [i64], x: i64) {{\n{one}}}\n");
+        println!("{n:>4} one after the other, {} error(s): {}", errors(&text), time(10, || borrows(&text, 1)));
+    }
+    for n in [100, 1000, 4000] {
+        let text = many_references(n);
+        assert_eq!(errors(&text), 0);
+        println!("{n:>4} references in one function:  {}", time(20, || borrows(&text, 1)));
     }
 
     assert_eq!(errors(HELLO), 0);
