@@ -305,6 +305,21 @@ hyperfine -N --warmup 2 --runs 10 \
 hyperfine -N --warmup 2 --runs 10 './fib0 35' './fib3 35' './sieve0 50000000' './sieve3 50000000'
 ```
 
+### nbody
+
+`nbody.rs` moves the sun and four planets for `n` steps, default 5×10⁶, and prints the energy before and after with every
+digit that counts. `nbody.rok` is the same program for the day rok has `f64` (#40): the two must print the same
+bytes. rustc uses no fused multiply-add unless asked. Both levels of optimization print
+`-0.16907516382854326` and `-0.16908313397888122`.
+
+2026-12-21, 23:46 UTC, the same machine, 1-minute load 20 (other builds running), rustc 1.100.1,
+`hyperfine -N --warmup 1 --runs 5`:
+
+| Command | Mean ± σ |
+|---|---|
+| `rustc -C opt-level=0 nbody.rs -o nbody0`, then `./nbody0` | 2.37 ± 0.20 s |
+| `rustc -C opt-level=3 nbody.rs -o nbody3`, then `./nbody3` | 0.172 ± 0.003 s |
+
 ## Query
 
 `query.rs` times the query core (#4, [../docs/query.md](../docs/query.md)) on the same 100k-line program:
@@ -715,6 +730,16 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 
 `rules/throws.rs`, `rules/when.rs` (both arm64 only) and `rules/cover.rs` time what a call that can throw, a `when` and the check that it covers every
 case cost. The numbers, and what follows from them, are in [docs/cases.md](../docs/cases.md).
+
+## Sums
+
+`sums.rs` times `sum` and `dot` in the fixed groups of [docs/numbers.md](../docs/numbers.md) for several group and block sizes,
+against a loop in strict order, and first checks that the chosen sizes give the bits of `src/num/reduce.rs`. The numbers, and
+what was chosen from them, are in that document. On `x86_64`, where it hasn't been run, set `RUSTFLAGS="-C target-cpu=x86-64-v3"`:
+
+```bash
+cargo bench --bench sums
+```
 
 ## Memory and text
 
