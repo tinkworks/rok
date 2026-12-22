@@ -9,4 +9,5 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
 - [The query core](docs/query.md)
 - [The arm64 machine layer](docs/codegen.md)
 - [The linker](docs/link.md)
+- [The debugger](docs/debug.md)
 - [Benchmarks and the rustc baseline](bench/README.md)
