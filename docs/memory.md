@@ -24,7 +24,7 @@ fn main() {
 | Question | Answer |
 |---|---|
 | When is a value dropped? | At a point the compiler knows, always. No hidden flags are kept while the program runs |
-| Which allocator? | One of our own: pages for each size and thread. 1.4 to 2.4 times as fast as macOS's in our programs |
+| Which allocator? | One of our own: pages for each size and thread. 1.4 to 2.4 times as fast as macOS's in programs like a compiler, a server and a tool |
 | Which map? | hashbrown's design, without a fixed order, with a fast keyed hash and a guard against attacks |
 | What is text? | UTF-8, always. Lengths and positions are bytes, and a cut inside a character stops the program |
 | What does `f"…"` cost? | One allocation for a new text, none when it goes into another text or is printed |
@@ -94,7 +94,8 @@ with a note that says where the value was given away.
 
 **The code.** `drop` of a `Vec<i64>` is a test and a call of `free`. For other types it is a call of the type's drop function, which the compiler makes once for
 each shape (#109 has "the function that drops it" in a shape). So dropping adds about two instructions for each value on each way out. If real programs show
-many ways out, `quick` can share their tails.
+many ways out, `quick` can share their tails. A `Raw<T>` is one register, as a reference is. A slot's address is that plus the index times the size of a `T`, as an
+element's of a slice. `alloc`, `grow` and `free` call the runtime with sizes in bytes, and a size over 64 bits stops there as out of memory.
 
 ## The types
 
@@ -107,7 +108,7 @@ many ways out, `quick` can share their tails.
 | `&str`, `&[T]` | 2 | address and length; borrowed |
 
 - None allocates while empty. All four are moved, never copied by themselves (*owner's*). `x.copy()` copies everything in them, if what they hold can be copied.
-- `Vec` and `Map` are written in rok, in the library's one trusted module. So it is `src/mir`'s new operations that need care, and everything above them is
+- `Vec` and `Map` are written in rok, in the library's one trusted module (`std/raw/`, library.md, #108). So it is `src/mir`'s new operations that need care, and everything above them is
   ordinary code with ordinary tests.
 - An address can't become a number, be compared by size or be printed.
 
@@ -164,7 +165,7 @@ the value. "Fast" is the hash above, and **"Rust's, fast" is the mark for rok's 
 | Rust's, fast | | 84.8 | 71.3 | 21.8 | 54.9 | 2.27 | 69 |
 | in order, fast, guarded | | 61.9 | 122.1 | 32.6 | 39.8 | 0.46 | 48 |
 
-- **Keeping the order costs time in searches:** 1.3 to 2.4 times that of Rust's table with the same hash, since an entry is one step further away. Inserting takes
+- **Keeping the order costs time in searches:** 1.5 to 2 times that of Rust's table with the same hash, since an entry is one step further away. Inserting takes
   about as long, and visiting a large map a quarter to a fifth of the time. The type that keeps it will be a list of entries and a table of their numbers.
 - **The guard costs next to nothing.** 20,000 numbers made to collide, by someone who knows the secret, took 48 ms to insert without it and 0.4 ms with it, in
   the map that keeps the order. It works on the bytes beside the places, which both have.
@@ -277,9 +278,16 @@ line.fields(",");`, then `parse<i64>(row[2])?`.
 
 1. **`f"Hello, {name}"`** (*owner's*). In the braces stands any expression, texts included: `f"{names.join(", ")}"`. `{{` and `}}` are braces (*ours*). It ends
    on its line, like every text. The braces hold no comment.
-2. **What can stand there** has the trait `Show`, `trait Show { fn show(&self, out: &mut String); }`. Numbers, `bool`, `char` and texts have it, and a struct or an enum
-   by itself if every part has it (*owner's;* #109 has the rule and what it looks like). It writes at
-   the end of `out` and gives nothing back, so nothing is made only to be copied.
+2. **What can stand there** has the trait `Show`. Numbers, `bool`, `char` and texts have it, and a struct or an enum by itself if every part has it (*owner's;* #109
+   has the rule and what it looks like). It writes at the end of `out` and gives nothing back, so nothing is made only to be copied:
+
+   ```rok
+   trait Show {
+       fn show(&self, out: &mut String);
+       fn show_part(&self, out: &mut String) { self.show(out); }    // inside a struct, a list…; `char` and texts add their quotes here
+   }
+   ```
+
 3. **How a number looks is a function, not a code** (*owner's*): `f"{price.fixed(2)}"`, `f"{name.pad_right(20)}|{n.hex()}"`. These give small views that have
    `Show`, so they allocate nothing. A `:` after the expression is reserved.
 4. **Where a `String` is needed,** one is made: room for the fixed text, 20 bytes for each integer and the length of each text, so usually one allocation.
@@ -304,7 +312,7 @@ line.fields(",");`, then `parse<i64>(row[2])?`.
 
 - **Syntax.** `f"` starts pieces: `f"Hello, {`, `}: {`, `}"`, with ordinary tokens between them. The lexer keeps a stack of open braces, at most 256 deep, only
   inside such a text. An unfinished one ends at the line's end, so a file can still be split at lines. New nodes: `Interpolated`, `Char`, and the range `a..b`,
-  in brackets, or in parentheses as the start of a chain, or in a `for` (#109). `f` and `'` have meant an error so
+  which is a value of the type `Range` (#109): in brackets, as an argument, in a `for`, or in parentheses as the start of a chain. `f` and `'` have meant an error so
   far, so no program changes.
 - **Types.** `Box`, `Vec`, `Map`, `String`, `str` and `char` are names the library defines; the checker knows `str`, `char` and that a literal fits a `String`.
 - **Signatures.** Whether a struct owns, and whether it has a drop of its own, follow from its fields and are in its signature's hash. An edit in the body of
@@ -317,31 +325,33 @@ line.fields(",");`, then `parse<i64>(row[2])?`.
 - **Errors** (`R10…`, but for the borrow checker's): moving out of an element suggests `remove`, `swap` or `replace`; a value without `Show`, the `impl` to
   write; a list of borrowed texts, `fields` or `.copy()`.
 - **Compile time, not measured:** one look at `owns` for a type that doesn't. Else a list the borrow checker already knows, and an operation for each drop. We
-  propose a limit of 5% more for checking and lowering 100,000 lines with a `String` in a tenth of the functions (step 3).
+  propose a limit of 5% more for checking and lowering 100,000 lines with a `String` in a tenth of the functions (step D4).
 - **Run time:** no flags and no headers. Dropping everything at the end of the tool above took 0.4% of its time, so `main` gets no special case.
 
 ## The order to build it in
 
-Small pull requests. Those in one row can be done side by side.
+The milestone's designs share one order, with the lanes and letters of cases.md (#104): steps of one lane go one after the other, lanes side by side. These are
+memory's steps. All of lane E edits the same files of `mir/`, so one at a time.
 
-| | What | Files | Needs |
+| | Pull request | Files, under `src/`, but for `std/` | Waits for |
 |---|---|---|---|
-| 1a | `drop`, moves out of fields and the rule at `dead`, in MIR: validator, text, interpreter | `src/mir/{mod,validate,interp,print,parse}.rs` | |
-| 1b | `Raw<T>`, `alloc`, `grow`, `free` in MIR and interpreter; `quick` calls the runtime, which calls `malloc` | `src/mir/heap.rs`, new; `src/codegen/{quick,arm64/runtime.rs}` | |
-| 1c | Lexer and parser: `f"…"`, `'a'`, `a..b`; `rok fmt` | `src/syntax`, `src/fmt.rs`, `docs/syntax.md` | |
-| 2 | `owns` in signatures; the borrow checker's list of drops; early ends | `src/check/{signature,structs}.rs`, `src/borrow` | |
-| 3 | Lowering writes drops: scopes, exits, temporaries, assignments. With `Box` alone, by a built-in | `src/lower/drops.rs`, new | 1a, 1b, 2 |
-| 4a | `&str` and `char` as types; `bytes()`, `find`, cutting, comparing | `src/check/types.rs`, the library | 1c |
-| 4b | `drop_of`, and drops of deep structures by a list of work | `src/query/drops.rs`, new | 3 |
-| 5a | `Vec`, and lending it as a slice | the library, `src/check/checker.rs` | 4b, generics (#109) |
-| 5b | `String`, literals that become one, `String.from_utf8` | the library, `src/check/literal.rs` | 4a, 5a |
-| 6a | `Table<T>`, against hashbrown; then `Map` and `Set`, with the hash and the guard | the library | 5a, traits |
-| 6b | `Show`, `f"…"` | `src/check/text.rs`, `src/lower/text.rs`, new; the library | 5b, traits |
-| 7 | `split`, `lines`, `fields`, `join`, `parse`, `letters` | the library | 5b, closures (#110), views (#120) |
-| 8 | Our allocator, in place of `malloc` | the runtime's `unsafe` module | 5a; optimized by #115 |
+| A1 | `f"`, `'a'` and `..` as tokens, with the words of the other designs | `syntax/{kind,lexer,string}.rs` | #126 |
+| A6 | `f"…"`, `'a'` and `a..b` among the expressions; `rok fmt` | `syntax/parser/exprs.rs`, `fmt/exprs.rs` | A2 |
+| E3 | `drop`, moves out of parts, the rule at `dead`: validator, text, interpreter | `mir/` | E2 (enums in MIR) |
+| E4 | `Raw<T>`, `alloc`, `grow`, `free` in MIR and interpreter | `mir/heap.rs`, new, and `mir/` | E3 |
+| G1 | The runtime's three functions, which call `malloc` and its like | `codegen/arm64/runtime.rs` | |
+| F3 | `quick`: `drop` and the heap operations | `codegen/quick/heap.rs`, new | E4, G1 |
+| D4 | `owns` in signatures; the borrow checker's list of drops, early ends; lowering writes drops. With `Box` alone, by a built-in | `check/{signature,structs}.rs`, `borrow/`, `lower/drops.rs`, new | D3 (`when`), F3 |
+| C7 | `drop_of`, and drops of deep structures by a list of work | `query/drops.rs`, new | C6 (instances), D4 |
+| I1 | `Vec`, and lending it as a slice | `std/raw/`, `check/checker/` | C7, F3, the library's place (library.md, #108) |
+| I2 | `&str` and `char` as types, `bytes()`, `find`, cutting, comparing; then `String`, literals that become one, `from_utf8` | `std/text.rok`, `check/{types,literal}.rs` | I1, A6 |
+| I3 | `Show`, `f"…"` | `std/show.rok`, `check/text.rs`, `lower/text.rs`, new | I2, B9 (traits) |
+| J2 | `Table<T>`, against hashbrown; then `Map` and `Set`, with the hash and the guard | `std/raw/`, `std/map.rok` | I1, B9 |
+| J4 | `split`, `lines`, `fields`, `join`, `parse`, `letters` | `std/split.rok` | I2, J3 (`Seq`) |
+| G4 | Our allocator, in place of `malloc` | the runtime's `unsafe` module | I1; optimized by #115 |
 
 **Tests.** Generated programs that move, drop, fail and leave loops everywhere run in the interpreter, which finds each leak, second free and use after a free
-(1a on). `Vec` and `Map` run beside a plain list as a model, with every order of insert, remove and grow. The allocator runs under a model with several threads,
+(E3 on). `Vec` and `Map` run beside a plain list as a model, with every order of insert, remove and grow. The allocator runs under a model with several threads,
 and its blocks must never overlap. A program that asks for more than there is has to stop with the message.
 
 ## What we assume of the other designs
