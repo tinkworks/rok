@@ -33,11 +33,23 @@ sh elan-init.sh -y --default-toolchain leanprover/lean4:v4.37.1 --no-modify-path
 
 To check a model by hand: `lean -o Rok.olean Rok.lean`, then `LEAN_PATH=. lean Model.lean`.
 
-Lean isn't part of rok's CI. `tests/verify.rs` looks for Lean 4.37.1 in `~/.elan/toolchains` (or `$ELAN_HOME`), then for
-a `lean` on `PATH` that isn't elan's, which could download a toolchain: a test never does. Without one it skips the part
-of each test that needs Lean with a message; the export and the interpreter still run. So that CI sees a change to the
-export, `tests/verify/model.lean` holds the whole model of the test program, and a test compares the export with it:
-check a new text with Lean before storing it.
+`scripts/pinned-lean.sh` is the other way, without elan: it downloads the release for x86-64 Linux or arm64 macOS from
+GitHub into `target/tools/`, checks its SHA-256, which is in the script, and prints the path of its `lean`.
+
+`tests/verify.rs` takes the `lean` that `ROK_LEAN` names, then looks for Lean 4.37.1 in `~/.elan/toolchains` (or
+`$ELAN_HOME`), then for a `lean` on `PATH` that isn't elan's, which could download a toolchain: a test never does. Without
+one it skips the part of each test that needs Lean with a message; the export and the interpreter still run. With
+`ROK_LEAN` or `ROK_LEAN_RUNS=all` set, a missing Lean, or one of another version, is a failure.
+
+**In CI** the job `rust` installs Lean with that script when the change needs it, and sets both: `[check.lean]` in
+`ci-verdict.toml` lists the paths, the export, the MIR and lowering among them. A change elsewhere that changes the export
+shows without Lean, since `tests/verify/model.lean` holds the whole model of the test program and a test compares the
+export with it: check a new text with Lean before storing it, which makes CI check it too.
+
+What that costs: the archive for x86-64 Linux has 661 MB, and about 3 GB unpacked. On GitHub's Linux runners elan took 9
+to 20 s to download and unpack a release, 16 s for 4.37.1: the ten installs in the public log of leanprover/lean-action's
+run 50979793577 of 2026-12-22 (`gh run view 50979793577 -R leanprover/lean-action --log`). rok's own step isn't measured there
+yet. It isn't cached: it would take a good part of what GitHub keeps for a repository, and a download is as quick.
 
 ## The model
 
@@ -101,8 +113,11 @@ one `mutual` block; those that don't call themselves are plain `def`s, which pro
 make the `partial_correctness` induction theorem for a monad built on `Option` such as `M` [O15]: a proof about a loop or a
 recursion goes by induction on its own.
 
-**Readable and the same each time.** Names are the source's. One that is a Lean keyword is written `«by»`, and one that
-the prelude or Lean uses gets a number, `len₁`; a local without a source name is the MIR's, `«_3»`. A value of the MIR is
+**Readable and the same each time.** Names are the source's. One that is a Lean keyword is written `«by»`, and so
+is one that Lean reads as its own only in some places, such as `assert` at the start of a line. A test asks Lean for its
+keywords and reads the others from its parser's source, so it fails when a new version has one that is missing here. A name that
+the prelude or Lean uses gets a number, `len₁`; a local without a source name is the MIR's, `«_3»`, and a variable that
+is called `_3` is `_3₁`. A value of the MIR is
 used once, so it is written where it is used, `(← n.sub 1)`, if nothing happens in between; else it gets the MIR's
 number, `let «%3» : i64 ← …`. Lean runs the `(← …)` of a line from the left, the inner ones first, which is the MIR's order.
 Definitions come callees first; the same bodies and names give the same text, in any order.
@@ -116,7 +131,8 @@ stop. `tests/verify.rs` exports `fib`, `sieve`, `clamp`, a struct with a `&mut` 
 mutual recursion, a result with a `&mut` parameter, two `&mut` to fields that are apart, and the exits of
 `tests/mir/exits.mir`, has Lean accept them, runs 853 calls on both sides with the same answers, stops included, and
 checks a proof that `clamp`'s result lies between its bounds. It has Lean accept names that Lean has already, such as
-`main`, `id`, `List` and `repeat`.
+`main`, `id`, `List` and `repeat`, and each word that is Lean's own only in some places, as a function, a struct, a
+field, a parameter and a variable.
 
 ## What isn't yet
 

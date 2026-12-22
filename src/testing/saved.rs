@@ -6,11 +6,19 @@
 //!
 //! Each failure has a file of its own, named by a hash of its text and never written again. So two runs, or two
 //! branches in Git, that save at once can't lose or change each other's: they write different files, or the same one.
+//!
+//! A run lists the folder once, as a [`Folder`], and reads a property's files when it asks for them. A file that a
+//! person renamed is found by the property named inside. What no property gets is in [`Folder::unused`], so that no
+//! failure is left out without a word.
 
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write as _};
-use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::hash::{BuildHasher as _, RandomState};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::run::Found;
 use super::tape;
@@ -20,6 +28,17 @@ const FIRST_LINE: &str = "rok saved failure 1";
 
 /// The folder beside the project file that has all saved failures.
 pub const DIR: &str = "rok-failures";
+
+/// How old a temporary file is before it counts as one that a killed run left. A run needs its own for a moment only,
+/// and one that was stopped for longer than this makes another.
+const LEFT: Duration = Duration::from_mins(1);
+
+/// The longest start of a file name, in bytes. With the hash and what a temporary file adds, 41 more, it stays below
+/// the 255 that file systems allow.
+const LONGEST_STEM: usize = 150;
+
+/// How much is read of a file whose name isn't one that rok gives, to see what it is.
+const START: u64 = 1 << 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
@@ -41,6 +60,12 @@ pub struct Entry {
 pub struct Unreadable {
     pub line: usize,
     pub why: &'static str,
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.why)
+    }
 }
 
 impl Entry {
@@ -101,36 +126,129 @@ impl Saved {
             self.entries.insert(at, entry);
         }
     }
+}
 
-    /// Reads the saved failures of `property` in the project in the folder `project`. One that can't be used is an
-    /// error. Removes the temporary files of runs that were killed; a run that still needs one makes it again.
-    pub fn load(project: &Path, property: &str) -> io::Result<Self> {
-        let mut saved = Self::new(property);
-        let mut names = Vec::new();
-        match fs::read_dir(project.join(DIR)) {
-            Ok(dir) => {
-                for file in dir {
-                    names.push(file?.file_name());
+/// The saved failures of a project: the names of the files, listed once for all properties of a run.
+#[derive(Debug, Default)]
+pub struct Folder {
+    dir: PathBuf,
+    /// The files with a name as [`save`] gives it, by its start, which is the property's.
+    named: BTreeMap<String, Vec<String>>,
+    /// Those with another name that ends in `.txt`.
+    renamed: Vec<Renamed>,
+    /// The other saved failures and what can't be read, with why.
+    unread: Vec<String>,
+}
+
+/// A file that someone renamed or put there.
+#[derive(Debug)]
+struct Renamed {
+    name: String,
+    lowercase: String,
+    /// The property named inside, if there is one.
+    inside: Option<String>,
+    /// Whether the name starts as that property's do.
+    agrees: bool,
+}
+
+impl Renamed {
+    /// Whether `property`, whose names start with `stem`, has to look at the file. If name and content say the same, only
+    /// that property. Else each that it may have been of: none of them can tell that it isn't its own.
+    fn concerns(&self, property: &str, stem: &str) -> bool {
+        self.inside.as_deref() == Some(property) || (!self.agrees && starts_as(&self.lowercase, stem))
+    }
+}
+
+impl Folder {
+    /// Lists the saved failures of the project in the folder `project`. Removes the temporary files that killed runs left.
+    pub fn open(project: &Path) -> io::Result<Self> {
+        Self::open_on(&Disk, project)
+    }
+
+    pub(super) fn open_on(files: &dyn Files, project: &Path) -> io::Result<Self> {
+        let mut folder = Self { dir: project.join(DIR), ..Self::default() };
+        let mut names = match files.names(&folder.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(folder),
+            names => names.map_err(|e| io::Error::new(e.kind(), format!("{DIR}: {e}")))?,
+        };
+        names.sort();
+        for name in names {
+            let path = folder.dir.join(&name);
+            if let Some(stem) = name.to_str().and_then(stem_of) {
+                folder.named.entry(stem.to_owned()).or_default().extend(name.to_str().map(str::to_owned));
+            } else if name.to_str().is_some_and(is_temporary) {
+                if files.age(&path).is_ok_and(|age| age >= LEFT) {
+                    let _ = files.remove(&path);
+                }
+            } else {
+                folder.add_other(&name, files.start(&path));
+            }
+        }
+        Ok(folder)
+    }
+
+    /// A file whose name isn't one that rok gives, with how it starts.
+    fn add_other(&mut self, name: &OsStr, start: io::Result<Option<String>>) {
+        let shown = name.to_string_lossy();
+        let text = name.to_str().filter(|n| n.to_ascii_lowercase().ends_with(".txt"));
+        match (text, start) {
+            // Removed since it was listed.
+            (_, Ok(None)) => {}
+            (Some(name), start) => {
+                let inside = start.ok().flatten().and_then(|text| property_in(&text));
+                let lowercase = name.to_lowercase();
+                let agrees = inside.as_ref().is_some_and(|p| starts_as(&lowercase, &file_stem(p)));
+                self.renamed.push(Renamed { name: name.to_owned(), lowercase, inside, agrees });
+            }
+            (None, Ok(Some(text))) => {
+                // Anything else, such as a README, is the project's own.
+                if text.lines().any(|line| line.trim_end() == FIRST_LINE) {
+                    self.unread.push(format!("{DIR}/{shown}: a saved failure that didn't run: its name has to end in `.txt`"));
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(saved),
-            Err(e) => return Err(e),
+            (None, Err(e)) => self.unread.push(format!("{DIR}/{shown}: {e}")),
         }
+    }
+
+    /// Reads the saved failures of `property`. One that can't be used is an error, and so is one that may be the
+    /// property's and may not.
+    pub fn of(&self, property: &str) -> io::Result<Saved> {
+        self.of_on(&Disk, property)
+    }
+
+    pub(super) fn of_on(&self, files: &dyn Files, property: &str) -> io::Result<Saved> {
+        let mut saved = Saved::new(property);
+        let stem = file_stem(property);
+        let own = self.named.get(&stem).into_iter().flatten();
+        let mut names: Vec<&String> = own.chain(self.renamed.iter().filter(|r| r.concerns(property, &stem)).map(|r| &r.name)).collect();
         // For the same case found twice, it is always the same text that is shown.
         names.sort();
-        let prefix = file_stem(property) + ".";
-        for name in names.iter().filter_map(|n| n.to_str()) {
-            let path = project.join(DIR).join(name);
-            let Some(rest) = name.strip_prefix(&prefix) else { continue };
-            if rest.strip_suffix(".tmp").is_some() {
-                let _ = fs::remove_file(path);
-            } else if rest.strip_suffix(".txt").is_some_and(|rest| !rest.contains('.')) {
-                let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("{DIR}/{name}: {why}"));
-                let text = fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!("{DIR}/{name}: {e}")))?;
-                saved.add(Entry::from_text(property, &text).map_err(|e| bad(format!("line {}: {}", e.line, e.why)))?);
+        for name in names {
+            let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("{DIR}/{name}: {why}"));
+            let text = files.read(&self.dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("{DIR}/{name}: {e}")))?;
+            // One that was deleted since the folder was listed is one that someone removed.
+            let Some(text) = text else { continue };
+            let entry = Entry::from_text(property, &text).map_err(|e| bad(e.to_string()))?;
+            if !starts_as(&name.to_lowercase(), &stem) {
+                return Err(bad(format!("has a failure of `{property}`, so its name has to start with `{stem}.`")));
             }
+            saved.add(entry);
         }
         Ok(saved)
+    }
+
+    /// The files that none of `properties`, all that the project has, gets from [`Folder::of`], each with why, sorted.
+    /// Their failures didn't run, so a run has to report them.
+    pub fn unused(&self, properties: &[&str]) -> Vec<String> {
+        let stems: Vec<(&str, String)> = properties.iter().map(|&p| (p, file_stem(p))).collect();
+        let known: HashSet<&str> = stems.iter().map(|(_, stem)| stem.as_str()).collect();
+        let named = self.named.iter().filter(|(stem, _)| !known.contains(stem.as_str())).flat_map(|(_, names)| names);
+        let renamed = self.renamed.iter().filter(|r| !stems.iter().any(|(p, stem)| r.concerns(p, stem))).map(|r| &r.name);
+        let mut all: Vec<String> =
+            named.chain(renamed).map(|name| format!("{DIR}/{name}: belongs to no property, so it didn't run")).collect();
+        all.extend(self.unread.iter().cloned());
+        all.sort();
+        all
     }
 }
 
@@ -143,30 +261,34 @@ impl From<&Found> for Entry {
 /// Saves a failure of `property` in a file of its own, whole or not at all. A file that is there stays as it is: it
 /// has the same failure, maybe with a comment.
 pub fn save(project: &Path, property: &str, entry: &Entry) -> io::Result<()> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    // More than enough: a try fails only if another run starts within the moment that it takes.
-    const TRIES: u32 = 1_000;
+    save_on(&Disk, project, property, entry)
+}
+
+pub(super) fn save_on(files: &dyn Files, project: &Path, property: &str, entry: &Entry) -> io::Result<()> {
+    // A try fails only if this run was stopped for longer than `LEFT` and another one started.
+    const TRIES: u32 = 100;
     let text = entry.to_text(property);
     // With `.txt`, because many projects tell Git to ignore names such as `bank.o` or `build`.
     let name = format!("{}.{:016x}.txt", file_stem(property), hash(&text));
-    let path = project.join(DIR).join(&name);
+    let dir = project.join(DIR);
+    let path = dir.join(&name);
     let mut last = Ok(());
     for _ in 0..TRIES {
-        fs::create_dir_all(project.join(DIR))?;
-        if path.try_exists()? {
-            return Ok(());
+        files.create_dir(&dir)?;
+        if let Some(there) = files.read(&path).map_err(|e| io::Error::new(e.kind(), format!("{DIR}/{name}: {e}")))? {
+            // Saying that it is saved when the file has something else would lose it.
+            let why = match Entry::from_text(property, &there) {
+                Ok(there) if there.key() == entry.key() => return Ok(()),
+                Ok(_) => "has another failure".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{DIR}/{name}: {why}")));
         }
-        let nth = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temporary = project.join(DIR).join(format!("{name}.{}.{nth}.tmp", std::process::id()));
-        // `create_new`: a process in another container may have this one's number.
-        last = File::create_new(&temporary).and_then(|mut file| {
-            let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
-            drop(file);
-            let written = written.and_then(|()| fs::rename(&temporary, &path));
-            if written.is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-            written
+        let temporary = dir.join(format!("{name}.{:016x}.tmp", files.unique()));
+        last = files.write_new(&temporary, &text).and_then(|()| {
+            files.rename(&temporary, &path).inspect_err(|_| {
+                let _ = files.remove(&temporary);
+            })
         });
         // Not found: a run that started took the temporary file for one that was left.
         if !matches!(&last, Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound)) {
@@ -176,15 +298,101 @@ pub fn save(project: &Path, property: &str, entry: &Entry) -> io::Result<()> {
     last
 }
 
+/// What saving and reading ask of the file system, so that `saved_model.rs` can try the orders in which runs do it.
+pub(super) trait Files {
+    fn create_dir(&self, dir: &Path) -> io::Result<()>;
+    fn names(&self, dir: &Path) -> io::Result<Vec<OsString>>;
+    /// The text of a file, or `None` if nothing has that name.
+    fn read(&self, path: &Path) -> io::Result<Option<String>>;
+    /// The first `START` bytes at most, with a sign for each that is no text.
+    fn start(&self, path: &Path) -> io::Result<Option<String>>;
+    /// How long ago a file was written. An error if that is in the future, as after the clock was set back.
+    fn age(&self, path: &Path) -> io::Result<Duration>;
+    /// Writes a file that isn't there yet, to the disk, and leaves none if it can't.
+    fn write_new(&self, path: &Path, text: &str) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn remove(&self, path: &Path) -> io::Result<()>;
+    /// A number that no other temporary file has.
+    fn unique(&self) -> u64;
+}
+
+struct Disk;
+
+impl Disk {
+    /// Opens a file: a folder or a pipe with such a name is an error, and not something to wait for.
+    fn open(path: &Path) -> io::Result<Option<File>> {
+        match fs::metadata(path) {
+            Ok(m) if m.is_file() => File::open(path).map(Some),
+            Ok(_) => Err(io::Error::other("not a file")),
+            // A link to nothing isn't a file that was removed.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_err() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Files for Disk {
+    fn create_dir(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)
+    }
+
+    fn names(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        fs::read_dir(dir)?.map(|file| Ok(file?.file_name())).collect()
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<String>> {
+        Self::open(path)?.map(io::read_to_string).transpose()
+    }
+
+    fn start(&self, path: &Path) -> io::Result<Option<String>> {
+        let Some(file) = Self::open(path)? else { return Ok(None) };
+        let mut bytes = Vec::new();
+        file.take(START).read_to_end(&mut bytes)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn age(&self, path: &Path) -> io::Result<Duration> {
+        fs::symlink_metadata(path)?.modified()?.elapsed().map_err(io::Error::other)
+    }
+
+    fn write_new(&self, path: &Path, text: &str) -> io::Result<()> {
+        let mut file = File::create_new(path)?;
+        let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        written.inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn unique(&self) -> u64 {
+        // Not the process's number: another container may have the same one. The standard library's keys are random.
+        RandomState::new().hash_one(std::process::id())
+    }
+}
+
 /// The start of a property's file names, which no other property has, also where `A` and `a` are the same name:
-/// `bank::keepsTotal` is `bank.keeps=t=otal`.
+/// `bank::keepsTotal` is `bank.keeps=t=otal`. One that would be too long is cut, and ends with a hash of the whole
+/// name: `=h0123456789abcdef=`, which no other one has in it.
 fn file_stem(property: &str) -> String {
     let mut out = String::new();
+    // Where the last piece ends that leaves room for the hash.
+    let mut cut = 0;
     for (nth, part) in property.split("::").enumerate() {
         if nth > 0 {
             out.push('.');
         }
         for c in part.chars() {
+            if out.len() <= LONGEST_STEM - 19 {
+                cut = out.len();
+            }
             match c {
                 'a'..='z' | '0'..='9' | '_' => out.push(c),
                 'A'..='Z' => out += &format!("={}=", c.to_ascii_lowercase()),
@@ -192,7 +400,37 @@ fn file_stem(property: &str) -> String {
             }
         }
     }
+    if out.len() > LONGEST_STEM {
+        out.truncate(cut);
+        out += &format!("=h{:016x}=", hash(property));
+    }
     out
+}
+
+/// Whether a file name in lower case starts as those of the property do whose names start with `stem`.
+fn starts_as(name: &str, stem: &str) -> bool {
+    name.strip_prefix(stem).is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn is_hash(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The start of a file name as [`save`] gives it, and `None` for any other.
+fn stem_of(name: &str) -> Option<&str> {
+    let (stem, hash) = name.strip_suffix(".txt")?.rsplit_once('.')?;
+    let plain = stem.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'=' | b'.'));
+    (is_hash(hash) && plain && !stem.is_empty()).then_some(stem)
+}
+
+fn is_temporary(name: &str) -> bool {
+    let parts = name.strip_suffix(".tmp").and_then(|name| name.rsplit_once('.'));
+    parts.is_some_and(|(name, unique)| is_hash(unique) && stem_of(name).is_some())
+}
+
+/// The property that a file names, which may be damaged elsewhere.
+fn property_in(text: &str) -> Option<String> {
+    text.lines().find_map(|line| unescape(line.strip_prefix("property ")?.trim()))
 }
 
 /// Keeps a text on one line, and its spaces at the ends.
