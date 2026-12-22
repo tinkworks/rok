@@ -11,7 +11,7 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
   error with its own exit code.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
-- No `unsafe`.
+- No `unsafe` outside `spike/`, whose workspaces neither the crate nor CI builds.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
@@ -23,7 +23,7 @@ cargo fmt --check && cargo lint && cargo t
 ```
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
-shellcheck and typos. The job `macos` runs the tests named `_on_macos` on Apple silicon, only when a path in
+shellcheck and typos. The job `macos` runs clippy and the tests named `_on_macos` on Apple silicon, only when a path in
 `ci-verdict.toml` changes: list there new code that changes what an executable holds
 (`tests/macos_paths.rs` checks what the linker uses). `ci` is the one check to
 require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and lock-rules, released binaries that

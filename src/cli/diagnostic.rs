@@ -10,7 +10,7 @@ use crate::syntax::{self, BYTE_ORDER_MARK, NotUtf8, Span};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// Stable, and what `rok explain` will take. What is about no place in the code has none.
+    /// Stable, and what `rok explain` takes. What is about no place in the code has none.
     pub code: Option<&'static str>,
     pub severity: Severity,
     /// `None` if it is about no file in particular.
@@ -65,6 +65,8 @@ pub struct Fix {
     pub message: String,
     /// Made together or not at all. None overlap.
     pub edits: Vec<Edit>,
+    /// Why `rok fix` didn't make it. Only there says anything.
+    pub not_applied: Option<String>,
 }
 
 /// Text to put where `place` is: a place with an empty range inserts it.
@@ -80,7 +82,7 @@ const POSITION: Shape = Shape::Object(&[
     Field::new("column", Shape::Integer, "In characters, from 1."),
 ]);
 
-const PLACE: Shape = Shape::Object(&[
+pub(super) const PLACE: Shape = Shape::Object(&[
     Field::new("path", Shape::String, "The file, as it was named or found."),
     Field::optional("start", POSITION, "Left out if the whole file is meant."),
     Field::optional("end", POSITION, "Just after the last character. There whenever `start` is."),
@@ -114,6 +116,7 @@ impl Diagnostic {
                     ])),
                     "To be made together or not at all.",
                 ),
+                Field::optional("not_applied", Shape::String, "Why `fix` didn't make it. Only in its answer."),
             ]),
             "A change that would remove it.",
         ),
@@ -151,7 +154,8 @@ impl Diagnostic {
         if let Some(fix) = &self.fix {
             let edit = |e: &Edit| Json::object([("place", e.place.to_json()), ("replacement", e.replacement.as_str().into())]);
             let edits = Json::Array(fix.edits.iter().map(edit).collect());
-            fields.push(("fix", Json::object([("message", fix.message.as_str().into()), ("edits", edits)])));
+            let why = fix.not_applied.as_deref().map(|why| ("not_applied", why.into()));
+            fields.push(("fix", Json::object([("message", fix.message.as_str().into()), ("edits", edits)].into_iter().chain(why))));
         }
         Json::object(fields)
     }
@@ -171,7 +175,7 @@ impl Place {
         Place { path: path.display().to_string(), range: None }
     }
 
-    fn to_json(&self) -> Json {
+    pub(super) fn to_json(&self) -> Json {
         let mut fields = vec![("path", self.path.as_str().into())];
         if let Some(range) = &self.range {
             fields.push(("start", range.start.to_json()));
@@ -236,6 +240,9 @@ impl fmt::Display for Diagnostic {
         }
         if let Some(fix) = &self.fix {
             write!(f, "\nfix: {}", fix.message)?;
+            if let Some(why) = &fix.not_applied {
+                write!(f, " (not applied: {why})")?;
+            }
         }
         Ok(())
     }
@@ -340,7 +347,7 @@ mod tests {
             source: source.line(2),
             message: "nothing is named `x`".into(),
             related: vec![Related { place: source.place(Span { start: 3, end: 4 }), message: "in this function".into() }],
-            fix: Some(Fix { message: "write `y`".into(), edits: vec![Edit { place, replacement: "y".into() }] }),
+            fix: Some(Fix { message: "write `y`".into(), edits: vec![Edit { place, replacement: "y".into() }], not_applied: None }),
         }
     }
 

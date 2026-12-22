@@ -164,6 +164,55 @@ pub struct Unknown {
     pub near: Option<Box<str>>,
 }
 
+/// What fixes do. Each says in [`Suggestion::is_safe`] whether `rok fix` makes it unasked, so a new one has to choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Suggestion {
+    /// Say `u64` of a number that nothing gave a type.
+    SayU64,
+    /// Write the `()` of `.len()` or `.copy()`.
+    CallIt,
+    /// Write `mut` where a variable is defined.
+    Mut,
+    /// Write `mut` before a parameter, or before a variable that holds a `&mut`.
+    UnsureMut,
+    /// Write `let _ = ` before a value that nothing uses.
+    Ignore,
+    /// Take out the `;` that keeps a block from giving a value.
+    GiveValue,
+    /// Remove an unused variable and what is only for it, or name it `_x`.
+    Unused,
+    /// Copy a value instead of moving it.
+    Copy,
+    /// Work an argument out on a line before the call.
+    WorkOutFirst,
+}
+
+impl Suggestion {
+    /// Whether what is written can only have been meant so. If there is a doubt, a person decides: an error that is gone
+    /// tells nobody of the mistake behind it.
+    pub fn is_safe(self) -> bool {
+        match self {
+            // - `SayU64`: nobody wrote a type, and this one is needed. `rok fix` looks whether the rest of the definition agrees,
+            //   and whether it counts below zero.
+            // - `CallIt`: arrays and slices have no fields, so it can mean nothing else.
+            // - `Mut`: the change is written out, and `mut` alters nothing that the program does.
+            Suggestion::SayU64 | Suggestion::CallIt | Suggestion::Mut => true,
+            // - `Ignore`: the value may have been meant for something, as in `x == 1;` for `x = 1;`.
+            // - `GiveValue`: the last call may return what nobody wanted, and the value to return may be what is missing.
+            // - `Unused`: what reads the variable may not be written yet, or read another one by mistake.
+            // - `Copy`: it takes time and memory, and a change to it doesn't reach the original. `&x` is often better.
+            // - `UnsureMut`: the change may be lost. `&mut` in the parameter's type, or `*x = …`, may be what was meant.
+            // - `WorkOutFirst`: it makes up a name, and two of them in one function would make up the same one.
+            Suggestion::Ignore
+            | Suggestion::GiveValue
+            | Suggestion::Unused
+            | Suggestion::Copy
+            | Suggestion::UnsureMut
+            | Suggestion::WorkOutFirst => false,
+        }
+    }
+}
+
 impl Fix {
     pub(crate) fn one(message: impl Into<String>, at: Place, with: impl Into<String>) -> Fix {
         Fix { message: message.into(), edits: vec![Edit { at, with: with.into() }] }
@@ -173,6 +222,30 @@ impl Fix {
 impl Diagnostic {
     pub(crate) fn new(code: Code, at: Place, message: String) -> Self {
         Diagnostic { code, at, message, related: Vec::new(), unknown: None, fix: None }
+    }
+
+    /// Gives it a fix. The only way to: `what` says whether that is safe.
+    pub(crate) fn suggest(&mut self, what: Suggestion, fix: Fix) {
+        self.fix = Some(fix);
+        debug_assert_eq!(self.suggestion(), Some(what), "`Diagnostic::suggestion` has to find it");
+    }
+
+    /// What its fix does. Found from the code and the place, since a stored result doesn't hold it. `None`, if this doesn't
+    /// know, is never safe.
+    pub fn suggestion(&self) -> Option<Suggestion> {
+        let part = self.fix.as_ref()?.edits.first()?.at.part;
+        Some(match (self.code, part) {
+            (Code::Mismatch, Part::Whole | Part::Name) => Suggestion::SayU64,
+            (Code::Mismatch | Code::NoValue, Part::End) => Suggestion::GiveValue,
+            (Code::UnknownField, Part::Name) => Suggestion::CallIt,
+            (Code::NotMut, Part::Whole | Part::Name) => Suggestion::Mut,
+            (Code::NotMut, Part::Before) => Suggestion::UnsureMut,
+            (Code::UnusedValue, Part::Before) => Suggestion::Ignore,
+            (Code::UnusedVariable, _) => Suggestion::Unused,
+            (Code::UsedAfterMove | Code::CantMove, Part::Whole) => Suggestion::Copy,
+            (Code::StillBorrowed, Part::Before) => Suggestion::WorkOutFirst,
+            _ => return None,
+        })
     }
 
     pub(super) fn unknown(mut self, ns: Namespace, name: &str, near: Option<&str>) -> Self {

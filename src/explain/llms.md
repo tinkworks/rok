@@ -56,7 +56,7 @@ fn main() {
 
 ### Definitions
 
-- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with.
+- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with, from 0 to 255: any other number stops the program with an error.
 - All files of a program share one set of names. There are no imports.
 - Every parameter, field and result has a type. A function that returns nothing has no `->`.
 - Between the signature and the `{`, `requires a > 0` and then `ensures result > a`, each with one condition, are a contract. Nothing checks it yet.
@@ -104,7 +104,7 @@ Calls, `[]` and `.` bind tighter than these.
 
 {{operators}}
 
-Both sides have the same type. Arithmetic, shifts and `<` take integers; `==`, `!=`, `&`, `|`, `^` and `!` integers or `bool`s; `&&` and `||` `bool`s; `-x` an `i64`.
+Both sides have the same type, except of a shift. Arithmetic, shifts and `<` take integers; `==`, `!=`, `&`, `|`, `^` and `!` integers or `bool`s; `&&` and `||` `bool`s; `-x` an `i64`.
 
 ### Built-in functions
 

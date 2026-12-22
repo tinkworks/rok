@@ -9,13 +9,15 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 | `rok build [--all-errors] <PATHS>... [-o <PATH>]` | Builds an executable from rok files, in `build/` | `output` |
 | `rok run [--timeout <SECONDS>] [--all-errors] <PATHS>... [-- <ARGS>...]` | Builds a program and runs it | `program_exit`, `stdout`, `stderr`, `output_omitted`, `timed_out` |
 | `rok check [--all-errors] <PATHS>...` | Lists what is wrong: syntax, names and types ([types.md](types.md)), and how values and references are used ([borrow.md](borrow.md)) | `file_count` |
+| `rok fix [--check] [--diff] [--all-errors] <PATHS>...` | Fixes errors in place, where there is only one way to ([below](#fixing-errors)) | `file_count`, `changed`, `fixable`, `fixes`, `diff` |
 | `rok fmt [--check] [--all-errors] <PATHS>...` | Formats files in place ([fmt.md](fmt.md)) | `file_count`, `changed`, `unformatted` |
+| `rok explain [<CODE>]` | Explains an error code, with a wrong example and the right one, or lists the codes | `errors` |
 | `rok mcp [--root <PATH>]` | Serves the other commands to an agent | |
 | `rok help [<NAME>]` | What the commands do and take | `commands` |
 | `rok version` | The version | `version` |
 
 A path is a file, or a directory to search for `.rok` files, by the rules in [fmt.md](fmt.md). A file
-named or found twice counts once. The files given to `build`, `run` or `check` make one program, with one set of names, so
+named or found twice counts once. The files given to `build`, `run`, `check` or `fix` make one program, with one set of names, so
 two programs in one folder are to be checked one by one: each has a `main`. If one of the files can't be read, only the syntax of
 the others is checked, since a name may be missing for that reason. `check` finds what `build` would, but needs no `main`.
 
@@ -29,7 +31,7 @@ The same for every command (the owner's decision, 2026-12-21). With several reas
 | Code | Meaning |
 |---|---|
 | 0 | Done, and nothing is wrong |
-| 1 | The answer is no: `rok fmt --check` found a file that isn't formatted |
+| 1 | The answer is no: `rok fmt --check` found a file that isn't formatted, or `rok fix --check` something to fix and nothing else that is wrong |
 | 2 | The command line is wrong. Nothing was done |
 | 3 | The rok code has errors |
 | 4 | No input, or something that can't be read or written |
@@ -39,6 +41,36 @@ The same for every command (the owner's decision, 2026-12-21). With several reas
 program didn't run, it prints a message and exits with a code from the table. With `--json`, `program_exit` tells the
 two apart: it is there only if the program ran. A program killed by a signal counts as exiting with 128 plus the
 signal's number, as in a shell.
+
+## Fixing errors
+
+`rok fix` finds what `rok check` does and makes the changes that the errors suggest, but only those that can be nothing but
+what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the owner's:*
+
+| Suggestion | Made by `rok fix` | Why |
+|---|---|---|
+| `0u64` or `i: u64` for a number whose type nobody wrote (`R0201`) | yes, if no other type error is left in the function, and it neither subtracts from a `u64` nor asks whether one is below 0 | Nobody wrote another type, and all uses agree. A number that counts down may have been meant to go below 0 |
+| `()` after `.len` and `.copy` (`R0105`) | yes | An array has no fields |
+| `mut` on a `let` that holds no `&mut` (`R0301`) | yes | The change is written out, and `mut` alters nothing that the program does |
+| `mut` on a parameter, or on a `let` that holds a `&mut` (`R0301`) | no | The change may be lost: `&mut` in the parameter's type, or `*x = …`, may be what was meant |
+| `let _ = ` before a value that nothing uses (`R0220`) | no | The value may have been meant for something, as in `x == 1;` for `x = 1;` |
+| Take out a `;` that drops a block's value (`R0201`, `R0202`) | no | What should be returned may be missing instead |
+| Remove an unused variable with what is only for it, or name it `_x` (`R0223`) | no | What reads it may not be written yet |
+| `.copy()` (`R0304`, `R0305`) | no | It takes time and memory, and `&x` is often better |
+| Work an argument out on a line before the call (`R0306`) | no | It makes up a name, and two in one function would make up the same one |
+
+- **It works in rounds** (`src/fixes`). After each the code is checked again, so an error that only shows once another is gone is
+  fixed too. A fix is refused if it would bring a syntax error, remove a comment, cut one from outside, or change anything but its own
+  place.
+- **It says what it did,** a line for each fix on stdout, ``a.rok:2:17: fixed[R0201]: write `0u64` ``. Then it reports the errors that are
+  left as `rok check` does. One with a suggestion says why that wasn't made, as text and in `not_applied` of its `fix`. All places are those in
+  the files as the fixes make them.
+- **`--check`** changes nothing and lists the same with `fixable`. **`--diff`** changes nothing either and prints a patch, for `patch -p0`.
+  Both exit with 1 if there is something to fix, unless errors would be left, which is 3, the higher one.
+- **Each file is replaced whole or not at all,** and one that was edited after it was read is left alone, by the rules and with the
+  limits in [fmt.md](fmt.md), "Writing a file". If one can't be replaced, the others still are.
+- **Nothing is changed** if a file can't be read, or if a function or struct is defined more than once, `main` aside: what a name means
+  isn't sure then. A file with syntax errors is left alone, and so is a function that would only have another error instead.
 
 ## Running a program
 
@@ -140,7 +172,7 @@ Every output has `exit`, the exit code, `omitted` (below) and `diagnostics`, a l
 - `source` is the line `place` starts on, left out if it is longer than 200 characters.
 - `related` has other places that explain it, each with a `place` and a `message`.
 - `fix`, if there is one, has a `message` and `edits`, each with a `place` and its `replacement`, to be made together
-  or not at all.
+  or not at all. In the answer of `rok fix` it also has `not_applied`: why it wasn't made.
 
 **Limits.** A file full of errors would fill the output with them, so at most 100 are reported for a file and 1,000 in
 all, but always the first of each file, so that every file with errors is named. `omitted` counts the others, and as
@@ -166,7 +198,7 @@ handshake of 2025-11-25.
   result holds the JSON output, in `structuredContent` and again as text.
 - **`isError`** is set for rok's own exit codes 2, 4 and 5, and for wrong arguments. Finding errors in the code is an
   answer, not an error.
-- **Annotations** say what a tool may do: `check`, `help` and `version` only read, `fmt` and `build` replace files,
+- **Annotations** say what a tool may do: `check`, `explain`, `help` and `version` only read, `fix`, `fmt` and `build` replace files,
   and `run` can do anything.
 - **Paths** are relative to the folder the server was started in, or to `--root`, and none that leads out of it is
   taken, through a symlink or otherwise. Nor is a symlink that leads nowhere. This stops mistakes. It is no sandbox:
@@ -174,7 +206,7 @@ handshake of 2025-11-25.
 - **Limits:** a message has at most 1 MiB and nests at most 64 deep, an object may not use a name twice, and a
   path has at most 4,096 characters. A message that breaks a rule gets an error, and the next one is read.
 - **Cancelling** a request drops it if it is waiting. If it is running it stops before its next file, and it is
-  not answered. A program that `run` started is killed. A file that `fmt` has rewritten stays so. While it still searches
+  not answered. A program that `run` started is killed. A file that `fmt` or `fix` has rewritten stays so. While it still searches
   folders for files, it doesn't look: that is finished first.
 - **When its input ends,** the server answers the calls it has read before it exits. A program that runs is stopped, and none is
   started: nobody could cancel it any more. Its answer says so.
