@@ -20,9 +20,10 @@ fn token(text: &str) -> Option<Kind> {
 /// Every keyword: the kinds named `…Kw`, whose word the lexer reads as that kind.
 pub(super) fn keywords() -> Vec<String> {
     let kinds = include_str!("../syntax/kind.rs").lines().filter_map(|l| l.trim().strip_suffix("Kw,"));
-    let mut words: Vec<_> = kinds.map(str::to_lowercase).collect();
-    words.retain(|w| token(w).is_some_and(|k| format!("{k:?}").to_lowercase() == format!("{w}kw")));
-    words.sort();
+    let word = |kind: &str| if kind == "SelfType" { "Self".to_string() } else { kind.to_lowercase() };
+    let mut words: Vec<_> =
+        kinds.filter(|kind| token(&word(kind)).is_some_and(|k| format!("{k:?}") == format!("{kind}Kw"))).map(word).collect();
+    words.sort_by_key(|w| (w.to_lowercase(), w.clone()));
     words
 }
 
@@ -33,8 +34,8 @@ pub(super) fn punctuation() -> Vec<String> {
     let mut longer: Vec<String> = vec![String::new()];
     while !longer.is_empty() {
         let all = longer.iter().flat_map(|start| characters().map(move |c| format!("{start}{c}")));
-        // `_` is a name, and `"!"` a string.
-        longer = all.filter(|t| token(t).is_some_and(|k| !matches!(k, Kind::Ident | Kind::Str))).collect();
+        // `_` is a name, `"!"` a string and `'!'` a character: of these there is no longest.
+        longer = all.filter(|t| token(t).is_some_and(|k| !matches!(k, Kind::Ident | Kind::Str | Kind::Char))).collect();
         found.extend_from_slice(&longer);
     }
     found.sort_by_key(|t| (t.len(), t.clone()));
@@ -107,7 +108,7 @@ mod tests {
     #[test]
     fn the_words_are_those_of_the_lexer() {
         let words = keywords();
-        assert!(["break", "fn", "while"].iter().all(|w| words.iter().any(|k| k == w)), "{words:?}");
+        assert!(["break", "fn", "self", "Self", "while"].iter().all(|w| words.iter().any(|k| k == w)), "{words:?}");
         // One for each kind, whatever it is called.
         assert_eq!(words.len(), include_str!("../syntax/kind.rs").matches("Kw,").count());
     }
@@ -128,8 +129,8 @@ mod tests {
     #[test]
     fn operators_are_found_and_words_and_errors_are_not() {
         let found = punctuation();
-        assert!(["<<=", "->", "&&", "{", ";"].iter().all(|w| found.iter().any(|p| p == w)), "{found:?}");
-        assert!(["_", "#", "//", "/*", "\"", "\"\"", "=>", "++"].iter().all(|w| found.iter().all(|p| p != w)), "{found:?}");
+        assert!(["<<=", "->", "&&", "{", ";", ".", "..", "?"].iter().all(|w| found.iter().any(|p| p == w)), "{found:?}");
+        assert!(["_", "#", "//", "/*", "\"", "\"\"", "'", "'!'", "=>", "++"].iter().all(|w| found.iter().all(|p| p != w)), "{found:?}");
     }
 
     #[test]

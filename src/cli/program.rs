@@ -107,8 +107,8 @@ impl Program {
     pub(super) fn fix(&mut self, options: fixes::Options, context: &Context) -> Vec<Mended> {
         let view = self.db.sync();
         view.check();
-        // Names are missing.
-        if view.files().iter().any(|&f| tree(view, f).is_none()) {
+        // Names are missing, or may be: of the errors that a tree doesn't keep, one may be about what isn't built.
+        if view.files().iter().any(|&f| tree(view, f).is_none_or(|t| t.omitted() > 0)) || !built(view) {
             return Vec::new();
         }
         // If a name could mean two things, so could what the errors say of its uses. Several programs in one folder each have a
@@ -210,8 +210,13 @@ impl Program {
             let tree = view.parse_file(file).and_then(|p| p.tree.as_ref());
             context.unkept(tree.map_or(0, |tree| tree.omitted()));
         }
-        let faults = faults(view, whole && exit == Exit::Done);
-        exit.max(show(view, &self.paths, self.left.as_ref(), &faults, context))
+        let whole = whole && exit == Exit::Done;
+        let faults = faults(view, whole);
+        exit = exit.max(show(view, &self.paths, self.left.as_ref(), &faults, context));
+        if whole && !built(view) {
+            context.complain(&format!("rok {}: names and types were not checked: a part of the program isn't built yet", context.command));
+        }
+        exit
     }
 
     /// Reports what is wrong when `rok run` runs it: the program stopped at a node of a function. The answer is false if
@@ -275,6 +280,13 @@ fn at_name(view: View<'_>, def: DefId) -> Option<(FileId, Span)> {
     view.place_span(def, Place::ITEM)
 }
 
+/// Whether rok can read all that the program is written with. What isn't built yet may define names, so without it others
+/// would seem to be missing, or to be something else.
+fn built(view: View<'_>) -> bool {
+    let not_built = |d: &syntax::Diagnostic| d.code == syntax::Code::NotBuilt;
+    !view.files().iter().filter_map(|&f| tree(view, f)).any(|t| t.diagnostics().iter().any(not_built))
+}
+
 /// Everything that is wrong with the program, by file, in the order the files were added, and then by place. `whole` as in
 /// [`Program::report`]. Of a file's syntax errors, those its tree keeps. A syntax error in a comment is only here, not in what the queries say of a definition.
 pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
@@ -284,7 +296,7 @@ pub fn faults(view: View<'_>, whole: bool) -> Vec<Fault> {
         let errors = tree.iter().flat_map(|t| t.diagnostics());
         found.extend(errors.map(|&e| Fault { file, span: e.span, what: What::Syntax(e) }));
     }
-    if whole {
+    if whole && built(view) {
         view.check();
         for def in definitions(view) {
             let (Ok(checked), Ok(borrows)) = (view.type_check(def), view.borrow_check(def)) else {

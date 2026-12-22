@@ -44,6 +44,11 @@ impl Diagnostic {
         Diagnostic { code: problem.code(), span, message: problem.message() }
     }
 
+    /// Whether it is one of the lexer's about the rest of a line, which ends an f-string with it.
+    fn ends_format_string(&self) -> bool {
+        self.code == Code::TooDeep || self.message == code::Problem::CommentInBraces.message()
+    }
+
     /// Whether it is about a comment, and not about code.
     fn in_comment(&self) -> bool {
         self.code == Code::OpenComment || self.message == code::Problem::DirectionInComment.message()
@@ -312,23 +317,23 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
     fn a_reserved_prefix_is_one_error_and_the_rest_parses() {
         let reserved = ["reserved string prefix"];
         for s in [
-            "let s = f\"a {b}\";",
-            "print(f\"a\", r\"\\d\", 1);",
+            "let s = b\"a {b}\";",
+            "print(g\"a\", r\"\\d\", 1);",
             "if foo\"a\" == x { }",
             "let a = [b\"a\", c];",
-            "x.f\"a\";",
-            "f\"a\";",
+            "x.r\"a\";",
+            "r\"a\";",
             "g(r#\"a\"#, 1);",
         ] {
             let n = s.matches('"').count() / 2;
             assert_eq!(messages(&format!("fn f() {{ {s} g(); }}\nfn h() {{}}")), reserved.repeat(n), "{s}");
         }
-        assert_eq!(messages("fn f\"a\"() {}\nfn g() {}"), reserved);
-        assert_eq!(messages("fn f() { let f\"a\" = 1; }"), reserved);
-        let text = "fn f() { print(f\"a\", 1); }";
+        assert_eq!(messages("fn r\"a\"() {}\nfn g() {}"), reserved);
+        assert_eq!(messages("fn f() { let r\"a\" = 1; }"), reserved);
+        let text = "fn f() { print(r\"a\", 1); }";
         let t = tree(text);
         assert_eq!(t.diagnostics(), [Diagnostic::new(Span { start: 15, end: 16 }, code::Problem::ReservedPrefix)]);
-        assert!(t.dump(text).contains("Str \"f\\\"a\\\"\"\n"), "{}", t.dump(text));
+        assert!(t.dump(text).contains("Str \"r\\\"a\\\"\"\n"), "{}", t.dump(text));
         // With a space it is what it was: a name, then a string.
         assert_eq!(messages("fn f() { print(f \"a\"); }"), ["expected `,`"]);
         // A keyword is no prefix.
@@ -351,9 +356,9 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
             ("fn f() -> ", "expected a type"),
             // A character no token has, wherever it is.
             ("fn f() { let x = 1 @ 2; }", "unexpected character"),
-            ("fn f() { g(1 ? 2, 3); g(?1); }", "unexpected character"),
+            ("fn f() { g(1 @ 2, 3); g(@1); }", "unexpected character"),
             ("fn f(a: ~i64) {}", "unexpected character"),
-            ("fn f() { let x = ?1 + ?-y; if ? { a } }", "unexpected character"),
+            ("fn f() { let x = @1 + @-y; if @ { a } }", "unexpected character"),
             ("é fn f() {}", "unexpected character"),
             ("fn f() { return#\"a\"#; }", "reserved string prefix"),
             ("fn f() { g(1, #\"a\"#); }", "reserved string prefix"),
@@ -696,6 +701,254 @@ mod contracts {
     }
 }
 
+/// The words and tokens of forms that aren't built yet: docs/syntax.md, "Words" and "Not built yet".
+#[cfg(test)]
+mod unbuilt {
+    use super::*;
+
+    const RESERVED: &str = "const dyn enum extern for impl in move none pub self Self throw throws trait type use when where with";
+    const IN_PLACE: &str = "as ensures framework kernel macro model needs ok old op check property requires result secret view";
+
+    fn codes(text: &str) -> Vec<Code> {
+        let t = parse(text).unwrap();
+        t.check().unwrap();
+        assert_eq!(t.print(text), text);
+        // However it is cut.
+        let all: Vec<usize> = text.match_indices('\n').map(|(i, _)| i.saturating_add(1)).collect();
+        assert!(pieces::parse_cut(text, &all, &mut 0).unwrap() == t, "{text}");
+        t.diagnostics().iter().map(|d| d.code).collect()
+    }
+
+    #[test]
+    fn a_reserved_word_as_a_name_is_one_error_that_says_so() {
+        for word in RESERVED.split(' ') {
+            for text in [
+                format!("fn {word}(a: i64) {{ a }}"),
+                format!("struct {word} {{ a: i64 }}"),
+                format!("struct S {{ a: i64, {word}: i64, b: i64 }}"),
+                format!("fn f() {{ let {word} = 1; g(); }}"),
+                format!("fn f() {{ let mut {word}: i64 = 1; g(); }}"),
+                format!("fn f() {{ x.{word}; x.{word}.y(1); }}").replacen(&format!("x.{word}; "), "", 1),
+                format!("fn f() {{ g(S {{ a: 1, {word}: 2 }}); h(); }}"),
+            ] {
+                assert_eq!(codes(&text), [Code::ReservedWord], "{text}");
+            }
+            for text in [format!("fn f(a: i64, {word}: i64, b: i64) {{ a }}"), format!("fn f(mut {word}: i64) {{ a }}")] {
+                let code = if word == "self" { Code::NotBuilt } else { Code::ReservedWord };
+                assert_eq!(codes(&text), [code], "{text}");
+            }
+            // As a value it is a mistake too, once a use.
+            for text in [
+                format!("fn f() {{ g({word}, 1); }}"),
+                format!("fn f() {{ let x = {word} + 1; g(); }}"),
+                format!("fn f() {{ {word} = 1; g(); }}"),
+            ] {
+                let code = if matches!(word, "none" | "self" | "Self") { Code::NotBuilt } else { Code::ReservedWord };
+                assert_eq!(codes(&text), [code], "{text}");
+            }
+        }
+        // The older ones, where nothing else can be meant.
+        for text in ["fn if() {}", "fn f() { let true = 1; }", "fn f() { let loop: i64 = 1; }"] {
+            assert_eq!(codes(text), [Code::ReservedWord], "{text}");
+        }
+        for text in ["fn f() { let if x { } }", "fn f() { let }", "fn f() { let\n let x = 1; }"] {
+            assert_eq!(codes(text).first(), Some(&Code::ExpectedName), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_special_in_its_place_is_a_name_everywhere_else() {
+        for word in IN_PLACE.split(' ') {
+            let text = format!(
+                "struct {word} {{ {word}: {word}, b: &{word} }}
+fn {word}({word}: {word}, b: [{word}; 2]) -> {word} {{
+    let {word} = {word}({word}); let mut {word}: {word} = {word}.{word} + {word}; {word} = 1; {word} {{ {word}: {word} }}; {word}
+}}
+fn f() -> {word} requires {word} ensures {word} {{ {word} }}"
+            );
+            assert_eq!(codes(&text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn each_form_that_is_not_built_yet_is_one_error() {
+        for item in [
+            "enum Shape { Circle(r: i64), Square(a: i64), Empty }",
+            "trait Show: Clone { type Item; fn show(&self) -> i64; fn twice(&self) -> i64 { 2 } }",
+            "impl Show for Point {\n    fn show(&self) -> i64 {\n        if self.x { 1 } else { 2 }\n    }\n    pub fn a() {}\n}",
+            "impl<T: Show> Show for Vec<T> where T: Clone { fn show(&self) {} }",
+            "extern framework \"Metal\" { fn make(a: i64) -> i64; }",
+            "extern fn write(a: i64) -> i64;",
+            "use net.http;",
+            "use db.util as db_util;",
+            "use a.{b, c};",
+            "const N: i64 = 4;",
+            "const P: P = if a { P { x: 1 } } else { q };",
+            "type Pair = [i64; 2];",
+            "pub fn f(g: fn(i64) -> i64, a: [i64; 3]) -> i64 { g(a[0]) }",
+            "pub struct S { a: i64 }",
+            "pub enum E { a, b }",
+            "pub view struct V { a: &i64 }",
+            "view struct V { a: &i64 }",
+            "kernel fn k(a: &[i64]) { }",
+            "macro assert(cond: expr) -> stmts { if !cond { stop(); } }",
+            "property adds(a: i64) requires a > 0 { a + 1 > a }",
+            "model queue { op push(x: i64) requires a { b } check { c } }",
+            // Without its end, up to the next item.
+            "enum E",
+            "use a",
+            "pub",
+        ] {
+            assert_eq!(
+                codes(&format!("struct A {{}}\n{item}\nstruct B {{ a: A }}\nfn g() {{ let = 1; }}")),
+                [Code::NotBuilt, Code::ExpectedName],
+                "{item}"
+            );
+            // In a body it is no better.
+            if !["view", "kernel", "macro", "property", "model", "enum E\n", "use a\n", "pub\n"]
+                .iter()
+                .any(|w| format!("{item}\n").starts_with(w))
+            {
+                assert_eq!(codes(&format!("fn f() {{ g(); {item} g(); let = 1; }}")), [Code::NotBuilt, Code::ExpectedName], "{item}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_form_in_a_signature_or_a_body_that_is_not_built_yet_is_one_error() {
+        for signature in [
+            "() throws IoError",
+            "() -> i64 throws IoError, NetError",
+            "() needs Fs, Net",
+            "() -> i64 needs Fs, Net throws IoError where T: Show",
+            "(a: T) where T: Show",
+            "() needs Fs requires a > 0 ensures b",
+            "(self)",
+            "(&self, a: i64)",
+            "(&mut self)",
+            "(a: fn(i64, &i64) -> i64, b: i64)",
+            "(a: &dyn Show)",
+            "(a: impl Show, b: i64)",
+            "(a: i64?) -> i64",
+            "(a: [i64; 2]?, b: i64)",
+            "(a: (&i64)?, b: i64)",
+            "(a: &(i64?), b: i64)",
+            "(b: [(i64); 2])",
+            "(a: i64??)",
+            "() -> (&i64)?",
+            "(a: (fn(i64, i64) needs Fs, Net), b: i64)",
+            "() -> i64?",
+            "() -> Self",
+            "() -> secret String",
+            "(a: secret [i64], b: &i64)",
+        ] {
+            assert_eq!(codes(&format!("fn f{signature} {{ let = 1; }}\nfn g() {{}}")), [Code::NotBuilt, Code::ExpectedName], "{signature}");
+        }
+        for body in [
+            "let a = f\"\";",
+            "print(f\"a {b} c\");",
+            "print(f\"{names.join(\", \")} {f\"{x}\"} {S { a: 1 }.a}\", 2);",
+            "let c = 'a';",
+            "if c == '\\n' { g(); }",
+            "let a: i64? = b;",
+            "let a = b?;",
+            "g(b()?.c, 1);",
+            "let a = none;",
+            "return none;",
+            "g(0..n - 1);",
+            "g(a[1..]);",
+            "g(a[..2]);",
+            "g(a[..]);",
+            "g(a..b..c, 1);",
+            "g(..a..f(b..c)..);",
+            "let a = b??;",
+            "g(b? ?.c, 1);",
+            "break | x | x;",
+            "for i in 0..n { g(i); }",
+            "for x in &xs { if x { break; } }",
+            "when x { A -> 1, B(y) | C -> { y } else -> 2 }",
+            "let a = when { x > 1 -> 1 else -> 2 };",
+            "with Fs.read_only(), Net.none() { g(); }",
+            "throw E.Bad(1);",
+            "if a { throw b }",
+            "g(|x| x + 1);",
+            "g(|| 1, 2);",
+            "g(move |x: i64, y| -> i64 { x });",
+            "let f = |x: &i64| { x };",
+            "self.x = 1;",
+            "g(Self { x: 1 }, 1);",
+            "assert!(a > 0, \"b\");",
+            "let a: fn(i64) = b;",
+        ] {
+            assert_eq!(codes(&format!("fn f() {{ g(); {body} let = 1; }}\nfn h() {{}}")), [Code::NotBuilt, Code::ExpectedName], "{body}");
+        }
+        assert_eq!(codes("struct S { pub a: i64, b: i64?, c: i64 }"), [Code::NotBuilt, Code::NotBuilt]);
+    }
+
+    #[test]
+    fn two_forms_that_are_not_built_yet_are_two_errors() {
+        for body in ["g(a..b, c..d);", "g(a?, b?);", "g(a?.b?);", "g(a..b?);", "{ a..b } c..d;"] {
+            assert_eq!(codes(&format!("fn f() {{ {body} }}")), [Code::NotBuilt, Code::NotBuilt], "{body}");
+        }
+        // rok has no tuples, so these are no promise.
+        for ty in ["()", "(i64, i64)", "(i64, i64)?", "((i64), &i64)"] {
+            assert_eq!(codes(&format!("fn f(a: {ty}, b: i64) {{ a }}")), [Code::ExpectedType], "{ty}");
+        }
+    }
+
+    /// `->` with a clause where the type should be, whichever clause it is.
+    #[test]
+    fn a_clause_starts_where_a_type_is_missing() {
+        for clause in ["requires a > 0", "ensures a", "needs Fs, Net", "throws E"] {
+            assert_eq!(codes(&format!("fn f() -> {clause} {{ a }}")), [Code::ExpectedType], "{clause}");
+        }
+        // A type of that name.
+        for signature in ["-> secret requires a", "-> needs requires a", "-> requires requires requires"] {
+            assert_eq!(codes(&format!("fn f() {signature} {{ a }}")), [], "{signature}");
+        }
+    }
+
+    /// A word on the line before an item's keyword that belongs to it: whoever cuts there has to notice.
+    #[test]
+    fn a_word_alone_before_an_item_makes_the_cut_bad() {
+        let kinds = |text: &str| {
+            let t = parse(text).unwrap();
+            t.items().iter().map(|&n| t.kind(n)).collect::<Vec<_>>()
+        };
+        for (word, item) in [
+            ("pub", "fn b() {}"),
+            ("pub", "struct B {}"),
+            ("view", "struct B {}"),
+            ("pub view", "struct B {}"),
+            ("kernel", "fn b() {}"),
+            ("extern", "fn b();"),
+            ("pub // c\n", "fn b() {}"),
+        ] {
+            let text = format!("fn a() {{}}\n{word}\n{item}\nfn c() {{}}\n");
+            assert_eq!(kinds(&text), [Kind::Fn, Kind::Error, Kind::Fn], "{text}");
+            let cut = text.find(item).unwrap();
+            let mut work = 0;
+            assert!(pieces::parse_cut(&text, &[cut], &mut work).unwrap() == parse(&text).unwrap(), "{text}");
+            assert!(work > text.len(), "the cut was taken for a good one: {text}");
+            // The same for an edit that writes the word, one after it, and one that takes it away.
+            let without = format!("fn a() {{}}\n\n{item}\nfn c() {{}}\n");
+            for (old, new) in
+                [(&without, &text), (&text, &without), (&text, &text.replace('b', "bb")), (&text, &text.replace("c()", "d()"))]
+            {
+                let mut tree = parse(old).unwrap();
+                tree.update(old, new).unwrap();
+                assert!(tree == parse(new).unwrap(), "from {old}\nto {new}");
+            }
+        }
+        // A name there is only garbage between two items.
+        assert_eq!(kinds("fn a() {}\nviews\nstruct B {}"), [Kind::Fn, Kind::Error, Kind::Struct]);
+        assert_eq!(kinds("fn a() {}\nkernel\nstruct B {}"), [Kind::Fn, Kind::Error, Kind::Struct]);
+        // An `fn` that isn't indented, in a block that isn't an item's.
+        assert_eq!(kinds("impl A {\nfn a() {}\nfn b() {}\n}\nfn c() {}"), [Kind::Error, Kind::Fn]);
+        codes("impl A {\nfn a() {}\nfn b() {}\n}\nfn c() {}");
+    }
+}
+
 /// Property tests on a fixed-seed generator: printing gives back every byte, random input never panics
 /// and keeps the tree's shape, and a generated program in the subset parses without an error.
 #[cfg(test)]
@@ -811,7 +1064,7 @@ mod props {
                 turns = turns.saturating_add(1);
             }
         }
-        assert!(prefixes > 50 && turns > 50, "only {prefixes} prefixes and {turns} text-direction characters generated");
+        assert!(prefixes > 30 && turns > 30, "only {prefixes} prefixes and {turns} text-direction characters generated");
     }
 
     /// `lex` gives the tokens, spans and errors that `scan` gives byte by byte. Returns how many texts it
@@ -903,7 +1156,7 @@ mod props {
 
     /// What makes cuts go wrong: comments and nesting left open, and items that start in them.
     fn trouble(rng: &mut Rng) -> String {
-        match rng.below(14) {
+        match rng.below(16) {
             0 => "/*\n".into(),
             1 => "\n*/".into(),
             2 => "\n/* a\nfn b() {}\n*/\n".into(),
@@ -920,6 +1173,17 @@ mod props {
             10 => "g(g(\"abc\nstruct S { a: b }\n".into(),
             11 => " f\"a \\q\u{202E}\nfn ".into(),
             12 => "/* \u{2066}\n".into(),
+            // What makes the next line's keyword part of an item that has begun, or puts it in one.
+            13 => {
+                rng.pick(&["pub", "view", "pub view", "kernel", "pub // c", "extern", "x: ", "f\"{x"]).to_string()
+                    + "\n"
+                    + rng.pick(&["fn", "struct"])
+                    + " b"
+            }
+            14 => {
+                rng.pick(&["impl A {", "pub trait B {", "enum C", "const D: i64 = ", "model e {", "use f", "when g {", "|h| "]).to_string()
+                    + "\nfn b() {}\n"
+            }
             _ => rng.pick(PIECES).into(),
         }
     }
@@ -950,7 +1214,7 @@ mod props {
         let mut bytes = Vec::new();
         for _ in 0..rng.below(100) {
             pieces.push_str(rng.pick(PIECES));
-            pieces.push_str(rng.pick(&["", "", " ", "\nfn ", "\nstruct "]));
+            pieces.push_str(rng.pick(&["", "", " ", "\nfn ", "\nstruct ", "\npub\nfn ", "\nview\nstruct "]));
             bytes.extend((0..rng.below(8)).map(|_| u8::try_from(rng.next() & 0xFF).unwrap()));
             bytes.extend_from_slice(rng.pick(&["", "\nfn", "\nstruct", "/*", "*/"]).as_bytes());
         }
@@ -1042,7 +1306,9 @@ mod props {
         let new = match rng.below(12) {
             0..5 => rng.pick(PIECES).to_string(),
             5 => trouble(rng),
-            6 => rng.pick(&["\n", "\nfn ", "\nstruct ", "fn", "\n\n", "*/\n", "/*\n", "\u{FEFF}"]).to_string(),
+            6 => rng
+                .pick(&["\n", "\nfn ", "\nstruct ", "fn", "\n\n", "*/\n", "/*\n", "\u{FEFF}", "pub\n", "\nkernel\n", "pub ", "fn("])
+                .to_string(),
             7 => {
                 let (a, b) = (line(rng), line(rng));
                 text[a.min(b)..a.max(b)].to_string()

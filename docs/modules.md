@@ -227,7 +227,7 @@ pattern    = ident ('.' ident)* …                    at most three parts: `pay
 literal    = ident ('.' ident)* '{' … '}'          still not in a condition: `if a.b {` opens the body
 ```
 
-- **`use` has to be reserved** before milestone 1 ends, in the one pull request that reserves all words. `as` is special only in a `use`. `http.get(80)`
+- **`use` is reserved.** `as` is special only in a `use`. `http.get(80)`
   parses as today, as a field that is called; the names decide.
 - **Pieces:** a line that begins with `pub fn`, `pub struct` and so on becomes a cut, but not one with `pub` and a field's name. `use` is no cut. An item
   then starts at its `pub`. An `fn` or `pub fn` at the start of a line inside an `impl` or `trait` is a bad cut, and needs the check that

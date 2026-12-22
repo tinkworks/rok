@@ -286,7 +286,7 @@ whatever waits already has the capability it waits by and can fail with `Cancell
 
 - **Syntax.** `first_line = 'fn' ident … ('->' type)? ('needs' name (',' name)*)? ('throws' …)?`, then `where` and contracts. The same in a trait, on
   `extern` and in the type of a function. A node `Needs` with a child for each name. `with = 'with' expr (',' expr)* block`, where the expression has
-  no struct literal outside parentheses, as after `if`. `with` is to be reserved before milestone 1 ends. `rok fmt` puts `needs` on the first line if
+  no struct literal outside parentheses, as after `if`. `with` is reserved. `rok fmt` puts `needs` on the first line if
   it fits, else on one of its own.
 - **Names and types.** Capabilities are built-in names, as `i64` is. The signature gets them as a set, one bit each and one for each type parameter
   that is listed. The set joins the signature's hash, so another order changes nothing for callers.

@@ -19,7 +19,8 @@ help, `--json` and the tools of `rok mcp` are all made from it, so they can't dr
 A path is a file, or a directory to search for `.rok` files, by the rules in [fmt.md](fmt.md). A file
 named or found twice counts once. The files given to `build`, `run`, `check` or `fix` make one program, with one set of names, so
 two programs in one folder are to be checked one by one: each has a `main`. If one of the files can't be read, only the syntax of
-the others is checked, since a name may be missing for that reason. `check` finds what `build` would, but needs no `main`.
+the others is checked, since a name may be missing for that reason. The same if one has a part of rok that isn't built yet
+(`R0060`), and as text it says so at the end. `check` finds what `build` would, but needs no `main`.
 
 `build` and `run` make programs for macOS on Apple silicon, and only there. Elsewhere they report the errors in the code, and
 then say that this system has no back end yet.
@@ -74,9 +75,10 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, but for th
   Both exit with 1 if there is something to fix, unless errors would be left, which is 3, the higher one.
 - **Each file is replaced whole or not at all,** and one that was edited after it was read is left alone, by the rules and with the
   limits in [fmt.md](fmt.md), "Writing a file". If one can't be replaced, the others still are.
-- **Nothing is changed** if a file can't be read, or if a function or struct is defined more than once, `main` aside: what a name means
-  isn't sure then. A file with syntax errors is left alone, and so is a function that would only have another error instead, other than one
-  about an unused variable.
+- **Nothing is changed** if a file can't be read, if one has a part of rok that isn't built yet (`R0060`) or more
+  syntax errors than rok keeps, or if a function or struct is defined more than once, `main` aside: what a name
+  means isn't sure then. A file with syntax errors is left alone, and so is a function that would only
+  have another error instead, other than one about an unused variable.
 
 ## Running a program
 

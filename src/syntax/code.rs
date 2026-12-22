@@ -93,6 +93,15 @@ errors! {
         Surrogate: "a surrogate, D800 to DFFF, is not a character",
         AboveUnicode: "`\\u{…}` goes up to 10FFFF",
     }
+    CharacterLiteral = "R0015", "a character literal doesn't hold one character" {
+        EmptyCharacter: "expected one character between the quotes: a quote is written `'\\''`",
+        ManyCharacters: "more than one character: a text has `\"` around it",
+        OpenCharacter: "unterminated character literal",
+    }
+    FormatString = "R0016", "something in an f-string that can't be there" {
+        LoneBrace: "a `}` in the text of an f-string is written `}}`",
+        CommentInBraces: "the braces of an f-string hold no comment",
+    }
     // Something else is where a part of the program should be.
     ExpectedItem = "R0020", "something between items that isn't one" {
         ExpectedItem: "expected an item: `fn` or `struct`",
@@ -119,6 +128,9 @@ errors! {
         ExpectedParameter: "expected a parameter",
         ExpectedField: "expected a field",
         ExpectedArgument: "expected an argument",
+    }
+    ReservedWord = "R0026", "a reserved word is used as a name" {
+        ReservedWord: "this word is reserved: take another name, or put a `_` after it",
     }
     // Punctuation.
     MissingSemicolon = "R0030", "a statement doesn't end with `;`" {
@@ -160,6 +172,10 @@ errors! {
     NoClause = "R0052", "something in a contract that belongs to no clause" {
         ConditionWithoutClause: "each condition needs its own `requires` or `ensures`",
         ExpectedClause: "expected `requires`, `ensures` or the function's body",
+    }
+    // What the design has and the compiler doesn't yet.
+    NotBuilt = "R0060", "a part of rok that isn't built yet" {
+        NotBuilt: "not built yet: this is for a later version of rok",
     }
 }
 
