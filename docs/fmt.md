@@ -208,7 +208,8 @@ elements: short ones, tables with comments and long numbers, and arguments with 
 - `fmt(fmt(x)) == fmt(x)`;
 - the tokens are the same, but for a list's trailing comma;
 - no definition's hash changes ([query.md](query.md) leaves out trivia and that comma), and after formatting
-  no definition is resolved, type-checked or lowered to MIR again, by the query engine's own counts;
+  no definition is resolved, checked (types and borrows), lowered to MIR or compiled again, by the query engine's
+  own counts;
 - the result is the same on any number of threads;
 - the comments are the same, in the same order, but for the two changes above;
 - without comments, the result is the same whatever spaces and line breaks were between the tokens;
@@ -220,4 +221,4 @@ elements: short ones, tables with comments and long numbers, and arguments with 
 
 Speed, on [bench](../bench/README.md#format)'s 100,000-line program: `rok fmt` parses and formats a large file on
 all the cores there are. The goal (#26) is both in at most 1.5 times the parse on one thread, and is met on two threads
-or more: 1.0 to 1.2 times on two, 0.4 to 0.5 on eight, when those cores are free. On one thread it is 1.75 to 1.86.
+or more: 1.0 times on two, 0.4 on eight, when those cores are free (2026-12-22). On one thread it is 1.75 to 1.86.

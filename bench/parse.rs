@@ -13,7 +13,7 @@ mod program;
 
 use program::program;
 use rok::fmt::{format, format_on, format_tree, format_tree_on};
-use rok::syntax::{lex, parse, parse_on};
+use rok::syntax::{Tree, lex, parse, parse_on};
 
 const RUNS: usize = 200;
 
@@ -47,29 +47,6 @@ fn main() {
     });
     let (parse_min, parse_med) = time(RUNS, || {
         black_box(parse(black_box(&text)).expect("parse"));
-    });
-    let formatted = format_tree(&tree, &text).expect("format");
-    assert_eq!(format(&formatted).expect("format"), formatted, "formatting is not a fixed point");
-    println!("formatted: {} lines, {} bytes", formatted.lines().count(), formatted.len());
-    let (fmt_min, fmt_med) = time(RUNS, || {
-        black_box(format_tree(black_box(&tree), black_box(&text)).expect("format"));
-    });
-    // What `rok fmt --check` does in CI: format a file that is formatted already.
-    let done = parse(&formatted).expect("parse");
-    let (done_min, done_med) = time(RUNS, || {
-        black_box(format_tree(black_box(&done), black_box(&formatted)).expect("format"));
-    });
-    let (done_parse_min, done_parse_med) = time(RUNS, || {
-        black_box(parse(black_box(&formatted)).expect("parse"));
-    });
-    let (all_min, all_med) = time(RUNS, || {
-        black_box(format(black_box(&text)).expect("format"));
-    });
-    // One character that isn't ASCII, anywhere in the file, must not cost the rest of it anything.
-    let accented = format!("// é\n{text}");
-    let accented_tree = parse(&accented).expect("parse");
-    let (accented_min, accented_med) = time(RUNS, || {
-        black_box(format_tree(black_box(&accented_tree), black_box(&accented)).expect("format"));
     });
     let mb = f64::from(u32::try_from(text.len()).expect("under 4 GiB")) / 1e6;
     println!("lex:            min {lex_min:>10.3?}  median {lex_med:>10.3?}  ({:.0} MB/s at the median)", mb / lex_med.as_secs_f64());
@@ -124,6 +101,34 @@ fn main() {
         });
         println!("{kib:>4} KiB: median on one thread {one:>10.3?}, up to 2 {two:>10.3?}, up to {all} {many:>10.3?}");
     }
+    formatting(&text, &tree, parse_med, &counts);
+}
+
+/// Times `rok fmt` on the program, on one thread and on each of `counts`. `parse_med` is what a parse takes on one.
+fn formatting(text: &str, tree: &Tree, parse_med: Duration, counts: &[NonZeroUsize]) {
+    let formatted = format_tree(tree, text).expect("format");
+    assert_eq!(format(&formatted).expect("format"), formatted, "formatting is not a fixed point");
+    println!("formatted: {} lines, {} bytes", formatted.lines().count(), formatted.len());
+    let (fmt_min, fmt_med) = time(RUNS, || {
+        black_box(format_tree(black_box(tree), black_box(text)).expect("format"));
+    });
+    // What `rok fmt --check` does in CI: format a file that is formatted already.
+    let done = parse(&formatted).expect("parse");
+    let (done_min, done_med) = time(RUNS, || {
+        black_box(format_tree(black_box(&done), black_box(&formatted)).expect("format"));
+    });
+    let (done_parse_min, done_parse_med) = time(RUNS, || {
+        black_box(parse(black_box(&formatted)).expect("parse"));
+    });
+    let (all_min, all_med) = time(RUNS, || {
+        black_box(format(black_box(text)).expect("format"));
+    });
+    // One character that isn't ASCII, anywhere in the file, must not cost the rest of it anything.
+    let accented = format!("// é\n{text}");
+    let accented_tree = parse(&accented).expect("parse");
+    let (accented_min, accented_med) = time(RUNS, || {
+        black_box(format_tree(black_box(&accented_tree), black_box(&accented)).expect("format"));
+    });
     println!(
         "format the tree: min {fmt_min:>10.3?}  median {fmt_med:>10.3?}  ({:.2} times lex and parse)",
         fmt_med.as_secs_f64() / parse_med.as_secs_f64()
@@ -140,16 +145,16 @@ fn main() {
         "lex, parse and format: min {all_min:>10.3?}  median {all_med:>10.3?}  ({:.2} times lex and parse)",
         all_med.as_secs_f64() / parse_med.as_secs_f64()
     );
-    for threads in counts {
-        assert_eq!(format_on(&text, threads).expect("format"), formatted);
+    for &threads in counts {
+        assert_eq!(format_on(text, threads).expect("format"), formatted);
         let (_, parse_here) = time(RUNS, || {
-            black_box(parse_on(black_box(&text), threads).expect("parse"));
+            black_box(parse_on(black_box(text), threads).expect("parse"));
         });
         let (_, tree_med) = time(RUNS, || {
-            black_box(format_tree_on(black_box(&tree), black_box(&text), threads).expect("format"));
+            black_box(format_tree_on(black_box(tree), black_box(text), threads).expect("format"));
         });
         let (min, med) = time(RUNS, || {
-            black_box(format_on(black_box(&text), threads).expect("format"));
+            black_box(format_on(black_box(text), threads).expect("format"));
         });
         println!(
             "{threads:>2} threads: format the tree median {tree_med:>10.3?}; lex, parse and format min {min:>10.3?}  median {med:>10.3?}  \

@@ -211,31 +211,31 @@ program, which comes out as 136,843 lines, and on the tree of what it printed: a
 as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
 parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-22, 00:38 to 00:40 UTC, the same Apple M3 Max, macOS, 1-minute load 11 to 13, rustc 1.100.1,
-`cargo bench --bench parse`, three runs, on one thread:
+2026-12-22, 10:40 UTC, the same Apple M3 Max, macOS, 1-minute load 11.2 before and 12.5 after, rustc 1.100.1,
+`cargo bench --bench parse`, one run, on one thread:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.15 to 4.22 ms | 4.38 to 4.54 ms | |
-| Format the tree | 3.09 to 3.17 ms | 3.25 to 3.32 ms | 0.72 to 0.76 |
-| The same with `// é` as a first line | 3.14 to 3.27 ms | 3.31 to 3.57 ms | |
-| Lex, parse and format | 7.31 to 7.52 ms | 7.70 to 8.44 ms | 1.75 to 1.86 |
-| Format the tree of the formatted text | 2.72 to 2.78 ms | 2.82 to 3.06 ms | 0.64 |
+| Lex and parse | 4.39 ms | 4.47 ms | |
+| Format the tree | 3.32 ms | 3.39 ms | 0.76 |
+| The same with `// é` as a first line | 3.26 ms | 3.38 ms | |
+| Lex, parse and format | 7.65 ms | 7.81 ms | 1.75 |
+| Format the tree of the formatted text | 2.85 ms | 2.91 ms | 0.64 |
 
-On several threads (`format_on`: `parse_on`, then the items split over as many), the same three runs. Other work
-shared the machine, so the medians spread:
+On several threads (`format_on`: `parse_on`, then the items split over as many), the same run:
 
 | Threads | Lex, parse and format, min | Median | Median / lex and parse on as many | On one |
 |---|---|---|---|---|
-| 1 | 7.39 to 7.69 ms | 7.71 to 8.24 ms | 1.75 to 1.76 | 1.76 to 1.81 |
-| 2 | 4.28 to 4.37 ms | 4.42 to 5.07 ms | 1.56 to 1.89 | 0.98 to 1.16 |
-| 4 | 2.46 to 2.79 ms | 2.53 to 3.65 ms | 1.61 to 1.68 | 0.58 to 0.83 |
-| 8 | 1.59 to 1.93 ms | 1.69 to 2.25 ms | 1.29 to 1.69 | 0.38 to 0.51 |
-| 16 | 1.35 to 1.65 ms | 1.46 to 2.07 ms | 1.63 to 1.76 | 0.33 to 0.46 |
+| 1 | 7.66 ms | 7.91 ms | 1.79 | 1.77 |
+| 2 | 4.35 ms | 4.49 ms | 1.68 | 1.00 |
+| 4 | 2.53 ms | 2.80 ms | 1.76 | 0.63 |
+| 8 | 1.76 ms | 1.92 ms | 1.73 | 0.43 |
+| 16 | 1.62 ms | 1.88 ms | 1.82 | 0.42 |
 
-**The goal is met on several threads**, which is how the owner reads the speed goals: from two threads on, both take 0.98 to
-1.16 times the parse on one thread or less, when that many cores are free. On one thread it is not met, at 1.75 to
-1.86, nor against the parse on as many threads, mostly 1.6 to 1.7.
+**The goal is met on several threads**, which is how the owner reads the speed goals: on two threads both take as long
+as the parse on one, and less on more, when that many cores are free. On one thread it is not met, at 1.75 to 1.79,
+nor against the parse on as many threads, mostly 1.6 to 1.8. Three runs earlier that day, before main was merged
+(00:38 to 00:40 UTC, load 11 to 13), gave 1.75 to 1.86 on one thread and 0.98 to 1.16 on two.
 
 Where the time of one thread goes, by timing each part (load 8 to 23): 0.9 ms to mark the tokens from the
 nodes, 1.0 ms to look at the space before each token, and 1.3 ms for the rest: starting lines, printing those that

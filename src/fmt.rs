@@ -716,8 +716,8 @@ impl<'a> Layout<'a> {
         let mut labels = before;
         for (kind, span) in syntax::trivia(self.text, self.tree.tokens().trivia_before(t)) {
             let piece = self.text.get(span.start as usize..span.end as usize).unwrap_or_default();
-            // Not a comment: whitespace, or a byte-order mark in a tree that has one.
-            if !matches!(kind, Kind::LineComment | Kind::BlockComment) {
+            // A byte-order mark is whitespace too, so it is left out.
+            if kind == Kind::Whitespace {
                 newlines = newlines.saturating_add(piece.bytes().filter(|&b| b == b'\n').count());
                 if newlines > 0 {
                     labels = out.len();
@@ -1944,6 +1944,14 @@ mod tests {
         check("\u{FEFF}", "");
         check("\u{FEFF}fn f() {}\n", "fn f() {}\n");
         check("\u{FEFF}\n// c\nfn f(){}", "// c\nfn f() {}\n");
+        check("\u{FEFF}/* c */ fn f() {}\n", "/* c */ fn f() {}\n");
+        // A text long enough to be cut for several threads.
+        let long = "fn f() {}\n\n".repeat(MIN_PIECE) + "fn g() {}\n";
+        for threads in [1, 2, 8] {
+            let out = format_on(&format!("\u{FEFF}{long}"), NonZeroUsize::new(threads).unwrap()).unwrap();
+            assert!(out == long, "on {threads} threads");
+        }
+        // Anywhere else it is an error.
         assert!(format("\u{FEFF}\u{FEFF}fn f() {}").is_err());
         assert!(format("fn f() {}\u{FEFF}").is_err());
     }
@@ -2274,16 +2282,17 @@ mod props {
         let defs = &view.items(FileId(0)).defs;
         defs.iter()
             .map(|&d| {
-                let _ = (view.mir(d), view.codegen(d));
+                let _ = (view.borrow_check(d), view.mir(d), view.codegen(d));
                 (format!("{:?}", view.def_key(d)), view.said(QueryKind::DefForm, d))
             })
             .collect()
     }
 
-    /// What must not run again. Code generation is a placeholder so far (#6), and only shows that it isn't asked.
-    const STAGES: [QueryKind; 4] = [QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::Mir, QueryKind::Codegen];
+    /// What must not run again.
+    const STAGES: [QueryKind; 5] = [QueryKind::Resolve, QueryKind::TypeCheck, QueryKind::BorrowCheck, QueryKind::Mir, QueryKind::Codegen];
 
-    /// Formatting changes no definition's hash, and after it no definition's names, types, MIR or code are worked out again. The definitions whose text changed are parsed, which is how that is found out.
+    /// Formatting changes no definition's hash, and after it no definition's names, types, borrows, MIR or code
+    /// are worked out again. The definitions whose text changed are parsed, which is how that is found out.
     #[test]
     fn formatting_changes_no_definitions_hash_and_nothing_is_checked_again() {
         let (mut definitions, mut parsed) = (0u64, 0u64);
