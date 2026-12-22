@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use super::{MAX_NESTING, Refused};
+use crate::borrow::Structs;
 use crate::check::{Body, ExprKind, Sig, SigKind, Ty, TypeKind, Types};
 use crate::mir::Defs;
 use crate::query::{Cycle, DefId};
@@ -138,6 +139,13 @@ impl<'a> Sigs<'a> {
             table.depths.push(depth);
         }
         Ok(Ok(()))
+    }
+}
+
+/// Every struct in a type of the body is here.
+impl<'a> Structs<'a> for &Sigs<'a> {
+    fn signature(&mut self, def: DefId) -> Result<&'a Sig, Cycle> {
+        Ok(self.all[self.find(def).expect("the structs in the body's types were collected")].sig)
     }
 }
 

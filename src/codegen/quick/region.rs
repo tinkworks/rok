@@ -71,6 +71,7 @@ impl Emit<'_, '_> {
             Op::Loop { .. } => {
                 self.spill_all(true);
                 let (start, end) = (self.a.label(), self.a.label());
+                self.s.forget_known();
                 self.a.bind(start);
                 self.open(id, start, end);
             }
@@ -89,6 +90,7 @@ impl Emit<'_, '_> {
                 }
             }
             Op::Else { of } => {
+                self.s.forget_known();
                 if let Some(r) = self.region(of) {
                     if self.reached_here(id) {
                         self.a.b(r.end);
@@ -136,6 +138,7 @@ impl Emit<'_, '_> {
 
     fn end(&mut self, id: InstId, of: InstId) {
         let Some(r) = self.region(of) else { return };
+        self.s.forget_known();
         self.s.regions.pop();
         match self.body.insts[of.index()].op {
             Op::Loop { .. } => {

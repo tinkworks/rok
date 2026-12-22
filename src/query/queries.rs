@@ -7,6 +7,7 @@ use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
 use super::store::{self, Codec, Persist};
 use super::text::Text;
+use crate::borrow;
 use crate::check::{self, Ast, Checked, Env, Resolved, Sig};
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
@@ -84,7 +85,7 @@ impl Form {
     }
 
     /// The tree and its words, for the checker, which names places by node.
-    fn ast(&self) -> Option<Ast<'_>> {
+    pub(crate) fn ast(&self) -> Option<Ast<'_>> {
         self.0.as_ref().map(|d| Ast::new(&d.tree, &d.text))
     }
 
@@ -265,11 +266,12 @@ impl Query for Signature {
     }
 }
 
-/// The result of a stage that doesn't exist yet: a hash of its input, so that it changes exactly when
-/// its input does. Code generation replaces it (#6).
+/// The result of a query that only tests ask (probe.rs): a hash of what it read.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stage(pub ContentHash);
+pub(crate) struct Stage(pub(crate) ContentHash);
 
+#[cfg(test)]
 impl Value for Stage {
     fn same(&self, old: &Self) -> bool {
         self == old
@@ -280,6 +282,7 @@ impl Value for Stage {
     }
 }
 
+#[cfg(test)]
 impl Persist for Stage {
     fn write(&self, _: &Db, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.0);
@@ -288,10 +291,6 @@ impl Persist for Stage {
     fn read(_: &Db, bytes: &[u8]) -> Option<Self> {
         Some(Stage(ContentHash(bytes.try_into().ok()?)))
     }
-}
-
-fn stage(name: &'static str, input: ContentHash) -> Stage {
-    Stage(StableHasher::new(name).write_hash(input).finish())
 }
 
 /// What each name in a definition means. Reads its form and the names it uses, whether they are found or not.
@@ -325,15 +324,35 @@ impl Query for TypeCheck {
     }
 }
 
-/// Placeholder: reads the type check. Not stored: its name will need the target (docs/query.md).
-pub(super) struct Codegen;
+/// The definition and the others, as borrow checking may read them.
+struct Borrows<'c, 'db>(&'c mut Cx<'db>, DefId);
 
-impl Query for Codegen {
+impl<'db> borrow::Structs<'db> for Borrows<'_, 'db> {
+    fn signature(&mut self, def: DefId) -> Result<&'db Sig, Cycle> {
+        self.0.get::<Signature>(def)
+    }
+}
+
+impl<'db> borrow::Env<'db> for Borrows<'_, 'db> {
+    fn name(&self, def: DefId) -> &'db str {
+        self.0.def_name(def)
+    }
+
+    fn ast(&mut self) -> Result<Option<Ast<'db>>, Cycle> {
+        Ok(self.0.get::<DefForm>(self.1)?.ast())
+    }
+}
+
+/// Checks how a function uses values and references: reads its typed body and the signatures of what is in it.
+pub(super) struct BorrowCheck;
+
+impl Query for BorrowCheck {
     type Key = DefId;
-    const KIND: QueryKind = QueryKind::Codegen;
+    const KIND: QueryKind = QueryKind::BorrowCheck;
 
-    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Stage, Cycle> {
-        Ok(stage("codegen", cx.get::<TypeCheck>(def)?.fingerprint(cx.db())))
+    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Checked, Cycle> {
+        let checked = cx.get::<TypeCheck>(def)?;
+        borrow::check(checked, &mut Borrows(cx, def))
     }
 }
 

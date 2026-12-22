@@ -22,9 +22,6 @@ use crate::syntax::{self, Diagnostic, Kind, NodeId, Span, TooLarge, Tree};
 /// The widest a line may be, in characters, before it is broken where it can be.
 pub const WIDTH: usize = 100;
 
-/// Some editors write it at the start of a UTF-8 file.
-const BYTE_ORDER_MARK: char = '\u{FEFF}';
-
 const INDENT: &str = "    ";
 /// A blank line and the indentation of the next: a line break and `n` levels are a part of it.
 const BREAKS: &str = "\n\n                                                              ";
@@ -36,7 +33,12 @@ const MIN_PIECE: usize = 32 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The text doesn't parse: a file with errors is never changed.
-    Syntax(Vec<Diagnostic>),
+    Syntax {
+        /// Those the tree keeps, at least one.
+        errors: Vec<Diagnostic>,
+        /// How many more there were.
+        omitted: usize,
+    },
     /// The text is 4 GiB or more.
     TooLarge,
 }
@@ -44,7 +46,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Syntax(d) => write!(f, "{} syntax error(s): not formatted", d.len()),
+            Error::Syntax { errors, omitted } => write!(f, "{} syntax error(s): not formatted", errors.len().saturating_add(*omitted)),
             Error::TooLarge => TooLarge.fmt(f),
         }
     }
@@ -63,22 +65,10 @@ pub fn format_tree(tree: &Tree, text: &str) -> Result<String, Error> {
 }
 
 /// Parses and formats a whole file as [`format()`] does, on up to `threads` threads, the caller's included.
-/// The result is the same for any number. A byte-order mark at the start of the text is left out.
+/// The result is the same for any number.
 pub fn format_on(text: &str, threads: NonZeroUsize) -> Result<String, Error> {
-    let rest = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
-    let tree = syntax::parse_on(rest, threads).map_err(|TooLarge| Error::TooLarge)?;
-    format_tree_on(&tree, rest, threads).map_err(|e| match e {
-        // Places are in the text as it was given.
-        Error::Syntax(mut errors) if rest.len() < text.len() => {
-            let mark = u32::try_from(BYTE_ORDER_MARK.len_utf8()).unwrap_or(0);
-            for e in &mut errors {
-                e.span.start = e.span.start.saturating_add(mark);
-                e.span.end = e.span.end.saturating_add(mark);
-            }
-            Error::Syntax(errors)
-        }
-        e => e,
-    })
+    let tree = syntax::parse_on(text, threads).map_err(|TooLarge| Error::TooLarge)?;
+    format_tree_on(&tree, text, threads)
 }
 
 /// Formats a file already parsed as [`format_tree`] does, on up to `threads` threads, the caller's
@@ -92,7 +82,7 @@ pub fn format_tree_on(tree: &Tree, text: &str, threads: NonZeroUsize) -> Result<
 /// go with the second.
 fn format_pieces(tree: &Tree, text: &str, pieces: usize) -> Result<String, Error> {
     if !tree.diagnostics().is_empty() {
-        return Err(Error::Syntax(tree.diagnostics().to_vec()));
+        return Err(Error::Syntax { errors: tree.diagnostics().to_vec(), omitted: tree.omitted() });
     }
     let root = tree.root().0;
     // The first node of each piece but the first: the one after an item, whose nodes end with itself.
@@ -1954,10 +1944,6 @@ mod tests {
         check("\u{FEFF}", "");
         check("\u{FEFF}fn f() {}\n", "fn f() {}\n");
         check("\u{FEFF}\n// c\nfn f(){}", "// c\nfn f() {}\n");
-        // An error is where it is in the text given, and one mark is all there may be.
-        let Err(Error::Syntax(with)) = format("\u{FEFF}fn f() { let = 1; }") else { panic!("formatted") };
-        let Err(Error::Syntax(without)) = format("fn f() { let = 1; }") else { panic!("formatted") };
-        assert_eq!((with[0].span.start, with[0].span.end), (without[0].span.start + 3, without[0].span.end + 3));
         assert!(format("\u{FEFF}\u{FEFF}fn f() {}").is_err());
         assert!(format("fn f() {}\u{FEFF}").is_err());
     }
@@ -1974,7 +1960,7 @@ mod tests {
     #[test]
     fn a_file_with_syntax_errors_is_not_formatted() {
         for text in ["fn f( {", "fn f() { let = 1; }", "struct", "fn f() { /* open", "fn f() { é }"] {
-            assert!(matches!(format(text), Err(Error::Syntax(d)) if !d.is_empty()), "{text:?}");
+            assert!(matches!(format(text), Err(Error::Syntax { errors, omitted: 0 }) if !errors.is_empty()), "{text:?}");
         }
     }
 
@@ -2202,7 +2188,7 @@ mod props {
     fn holds(text: &str) -> bool {
         let out = match format(text) {
             Ok(out) => out,
-            Err(Error::Syntax(d)) => {
+            Err(Error::Syntax { errors: d, .. }) => {
                 assert_ne!(d.len(), 0);
                 return false;
             }
