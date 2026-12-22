@@ -13,7 +13,7 @@
 )]
 #![expect(clippy::float_cmp, clippy::many_single_char_names, reason = "exact on purpose, and `a * b + c` reads best so")]
 
-use super::{Fault, Fit, FloatOp, FloatType, IntOp, IntType, LiteralError, Scalar};
+use super::{Fault, Fit, FloatOp, FloatType, IntOp, IntType, LiteralError, Scalar, Whole};
 use crate::testgen::Rng;
 use FloatType::{Bf16, F16, F32, F64};
 
@@ -80,8 +80,10 @@ macro_rules! check_int {
         assert_eq!(ty.order(x, y), a.cmp(&b));
         let by = b as i128 % 80;
         let amount = u32::try_from(by).unwrap_or(u32::MAX);
-        assert_eq!(ty.shl(x, by).ok().map(|n| ty.value(n) as $t), a.checked_shl(amount));
-        assert_eq!(ty.shr(x, by).ok().map(|n| ty.value(n) as $t), a.checked_shr(amount));
+        assert_eq!(ty.shl(x, by, Fit::Stop).ok().map(|n| ty.value(n) as $t), a.checked_shl(amount));
+        assert_eq!(ty.shr(x, by, Fit::Stop).ok().map(|n| ty.value(n) as $t), a.checked_shr(amount));
+        assert_eq!(ty.shl(x, by, Fit::Wrap).map(|n| ty.value(n) as $t), Ok(a.wrapping_shl(by as u32)));
+        assert_eq!(ty.shr(x, by, Fit::Wrap).map(|n| ty.value(n) as $t), Ok(a.wrapping_shr(by as u32)));
     }};
 }
 
@@ -126,17 +128,16 @@ fn wider_integers_are_as_in_rust() {
 
 // --- floats
 
-/// `f32` and `f64`: the versions in integers against Rust's operations.
+/// `f32` and `f64` against Rust's operations, which are the processor's.
 fn check_wide_floats(rng: &mut Rng, count: usize) {
     for _ in 0..count {
         let (a, b, c) = (float_bits(rng, F64), float_bits(rng, F64), float_bits(rng, F64));
         let (x, y, z) = (f64::from_bits(a), f64::from_bits(b), f64::from_bits(c));
         for (op, want) in FLOAT_OPS.into_iter().zip([x + y, x - y, x * y, x / y, x % y]) {
             let want = canonical(F64, want.to_bits());
-            assert_eq!(F64.binary_in_integers(op, a, b), want, "{x:e} {op:?} {y:e}");
-            assert_eq!(F64.binary(op, a, b), want);
+            assert_eq!(F64.binary(op, a, b), want, "{x:e} {op:?} {y:e}");
         }
-        assert_eq!(F64.sqrt_in_integers(a), canonical(F64, x.sqrt().to_bits()), "sqrt {x:e}");
+        assert_eq!(F64.sqrt(a), canonical(F64, x.sqrt().to_bits()), "sqrt {x:e}");
         assert_eq!(F64.mul_add(a, b, c), canonical(F64, x.mul_add(y, z).to_bits()), "{x:e} * {y:e} + {z:e}");
         assert_eq!(F64.order(a, b), x.partial_cmp(&y));
         assert_eq!(F64.total_order(a, b), x.total_cmp(&y));
@@ -145,10 +146,9 @@ fn check_wide_floats(rng: &mut Rng, count: usize) {
         let [x, y, z] = [a, b, c].map(|v| f32::from_bits(v as u32));
         for (op, want) in FLOAT_OPS.into_iter().zip([x + y, x - y, x * y, x / y, x % y]) {
             let want = canonical(F32, want.to_bits() as u64);
-            assert_eq!(F32.binary_in_integers(op, a, b), want, "{x:e} {op:?} {y:e}");
-            assert_eq!(F32.binary(op, a, b), want);
+            assert_eq!(F32.binary(op, a, b), want, "{x:e} {op:?} {y:e}");
         }
-        assert_eq!(F32.sqrt_in_integers(a), canonical(F32, x.sqrt().to_bits() as u64), "sqrt {x:e}");
+        assert_eq!(F32.sqrt(a), canonical(F32, x.sqrt().to_bits() as u64), "sqrt {x:e}");
         assert_eq!(F32.mul_add(a, b, c), canonical(F32, x.mul_add(y, z).to_bits() as u64), "{x:e} * {y:e} + {z:e}");
         assert_eq!(F32.order(a, b), x.partial_cmp(&y));
         assert_eq!(F32.total_order(a, b), x.total_cmp(&y));
@@ -370,8 +370,17 @@ fn check_conversions(rng: &mut Rng, count: usize) {
         assert_eq!(F32.from_int(n as i64 as i128), (n as i64 as f32).to_bits() as u64);
         assert_eq!(F32.from_int(n as i128), (n as f32).to_bits() as u64);
 
-        // Rust's `as` clamps, and its casts between integers wrap.
         let x = if rng.chance(50) { n as i64 as f64 / 8.0 } else { x };
+        for (how, want) in [(Whole::Trunc, x.trunc()), (Whole::Floor, x.floor()), (Whole::Ceil, x.ceil()), (Whole::Round, x.round())] {
+            assert_eq!(F64.whole(x.to_bits(), how), canonical(F64, want.to_bits()), "{x:e} {how:?}");
+        }
+        assert_eq!(F64.is_whole(x.to_bits()), x.is_finite() && x.fract() == 0.0);
+        if x.is_finite() && x.fract() != 0.0 {
+            assert!(FITS.iter().all(|&how| F64.to_int(x.to_bits(), IntType::I64, how) == Err(Fault::Fraction)));
+        }
+
+        // Rust's `as` clamps, and its casts between integers wrap.
+        let x = x.trunc();
         for (to, clamped) in [
             (IntType::I8, x as i8 as i128),
             (IntType::U16, x as u16 as i128),
@@ -385,7 +394,7 @@ fn check_conversions(rng: &mut Rng, count: usize) {
                 continue;
             }
             assert_eq!(got(Fit::Clamp), Ok(clamped), "{x:e} to {to:?}");
-            let fits = x.trunc() == clamped as f64 && clamped as f64 as i128 == clamped;
+            let fits = x == clamped as f64 && clamped as f64 as i128 == clamped;
             assert_eq!(got(Fit::Stop), if fits { Ok(clamped) } else { Err(Fault::Overflow) }, "{x:e} to {to:?}");
             if x.abs() < 1e38 {
                 assert_eq!(got(Fit::Wrap), Ok(to.value(x as i128 as u64)), "{x:e} to {to:?}");
@@ -398,7 +407,27 @@ fn check_conversions(rng: &mut Rng, count: usize) {
 fn conversions_are_as_in_rust() {
     check_conversions(&mut Rng(5), 50_000);
     let wraps = |x: f64| F64.to_int(x.to_bits(), IntType::U8, Fit::Wrap);
-    assert_eq!((wraps(-1.9), wraps(1e300), wraps(f64::INFINITY)), (Ok(255), Ok(0), Err(Fault::Overflow)));
+    assert_eq!((wraps(-1.0), wraps(1e300), wraps(f64::INFINITY)), (Ok(255), Ok(0), Err(Fault::Overflow)));
+}
+
+/// `f32(0.1)` rounds, and a number too large for the type stops. An infinity isn't too large.
+#[test]
+fn a_float_conversion_rounds_and_stops_past_the_end() {
+    let convert = |x: f64, to, how| Scalar::Float(F64).convert(x.to_bits(), Scalar::Float(to), how);
+    for how in FITS {
+        assert_eq!(convert(0.1, F32, how), Ok(0.1f32.to_bits() as u64));
+        assert_eq!(convert(-1e-300, F32, how), Ok(F32.neg(0)));
+        assert_eq!(convert(f64::NEG_INFINITY, F32, how), Ok(F32.infinity(true)));
+        assert_eq!(convert(f64::NAN, F32, how), Ok(F32.nan()));
+        // The last that rounds down to the largest.
+        assert_eq!(convert(65519.99, F16, how), Ok(F16.largest(false)));
+    }
+    assert_eq!(convert(65520.0, F16, Fit::Stop), Err(Fault::Overflow));
+    assert_eq!(convert(-65520.0, F16, Fit::Clamp), Ok(F16.largest(true)));
+    assert_eq!(convert(-65520.0, F16, Fit::Wrap), Ok(F16.infinity(true)));
+    let from_int = |x: i64, how| Scalar::Int(IntType::I64).convert(x as u64, Scalar::Float(F16), how);
+    assert_eq!(from_int(100_000, Fit::Stop), Err(Fault::Overflow));
+    assert_eq!(from_int(-100_000, Fit::Clamp), Ok(F16.largest(true)));
 }
 
 /// What `converts_without_loss` says, against converting there and back: every value of a type of 8 or 16
@@ -422,6 +451,105 @@ fn a_conversion_is_lossless_when_every_value_comes_back() {
     let lossless = |a, b| Scalar::from_name(a).unwrap().converts_without_loss(Scalar::from_name(b).unwrap());
     assert!(lossless("i32", "f64") && lossless("u8", "bf16") && lossless("bf16", "f32"));
     assert!(!lossless("i64", "f64") && !lossless("f16", "bf16") && !lossless("bf16", "f16"));
+}
+
+// --- sums
+
+macro_rules! native_sums {
+    ($name:ident, $t:ty, $lanes:literal) => {
+        /// The definition in docs/numbers.md as a program would compute it, with the processor's floats: `sum` of
+        /// one slice, `dot` of two. It splits the blocks from the top down, as threads would, and starts from
+        /// -0.0, which must not matter.
+        fn $name(a: &[$t], b: Option<&[$t]>) -> $t {
+            fn blocks(a: &[$t], b: Option<&[$t]>) -> $t {
+                if a.len() > super::reduce::BLOCK {
+                    let half = a.len().div_ceil(super::reduce::BLOCK).next_power_of_two() / 2 * super::reduce::BLOCK;
+                    let ((a, c), b) = (a.split_at(half), b.map(|b| b.split_at(half)));
+                    return blocks(a, b.map(|b| b.0)) + blocks(c, b.map(|b| b.1));
+                }
+                let mut lanes = [-0.0; $lanes];
+                for (i, &x) in a.iter().enumerate() {
+                    let lane: &mut $t = &mut lanes[i % $lanes];
+                    *lane = b.map_or(*lane + x, |b| x.mul_add(b[i], *lane));
+                }
+                let mut width = $lanes / 2;
+                while width > 0 {
+                    for i in 0..width {
+                        lanes[i] += lanes[i + width];
+                    }
+                    width /= 2;
+                }
+                lanes[0]
+            }
+            blocks(a, b) + 0.0
+        }
+    };
+}
+native_sums!(native_sums32, f32, 32);
+native_sums!(native_sums64, f64, 16);
+
+const LENGTHS: [usize; 18] = [0, 1, 2, 3, 15, 17, 31, 32, 33, 64, 65, 100, 2047, 2048, 2049, 6144, 10_000, 14_337];
+
+#[test]
+fn sums_in_groups_are_what_the_processor_gives() {
+    let mut rng = Rng(8);
+    for n in LENGTHS {
+        // Close to one another, so that every addition rounds; and then any numbers at all.
+        for wild in [false, true] {
+            let mut list = |t: FloatType| -> Vec<u64> {
+                let mut one = || {
+                    if wild {
+                        float_bits(&mut rng, t)
+                    } else {
+                        t.binary(FloatOp::Div, t.from_int(int_bits(&mut rng) as i32 as i128), t.from_int(3))
+                    }
+                };
+                (0..n).map(|_| one()).collect()
+            };
+            let (a, b) = (list(F64), list(F64));
+            let [x, y] = [&a, &b].map(|v| v.iter().map(|&v| f64::from_bits(v)).collect::<Vec<_>>());
+            assert_eq!(F64.sum(&a), canonical(F64, native_sums64(&x, None).to_bits()), "f64, {n}");
+            assert_eq!(F64.dot(&a, &b), Some(canonical(F64, native_sums64(&x, Some(&y)).to_bits())), "f64, {n}");
+            for t in [F16, Bf16, F32] {
+                let (a, b) = (list(t), list(t));
+                let [x, y] = [&a, &b].map(|v| v.iter().map(|&v| f32::from_bits(t.to_float(v, F32) as u32)).collect::<Vec<_>>());
+                let narrow = |v: f32| F32.to_float(v.to_bits() as u64, t);
+                assert_eq!(t.sum(&a), narrow(native_sums32(&x, None)), "{t:?}, {n}");
+                assert_eq!(t.dot(&a, &b), Some(narrow(native_sums32(&x, Some(&y)))), "{t:?}, {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sums_of_zeros_infinities_and_nans() {
+    for t in FLOATS {
+        let (one, inf, nan, minus_zero) = (t.from_int(1), t.infinity(false), t.nan(), t.neg(0));
+        assert_eq!((t.sum(&[]), t.dot(&[], &[])), (0, Some(0)));
+        assert_eq!(t.dot(&[one], &[]), None);
+        for n in [1, 64, 5_000] {
+            assert_eq!(t.sum(&vec![minus_zero; n]), 0);
+            assert_eq!(t.dot(&vec![1; n], &vec![minus_zero; n]), Some(0));
+        }
+        assert_eq!(t.sum(&[one, inf]), inf);
+        assert_eq!(t.sum(&[inf, t.neg(inf)]), nan);
+        assert_eq!(t.sum(&[one, t.neg(nan) | 1]), nan);
+        assert_eq!(t.dot(&[inf, one], &[0, one]), Some(nan));
+        // Far past where a running sum of ones in `bf16` stops.
+        assert_eq!(t.sum(&vec![one; 5_000]), t.from_int(5_000));
+    }
+    // With few elements the first and third meet before the second.
+    assert_eq!(F64.sum(&[1e16, 1.0, -1e16].map(f64::to_bits)), 1f64.to_bits());
+    // Two ones are lost one at a time in 1e16's running sum. A block after it adds them to each other first.
+    let with_ones_at = |first: usize| {
+        let mut values = vec![0; first + 17];
+        (values[0], values[first], values[first + 16]) = (1e16f64.to_bits(), 1f64.to_bits(), 1f64.to_bits());
+        f64::from_bits(F64.sum(&values))
+    };
+    assert_eq!((with_ones_at(2016), with_ones_at(2048)), (1e16, 1e16 + 2.0));
+    // An `f16` or `bf16` total too large on the way fits at the end.
+    let large = F16.largest(false);
+    assert_eq!(F16.sum(&[large, large, F16.neg(large)]), large);
 }
 
 // --- text

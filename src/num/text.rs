@@ -5,7 +5,7 @@ use super::FloatType;
 use super::big::Big;
 
 /// Past this many digits only "is there more" can matter: a number halfway between two `f64`s, where the
-/// rounding turns, has at most 767, and the other types' have fewer.
+/// rounding turns, has at most 768, one more than an `f64` itself, and the other types' have fewer.
 const MAX_DIGITS: usize = 800;
 
 /// Beyond 10^±400 every type gives infinity or zero.
@@ -67,6 +67,7 @@ impl FloatType {
         Some(if neg { self.neg(bits) } else { bits })
     }
 
+    #[expect(clippy::arithmetic_side_effects, reason = "the point is within 400 of 0, as the exponent of a float is")]
     /// The shortest text that reads back as the same number, and of those the nearest to it. Laid out as
     /// Rust's `{:?}` does: `1.0`, `0.0001`, `1.5e-5`, `1e16`, `-0.0`, `inf`, `NaN`.
     pub fn text(self, bits: u64) -> String {
@@ -103,6 +104,7 @@ impl FloatType {
     /// Steele and White's method ("How to Print Floating-Point Numbers Accurately", 1990) in whole numbers:
     /// digits come from `rest / scale` until what is left is inside the interval that reads back as this
     /// number. `below` and `above` are the distances to that interval's ends.
+    #[expect(clippy::arithmetic_side_effects, reason = "the exponent is a float's, so within 1100 of 0")]
     fn shortest(self, magnitude: u64) -> (String, i32) {
         let (sig, exp) = self.significand(magnitude);
         // A power of two is nearer to the float below it, unless the exponent can't get smaller.
@@ -196,13 +198,13 @@ impl Number {
                 } else {
                     // Enough bits that at least 66 are left after dividing: 7/3 is over log2(5).
                     let power = exp.unsigned_abs();
-                    let shift = (power as usize * 7 / 3 + 68).saturating_sub(n.bit_length());
+                    let shift = (power as usize).saturating_mul(7).div_euclid(3).saturating_add(68).saturating_sub(n.bit_length());
                     n.shl(shift);
                     left = n.div_pow5(power);
-                    twos -= i32::try_from(shift).unwrap_or(0);
+                    twos = twos.saturating_sub(i32::try_from(shift).unwrap_or(0));
                 }
                 let (top, below, more) = n.top();
-                to.round(false, top, twos + i32::try_from(below).unwrap_or(0), more || left)
+                to.round(false, top, twos.saturating_add(i32::try_from(below).unwrap_or(0)), more || left)
             }
         }
     }
@@ -243,9 +245,11 @@ fn exponent(text: &[u8]) -> Option<i64> {
     if !text.is_empty() {
         return None;
     }
-    let size =
-        digits.iter().filter(|b| **b != b'_').fold(0i64, |n, b| n.saturating_mul(10).saturating_add(i64::from(b - b'0')).min(MAX_EXPONENT));
-    Some(if neg { -size } else { size })
+    let size = digits
+        .iter()
+        .filter(|b| **b != b'_')
+        .fold(0i64, |n, b| n.saturating_mul(10).saturating_add(i64::from(b.saturating_sub(b'0'))).min(MAX_EXPONENT));
+    Some(if neg { size.saturating_neg() } else { size })
 }
 
 fn scan_decimal(mut text: &[u8]) -> Option<Number> {
@@ -259,11 +263,11 @@ fn scan_decimal(mut text: &[u8]) -> Option<Number> {
     let mut more = false;
     for (part, step) in [(whole, 0), (fraction, 1)] {
         for b in part.iter().filter(|b| **b != b'_') {
-            let digit = b - b'0';
-            exp -= step;
+            let digit = b.saturating_sub(b'0');
+            exp = exp.saturating_sub(step);
             if digits.len() == MAX_DIGITS {
                 more |= digit != 0;
-                exp += 1;
+                exp = exp.saturating_add(1);
             } else if digit != 0 || !digits.is_empty() {
                 digits.push(digit);
             }
@@ -271,7 +275,7 @@ fn scan_decimal(mut text: &[u8]) -> Option<Number> {
     }
     if more {
         digits.push(1);
-        exp -= 1;
+        exp = exp.saturating_sub(1);
     }
     Some(Number::Decimal { digits, exp })
 }
@@ -284,12 +288,12 @@ fn scan_hex(mut text: &[u8]) -> Option<Number> {
     let (mut sig, mut more) = (0u128, false);
     for (part, step) in [(whole, 0), (fraction, 4)] {
         for digit in part.iter().filter_map(|b| char::from(*b).to_digit(16)) {
-            exp -= step;
+            exp = exp.saturating_sub(step);
             if sig >> 124 == 0 {
                 sig = sig << 4 | u128::from(digit);
             } else {
                 more |= digit != 0;
-                exp += 4;
+                exp = exp.saturating_add(4);
             }
         }
     }

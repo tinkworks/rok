@@ -1,4 +1,5 @@
 //! Just enough arithmetic on whole numbers of any size to read and print floats exactly.
+#![expect(clippy::arithmetic_side_effects, reason = "limbs are multiplied in u128, and lengths are of numbers the caller has kept short")]
 
 use std::cmp::Ordering;
 

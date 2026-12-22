@@ -1,5 +1,6 @@
 //! Integers of 8 to 64 bits. Everything is computed in `i128`, which holds the exact result of every
 //! operation but the largest products of two `u64`s, and then fitted to the type.
+#![expect(clippy::arithmetic_side_effects, reason = "values are below 2^64, so sums fit an i128, and products are checked")]
 
 use super::{Fault, Fit};
 use std::cmp::Ordering;
@@ -125,17 +126,19 @@ impl IntType {
         !a & self.mask()
     }
 
-    /// Bits shifted past the end are lost, which is no overflow; `by` is the amount's own value.
-    pub fn shl(self, a: u64, by: i128) -> Result<u64, Fault> {
-        Ok((a << self.amount(by)?) & self.mask())
+    /// Bits shifted past the end are lost, which is no overflow; `by` is the amount's own value. Only
+    /// [`Fit::Wrap`] takes an amount outside `0..bits`, and keeps its low bits.
+    pub fn shl(self, a: u64, by: i128, how: Fit) -> Result<u64, Fault> {
+        Ok((a << self.amount(by, how)?) & self.mask())
     }
 
     /// Fills with the sign for a signed type and with zeros for an unsigned one.
-    pub fn shr(self, a: u64, by: i128) -> Result<u64, Fault> {
-        Ok(self.low_bits(self.value(a) >> self.amount(by)?))
+    pub fn shr(self, a: u64, by: i128, how: Fit) -> Result<u64, Fault> {
+        Ok(self.low_bits(self.value(a) >> self.amount(by, how)?))
     }
 
-    fn amount(self, by: i128) -> Result<u32, Fault> {
+    fn amount(self, by: i128, how: Fit) -> Result<u32, Fault> {
+        let by = if how == Fit::Wrap { by.rem_euclid(i128::from(self.bits)) } else { by };
         u32::try_from(by).ok().filter(|&n| n < self.bits()).ok_or(Fault::ShiftAmount)
     }
 

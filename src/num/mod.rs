@@ -4,14 +4,19 @@
 //! A type is data, a [`Scalar`], and a value is its bits in the low end of a `u64`, the rest zero. So one
 //! function serves every width, and nothing here depends on a Rust type of that width.
 
+// The text of literals comes from outside: checked math, except where a module says what bounds its numbers.
+#![deny(clippy::arithmetic_side_effects)]
+
 mod big;
 mod float;
 mod int;
+mod reduce;
 #[cfg(test)]
+#[expect(clippy::arithmetic_side_effects, reason = "test code: a wrong result fails the test")]
 mod tests;
 mod text;
 
-pub use float::{FloatOp, FloatType};
+pub use float::{FloatOp, FloatType, Whole};
 pub use int::{IntOp, IntType};
 pub use text::{Literal, LiteralError};
 
@@ -25,9 +30,10 @@ pub enum Scalar {
 /// What to do with a result that its type can't hold.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fit {
-    /// Stop the program: the answer is a [`Fault`]. What the ordinary operators do.
+    /// Stop the program: the answer is a [`Fault`]. What the ordinary operators do in a dev build, the
+    /// interpreter and `rok test`, and `/`, `%` and the conversion `u8(x)` in every build.
     Stop,
-    /// Keep the low bits.
+    /// Keep the low bits. What `+`, `-`, `*` and shifts do in a release build.
     Wrap,
     /// Take the nearest value the type has.
     Clamp,
@@ -41,6 +47,8 @@ pub enum Fault {
     DivideByZero,
     /// A shift by a negative amount, or by the type's width or more.
     ShiftAmount,
+    /// A number with a fraction isn't an integer.
+    Fraction,
     /// A NaN has no value as an integer.
     NotANumber,
 }
@@ -89,20 +97,26 @@ impl Scalar {
             (Scalar::Int(from), Scalar::Int(to)) => from.min() >= to.min() && from.max() <= to.max(),
             // The lowest value of a signed type is a power of two, so it needs no more digits than the
             // highest. Every float type here reaches past the integers it has the digits for.
-            (Scalar::Int(from), Scalar::Float(to)) => from.bits() - u32::from(from.signed()) <= to.precision(),
+            (Scalar::Int(from), Scalar::Float(to)) => from.bits().saturating_sub(u32::from(from.signed())) <= to.precision(),
             (Scalar::Float(from), Scalar::Float(to)) => from.precision() <= to.precision() && from.exponent_bits() <= to.exponent_bits(),
             (Scalar::Float(_), Scalar::Int(_)) => false,
         }
     }
 
-    /// Converts a value. `how` is for an integer result that doesn't fit; a float result is rounded to the
-    /// nearest, and a float's fraction is dropped on the way to an integer (see [`FloatType::is_whole`]).
+    /// Converts a value: `to(x)` in rok with [`Fit::Stop`], and `to.clamp(x)` and `to.wrap(x)`. A float result is
+    /// rounded to the nearest. A finite number past the end of a float type stops, clamps to the largest
+    /// finite one, or becomes infinity, since a float has nothing to wrap to.
     pub fn convert(self, bits: u64, to: Scalar, how: Fit) -> Result<u64, Fault> {
-        match (self, to) {
-            (Scalar::Int(from), Scalar::Int(to)) => to.fit(from.value(bits), how),
-            (Scalar::Int(from), Scalar::Float(to)) => Ok(to.from_int(from.value(bits))),
-            (Scalar::Float(from), Scalar::Float(to)) => Ok(from.to_float(bits, to)),
-            (Scalar::Float(from), Scalar::Int(to)) => from.to_int(bits, to, how),
+        let (to, rounded, was_infinite) = match (self, to) {
+            (Scalar::Int(from), Scalar::Int(to)) => return to.fit(from.value(bits), how),
+            (Scalar::Float(from), Scalar::Int(to)) => return from.to_int(bits, to, how),
+            (Scalar::Int(from), Scalar::Float(to)) => (to, to.from_int(from.value(bits)), false),
+            (Scalar::Float(from), Scalar::Float(to)) => (to, from.to_float(bits, to), from.is_infinite(bits)),
+        };
+        match how {
+            Fit::Stop if to.is_infinite(rounded) && !was_infinite => Err(Fault::Overflow),
+            Fit::Clamp if to.is_infinite(rounded) && !was_infinite => Ok(to.largest(to.is_negative(rounded))),
+            _ => Ok(rounded),
         }
     }
 }

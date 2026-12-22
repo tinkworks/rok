@@ -1,9 +1,12 @@
 //! Floats: IEEE 754 binary formats, rounded to the nearest and ties to even.
 //!
-//! Every operation has a version in integers here, the same for the four formats. For `+ - * /` and the
-//! square root of `f32` and `f64` Rust's own operations are used instead: Rust promises the IEEE result
-//! for them, but not which NaN comes out. The fused multiply-add and the remainder go through the
-//! platform's libm in Rust on some hosts, so those are always computed here.
+//! Everything is computed in integers, the same way for the four formats, and never with the host's own
+//! floats: a program that rok is a library in may have told its thread to round differently or to flush
+//! subnormal numbers to zero, and some hosts leave a few operations to the platform's libm.
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "no number here is from outside: exponents are below 2^18 and significands have the lengths given"
+)]
 
 use super::{Fault, Fit, IntType};
 use std::cmp::Ordering;
@@ -25,6 +28,19 @@ pub enum FloatOp {
     Div,
     /// Exact, with the sign of the left side: Rust's `%` and C's `fmod`, not IEEE's `remainder`.
     Rem,
+}
+
+/// Which integer a float with a fraction becomes, still as a float.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Whole {
+    /// The one toward zero.
+    Trunc,
+    /// The one below.
+    Floor,
+    /// The one above.
+    Ceil,
+    /// The nearest, and halfway the one away from zero, as Rust's and C's `round`.
+    Round,
 }
 
 /// A finite number: `sig * 2^exp`, negative if `neg`. Zero has a sign too.
@@ -90,6 +106,11 @@ impl FloatType {
 
     pub fn infinity(self, neg: bool) -> u64 {
         self.signed(neg, ((1 << self.exponent_bits()) - 1) << (self.precision() - 1))
+    }
+
+    /// The finite number furthest from zero.
+    pub fn largest(self, neg: bool) -> u64 {
+        self.infinity(neg) - 1
     }
 
     /// The one NaN that every operation here gives: positive and quiet, with no payload.
@@ -177,19 +198,6 @@ impl FloatType {
     }
 
     pub fn binary(self, op: FloatOp, a: u64, b: u64) -> u64 {
-        let native = match self {
-            FloatType::F32 => native32(op, a, b),
-            FloatType::F64 => native64(op, a, b),
-            FloatType::F16 | FloatType::Bf16 => None,
-        };
-        match native {
-            Some(bits) if self.is_nan(bits) => self.nan(),
-            Some(bits) => bits,
-            None => self.binary_in_integers(op, a, b),
-        }
-    }
-
-    pub(super) fn binary_in_integers(self, op: FloatOp, a: u64, b: u64) -> u64 {
         let b = if op == FloatOp::Sub { self.neg(b) } else { b };
         let (x, y) = (self.parts(a), self.parts(b));
         // The signs differ.
@@ -199,7 +207,7 @@ impl FloatType {
             | (_, _, Parts::Nan)
             | (FloatOp::Rem, Parts::Inf { .. }, _)
             | (FloatOp::Div, Parts::Inf { .. }, Parts::Inf { .. }) => self.nan(),
-            (FloatOp::Add | FloatOp::Sub, Parts::Finite(x), Parts::Finite(y)) => self.sum(x, y),
+            (FloatOp::Add | FloatOp::Sub, Parts::Finite(x), Parts::Finite(y)) => self.add_finite(x, y),
             (FloatOp::Add | FloatOp::Sub, Parts::Inf { .. }, Parts::Inf { .. }) if neg => self.nan(),
             (FloatOp::Add | FloatOp::Sub, Parts::Inf { neg }, _) | (FloatOp::Add | FloatOp::Sub, _, Parts::Inf { neg }) => {
                 self.infinity(neg)
@@ -244,7 +252,7 @@ impl FloatType {
     }
 
     /// `x + y`, rounded once. Each has at most 106 bits.
-    fn sum(self, x: Finite, y: Finite) -> u64 {
+    fn add_finite(self, x: Finite, y: Finite) -> u64 {
         match (x.sig, y.sig) {
             // An exact zero is positive, unless both sides were negative zeros.
             (0, 0) => return self.signed(x.neg && y.neg, 0),
@@ -269,23 +277,14 @@ impl FloatType {
     /// `a * b + addend`, rounded once.
     pub fn mul_add(self, a: u64, b: u64, addend: u64) -> u64 {
         match (self.parts(a), self.parts(b), self.parts(addend)) {
-            (Parts::Finite(x), Parts::Finite(y), Parts::Finite(last)) => self.sum(product(x, y), last),
-            (Parts::Finite(_), Parts::Finite(_), _) => self.binary_in_integers(FloatOp::Add, 0, addend),
+            (Parts::Finite(x), Parts::Finite(y), Parts::Finite(last)) => self.add_finite(product(x, y), last),
+            (Parts::Finite(_), Parts::Finite(_), _) => self.binary(FloatOp::Add, 0, addend),
             // The product is infinite or NaN, with nothing to round.
-            _ => self.binary_in_integers(FloatOp::Add, self.binary_in_integers(FloatOp::Mul, a, b), addend),
+            _ => self.binary(FloatOp::Add, self.binary(FloatOp::Mul, a, b), addend),
         }
     }
 
     pub fn sqrt(self, a: u64) -> u64 {
-        let bits = match self {
-            FloatType::F32 => u64::from(f32::from_bits(low32(a)).sqrt().to_bits()),
-            FloatType::F64 => f64::from_bits(a).sqrt().to_bits(),
-            FloatType::F16 | FloatType::Bf16 => self.sqrt_in_integers(a),
-        };
-        if self.is_nan(bits) { self.nan() } else { bits }
-    }
-
-    pub(super) fn sqrt_in_integers(self, a: u64) -> u64 {
         match self.parts(a) {
             Parts::Finite(x) if x.sig == 0 => a,
             Parts::Finite(x) if !x.neg => {
@@ -330,7 +329,7 @@ impl FloatType {
         key(a).cmp(&key(b))
     }
 
-    /// The nearest float of the type `to`. A NaN becomes `to`'s own.
+    /// The nearest float of the type `to`, which is infinity past its end. A NaN becomes `to`'s own.
     pub fn to_float(self, a: u64, to: FloatType) -> u64 {
         match self.parts(a) {
             Parts::Nan => to.nan(),
@@ -344,9 +343,12 @@ impl FloatType {
         self.round(v < 0, v.unsigned_abs(), 0, false).0
     }
 
-    /// The integer that is left without the fraction, fitted to the type `to`. A NaN stops whatever `how`
-    /// says, and so does an infinity that would wrap: it has no low bits.
+    /// The integer that the number is, fitted to the type `to`. Whatever `how` says, a fraction stops
+    /// ([`FloatType::whole`] takes it away first), and so do a NaN and an infinity that would wrap.
     pub fn to_int(self, a: u64, to: IntType, how: Fit) -> Result<u64, Fault> {
+        if matches!(self.parts(a), Parts::Finite(_)) && !self.is_whole(a) {
+            return Err(Fault::Fraction);
+        }
         let end = |neg| if neg { i128::MIN } else { i128::MAX };
         let whole = match self.parts(a) {
             Parts::Nan => return Err(Fault::NotANumber),
@@ -364,7 +366,26 @@ impl FloatType {
         to.fit(whole, how)
     }
 
-    /// Whether the value is an integer, so that [`FloatType::to_int`] drops no fraction.
+    /// The number without its fraction. A zero keeps the number's sign: -0.5 becomes -0.0.
+    pub fn whole(self, a: u64, how: Whole) -> u64 {
+        let x = match self.parts(a) {
+            Parts::Nan => return self.nan(),
+            Parts::Finite(x) if x.exp < 0 => x,
+            _ => return a,
+        };
+        // At most 53 bits, so nothing is left after a shift by more than that, and half is out of reach.
+        let places = x.exp.unsigned_abs().min(64);
+        let (kept, rest, half) = (x.sig >> places, x.sig & ((1 << places) - 1), 1 << (places - 1));
+        let up = match how {
+            Whole::Trunc => false,
+            Whole::Floor => x.neg && rest != 0,
+            Whole::Ceil => !x.neg && rest != 0,
+            Whole::Round => rest >= half,
+        };
+        self.round(x.neg, kept + u128::from(up), 0, false).0
+    }
+
+    /// Whether the value is an integer.
     pub fn is_whole(self, a: u64) -> bool {
         match self.parts(a) {
             Parts::Finite(x) => x.sig == 0 || x.exp >= 0 || x.sig.trailing_zeros() >= x.exp.unsigned_abs(),
@@ -383,33 +404,4 @@ impl Finite {
 
 fn product(x: Finite, y: Finite) -> Finite {
     Finite { neg: x.neg != y.neg, sig: x.sig * y.sig, exp: x.exp + y.exp }
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "an f32's bits are the low 32")]
-fn low32(a: u64) -> u32 {
-    a as u32
-}
-
-fn native32(op: FloatOp, a: u64, b: u64) -> Option<u64> {
-    let (x, y) = (f32::from_bits(low32(a)), f32::from_bits(low32(b)));
-    let result = match op {
-        FloatOp::Add => x + y,
-        FloatOp::Sub => x - y,
-        FloatOp::Mul => x * y,
-        FloatOp::Div => x / y,
-        FloatOp::Rem => return None,
-    };
-    Some(u64::from(result.to_bits()))
-}
-
-fn native64(op: FloatOp, a: u64, b: u64) -> Option<u64> {
-    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
-    let result = match op {
-        FloatOp::Add => x + y,
-        FloatOp::Sub => x - y,
-        FloatOp::Mul => x * y,
-        FloatOp::Div => x / y,
-        FloatOp::Rem => return None,
-    };
-    Some(result.to_bits())
 }
