@@ -1,8 +1,10 @@
 //! Runs one command to its end, times it, and stops it when it takes too long.
 
-use std::io::Read as _;
+use std::cell::RefCell;
+use std::io::{Read as _, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,13 +19,81 @@ pub(crate) struct Done {
 /// How long a killed command may take to be gone.
 const GONE: Duration = Duration::from_secs(10);
 
-/// Runs `command`. An exit status other than 0, and one that hangs for `limit`, are errors.
-pub(crate) fn run(command: &[String], limit: Duration) -> Result<Done, String> {
-    let (program, args) = command.split_first().ok_or("an empty command")?;
+/// All that a timed command sees of the environment. Cargo, make and a build queue put more there, and some of it
+/// changes a time: through `MAKEFLAGS` or `CARGO_MAKEFLAGS`, rustc starts only as many threads as they allow.
+pub(crate) const ENVIRONMENT: &[&str] = &["DEVELOPER_DIR", "HOME", "PATH", "TMPDIR"];
+
+/// Cleans up when the harness ends, however it ends: Ctrl-C reaches the harness, but not a command in a group of its
+/// own, and without `unsafe` or a dependency the harness can't handle a signal. Each line it reads is the group that
+/// runs now, or empty. The input ends with the harness.
+const GUARD: &str = r#"trap '' HUP INT TERM
+group=
+while read -r line; do group=$line; done
+if [ -n "$group" ]; then
+    kill -KILL -- "-$group"
+    tries=0
+    while [ "$tries" -lt 100 ] && kill -0 -- "-$group"; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+fi
+exec /bin/rm -rf -- "$1""#;
+
+/// Runs the commands that are timed, one at a time. When it goes, or the harness is stopped, the command that still
+/// runs is stopped and the work folder removed.
+pub(crate) struct Runner {
+    limit: Duration,
+    guard: Child,
+    /// `None` only while it is dropped.
+    groups: RefCell<Option<ChildStdin>>,
+}
+
+impl Runner {
+    pub(crate) fn new(limit: Duration, work: &Path) -> Result<Self, String> {
+        let mut guard = Command::new("/bin/sh")
+            .args(["-c", GUARD, "sh"])
+            .arg(work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("/bin/sh: {e}"))?;
+        let groups = RefCell::new(guard.stdin.take());
+        Ok(Self { limit, guard, groups })
+    }
+
+    /// Runs `command` with `ENVIRONMENT` only. An exit status other than 0, and one that hangs for the limit, are errors.
+    pub(crate) fn run(&self, command: &[String]) -> Result<Done, String> {
+        let (program, args) = command.split_first().ok_or("an empty command")?;
+        let mut command = Command::new(program);
+        command.args(args).env_clear();
+        command.envs(ENVIRONMENT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        let done = run(program, &mut command, self.limit, |group| self.tell(&group.to_string()));
+        self.tell("");
+        done
+    }
+
+    /// Without its guard a command is timed all the same, so an error is no reason to stop.
+    fn tell(&self, group: &str) {
+        if let Some(groups) = self.groups.borrow_mut().as_mut() {
+            let _ = groups.write_all(format!("{group}\n").as_bytes());
+        }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        drop(self.groups.take());
+        let _ = self.guard.wait();
+    }
+}
+
+/// Runs `command` and tells `started` its process group.
+fn run(program: &str, command: &mut Command, limit: Duration, started: impl FnOnce(u32)) -> Result<Done, String> {
     let start = Instant::now();
     // Its own process group, so that what it started can be stopped with it.
-    let mut child = Command::new(program)
-        .args(args)
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -31,6 +101,7 @@ pub(crate) fn run(command: &[String], limit: Duration) -> Result<Done, String> {
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
     let group = child.id();
+    started(group);
     let (mut out, mut err) = (child.stdout.take().ok_or("no stdout")?, child.stderr.take().ok_or("no stderr")?);
     let (send, ended) = channel();
     // The thread waits for the end, so the time is taken there and not after a poll.
@@ -74,12 +145,17 @@ fn failure(status: ExitStatus, stderr: &str) -> String {
     line.map_or(status.clone(), |line| format!("{status}: {}", line.trim()))
 }
 
-/// What a command prints, trimmed, if it works. For facts about the machine, not for timing.
-pub(crate) fn answer(argv: &[&str]) -> Option<String> {
-    let argv: Vec<String> = argv.iter().map(|&a| a.to_owned()).collect();
-    let done = run(&argv, Duration::from_secs(30)).ok()?;
-    let text = String::from_utf8(done.stdout).ok()?.trim().to_owned();
-    (!text.is_empty()).then_some(text)
+/// What a command prints, trimmed, if it works. For facts about the machine, not for timing: it gets the whole
+/// environment, which rustup and git may need.
+pub(crate) fn output(command: &[&str]) -> Option<String> {
+    let (program, args) = command.split_first()?;
+    let done = run(program, Command::new(program).args(args), Duration::from_secs(30), |_| {}).ok()?;
+    Some(String::from_utf8(done.stdout).ok()?.trim().to_owned())
+}
+
+/// The same, for a command that has to print something.
+pub(crate) fn answer(command: &[&str]) -> Option<String> {
+    output(command).filter(|text| !text.is_empty())
 }
 
 /// Bytes of peak memory, from what `/usr/bin/time` printed: `-l` on macOS, `-v` elsewhere (GNU time).

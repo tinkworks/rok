@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use process::Done;
+use process::{Done, Runner};
 use programs::{Program, Version};
 
 #[derive(Clone, Copy)]
@@ -89,13 +89,14 @@ pub(crate) fn median(samples: &[f64]) -> Option<f64> {
 
 /// Times every program with every tool. `progress` hears each program's name before it starts.
 pub(crate) fn measure(plan: &Plan, programs: &[Program], tools: &[Tool], mut progress: impl FnMut(&str)) -> Result<Vec<Row>, String> {
+    let runner = Runner::new(plan.limit, &plan.work)?;
     let mut rows = Vec::new();
     for program in programs {
         progress(&program.name);
         let mut jobs = Vec::new();
         for (i, tool) in tools.iter().enumerate() {
             let dir = plan.work.join(format!("{}-{i}", program.name.replace(' ', "-")));
-            jobs.push(Job::new(&dir, tool, i, plan, &program.base).map_err(|e| format!("{}: {e}", dir.display()))?);
+            jobs.push(Job::new(&dir, tool, i, &runner, &program.base).map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         measure_program(plan, program, &mut jobs, &mut rows);
     }
@@ -151,17 +152,28 @@ fn ms(samples: &[Duration]) -> Vec<f64> {
     samples.iter().map(|s| s.as_secs_f64() * 1e3).collect()
 }
 
+/// The order in which `len` tools take turns in a round. Over `2 * len` rounds each comes equally often right after each
+/// other one, and in each place, so that none always runs in the wake of the slowest.
+pub(crate) fn order(round: usize, len: usize) -> Vec<usize> {
+    // A Williams design: 0, 1, len - 1, 2, len - 2 and so on, moved on by one each round. An odd `len` also needs it backwards.
+    let mut order: Vec<usize> =
+        (0..len).map(|place| (round + if place % 2 == 1 { place.div_ceil(2) } else { len - place / 2 }) % len).collect();
+    if (round / len.max(1)) % 2 == 1 {
+        order.reverse();
+    }
+    order
+}
+
 /// Calls `f` for each job in turn, `count` times over, so that a busy minute falls on every tool alike, and
 /// gives each tool's samples. A job's first failure is its answer, here and in every later step.
 fn rounds<T>(jobs: &mut [&mut Job], count: usize, mut f: impl FnMut(&Job, usize) -> Result<T, Gap>) -> Vec<(usize, Result<Vec<T>, Gap>)> {
     let mut samples: Vec<Vec<T>> = jobs.iter().map(|_| Vec::new()).collect();
     for n in 0..count {
-        for (job, samples) in jobs.iter_mut().zip(&mut samples) {
-            if job.gap.is_none() {
-                match f(job, n) {
-                    Ok(sample) => samples.push(sample),
-                    Err(gap) => job.gap = Some(gap),
-                }
+        let ready: Vec<usize> = (0..jobs.len()).filter(|&j| jobs[j].gap.is_none()).collect();
+        for j in order(n, ready.len()).into_iter().map(|place| ready[place]) {
+            match f(jobs[j], n) {
+                Ok(sample) => samples[j].push(sample),
+                Err(gap) => jobs[j].gap = Some(gap),
             }
         }
     }
@@ -172,7 +184,8 @@ fn rounds<T>(jobs: &mut [&mut Job], count: usize, mut f: impl FnMut(&Job, usize)
 struct Job<'t> {
     tool: &'t Tool,
     index: usize,
-    limit: Duration,
+    runner: &'t Runner,
+    dir: PathBuf,
     src: PathBuf,
     out: PathBuf,
     cache: PathBuf,
@@ -189,13 +202,22 @@ fn file_size(path: &Path) -> Result<f64, Gap> {
 }
 
 impl<'t> Job<'t> {
-    fn new(dir: &Path, tool: &'t Tool, index: usize, plan: &Plan, base: &Version) -> io::Result<Self> {
+    fn new(dir: &Path, tool: &'t Tool, index: usize, runner: &'t Runner, base: &Version) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let src = dir.join(match tool.language {
             Language::Rust => "main.rs",
             Language::Rok => "main.rok",
         });
-        let job = Self { tool, index, limit: plan.limit, src, out: dir.join("out"), cache: dir.join("cache"), gap: tool.missing.clone() };
+        let job = Self {
+            tool,
+            index,
+            runner,
+            dir: dir.to_owned(),
+            src,
+            out: dir.join("out"),
+            cache: dir.join("cache"),
+            gap: tool.missing.clone(),
+        };
         job.write(base)?;
         Ok(job)
     }
@@ -218,6 +240,14 @@ impl<'t> Job<'t> {
         self.tool.compile.iter().map(|arg| fill(&real(arg.clone()))).collect()
     }
 
+    /// Runs a command. What it says when it fails goes in the results, so no path of this machine may be in it.
+    fn start(&self, command: &[String]) -> Result<Done, String> {
+        self.runner.run(command).map_err(|e| {
+            let e = e.replace(&self.dir.display().to_string(), "<work>");
+            self.tool.hidden.iter().fold(e, |e, (name, path)| e.replace(path, name))
+        })
+    }
+
     /// Compiles from nothing: no output and an empty cache.
     fn cold(&self) -> Result<Duration, Gap> {
         Ok(self.cold_build(&self.command())?.elapsed)
@@ -236,12 +266,12 @@ impl<'t> Job<'t> {
     }
 
     fn build(&self, command: &[String]) -> Result<Done, Gap> {
-        let done = process::run(command, self.limit).map_err(|e| failed(format!("compile: {e}")))?;
+        let done = self.start(command).map_err(|e| failed(format!("compile: {e}")))?;
         if self.out.is_file() { Ok(done) } else { Err(failed("compile: it made no file")) }
     }
 
     fn run(&self, expected: &str) -> Result<Duration, Gap> {
-        let done = process::run(&[self.out.display().to_string()], self.limit).map_err(|e| failed(format!("run: {e}")))?;
+        let done = self.start(&[self.out.display().to_string()]).map_err(|e| failed(format!("run: {e}")))?;
         if done.stdout == expected.as_bytes() {
             return Ok(done.elapsed);
         }
@@ -253,7 +283,7 @@ impl<'t> Job<'t> {
     fn stripped_size(&self) -> Result<f64, Gap> {
         let stripped = self.out.with_extension("stripped");
         let argv = ["strip", "-o", &stripped.display().to_string(), &self.out.display().to_string()].map(str::to_owned);
-        process::run(&argv, self.limit).map_err(|e| failed(format!("strip: {e}")))?;
+        self.start(&argv).map_err(|e| failed(format!("strip: {e}")))?;
         file_size(&stripped)
     }
 
@@ -268,7 +298,7 @@ impl<'t> Job<'t> {
             self.cold_build(&argv)?
         } else {
             argv.push(self.out.display().to_string());
-            process::run(&argv, self.limit).map_err(failed)?
+            self.start(&argv).map_err(failed)?
         };
         process::peak_memory(&done.stderr).map(f64::from).ok_or_else(|| failed("no peak memory from /usr/bin/time"))
     }

@@ -5,13 +5,15 @@ mod compare;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::thread::yield_now;
+use std::time::{Duration, Instant};
 
-use compare::machine::{Machine, load, parse_load};
-use compare::process::{answer, peak_memory, run};
+use compare::machine::{Machine, commit, load, parse_load};
+use compare::process::{ENVIRONMENT, Runner, answer, output, peak_memory};
 use compare::programs::{Program, Version, all, generated};
 use compare::report::{Context, markdown, perf_report, quote, samples_json};
-use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median};
+use compare::{Gap, Language, Metric, Plan, Row, Tool, measure, median, order};
 
 /// An empty folder for one test.
 fn scratch(name: &str) -> PathBuf {
@@ -96,8 +98,12 @@ fn every_rok_program_parses_and_the_written_ones_are_formatted() {
 }
 
 #[test]
-fn the_structs_program_is_the_same_text_in_both_languages() {
-    let structs = &all()[3].base;
+fn sieve_and_structs_are_the_same_text_in_both_languages() {
+    let programs = all();
+    let (sieve, structs) = (&programs[2].base, &programs[3].base);
+    // Both get memory that is zero already.
+    let rust = sieve.rok.replace("alloc_array(n + 1)", "&mut vec![false; n + 1]").replace("print_i64(c)", "println!(\"{c}\")");
+    assert_eq!(rust, sieve.rust);
     assert_eq!(structs.rok.replace("print_i64(pull)", "println!(\"{pull}\")"), structs.rust);
 }
 
@@ -177,15 +183,94 @@ fn a_compiler_that_fails_says_why() {
     let limit = Duration::from_secs(20);
     let why = failure(&scratch("fails"), "echo 'warning: x' >&2; echo 'error: no such thing' >&2; exit 3", limit);
     assert_eq!(why, "compile: exit status 3: error: no such thing");
+    assert_eq!(failure(&scratch("names"), "echo \"error: in $1\" >&2; exit 1", limit), "compile: exit status 1: error: in <work>/main.rs");
     assert_eq!(failure(&scratch("signal"), "kill -KILL $$", limit), "compile: signal 9");
     assert_eq!(failure(&scratch("nothing"), "exit 0", limit), "compile: it made no file");
 }
 
 #[test]
 fn a_command_that_hangs_is_stopped_with_what_it_started() {
+    let runner = Runner::new(Duration::from_millis(200), &scratch("hangs").join("work")).unwrap();
     // The process in the background holds the output open: if it were left alive, `run` would say so.
     let argv = ["sh", "-c", "sleep 1000 & sleep 1000"].map(str::to_owned);
-    assert_eq!(run(&argv, Duration::from_millis(200)).err().unwrap(), "still running after 200ms");
+    assert_eq!(runner.run(&argv).err().unwrap(), "still running after 200ms");
+}
+
+/// Set for `measures_a_compiler_that_hangs` by the test that starts it.
+const HANG_IN: &str = "ROK_COMPARE_TEST_HANG_IN";
+
+#[test]
+#[ignore = "started by an_interrupted_run_leaves_nothing_behind"]
+fn measures_a_compiler_that_hangs() {
+    let Some(dir) = std::env::var_os(HANG_IN).map(PathBuf::from) else { return };
+    let script = format!("sleep 1000 & echo $$ > '{0}/new' && mv '{0}/new' '{0}/group'; wait", dir.display());
+    let _ = measure(&plan(&dir), &[program(false)], &[tool("hangs", &script)], |_| {});
+}
+
+#[test]
+fn an_interrupted_run_leaves_nothing_behind() {
+    let dir = scratch("interrupted");
+    let mut harness = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "measures_a_compiler_that_hangs", "--ignored"])
+        .env(HANG_IN, &dir)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+            yield_now();
+        }
+    };
+    wait_until("the compiler never started", &|| dir.join("group").exists());
+    let group = format!("-{}", fs::read_to_string(dir.join("group")).unwrap().trim());
+    let alive = || output(&["/bin/kill", "-0", "--", &group]).is_some();
+    assert!(alive() && dir.join("work").exists());
+    // What Ctrl-C does: the compiler is in another group, so the terminal doesn't reach it.
+    assert!(output(&["/bin/kill", "-INT", &harness.id().to_string()]).is_some());
+    assert!(!harness.wait().unwrap().success());
+    wait_until("the compiler lives on", &|| !alive());
+    wait_until("the work folder is still there", &|| !dir.join("work").exists());
+}
+
+#[test]
+fn a_timed_command_sees_only_the_named_part_of_the_environment() {
+    // Cargo sets this for every test, as a build queue sets MAKEFLAGS.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let runner = Runner::new(Duration::from_secs(20), &scratch("environment").join("work")).unwrap();
+    let done = runner.run(&["/usr/bin/env".to_owned()]).unwrap();
+    let seen = String::from_utf8(done.stdout).unwrap();
+    let names: Vec<&str> = seen.lines().filter_map(|l| Some(l.split_once('=')?.0)).collect();
+    assert!(names.contains(&"PATH"), "{seen}");
+    assert!(names.iter().all(|n| ENVIRONMENT.contains(n) || n.starts_with("__CF")), "{seen}");
+}
+
+#[test]
+fn every_tool_follows_every_other_equally_often() {
+    assert_eq!(order(3, 0), [] as [usize; 0]);
+    for len in 1..7 {
+        let mut after = vec![vec![0; len]; len];
+        let mut places = vec![vec![0; len]; len];
+        for round in 0..2 * len {
+            let order = order(round, len);
+            order.windows(2).for_each(|w| after[w[0]][w[1]] += 1);
+            order.iter().enumerate().for_each(|(place, &tool)| places[tool][place] += 1);
+        }
+        for (tool, (after, places)) in after.iter().zip(&places).enumerate() {
+            assert!(after.iter().enumerate().all(|(next, &n)| n == if next == tool { 0 } else { 2 }), "{len}: {after:?}");
+            assert!(places.iter().all(|&n| n == 2), "{len}: {places:?}");
+        }
+    }
+}
+
+#[test]
+fn a_commit_is_only_called_unchanged_when_git_says_so() {
+    let with = |status: Option<&str>| commit(|args| if args[0] == "status" { status.map(str::to_owned) } else { Some("abc".to_owned()) });
+    assert_eq!(with(Some("")), "abc");
+    assert_eq!(with(Some(" M x")), "abc with changes");
+    assert_eq!(with(None), "abc, perhaps with changes: git status failed");
+    assert_eq!(commit(|_| None), "unknown");
 }
 
 #[test]
@@ -226,11 +311,14 @@ fn reports_hold_every_sample_and_no_number_for_a_gap() {
     assert!(json.contains(r#"{ "name": "fib / a / compile", "unit": "ms", "samples": [90.0000, 85.0600, 100.4000] }"#), "{json}");
     assert!(json.contains(r#"{ "name": "fib / b / compile", "unit": "ms", "missing": "not yet" }"#), "{json}");
 
+    let could_use = r#""compiler": { "cpus": 16, "jobserver": null, "environment": ["DEVELOPER_DIR", "HOME", "PATH", "TMPDIR"] }"#;
+    assert!(json.contains(could_use), "{json}");
+
     let report = perf_report(&context(1.5), &tools, &rows).unwrap();
     let expected = format!(
         r#"{{
   "version": 1,
-  "machine": {{ "os": "{}", "arch": "{}", "cpu": "Fast \"1\"", "cpus": 16, "memory_gib": 128, "label": "abc" }},
+  "machine": {{ "os": "{}", "arch": "{}", "cpu": "Fast \"1\"", "cpus": 16, "memory_gib": 128, "label": "abc; up to 16 cores, no jobserver" }},
   "metrics": [
     {{ "name": "fib / a / compile", "value": 90, "unit": "ms", "better": "lower" }},
     {{ "name": "fib / a / size", "value": 497000, "unit": "bytes", "better": "lower" }}

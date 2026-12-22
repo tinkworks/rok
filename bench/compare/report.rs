@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use super::machine::Machine;
+use super::process::ENVIRONMENT;
 use super::{Gap, Metric, Row, Tool, median};
 
 /// Everything about a run but its rows.
@@ -44,6 +45,11 @@ impl Context {
         let limit = f64::from(u32::try_from(cpus).unwrap_or(u32::MAX)) / 4.0;
         (high > limit)
             .then(|| format!("**The load was high** (over {limit} on {cpus} cores): other work made these times longer and noisier."))
+    }
+
+    /// What a compiler could use. The load says how much of it other work took.
+    fn allowance(&self) -> String {
+        format!("up to {} cores, no jobserver", self.machine.cpus)
     }
 
     fn load_text(&self) -> String {
@@ -91,12 +97,15 @@ pub(crate) fn markdown(context: &Context, tools: &[Tool], rows: &[Row]) -> Strin
     let Context { machine, date, commit, warmups, runs, .. } = context;
     let mut out = format!(
         "{date}, {} ({} cores, {} GiB), {}, 1-minute load {}, commit {commit}. The median of {runs} runs after {warmups} \
-         to warm up, and in brackets the fastest and slowest. Every run's output was compared.\n\n",
+         to warm up, and in brackets the fastest and slowest. Every run's output was compared. A compiler could use {}; \
+         of the environment it saw {}.\n\n",
         machine.cpu,
         machine.cpus,
         machine.memory_gib,
         machine.system,
         context.load_text(),
+        context.allowance(),
+        ENVIRONMENT.join(", "),
     );
     if let Some(warning) = context.warning() {
         writeln!(out, "{warning}\n").expect("a String");
@@ -163,12 +172,14 @@ pub(crate) fn samples_json(context: &Context, tools: &[Tool], rows: &[Row]) -> S
         format!("    {{ \"name\": {}, \"unit\": \"{unit}\", {result} }}", metric_name(tools, row))
     });
     format!(
-        "{{\n  \"date\": {},\n  \"commit\": {},\n  \"machine\": {},\n  \"system\": {},\n  \"load\": {load},\n  \"warmups\": {warmups},\n  \
+        "{{\n  \"date\": {},\n  \"commit\": {},\n  \"machine\": {},\n  \"system\": {},\n  \"load\": {load},\n  \"compiler\": {{ \"cpus\": {}, \"jobserver\": null, \"environment\": [{}] }},\n  \"warmups\": {warmups},\n  \
          \"runs\": {runs},\n  \"tools\": [\n{}\n  ],\n  \"metrics\": [\n{}\n  ]\n}}\n",
         quote(date),
         quote(commit),
         machine_json(machine, None),
         quote(&machine.system),
+        machine.cpus,
+        ENVIRONMENT.iter().map(|name| quote(name)).collect::<Vec<_>>().join(", "),
         tools_json.collect::<Vec<_>>().join(",\n"),
         rows_json.collect::<Vec<_>>().join(",\n"),
     )
@@ -197,7 +208,7 @@ pub(crate) fn perf_report(context: &Context, tools: &[Tool], rows: &[Row]) -> Op
             Some(format!("    {{ \"name\": {name}, \"value\": {value}, \"unit\": \"{unit}\", \"better\": \"lower\" }}"))
         })
         .collect();
-    let machine = machine_json(&context.machine, Some(&context.commit));
+    let machine = machine_json(&context.machine, Some(&format!("{}; {}", context.commit, context.allowance())));
     (!metrics.is_empty())
         .then(|| format!("{{\n  \"version\": 1,\n  \"machine\": {machine},\n  \"metrics\": [\n{}\n  ]\n}}\n", metrics.join(",\n")))
 }

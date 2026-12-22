@@ -52,3 +52,14 @@ pub(crate) fn parse_load(uptime: &str) -> Option<f64> {
     let (_, loads) = uptime.rsplit_once("load average")?;
     loads.trim_start_matches(['s', ':', ' ']).split([' ', ',']).next()?.parse().ok()
 }
+
+/// The commit of rok that was measured, and whether the files differ from it, from what `git` prints for some
+/// arguments, or `None` if it fails.
+pub(crate) fn commit(git: impl Fn(&[&str]) -> Option<String>) -> String {
+    let Some(head) = git(&["rev-parse", "--short=12", "HEAD"]) else { return "unknown".to_owned() };
+    match git(&["status", "--porcelain"]).as_deref() {
+        Some("") => head,
+        Some(_) => format!("{head} with changes"),
+        None => format!("{head}, perhaps with changes: git status failed"),
+    }
+}

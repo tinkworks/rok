@@ -1,4 +1,3 @@
-// `alloc_array` gives zeros, so this marks the composites where bench/sieve.rs marks the primes.
 fn main() {
     let n = 50000000;
     let composite: &mut [bool] = alloc_array(n + 1);

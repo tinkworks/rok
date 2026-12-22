@@ -26,7 +26,7 @@ pub(crate) fn all() -> Vec<Program> {
     vec![
         fixed("hello", include_str!("programs/hello.rs"), include_str!("programs/hello.rok"), "Hello, world!\n"),
         fixed("fib", include_str!("../fib.rs"), include_str!("programs/fib.rok"), "9227465\n"),
-        fixed("sieve", include_str!("../sieve.rs"), include_str!("programs/sieve.rok"), "3001134\n"),
+        fixed("sieve", include_str!("programs/sieve.rs"), include_str!("programs/sieve.rok"), "3001134\n"),
         fixed("structs", include_str!("programs/structs.rs"), include_str!("programs/structs.rok"), "606417\n"),
         generated("10k lines", 10_000),
         generated("100k lines", 100_000),

@@ -94,3 +94,7 @@ incremental = false
 codegen-units = 1
 lto = "thin"
 strip = true
+
+# bench/sieve.rs is a program that bench/README.md times by hand, not a target.
+[package.metadata.cargo-shear]
+ignored-paths = ["bench/sieve.rs"]
