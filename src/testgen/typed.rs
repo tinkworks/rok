@@ -35,7 +35,7 @@ struct Func {
     ret: T,
 }
 
-/// A word to put in place of `start..end` of a file's text.
+/// A word to put in place of `start..end` of a file's text; an empty one takes it out.
 pub(crate) struct Mistake {
     pub(crate) file: usize,
     pub(crate) start: usize,
@@ -52,10 +52,14 @@ struct Gen {
     rng: Rng,
     structs: Vec<Vec<T>>,
     funcs: Vec<Func>,
-    /// The variables in scope.
-    vars: Vec<(String, T)>,
+    /// The variables in scope, each with its place in `reads`.
+    vars: Vec<(String, T, usize)>,
+    /// Of each variable so far, where the one statement is that reads it, unless something else may.
+    reads: Vec<Option<(usize, usize)>>,
     next: usize,
     loops: usize,
+    /// How many expressions that never give a value there are.
+    endless: usize,
     ret: T,
     out: String,
     /// In `out`.
@@ -137,17 +141,48 @@ impl Gen {
     // Expressions.
 
     /// The variables that no later one hides.
-    fn visible(&self) -> impl Iterator<Item = &(String, T)> {
+    fn visible(&self) -> impl Iterator<Item = &(String, T, usize)> {
         self.vars.iter().enumerate().filter(|(i, v)| self.vars[i + 1..].iter().all(|w| w.0 != v.0)).map(|(_, v)| v)
     }
 
     /// A variable, or a part of one, of this type: its text.
     fn found(&mut self, want: &T) -> Option<String> {
         let mut all = Vec::new();
-        for (name, t) in self.visible() {
+        for (name, t, _) in self.visible() {
             self.parts(name.clone(), t, want, 2, &mut all);
         }
-        if all.is_empty() { None } else { Some(all.swap_remove(self.rng.below(all.len()))) }
+        if all.is_empty() {
+            return None;
+        }
+        let text = all.swap_remove(self.rng.below(all.len()));
+        self.used(&text);
+        Some(text)
+    }
+
+    /// Notes that something uses the variable that this text starts with.
+    fn used(&mut self, text: &str) {
+        let name = text.trim_start_matches(['(', '*']);
+        let name = &name[..name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(name.len())];
+        if let Some(&(_, _, i)) = self.vars.iter().rfind(|v| v.0 == name) {
+            self.reads[i] = None;
+        }
+    }
+
+    /// A variable from here on. Something reads it, or its name says that nothing may.
+    fn variable(&mut self, name: String, t: T) {
+        let mut read = None;
+        if !name.starts_with('_') {
+            let start = self.out.len();
+            self.put(&format!("let _ = {name}; "));
+            read = Some((start, self.out.len()));
+        }
+        self.vars.push((name, t, self.reads.len()));
+        self.reads.push(read);
+    }
+
+    /// `v` or `_v`.
+    fn prefix(&mut self) -> &'static str {
+        if self.rng.chance(30) { "_" } else { "" }
     }
 
     fn parts(&self, text: String, t: &T, want: &T, depth: usize, out: &mut Vec<String>) {
@@ -210,7 +245,14 @@ impl Gen {
         if self.rng.chance(40)
             && let Some(var) = self.found(t)
         {
-            return self.put(&var);
+            self.put(&var);
+            if self.rng.chance(15) {
+                self.put(".");
+                let start = self.out.len();
+                self.put("copy()");
+                self.mistakes.push((start, self.out.len(), "size()"));
+            }
+            return;
         }
         if depth > 0 {
             let d = depth - 1;
@@ -281,8 +323,27 @@ impl Gen {
         }
     }
 
+    /// The length of an array or a slice.
+    fn length(&mut self) -> bool {
+        let long = |t: &T| matches!(t, T::Array(..) | T::Slice(_));
+        let has = |t: &T| long(t) || matches!(t, T::Ref(_, to) if long(to));
+        let mut all: Vec<String> = self.visible().filter(|v| has(&v.1)).map(|v| v.0.clone()).collect();
+        if all.is_empty() {
+            return false;
+        }
+        let var = all.swap_remove(self.rng.below(all.len()));
+        self.used(&var);
+        self.put(&format!("{var}."));
+        let start = self.out.len();
+        self.put("len()");
+        let word = self.rng.pick(&["size()", "len", "len(0)"]);
+        self.mistakes.push((start, self.out.len(), word));
+        true
+    }
+
     /// What never gives a value, in parentheses.
     fn never(&mut self, d: usize) {
+        self.endless += 1;
         match self.rng.below(4) {
             0 => self.put("(loop {})"),
             1 if self.loops > 0 => {
@@ -337,6 +398,9 @@ impl Gen {
     }
 
     fn number(&mut self, t: &T, d: usize, place: Place) {
+        if *t == T::I64 && self.rng.chance(25) && self.length() {
+            return;
+        }
         match self.rng.below(5) {
             0 => {
                 self.put(if *t == T::I64 { "i64(" } else { "u64(" });
@@ -402,7 +466,7 @@ impl Gen {
 
     fn reference(&mut self, mutable: bool, to: &T, depth: usize) {
         let mut ways = Vec::new();
-        for (name, t) in self.visible() {
+        for (name, t, _) in self.visible() {
             if let T::Ref(m, of) = t
                 && (*m || !mutable)
                 && (**of == *to || matches!((&**of, to), (T::Array(a, _), T::Slice(b)) if a == b))
@@ -412,6 +476,7 @@ impl Gen {
         }
         if !ways.is_empty() && self.rng.chance(60) {
             let way = ways.swap_remove(self.rng.below(ways.len()));
+            self.used(&way);
             return self.put(&way);
         }
         if matches!(to, T::Slice(_)) && self.rng.chance(30) {
@@ -457,13 +522,14 @@ impl Gen {
 
     fn stmt(&mut self, depth: usize) {
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 10 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 11 }) {
             0..=2 => {
                 let t = self.param_type();
                 // Sometimes one that hides another.
                 let n = if self.next > 0 && self.rng.chance(20) { self.rng.below(self.next) } else { self.next };
                 self.next += 1;
-                self.put(&format!("let mut v{n}"));
+                let name = format!("{}v{n}", self.prefix());
+                self.put(&format!("let mut {name}"));
                 let place = if matches!(t, T::Ref(..)) || self.rng.chance(50) { Place::TYPED } else { Place::FREE };
                 if place.typed {
                     self.put(&format!(": {}", t.show()));
@@ -471,7 +537,7 @@ impl Gen {
                 self.put(" = ");
                 self.expr(&t, depth, place);
                 self.put("; ");
-                self.vars.push((format!("v{n}"), t));
+                self.variable(name, t);
             }
             3 | 4 => {
                 let t = self.index_type();
@@ -518,18 +584,43 @@ impl Gen {
                 self.put("; } ");
             }
             8 => {
+                let t = self.param_type();
+                if matches!(t, T::Ref(..)) || self.rng.chance(30) {
+                    self.put(&format!("let _: {} = ", t.show()));
+                    self.expr(&t, d, Place::TYPED);
+                } else {
+                    self.ignored(|g| g.expr(&t, d, Place::FREE));
+                }
+                self.put("; ");
+            }
+            9 => {
                 let t = self.index_type();
                 self.assign_temporary(&t, d);
             }
             _ => {
                 if !self.funcs.is_empty() {
                     let f = self.rng.below(self.funcs.len());
-                    self.call(f, d);
+                    if self.funcs[f].ret == T::Unit {
+                        self.call(f, d);
+                    } else {
+                        self.ignored(|g| g.call(f, d));
+                    }
                     self.put("; ");
                 }
                 let text = self.rng.pick(&["print(\"é\\n\"); ", "print(\"\"); ", "print_i64(1); "]);
                 self.put(text);
             }
+        }
+    }
+
+    /// A value that nothing uses. It has to say so, unless control never comes out of it.
+    fn ignored(&mut self, value: impl FnOnce(&mut Self)) {
+        let (start, endless) = (self.out.len(), self.endless);
+        self.put("let _ = ");
+        let end = self.out.len();
+        value(self);
+        if self.endless == endless {
+            self.mistakes.push((start, end, ""));
         }
     }
 
@@ -573,16 +664,21 @@ impl Gen {
     fn func(&mut self, f: usize) {
         let params = self.funcs[f].params.clone();
         self.ret = self.funcs[f].ret.clone();
-        self.vars = params.iter().enumerate().map(|(i, t)| (format!("p{i}"), t.clone())).collect();
+        self.vars.clear();
+        self.reads.clear();
+        let names: Vec<String> = (0..params.len()).map(|i| format!("{}p{i}", self.prefix())).collect();
         self.next = 0;
         self.put(&format!("fn f{f}("));
-        self.list(params.len(), |g, i| g.put(&format!("p{i}: {}", params[i].show())));
+        self.list(params.len(), |g, i| g.put(&format!("{}: {}", names[i], params[i].show())));
         self.put(")");
         if self.ret != T::Unit {
             let ret = self.ret.show();
             self.put(&format!(" -> {ret}"));
         }
         self.put(" {\n    ");
+        for (name, t) in names.into_iter().zip(params) {
+            self.variable(name, t);
+        }
         for _ in 0..self.rng.below(5) {
             self.stmt(2);
         }
@@ -594,6 +690,8 @@ impl Gen {
             self.put(")");
         }
         self.put("\n}\n\n");
+        // Without the one statement that reads it, a variable is unused.
+        self.mistakes.extend(self.reads.drain(..).flatten().map(|(start, end)| (start, end, "")));
     }
 }
 
@@ -606,12 +704,12 @@ fn assigned(op: &str) -> Place {
 
 /// Expressions of every kind, `@` where another goes. The first few have no other in them.
 const FORMS: &[&str] = &[
-    "x",
-    "p",
-    "r",
-    "s",
-    "m",
-    "a",
+    "_x",
+    "_p",
+    "_r",
+    "_s",
+    "_m",
+    "_a",
     "1",
     "2u64",
     "18446744073709551615",
@@ -642,15 +740,21 @@ const FORMS: &[&str] = &[
     "i64(@)",
     "print_i64(@)",
     "print(\"\")",
+    "@.len()",
+    "@.copy()",
+    "_p.copy()",
+    "_a.len()",
+    "_r.len()",
     "{ @ }",
     "{ @; }",
-    "{ @; @ }",
+    "{ let _ = @; }",
+    "{ let _ = @; @ }",
     "if @ { @ } else { @ }",
     "if @ { @ }",
     "while @ { @ }",
-    "while @ { @; break; }",
+    "while @ { let _ = @; break; }",
     "loop { @ }",
-    "loop { @; break @; }",
+    "loop { let _ = @; break @; }",
     "loop { if @ { break @; } break @; }",
     "return @",
     "break @",
@@ -666,7 +770,7 @@ const FORMS: &[&str] = &[
     "@ <<= @",
     "{ let v = @; v }",
     "{ let mut v = @; v = @; v }",
-    "{ let v: i64 = @; @ }",
+    "{ let _v: i64 = @; @ }",
     "{ let v: [u64; 1] = @; v }",
     "{ let v: &[bool] = @; v }",
 ];
@@ -688,16 +792,19 @@ pub(crate) fn mixed(seed: u64) -> String {
         out.push(')');
     }
     let mut rng = Rng(seed);
-    let mut out = String::from("struct S { f: i64, g: [u64; 1] }\nfn h(x: u64, r: &[i64]) -> bool { true }\n");
+    let mut out = String::from("struct S { f: i64, g: [u64; 1] }\nfn h(_x: u64, _r: &[i64]) -> bool { true }\n");
     let ret = rng.pick(&["", " -> i64", " -> [u64; 1]", " -> &[i64]", " -> S"]);
-    out.push_str(&format!("fn f(mut x: i64, p: &mut S, r: &mut [i64], mut s: S, m: &u64, mut a: [u64; 1]){ret} {{ "));
+    out.push_str(&format!("fn f(mut _x: i64, _p: &mut S, _r: &mut [i64], mut _s: S, _m: &u64, mut _a: [u64; 1]){ret} {{ "));
     for _ in 0..rng.below(2) {
+        out.push_str(if rng.chance(80) { "let _ = " } else { "" });
         fill(&mut rng, 2, &mut out);
         out.push_str("; ");
     }
+    let start = rng.pick(&["", "", "let _ = ", "return "]);
+    out.push_str(start);
     let depth = 1 + rng.below(3);
     fill(&mut rng, depth, &mut out);
-    out.push_str(if rng.chance(50) { "; }\n" } else { " }\n" });
+    out.push_str(if start.is_empty() && rng.chance(75) { " }\n" } else { "; }\n" });
     out
 }
 
@@ -708,8 +815,10 @@ pub(crate) fn typed(seed: u64) -> Program {
         structs: Vec::new(),
         funcs: Vec::new(),
         vars: Vec::new(),
+        reads: Vec::new(),
         next: 0,
         loops: 0,
+        endless: 0,
         ret: T::Unit,
         out: String::new(),
         mistakes: Vec::new(),

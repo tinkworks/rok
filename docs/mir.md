@@ -246,6 +246,9 @@ an edit in a callee's body doesn't make its callers' MIR again, and a new field 
 - What a function returns isn't kept in a local: each branch returns, and so does each `break` of a `loop` that is returned.
 - **Copy or move** is decided in one place, `Lower::is_copied`. A struct made only of simple data is copied (the owner,
   2026-12-21), and in milestone 1 every struct is. What lowering made for one use is moved.
+- **`x.copy()`** is what a use of a variable that is copied is, whatever its type: nothing is moved out of `x`.
+  **`x.len()`** is `len` and a conversion to `i64`, or the number itself for an array in a variable.
+- What a `let` gives a variable that nothing names, such as `_`, is computed and kept in no local.
 - A value never owns what has to be dropped; only locals may.
 - `a[2]` of an array of three has no `bounds`.
 
