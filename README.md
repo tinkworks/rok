@@ -2,11 +2,17 @@
 
 A new Rust-like language and its compiler, built for compile and run speed: query-based and incremental, with its own back end and linker.
 
+```bash
+cargo build --release
+target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on macOS on Apple silicon
+```
+
 - [Design](docs/design.md), and its [inspiration and sources](docs/inspiration.md)
 - [Syntax of the first subset](docs/syntax.md)
 - [Names and types](docs/types.md)
 - [The `rok` commands, `--json` and `rok mcp`](docs/cli.md)
 - [The formatter, `rok fmt`](docs/fmt.md)
+- [The language server](docs/lsp.md)
 - [The query core](docs/query.md)
 - [The shared cache](docs/cache.md)
 - [The arm64 machine layer](docs/codegen.md)

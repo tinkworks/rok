@@ -114,7 +114,8 @@ Each rule below is marked:
     `.x`, `[i]` and a call of it are errors. *Refusal.*
 23. **A part of a value that no variable holds** can be assigned to through a reference, as in `*&mut 1 = n;`. What is
     assigned says of which type it is, if it doesn't itself. *Proposed.*
-24. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. *That it is
+24. **`main`** takes no parameters, and returns nothing or an `i64`, the number that the program exits with. One that isn't from 0 to
+    255 stops the program, *settled 2026-12-21*. *That it is
     the program's number was settled 2026-12-21; the rest is a refusal.*
 
 A function that can fail will say `fails` in its signature and be called with `?` (*settled 2026-12-21*): neither may

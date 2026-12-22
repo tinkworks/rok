@@ -269,6 +269,29 @@ help less and less; what they wait for has not been measured.
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
 
+## Language server
+
+`lsp.rs` times the language server (#27, [../docs/lsp.md](../docs/lsp.md)) on the same 100k-line program, as a client
+sees it over pipes: from before it writes `didChange` until it has read the diagnostics for that version. An edit puts
+one character into `f5000`'s body or takes it out, 500 of each kind after 10 to warm up. The diagnostics are syntax
+errors, all there are until types exist (#5).
+
+2026-12-22, 00:53 to 00:55 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.3 to 6.4 (other builds
+running), rustc 1.100.1, `cargo bench --bench lsp` (the release profile), three runs:
+
+| | Min | Median | 99% |
+|---|---|---|---|
+| Edit to diagnostics: a digit | 4.56 to 4.59 ms | 5.13 to 5.23 ms | 5.62 to 5.85 ms |
+| Edit to diagnostics: a `{`, which breaks the syntax | 4.55 to 4.58 ms | 5.10 to 5.17 ms | 5.60 to 5.90 ms |
+| Format the file: 36,845 edits, read and parsed by the client | 57 to 60 ms | 60 to 61 ms | 65 to 67 ms |
+
+**The 50 ms goal is met** for syntax errors. Most of an edit is parsing the file on one thread ([Query](#query)).
+Opening the program takes 14 to 15 ms, once a run.
+
+Memory of the whole process, the client and its copy of the text included, as `ps` reports it: 45 MiB with the
+program open, 62 MiB after 1,000 edits, 137 to 139 MiB after formatting it 50 times, and 162 to 166 MiB after giving
+a function 10,000 names in turn, which the query core remembers.
+
 ## Monitoring
 
 `monitor.rs` measures what monitoring costs (#15, [../docs/monitor.md](../docs/monitor.md)): a cold check of the same
@@ -402,6 +425,62 @@ running), rustc 1.100.1, `cargo bench --bench lower` (the release profile), thre
   the interpreter (medians of 1000).
 - **An edit in one body** of that program, up to all its MIR, on one thread: 6.7 to 7.0 ms. That parses the file, which is
   the whole program, and checks every memo.
+
+## Build
+
+From rok files to a program that runs (#28, #76, [../docs/cli.md](../docs/cli.md)). All on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2,
+2026-12-22, rustc 1.100.1, release profile.
+
+**A cold `rok build` of hello world takes 1.9 ms on a quiet machine (1-minute load 1.3 to 2.2), and 2.3 to 2.5 ms beside other builds
+(load 9.4 to 12.5).** The goal of 8 ms is met. Most of it is starting a process: `rok --version` and `/usr/bin/true` are below.
+
+Whole processes, medians of 300 runs of each after 20 to warm up, three times (40 runs for the 100k lines; 10 for rustc, once). Quiet: 01:59 to 02:00
+UTC. Beside other builds: 03:31 to 03:33 UTC, with the program's time limit and the signals that `rok run` passes on, which the first
+don't have:
+
+| Command | Quiet | Beside other builds |
+|---|---|---|
+| **`rok build hello.rok`, with no `build/` yet** | **1.88 to 1.89 ms** | **2.27 to 2.49 ms** |
+| The same again: the program is there | 1.59 to 1.61 ms | 2.04 to 2.18 ms |
+| `rok run hello.rok`: built, checked by macOS as a new file, run | 2.91 to 2.98 ms | 3.63 to 3.88 ms |
+| `rok check hello.rok` | 1.51 to 1.53 ms | 1.95 to 2.00 ms |
+| `rok --version` | 1.45 to 1.46 ms | 1.82 to 1.89 ms |
+| `/usr/bin/true` | 0.88 to 0.89 ms | 1.07 to 1.16 ms |
+| `build/hello` alone, a later run | 1.03 to 1.05 ms | 1.25 to 1.42 ms |
+| `rok build` of the 100k-line program with a `main` | 27.9 to 28.1 ms | 28.7 to 29.6 ms |
+| `rustc -C opt-level=0` of hello world in Rust, and running it | 68.9 ms, 1.27 ms | 75.8 ms, 1.63 ms |
+| `rustc -C opt-level=3`, and running it | 74.4 ms, 1.26 ms | 81.2 ms, 1.58 ms |
+
+The program has 33,554 bytes, and rustc's 471,736 to 472,264.
+
+```bash
+cd "$(mktemp -d)" && cp ~/rok/tests/fixtures/hello.rok . # rok is ~/rok/target/release/rok
+hyperfine -N --warmup 20 --runs 300 --prepare 'rm -rf build' 'rok build hello.rok'
+hyperfine -N --warmup 20 --runs 300 'rok build hello.rok' 'rok run hello.rok' 'rok check hello.rok' 'rok --version'
+```
+
+**Inside the process**, `cargo bench --bench build`, 01:56 UTC, 1-minute load 2.6 to 2.9, three runs, medians of 1,000 builds of hello world, 30
+of the 100k-line program with a `main`, and 100 edits of it. Each writes its file, and none is run:
+
+| | Hello world | 100k lines, 1 thread | 4 | 8 | 16 | An edit in one body, 16 threads |
+|---|---|---|---|---|---|---|
+| Parse | 2 µs | 6.8 to 7.2 ms | 6.9 to 7.2 ms | 7.1 to 7.4 ms | 7.0 to 7.2 ms | 4.8 ms |
+| Check and lower | 2 µs | 29.8 to 31.9 ms | 13.0 to 13.4 ms | 8.1 to 8.4 ms | 5.7 to 6.0 ms | 2.2 to 2.4 ms |
+| Generate | 4 µs | 13.4 to 14.2 ms | 5.0 to 5.1 ms | 2.9 ms | 1.9 to 2.0 ms | 0.15 ms |
+| Link | 16 µs | 4.2 to 4.3 ms | 4.1 to 4.2 ms | 4.5 to 4.6 ms | 4.8 ms | 4.1 to 4.2 ms |
+| Write | 94 to 97 µs | 0.5 to 0.6 ms | 0.6 ms | 0.6 ms | 0.5 to 0.6 ms | 0.4 to 0.5 ms |
+| **All** | **0.12 ms** | 55 to 58 ms | 30 to 31 ms | 23 to 24 ms | 20 to 21 ms | **11.6 to 12.0 ms** |
+
+- **An edit takes 12 ms, all of the program linked again.** The goal for it is 20 ms. It makes one function's code, which a test counts
+  (`an_edit_in_one_body_makes_only_that_definitions_code_again`). `Image::patch` would save most of the 4 ms of linking, in a process
+  that keeps the image. `rok build` starts anew each time, and has no store of results yet (#13), so a second build of a large
+  program costs as much as the first.
+- **The whole process takes longer than its parts:** memory that is used for the first time, reading the file, and the start.
+  Before 2026-12-22 it also gave all memory back at its end, 9 of 37 ms.
+- **Next for a large program**, from a profile of the build on one thread: parsing runs on one thread although `parse_on` can use several
+  (5 ms); putting the functions into one store does too, most of what "link" says here, where each thread could fill its own;
+  and `Object::new` looks up the names of the 14 functions of the runtime for each function it makes. The largest single costs are
+  the lexer, copying memory, allocating and freeing, and looking up names of symbols.
 
 ## Link
 
