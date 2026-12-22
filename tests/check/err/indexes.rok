@@ -7,10 +7,10 @@ fn f(n: i64, p: &P, xs: [bool; 3]) {
 //  ^ R0207 only arrays and slices can be indexed, found `i64`
     p[0];
 //  ^ R0207 only arrays and slices can be indexed, found `P`
-    xs[true];
-//     ^^^^ R0201 an index is an integer, found `bool`
-    xs[p];
-//     ^ R0201 an index is an integer, found `&P`
+    let _ = xs[true];
+//             ^^^^ R0201 an index is an integer, found `bool`
+    let _ = xs[p];
+//             ^ R0201 an index is an integer, found `&P`
     xs[0][1];
 //  ^^^^^ R0207 only arrays and slices can be indexed, found `bool`
     "text"[0];

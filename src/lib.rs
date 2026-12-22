@@ -9,6 +9,7 @@ pub mod fmt;
 pub mod link;
 pub mod lower;
 pub mod mir;
+pub mod monitor;
 pub mod query;
 pub mod syntax;
 pub mod target;
