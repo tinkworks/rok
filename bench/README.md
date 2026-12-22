@@ -1,5 +1,70 @@
 # Benchmarks
 
+## Cache
+
+`cache.rs` times the shared cache (#13, [../docs/cache.md](../docs/cache.md)) on this machine's disk with the results the
+engine stores today, `resolve` and `type_check` of each definition: the 100,000-line program's 21,052, and one
+function's two. Each run opens the cache and a database anew, as a process does.
+
+2026-12-22, 02:54 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, APFS, 1-minute load 7.8 to 9.0 (other builds
+running), rustc 1.100.1, `cargo bench --bench cache` (the release profile). Medians of 31 runs, over three
+runs of the benchmark. The files were in the system's memory, not read from the disk itself:
+
+| 100,000 lines | 1 thread | 16 threads |
+|---|---|---|
+| Check without a cache | 33.7 to 35.6 ms | 15.1 to 15.7 ms |
+| Check with an empty cache, and write it | 115.7 to 117.4 ms | 33.9 to 36.8 ms |
+| Check with everything in the cache | 116.5 to 118.8 ms | 26.3 to 28.2 ms |
+
+| Each kind alone, 10,526 results, 1 thread | `resolve` | `type_check` |
+|---|---|---|
+| Make them, without a cache | 4.8 to 4.9 ms | 12.6 to 13.0 ms |
+| Make them and put them in an empty cache, in memory | 33.2 to 33.9 ms | 60.1 to 60.9 ms |
+| Find them in the cache | 39.0 to 40.0 ms | 66.0 to 66.9 ms |
+| Size of an entry | 402 bytes | 1,183 bytes |
+
+| The store alone, 21,052 results of 200 bytes, 1 thread | |
+|---|---|
+| Put them, in memory | 1.5 ms |
+| Write them: one pack | 3.4 to 3.6 ms |
+| Open the cache | 39 to 42 µs |
+| Get them all | 2.9 to 3.0 ms |
+
+| One function | |
+|---|---|
+| Check without a cache | 3 µs |
+| With an empty cache: open, check, write | 0.25 to 0.52 ms |
+| With its results in the cache: open, check | 38 to 79 µs |
+| The same, beside the 100,000 lines' results | 47 to 57 µs |
+| One lookup there, in a pack not read yet | 0.9 µs |
+| Hashing an executable of 1.05 MB to name the compiler | 1.1 ms |
+
+**With today's queries the cache makes a check slower**, and for both kinds of result: finding one takes about 3.8 µs for
+`resolve` and 6.3 µs for `type_check`, and making one 0.5 and 1.2 µs. The store's own share is small: getting 21,052
+results of 200 bytes takes 3 ms. The rest is the engine naming results, checking entries and reading them.
+A result has to cost more than that to make before storing it pays.
+
+**For a tiny program** the cache takes 0.04 to 0.08 ms of hello world's 8 ms when its results are there, and 0.5 ms at
+most when they aren't. Naming the compiler takes more, 1.1 ms, and twice that while the engine hashes the executable
+too. It grows with the executable.
+
+**In a large cache** a run pays for what it looks up. One compiler's packs of 2 GiB together, the same day at 02:55 UTC,
+load 8.0 to 9.1, two runs each of `/usr/bin/time -l <the benchmark's executable> lookups <bytes a result> <misses> <hits>`. The
+peak memory is the whole process's, 2.2 MB without a lookup:
+
+| Lookups | Results of 16 KiB | | Results of 200 bytes | |
+|---|---|---|---|---|
+| 30 misses | 0.26 ms | 2.9 MB | 1.0 to 1.2 ms | 2.7 MB |
+| 40 misses | 0.26 ms | 2.9 MB | 11.0 to 11.4 ms | 37 MB |
+| 1,000 misses | 1.3 ms | 2.9 MB | 14.3 to 15.0 ms | 38 MB |
+| 21,052 misses | 23.5 ms | 3.6 MB | 60 ms | 38 MB |
+| 34 hits | 0.44 ms | 2.9 MB | 1.2 to 1.3 ms | 4.5 MB |
+| 1,000 hits | 6.6 to 6.9 ms | 3.0 MB | 14.3 to 14.5 ms | 37 MB |
+| 21,052 hits, spread over all packs | 133 ms | 3.6 MB | 63 to 67 ms | 38 MB |
+
+Before, every pack was read whole after 32 lookups: 40 misses among results of 16 KiB took 193 ms and 2,157 MB
+(2026-12-21, the same machine).
+
 ## Parse
 
 `parse.rs` times rok's lexer and parser (#3) on a generated program of exactly 100,000 lines: small
