@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use super::build_id::{BuildId, NoBuildId};
 use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
+use super::mir::Mir;
 use super::names::Names;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
@@ -23,6 +24,7 @@ use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
 use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
+use crate::lower::Lowered;
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
 /// Counts edits: a [`Db::sync`] that finds an input changed makes a new revision.
@@ -68,6 +70,8 @@ pub enum QueryKind {
     TypeCheck,
     /// What is wrong with how it uses values and references.
     BorrowCheck,
+    /// Its MIR, if nothing is wrong with it.
+    Mir,
     /// Placeholder until code generation exists (#6).
     Codegen,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
@@ -90,6 +94,7 @@ impl QueryKind {
         QueryKind::Resolve,
         QueryKind::TypeCheck,
         QueryKind::BorrowCheck,
+        QueryKind::Mir,
         QueryKind::Codegen,
         #[cfg(test)]
         QueryKind::Names,
@@ -111,6 +116,7 @@ impl QueryKind {
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
             QueryKind::BorrowCheck => "borrow_check",
+            QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
             QueryKind::Names => "names",
@@ -760,6 +766,11 @@ impl<'db> View<'db> {
         self.get::<BorrowCheck>(def)
     }
 
+    /// Its MIR, or why it has none (docs/mir.md).
+    pub fn mir(self, def: DefId) -> Result<&'db Lowered, Cycle> {
+        self.get::<Mir>(def)
+    }
+
     pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
         self.get::<Codegen>(def)
     }
@@ -810,6 +821,16 @@ impl<'db> View<'db> {
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
             let _ = cx.get::<BorrowCheck>(def);
+        });
+        defs.len()
+    }
+
+    /// Lowers every function of every file that has no error, on [`Db::set_threads`] threads. Returns how many
+    /// definitions there are.
+    pub fn lower(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            let _ = cx.get::<Mir>(def);
         });
         defs.len()
     }

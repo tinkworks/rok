@@ -1,11 +1,59 @@
-//! MIR as a query's result (docs/mir.md): compared as a value, named by its bytes and kept in a store as them. The
-//! query itself comes with lowering (#5).
+//! The query for a definition's MIR, and MIR as a query's result (docs/mir.md): compared as a value, named by its
+//! bytes and kept in a store as them.
 
-use super::db::{Db, DefId, DefKey, KeyName, Namespace};
-use super::engine::Value;
+use super::db::{Db, DefId, DefKey, KeyName, Namespace, QueryKind, View};
+use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
+use super::queries::{Signature, TypeCheck};
 use super::store::Persist;
-use crate::mir::{Body, decode, encode};
+use crate::lower::{Lowered, Refused, lower};
+use crate::mir::{Body, Code, decode, encode};
+
+/// Lowers a definition: reads its type check, and the signatures of what it calls and of the structs it uses. Not
+/// stored: reading a body back costs more than making it (docs/mir.md).
+pub(super) struct Mir;
+
+impl Query for Mir {
+    type Key = DefId;
+    const KIND: QueryKind = QueryKind::Mir;
+
+    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Lowered, Cycle> {
+        let Some(body) = cx.get::<TypeCheck>(def)?.body() else { return Ok(Lowered(Err(Refused::NoBody))) };
+        lower(body, def, &mut |def| cx.get::<Signature>(def))
+    }
+}
+
+impl Value for Lowered {
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+
+    fn fingerprint(&self, db: &Db) -> ContentHash {
+        let (why, def, node) = match &self.0 {
+            Ok(body) => return body.fingerprint(db),
+            Err(Refused::NoBody) => (0, None, 0),
+            Err(Refused::TooDeep(def)) => (1, Some(*def), 0),
+            Err(Refused::Unset(node)) => (2, None, node.0),
+            Err(Refused::Shared(node)) => (3, None, node.0),
+            Err(Refused::Outlives(node)) => (4, None, node.0),
+            Err(Refused::TooDeepHere(node)) => (5, None, node.0),
+            Err(Refused::TooLarge) => (6, None, 0),
+        };
+        let mut bytes = vec![why];
+        bytes.extend_from_slice(&node.to_le_bytes());
+        if let Some(def) = def {
+            put_def(db, def, &mut bytes);
+        }
+        StableHasher::new("no mir").write_bytes(&bytes).finish()
+    }
+}
+
+/// A program's functions, for the interpreter. A function that has no MIR stops it when it is called.
+impl Code for View<'_> {
+    fn body(&self, def: DefId) -> Option<&Body> {
+        self.mir(def).ok()?.body()
+    }
+}
 
 /// A definition by its key, which means the same in every database.
 fn put_def(db: &Db, def: DefId, out: &mut Vec<u8>) {
