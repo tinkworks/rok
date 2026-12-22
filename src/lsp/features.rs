@@ -88,7 +88,7 @@ fn format(document: &Document<'_>, _: &Json) -> Result<Json, Failure> {
     let new = match fmt::format_tree(tree, document.text) {
         Ok(new) => new,
         // No edits, and no message at every save while the user is typing: the errors are already shown.
-        Err(fmt::Error::Syntax(_)) => return Ok(Json::Null),
+        Err(fmt::Error::Syntax { .. }) => return Ok(Json::Null),
         Err(e @ fmt::Error::TooLarge) => return Err(Failure::new(wire::REQUEST_FAILED, e.to_string())),
     };
     if document.cancel.cancelled() {

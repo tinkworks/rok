@@ -11,7 +11,7 @@ use super::wire::Cancel;
 use super::{uri, wire};
 use crate::cli::json::Json;
 use crate::query::Db;
-use crate::syntax::Span;
+use crate::syntax::{self, Span};
 
 /// What a program is made of. One folder's comes before that of a folder in it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,9 +106,9 @@ impl Program {
         self.unreadable.remove(&name);
         let is_there = belongs(folder, &name) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
         let read = is_there.then(|| fs::read(&path));
-        let problem = match read.map(|r| r.map(String::from_utf8)) {
+        let problem = match read.map(|r| r.map(syntax::decode)) {
             Some(Ok(Ok(text))) => self.db.set_source(&name, text).err().map(|e| e.to_string()),
-            Some(Ok(Err(_))) => Some("not UTF-8".into()),
+            Some(Ok(Err(e))) => Some(e.to_string()),
             Some(Err(e)) => Some(e.to_string()),
             None => {
                 self.on_disk.remove(&name);
