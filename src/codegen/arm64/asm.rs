@@ -141,7 +141,7 @@ pub struct Asm {
     uses: Vec<Use>,
     /// How many of `uses` wait.
     waiting: usize,
-    /// Where the last label was bound: code after it can be reached.
+    /// Where the last label was bound, or the last inverted branch lands: code from there on can be reached.
     bound: u32,
     sites: Vec<Site>,
     /// Where the names of definitions are, for the messages of failed checks.
@@ -242,7 +242,7 @@ impl Asm {
         self.error = None;
     }
 
-    /// The runtime's functions that were called so far, in all functions: what `runtime::add` has to make.
+    /// The runtime's functions that were called so far, in all functions: what `runtime::add_to` has to make.
     pub fn used(&self) -> Used {
         self.used
     }
@@ -348,6 +348,8 @@ impl Asm {
     fn jump_over(&mut self, i: Inst, label: Label) {
         self.put_fitting(i.inverted().and_then(|i| i.aimed(8)));
         self.aim(b(0), label);
+        // The inverted branch lands here, so the `b` before it doesn't end the function.
+        self.bound = self.at();
     }
 
     #[inline]
@@ -409,7 +411,7 @@ impl Asm {
         self.put(blr(r));
     }
 
-    /// Calls one of the runtime's functions, and sees to it that `runtime::add` makes it.
+    /// Calls one of the runtime's functions, and sees to it that `runtime::add_to` makes it.
     pub fn call_runtime(&mut self, rt: Rt) {
         self.used.insert(rt);
         self.call(self.runtime[rt as usize]);

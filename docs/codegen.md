@@ -130,7 +130,9 @@ half a cycle, since a cycle has room for only so many branches.
 
 - They call `_write`, `_exit` and `_mmap` of the C library, and hold their own texts. `Asm::used` says which a program
   needs, and only those are in it.
-- **Output that can't be written** ends the program with a message on the error output and exit code 74, `EX_IOERR`. A write of
+- **Output that can't be written** ends the program with a message on the error output and exit code 74, `EX_IOERR`. When
+  the reader of a pipe has gone, as in `prog | head`, the system ends the program first, without a message, by
+  signal 13 (`SIGPIPE`), as it does most C programs; only where that signal is ignored is it exit code 74. A write of
   only a part goes on with the rest. A write of nothing counts as a failure, since it could go on for ever.
 - **`alloc_array` never gives memory back** in milestone 1. Each array has pages of its own, at least 16 KiB, and costs a
   system call, so it is for few and large arrays.

@@ -882,6 +882,14 @@ fn a_function_never_runs_on_into_what_follows_it() {
     };
     assert_eq!(last(after), stop);
     assert_eq!(last(|a| a.put(brk(9))), brk(9).word());
+    // A conditional branch too far away for one instruction ends with a `b`, which the inverted one jumps over.
+    let far = |a: &mut Asm| {
+        let top = a.label();
+        a.bind(top);
+        (0..1 << 14).for_each(|_| a.put(nop()));
+        a.tbnz(X0, 5, top);
+    };
+    assert_eq!(last(far), stop);
     // One return at the end is the epilogue alone; an earlier one is a branch to it.
     let returns = |n: usize| code(|a, _| (0..n).for_each(|_| a.ret())).len();
     assert_eq!((returns(1), returns(3)), (2, 4));
