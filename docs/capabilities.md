@@ -3,23 +3,20 @@
 How a function says that it touches files, the clock or anything else outside its own data, what the compiler does with
 that, and the first functions for files, arguments, time and random numbers (#113). A design: nothing of it is built.
 
-Each rule is marked **owner** (decided, in [design.md](design.md)), **ours** (chosen here; can still change), **open** (a
-question at the end; the text follows our recommendation) or **refusal** (an error now that can be allowed later without
+Each rule is marked **owner** (decided, in [design.md](design.md)), **ours** (chosen here; can still change) or
+**refusal** (an error now that can be allowed later without
 breaking a program). The examples follow the designs for cases (#104), generics (#109) and memory (#111).
 
 ```rok
-fn main() -> i64 needs Fs, Clock {
-    when import_all("in", "out") {
-        ok(_) -> 0
-        IoError(e) -> { Out.error(f"{e}"); 1 }
-    }
+fn main() needs Fs, Clock throws IoError {
+    import_all("in", "out")?;                   // an error is printed, and the program ends with exit code 1
 }
 
-fn import_all(from: &str, to: &str) needs Fs, Clock fails IoError {
-    Fs.list(from)?.each(|entry| {
-        let text = Fs.read_text(&f"{from}/{entry.name}")?;
-        Fs.write_text(&f"{to}/{entry.name}", &stamped(&text, Clock.date()))?;
-    });
+fn import_all(from: &str, to: &str) needs Fs, Clock throws IoError {
+    for entry in Fs.list(from)? {
+        let text = Fs.read_text(f"{from}/{entry.name}")?;
+        Fs.write_text(f"{to}/{entry.name}", &stamped(&text, Clock.date()))?;
+    }
 }
 
 fn stamped(text: &str, at: Time) -> String { f"{at.seconds()} {text}" }     // lists nothing: only its arguments matter
@@ -29,7 +26,7 @@ fn stamped(text: &str, at: Time) -> String { f"{at.seconds()} {text}" }     // l
 
 ### A capability is a permission and a value
 
-1. **A function lists what it touches after its result, before `fails`** (*owner*): `fn save(n: &Note) needs Fs, Clock fails
+1. **A function lists what it touches after its result, before `throws`** (*owner*): `fn save(n: &Note) needs Fs, Clock throws
    IoError`. The order in the list means nothing. A name that is there twice, or that is no capability, is an error.
 2. **The permission is checked while compiling.** A function may call only what needs a subset of its own list. That takes the
    signature of each callee and nothing else, so a definition is still checked by itself (*ours*).
@@ -38,7 +35,7 @@ fn stamped(text: &str, at: Time) -> String { f"{at.seconds()} {text}" }     // l
    folder, or a fake in a test. So the same compiled function runs on all three (*ours*).
 4. **The capability's name is where its functions are:** `Fs.read_text(path)`, `Clock.now()`, `Random.below(6)`, as in
    `u64.wrap(x)`. Nothing is imported, and wherever a function touches something the name is there to see and to search for
-   (*open 1*). `print` is the exception.
+   (*owner*). `print` is the exception.
 5. **The capabilities are a fixed set that comes with rok** (*refusal*). A program's own services, such as a database, are
    ordinary values in ordinary parameters. All the names below are taken from the start, so that adding `Net` later breaks nobody.
 
@@ -62,17 +59,17 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
    says nothing new (*ours*). What `print` needs is in the table of built-ins, so it is checked like any call.
 7. **`debug(x)` needs nothing** (*owner*): it writes to the error output, a release build refuses it, and it shows a value of a
    `secret` type as `secret`. *Ours:*
-   - It takes one value and gives nothing back: first numbers, `bool`s and literals, then whatever `f"…"` can show. A line is `debug at node 57 of stamped: 12`, as for a panic, and `rok run` turns the place into a file and line. So a
+   - It takes one value and gives nothing back: first numbers, `bool`s and literals, then any value, also one that `f"…"` can't show. A line is `debug at node 57 of stamped: 12`, as for a panic, and `rok run` turns the place into a file and line. So a
      line added above changes no compiled code.
    - It doesn't count as touching anything, so it doesn't stop a result from being reused, and its line is then missing.
    - The release build gives an error for each `debug` that is left, with a fix that removes it. A test shows its lines if it fails.
 
 ### Giving less
 
-8. **`with` hands on a narrower capability** for the length of a block (*open 2*):
+8. **`with` hands on a narrower capability** for the length of a block (*owner*):
 
    ```rok
-   fn unpack_all() needs Fs fails IoError {
+   fn unpack_all() needs Fs throws IoError {
        with Fs.folder("downloads")? {
            unpack("photos.zip")?;          // sees "downloads" as the whole disk
        }
@@ -107,7 +104,7 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
     The search for callers runs only when the error is shown or fixed, as "did you mean" does.
 11. **`rok fix` never adds to `main`,** nor to a trait (*ours*). What a program may touch is one short line that a person changes. If
     `main` lacks it too, the message says so, and which call wants it. An agent that applies every fix can't widen it unseen.
-12. **A listed capability that nothing uses is reported, with a fix, and the program still builds** (*open 3*). `rok check`, the
+12. **A listed capability that nothing uses is reported, with a fix, and the program still builds and runs** (*owner*). `rok check`, the
     editor and `rok test` treat it as an error. `main` and a trait's methods may list more than they use.
 13. **"Why does `main` need `Net`?"** is answered by the shortest chain of calls, on hovering the name and by `rok whatif` (#119).
 
@@ -137,8 +134,8 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
     function couldn't write both to memory and to a file:
 
     ```rok
-    trait Write { fn write(&mut self, bytes: &[u8]) needs Self fails IoError; }
-    fn report<W: Write>(to: &mut W) needs W fails IoError { … }
+    trait Write { fn write(&mut self, bytes: &[u8]) needs Self throws IoError; }
+    fn report<W: Write>(to: &mut W) needs W throws IoError { … }
     report(&mut buffer)?;      // needs nothing
     report(&mut file)?;        // needs Fs
     ```
@@ -149,9 +146,9 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
 19. **A library's public functions show what they need, and the program must list it.** A JSON library that starts to use `Net` stops
     the build of everyone who uses it, at the call. rok runs no code of a library before `main`, nor while building, so there is no way
     around the list. A public function that needs more than before is therefore a breaking change; one that needs less isn't.
-20. **An `extern` block says what its functions need** (*open 4*): `extern framework "Metal" needs Gpu { fn … }`, and without a word it
+20. **An `extern` block says what its functions need** (*ours*): `extern framework "Metal" needs Gpu { fn … }`, and without a word it
     is `Native`. The compiler can't check that, because C can do anything. So a project's own code may have such blocks, and a library's
-    only if a key in the project's `rok.toml` allows that library to.
+    only if the project's `rok.toml` names that library (*owner*): `native = ["json"]` (modules.md, #108).
 
 ### Code that may touch nothing
 
@@ -165,11 +162,13 @@ without breaking anything. Until then `Fs.read_only()` gives less while running 
 
 A function is **pure** if it lists nothing and gets nothing through which it could reach outside or see a change: no open file or
 connection, no lock or channel, no closure that needs something. The last part is a mark on types, worked out from their fields like
-"may go to another task" (docs/tasks.md). For a pure function: *the same arguments give the same result, on any machine and in any
-order*, and all it changes is what its `&mut` parameters refer to.
+"may go to another task" (docs/tasks.md). For a pure function: *in one run of the program, the same arguments give the same result, in
+any order*, and all it changes is what its `&mut` parameters refer to. In compile-time code, plugins and tests that holds for every run, on any machine.
 
-That holds only if nothing else leaks in (*ours, and a condition for other topics*). No global variable changes (#108). A `Map` gives its keys in an
-order that depends only on what was done to it, and no address can become a number, be compared for order, or be printed (#111). `sin`, `exp` and the
+That holds only if nothing else leaks in (*ours, and a condition for other topics*). No global variable changes (#108). **A `Map` has no
+fixed order** (*owner*), which is why the promise is for one run: its order depends on what was done to it and on a secret drawn once when the program starts,
+fixed in compile-time code, plugins and tests (memory.md, #111). So "the same arguments" are the same values or copies of them: two maps can be equal and give
+their keys in another order. No address can become a number, be compared for order, or be printed (#111). `sin`, `exp` and the
 like are rok's own, for the system's differ by version (#40).
 
 Stopping is not a result: a pure function may still overflow, run out of memory or never end.
@@ -189,15 +188,17 @@ test opened ([go test](https://pkg.go.dev/cmd/go)); here nothing has to be watch
 
 ## Tests with fakes
 
-23. **In a test every capability is there, and every one is a fake** (*open 5*). A `property` lists nothing. Each case starts afresh:
+23. **In a test every capability is there, and every one is a fake** (*owner*). A `property` lists nothing. Each case starts afresh:
 
     ```rok
     property nothing_is_lost(text: String) {
-        Fs.write_text("in/a.txt", &text) else return false;
-        import_all("in", "out") else return false;
-        Fs.exists("out/a.txt") else false
+        Fs.write_text("in/a.txt", &text)?;
+        import_all("in", "out")?;
+        Fs.exists("out/a.txt")?
     }
     ```
+
+    An error that leaves a property fails it and is printed (cases.md, rule 24).
 
     | Fake | Starts as | A test can |
     |---|---|---|
@@ -208,17 +209,17 @@ test opened ([go test](https://pkg.go.dev/cmd/go)); here nothing has to be watch
     | `In`, `Out` | empty | `In.set(text)`, `Out.text()`: what was printed so far |
 
     The functions in the last column exist only under `rok test`. `with Fs.fake() { … }` gives a second empty one.
-24. **What is real has to be asked for, and is confined** (*open 5*): `with Fs.scratch()? { … }` is a new, empty, real folder, removed after
+24. **What is real has to be asked for, and is confined** (*owner:* a real folder on request; the rest *ours*): `with Fs.scratch()? { … }` is a new, empty, real folder, removed after
     the test. `with Fs.fixture("tests/data")? { … }` is a folder of the project, read-only, and its content counts as an input when the
     result is reused. The real clock, network and random numbers come the same way, and then the result isn't reused.
-25. **A failure is tried at each step.** With `fail_at`, #17's engine can run a test once for each operation it makes and let that one fail.
+25. **A failure is tried at each step.** With `fail_at`, the engine for properties can run a test once for each operation it makes and let that one fail.
 
-Fakes are rok code in the standard library, on `Map` and `Vec`. So a test that uses only fakes also runs in the MIR interpreter, which has
+Fakes are rok code in the standard library, on `Map` and `Vec`, whose order is fixed in tests. So a test that uses only fakes also runs in the MIR interpreter, which has
 no way to the system and gets none.
 
 ## The first library
 
-`fails IoError` on all of `Fs` and `In`. `Clock`, `Random` and `Env` can't fail but where it says so.
+`throws IoError` on all of `Fs` and `In`. `Clock`, `Random` and `Env` can't fail but where it says so.
 
 | Function | Gives | Notes |
 |---|---|---|
@@ -246,7 +247,7 @@ no way to the system and gets none.
 too, and `Cancelled` has no part. With the `Box` it stays at 16 bytes, which is what fits in registers (#104). It is made only when something fails. A new
 case would break each `when` without an `else`, so the list is meant to be complete, and `Other` takes what the system adds.
 
-**A path is text** (*open 6*), with `/` between its parts. macOS and Windows keep names as Unicode. Linux allows any bytes: a name that isn't text is in
+**A path is text** (*ours*), with `/` between its parts. macOS and Windows keep names as Unicode. Linux allows any bytes: a name that isn't text is in
 `Fs.list` with U+FFFD in it and `entry.exact` false, and opening it needs a form for bytes, which can come later. It is never left out silently.
 
 ### Reaching the system
@@ -282,7 +283,7 @@ whatever waits already has the capability it waits by and can fail with `Cancell
 
 ## What it means at each stage
 
-- **Syntax.** `first_line = 'fn' ident … ('->' type)? ('needs' name (',' name)*)? ('fails' …)?`, then `where` and contracts. The same in a trait, on
+- **Syntax.** `first_line = 'fn' ident … ('->' type)? ('needs' name (',' name)*)? ('throws' …)?`, then `where` and contracts. The same in a trait, on
   `extern` and in the type of a function. A node `Needs` with a child for each name. `with = 'with' expr (',' expr)* block`, where the expression has
   no struct literal outside parentheses, as after `if`. `with` is to be reserved before milestone 1 ends. `rok fmt` puts `needs` on the first line if
   it fits, else on one of its own.
@@ -348,53 +349,31 @@ G runtime, I library, J library and tools. Inside a lane they go one after the o
 
 | | What | Files, under `src/` | Waits for |
 |---|---|---|---|
-| A1 | Reserve `with` and the rest; the ranges of codes | `syntax/{kind,lexer,string}.rs`, docs/syntax.md | #126, #94 |
+| A1 | Reserve `with` and the rest; the ranges of codes | `syntax/{kind,lexer,string}.rs`, docs/syntax.md | #126 |
 | A4, A6 | `needs` on the first line; `with` among the expressions; both formatted | `parser/`, `fmt/`: `first_line.rs`, `exprs.rs` | A2, the split of the parser |
 | B4 | The set in the signature; R0501 to R0503; `print` needs `Out`, `main` has it | `check/{signature,needs}.rs` | A4, B3 (folders) |
 | D1 | `debug(x)` for numbers, `bool`s and literals | `lower/function.rs`, `check/checker/calls.rs` | B2, the split of the checker |
 | G2 | The start function's record; `Clock.now`, `Clock.date`, `Random.u64`, `Env.cores` | `arm64/runtime.rs`, `std/clock.rs` | G1 (`alloc`) |
 | D2 | The hidden parameter, and `print` through it | `lower/needs.rs`, `arm64/runtime.rs` | B4, G2 |
-| J1 | The one fix for a whole chain, and the chain on hovering | `cli/fix`, `lsp/` | B4, #130, #129 |
+| J1 | The one fix for a whole chain, and the chain on hovering | `cli/fix`, `lsp/` | B4, #130 |
 | G3 | The stubs for files | `arm64/runtime.rs`, `tests/emulator` | G2 |
 | I4 | `Fs` and `IoError`, whose path needs `String`; then `Env`, `In` | `std/{fs,env}.rs` | I2 (`String`), D5 (failures), G3, #40 |
 | I5 | `with`, `Fs.folder`, `Fs.read_only` | `check/with.rs`, `lower/with.rs`, `std/fs.rs` | I4, A6 |
-| J5 | Fakes under `rok test`, `Fs.scratch`, `Fs.fixture`; then reuse of results | `std/fake.rs`, the test runner | I5, J2 (`Map`), #17 |
+| J5 | Fakes under `rok test`, `Fs.scratch`, `Fs.fixture`; then reuse of results | `std/fake.rs`, the test runner | I5, J2 (`Map`) |
 | B11 | Closures and kept functions; traits; `needs W` last | `check/needs.rs` | B10 (closures) |
 | last | `needs` on `extern`, and the key in `rok.toml`: not in the common order yet | `check/needs.rs`, `project.rs` | B4, C1 (`rok.toml`), #41 |
 
 Linux's stubs come with #114. Tests: every stub on a real folder on macOS, and in the emulator elsewhere; for the fake `Fs`, a model test that runs the
 same random operations on it and on a real scratch folder and compares each answer and each failure. A fake that is kinder than the system is a bug.
 
-## Questions for the owner
+## What the owner decided on 2026-12-22
 
-1. **How does a program call these?** Hard to change: it is in every program.
-   - (a) *Recommended:* `Fs.read_text(path)`. The word in the list is the word at the call, and nothing is imported.
-   - (b) `read_text(path)`. Shorter, but only the list shows that a call touches the disk, and the names are taken from everyone.
-   - (c) A value: `fn load(fs: &Fs)` and `fs.read_text(path)`. Two folders at once are easy, but every call on the way has one more argument.
-2. **How does a program give part of itself less,** such as one folder?
-   - (a) *Recommended:* a block, `with Fs.folder("downloads")? { unpack(file)?; }`. Reserves the word `with`.
-   - (b) At the call: `unpack(file)? with Fs.folder("downloads")`. Good for one call, long for several.
-   - (c) Not for now: `needs Fs` is all or nothing. `with` should still be reserved.
-3. **A function lists `Fs` but no longer uses it.** Say you comment out the line that saves. An unused variable is always an error, but this one goes on:
-   its callers then list too much as well, up to `main`.
-   - (a) *Recommended:* reported with one fix for all, and an error in `rok check`, the editor and tests; `rok build` and `rok run` still run the program,
-     so you can try something without changing ten first lines.
-   - (b) Always an error, like a variable. Lists are always exact, and trying something costs an extra `rok fix`. Can be softened later.
-4. **Who may call code that isn't rok?** C code can do anything, so a wrong declaration goes around every list and can break memory safety.
-   - (a) *Recommended:* your own project may; a library only if your `rok.toml` names it. Costs one line for a library that uses, say, Metal.
-   - (b) Anyone, and the program must list `Native`. Nothing to set up, but a library can declare a harmless-looking name for it.
-   - (c) Only files that a project lists as trusted, its own too, as for inline assembly. Strictest, but a single file without a project can't do it.
-5. **What does a test see if it says nothing?**
-   - (a) *Recommended:* fakes: an empty disk in memory and a clock that stands still. Tests can't damage anything, never wait, and their results can be reused.
-     A real folder is one line, `with Fs.scratch()?`.
-   - (b) The real system, and fakes where a test asks for them. As in most languages; tests can then disturb each other and depend on the machine.
-6. **What is a path?** It matters for Linux only, where a file's name may be bytes that are no text. A tool that finds or deletes files will meet one.
-   - (a) *Recommended:* ordinary text. Simple everywhere; such a file is listed and marked, and can be opened through a form for bytes that comes later.
-   - (b) A type of its own, `Path`, as in Rust. Exact, but every path that is shown or put together has to be converted.
-   - (c) Text only, and listing a folder with such a name fails. Simplest, but one odd file stops a whole search.
+Nothing is open. All as we recommended: `Fs.read_text(path)` (rule 4); `with Fs.folder("downloads")? { … }` (8); a listed capability that isn't used is an error in
+checks, but the program still runs (12); outside code in your own project, and in libraries you name (20); pretend ones in tests, a real folder on request (23, 24).
+That a path is text is ours.
 
 **Other topics must agree with:** no global variables that change, and a key in `rok.toml` for a library's permission (#108); `needs` between the result
-and `fails`, and `Cancelled` as a case of `IoError` (#107); `needs` in the type of a kept function, and closures passed down that take the record from
-around them (#110); `needs` in traits, the hidden parameter by the trait's list, and `needs W` (#109); a `Map` in a fixed order and no visible addresses
+and `throws`, and `Cancelled` as a case of `IoError` (#107); `needs` in the type of a kept function, and closures passed down that take the record from
+around them (#110); `needs` in traits, the hidden parameter by the trait's list, and `needs W` (#109); a `Map`'s secret drawn once a run and fixed in tests, and no visible addresses
 (#111); an empty list for all that runs in the compiler (#31); no indirect calls in the library, and the mark for what may go to a task shared with
-"pure" (#57). What a failing `main` does is for the owner to say; until then `main` handles its failures.
+"pure" (#57).
