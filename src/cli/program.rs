@@ -173,8 +173,11 @@ impl Program {
             let said_u64 = fixed.applied.iter().any(|f| f.code == Some(Code::Mismatch.as_str()));
             for (i, (had, has)) in had.iter().zip(&errors(self.db.sync())).enumerate() {
                 let safe: Vec<Suggestion> = had.iter().filter_map(|e| e.1).filter(|&s| !held.contains(&(i, s))).collect();
-                // Each has to take one error away, and not to put another in its place.
-                if !safe.is_empty() && has.len() + safe.len() > had.len() {
+                // Each has to take one error away, and not to put another in its place. What only an unused variable used is
+                // unused without it: that is no new mistake, so none of these errors counts.
+                let others = |all: &[(Code, Option<Suggestion>)]| all.iter().filter(|e| e.0 != Code::UnusedVariable).count();
+                let gone = safe.iter().filter(|&&s| s != Suggestion::Unused).count();
+                if !safe.is_empty() && others(has) + gone > others(had) {
                     held.extend(safe.iter().map(|&s| (i, s)));
                 }
                 // That a number is a `u64` is sure only if all of the definition agrees: a later use may need the `i64`, or an
@@ -401,12 +404,31 @@ fn suggestions(view: View<'_>, file: FileId, held: &HashSet<(usize, Suggestion)>
                 continue;
             }
             let safe = is_safe(d) && !d.suggestion().is_some_and(|s| held.contains(&(i, s)));
-            let edits = edits.into_iter().map(|n| fixes::Edit { span: n.span, replacement: n.message }).collect();
+            let edits =
+                edits.into_iter().map(|n| fixes::Edit { span: whole_lines(text(view, file), &n), replacement: n.message }).collect();
             found.push((main.span.start, fixes::Fix { code: Some(code.as_str()), message, safe, edits }));
         }
     }
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, fix)| fix).collect()
+}
+
+/// Where an edit goes. One that takes out all that is on its lines takes the lines too.
+fn whole_lines(text: &str, edit: &Note) -> Span {
+    let Span { start, end } = edit.span;
+    let (Some(before), Some(after)) = (text.get(..start as usize), text.get(end as usize..)) else { return edit.span };
+    let blank = |c| matches!(c, ' ' | '\t');
+    let indent = before.len() - before.trim_end_matches(blank).len();
+    let rest = after.trim_start_matches(blank);
+    let line_break = ["\n", "\r\n"].into_iter().find(|b| rest.starts_with(b));
+    let alone = before.len() == indent || before[..before.len() - indent].ends_with('\n');
+    match line_break {
+        Some(b) if edit.message.is_empty() && start < end && alone => {
+            let offset = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
+            Span { start: offset(before.len() - indent), end: offset(text.len() - rest.len() + b.len()) }
+        }
+        _ => edit.span,
+    }
 }
 
 /// The files that diagnostics show a part of.
@@ -436,7 +458,8 @@ impl<'v> Sources<'v> {
             Leaving::Some(left) => left.get(&file).map_or(&[][..], Vec::as_slice),
         };
         let alike = |l: &&fixes::Left| l.fix.message == fix.message;
-        let here = |l: &&fixes::Left| l.fix.edits.first().map(|e| e.span) == fix.edits.first().map(|e| e.span);
+        let first = fix.edits.first().map(|e| whole_lines(text(self.view, file), e));
+        let here = |l: &&fixes::Left| l.fix.edits.first().map(|e| e.span) == first;
         // Those that undid each other have their places in another round's text.
         let why = left.iter().filter(alike).find(here).or_else(|| left.iter().find(alike)).map(|l| l.why);
         Some(match why {
