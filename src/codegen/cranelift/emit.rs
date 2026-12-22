@@ -336,7 +336,7 @@ impl<'e, 'f, 's> Emit<'e, 'f, 's> {
     pub(super) fn slot(&mut self, ty: Ty) -> Value {
         let (size, align) = self.layout(ty);
         let Ok(size) = u32::try_from(size) else {
-            self.fail(Error::TooLarge);
+            self.fail(Error::FrameTooLarge);
             return self.b.ins().iconst(I64, 0);
         };
         let shift = u8::try_from(align.max(1).trailing_zeros()).unwrap_or(0);

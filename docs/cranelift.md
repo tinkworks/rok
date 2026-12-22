@@ -62,7 +62,9 @@ IR with `cranelift-frontend`, which finds the SSA form.
 - **Copies** up to 64 bytes are loads and stores of 8 bytes; longer ones a loop. Two places of one type are the same or
   apart, so a copy forward is right.
 - **Every function has a frame,** as `Artifact` asks: `preserve_frame_pointers` is on. A frame larger than a page
-  touches each page (`enable_probestack`, inline), as [link.md](link.md) asks.
+  touches each page (`enable_probestack`, inline), as [link.md](link.md) asks. A frame holds at most 1 GiB,
+  Cranelift's limit: a function whose locals need more has no code, and the error says its frame is too large. A copy
+  from or to a part more than 2 GiB into a value is refused as too large, as an offset can't reach it.
 
 ### Numbers and checks
 

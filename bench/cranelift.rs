@@ -80,6 +80,11 @@ fn rustc(name: &str, source: &str, dir: &Path) -> PathBuf {
 }
 
 fn main() {
+    // The back end makes x86-64 code and the harness writes it as ELF for the system's `cc`.
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        eprintln!("the Cranelift benchmark needs x86-64 Linux: its code is x86-64 and it is linked as ELF");
+        std::process::exit(2);
+    }
     let programs = [program("fib", "fib(20i64)", "fib(35i64)"), program("sieve", "sieve(10000i64)", "sieve(50000000i64)")];
     let exe = harness::linked("bench", &[("fib.".into(), &programs[0]), ("sieve.".into(), &programs[1])]).unwrap_or_else(|e| panic!("{e}"));
     let dir = harness::folder();

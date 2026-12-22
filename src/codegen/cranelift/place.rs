@@ -250,7 +250,11 @@ impl Emit<'_, '_, '_> {
         // What is copied may lie anywhere, and x86-64 reads a word from any address.
         let mut flags = MemFlagsData::new();
         flags.set_notrap();
-        let piece = |e: &mut Self, t: Type, to: Value, to_offset: i32, from: Value, from_offset: i32| {
+        // An offset past what a load's holds is a value more than 2 GiB into the place it is part of.
+        let piece = |e: &mut Self, t: Type, to: Value, to_offset: i32, from: Value, from_offset: i32, at: i32| {
+            let (Some(to_offset), Some(from_offset)) = (to_offset.checked_add(at), from_offset.checked_add(at)) else {
+                return e.fail(Error::TooLarge);
+            };
             let v = e.b.ins().load(t, flags, from, from_offset);
             e.b.ins().store(flags, v, to, to_offset);
         };
@@ -259,7 +263,7 @@ impl Emit<'_, '_, '_> {
         if size <= UNROLLED {
             for at in (0..whole).step_by(8) {
                 let at = i32::try_from(at).unwrap_or(0);
-                piece(self, I64, to, to_offset + at, from, from_offset + at);
+                piece(self, I64, to, to_offset, from, from_offset, at);
             }
         } else {
             let start_to = if to_offset == 0 { to } else { self.b.ins().iadd_imm_s(to, i64::from(to_offset)) };
@@ -271,22 +275,22 @@ impl Emit<'_, '_, '_> {
             self.b.ins().jump(head, &[start_to.into(), start_from.into()]);
             self.b.switch_to_block(head);
             let (t, f) = (self.b.block_params(head)[0], self.b.block_params(head)[1]);
-            piece(self, I64, t, 0, f, 0);
+            piece(self, I64, t, 0, f, 0, 0);
             let (t, f) = (self.b.ins().iadd_imm_s(t, 8), self.b.ins().iadd_imm_s(f, 8));
             let more = self.b.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan, f, end);
             self.b.ins().brif(more, head, &[t.into(), f.into()], after, &[]);
             self.b.seal_block(head);
             self.b.switch_to_block(after);
             self.b.seal_block(after);
-            let past = i32::try_from(whole).unwrap_or(i32::MAX);
-            (to, to_offset, from, from_offset) = (start_to, past, start_from, past);
+            // The rest is from the ends of the loop, which may be further than an offset reaches.
+            (to, to_offset, from, from_offset) = (self.b.ins().iadd_imm_s(start_to, whole.cast_signed()), 0, end, 0);
         }
         // The rest, in pieces of 4, 2 and 1 bytes.
         let mut at = if size <= UNROLLED { i32::try_from(whole).unwrap_or(0) } else { 0 };
         let mut left = size % 8;
         for (t, n) in [(I32, 4), (I16, 2), (I8, 1)] {
             if left >= n {
-                piece(self, t, to, to_offset + at, from, from_offset + at);
+                piece(self, t, to, to_offset, from, from_offset, at);
                 at += i32::try_from(n).unwrap_or(0);
                 left -= n;
             }

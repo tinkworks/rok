@@ -1,13 +1,17 @@
 //! What the artifact holds, and the generated programs of src/mir/sample.rs here and in the interpreter.
 //! tests/cranelift.rs has the rest.
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 use std::path::PathBuf;
 
 use super::*;
 use crate::artifact::{Origin, RelocKind};
-use crate::mir::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Label, Limits, LocalId, Overflow, Program, Proj, Stop, Why, is_value, parse, run};
+use crate::mir::parse;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use crate::mir::{Arg, BinOp, Builder, CmpOp, Defs, Fit, Label, Limits, LocalId, Overflow, Program, Proj, Stop, Why, is_value, run};
 
 // The generator belongs to the MIR's own tests. What it takes from the module it is in, it finds here.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[expect(clippy::duplicate_mod, reason = "it is private to the MIR's tests")]
 #[path = "../../mir/sample.rs"]
 mod sample;
@@ -16,6 +20,7 @@ mod sample;
 #[path = "../../../tests/cranelift/harness.rs"]
 mod harness;
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn index(i: usize) -> u32 {
     u32::try_from(i).unwrap()
 }
@@ -138,4 +143,47 @@ fn the_samples_of_the_mir_do_the_same_here_and_in_the_interpreter() {
     assert!(wrong.is_empty(), "{} are wrong, such as {}", wrong.len(), shortest.unwrap());
     // Both kinds of end are common: a stop in a release build is a division, an index or a conversion.
     assert!(returned > 170 && stopped > 45, "{returned} returned and {stopped} stopped");
+}
+
+/// The code of the first function of a program, or why it has none.
+fn first(text: &str) -> Result<Vec<u8>, Error> {
+    let p = parse(text).unwrap();
+    let mut store = Artifacts::new(X86_64_LINUX);
+    let mut back = Cranelift::new(&store).unwrap();
+    let symbols = &mut |store: &mut Artifacts, def: DefId| store.intern(&p.names[def.0 as usize], Origin::Rok);
+    let made = back.function(&mut store, symbols, p.bodies[0].0, &p.bodies[0].1)?;
+    Ok(store.get(made.id).unwrap().bytes.to_vec())
+}
+
+/// `main` with a local of `ty`, filled with `value`.
+fn with_local(ty: &str, value: &str) -> String {
+    format!("fn main() {{\n  live _0: {ty}\n  _0 = fill {value}\n  return\n}}\n")
+}
+
+#[test]
+fn a_frame_larger_than_a_page_touches_each_page() {
+    // `mov dword ptr [rsp], 0`, which each probe is, unrolled or in a loop.
+    const PROBE: [u8; 7] = [0xc7, 0x04, 0x24, 0, 0, 0, 0];
+    let probed = |bytes: u32| first(&with_local(&format!("[u8; {bytes}]"), "1u8")).unwrap().windows(7).any(|w| w == PROBE);
+    assert!(probed(3 * 4096) && probed(1 << 20));
+    assert!(!probed(1024));
+}
+
+#[test]
+fn a_frame_too_large_is_said_to_be() {
+    // Over Cranelift's 1 GiB, over what a slot holds, and one that fits.
+    assert_eq!(first(&with_local("[u8; 2147483648]", "1u8")), Err(Error::FrameTooLarge));
+    assert_eq!(first(&with_local("[u8; 5000000000]", "1u8")), Err(Error::FrameTooLarge));
+    assert!(first(&with_local("[u8; 100000]", "1u8")).is_ok());
+    assert_eq!(Error::FrameTooLarge.to_string(), "a function's frame is too large: its locals need more than 1 GiB of stack");
+}
+
+#[test]
+fn a_field_further_than_an_offset_reaches_is_too_large() {
+    let copy = |field: &str| {
+        let text = format!("struct T {{[u8; {field}], [i64; 4]}}\nfn f(_0: &mut T, _1: &T) {{\n  _0.*.1 = copy _1.*.1\n  return\n}}\n");
+        first(&text)
+    };
+    assert_eq!(copy("2147483640"), Err(Error::TooLarge));
+    assert!(copy("2147483000").is_ok());
 }

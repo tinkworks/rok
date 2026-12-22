@@ -23,7 +23,7 @@ use cranelift_codegen::ir::{ExternalName, Function, UserExternalName, UserFuncNa
 use cranelift_codegen::isa::unwind::UnwindInst;
 use cranelift_codegen::isa::{self, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable as _};
-use cranelift_codegen::{Context, MachReloc, RelocTarget};
+use cranelift_codegen::{CodegenError, Context, MachReloc, RelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
 
 use super::quick::Symbols;
@@ -52,6 +52,8 @@ pub enum Error {
     Unsupported(&'static str),
     /// A type is larger than the address space.
     TooLarge,
+    /// The locals kept in memory need more than a frame may hold: Cranelift's limit, 1 GiB on x86-64.
+    FrameTooLarge,
     /// Cranelift refused what it was given: a mistake in this back end.
     Cranelift(String),
     Artifact(ArtifactError),
@@ -68,6 +70,7 @@ impl fmt::Display for Error {
         match self {
             Self::Unsupported(what) => write!(f, "the Cranelift back end can't make code for {what} yet"),
             Self::TooLarge => f.write_str("a type is too large for the address space"),
+            Self::FrameTooLarge => f.write_str("a function's frame is too large: its locals need more than 1 GiB of stack"),
             Self::Cranelift(e) => write!(f, "Cranelift refused the code made for it, which is a mistake in this back end: {e}"),
             Self::Artifact(e) => e.fmt(f),
         }
@@ -151,7 +154,12 @@ impl Cranelift {
             cranelift_codegen::ir::Signature::new(self.isa.default_call_conv()),
         );
         emit::Emit::run(&mut self.ctx.func, &mut self.builder, &*self.isa, store, symbols, body, &layouts, own, &mut names)?;
-        self.ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| Error::Cranelift(format!("{:?}", e.inner)))?;
+        self.ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| match e.inner {
+            // Without inlining, what exceeds a limit of Cranelift's is the frame: its slots, spills, or the arguments
+            // and results passed on the stack.
+            CodegenError::ImplLimitExceeded => Error::FrameTooLarge,
+            other => Error::Cranelift(format!("{other:?}")),
+        })?;
         let (func, code) = (&self.ctx.func, self.ctx.compiled_code().ok_or(Error::Cranelift("no code".into()))?);
         let bytes = code.code_buffer();
         let len = u32::try_from(bytes.len()).map_err(|_| ArtifactError::TooLarge)?;

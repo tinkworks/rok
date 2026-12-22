@@ -120,6 +120,8 @@ fn each_kind_of_stop_stops_at_its_place_and_overflow_wraps() {
         (stops("  %0 = checked_div -128i8, -1i8 @8\n  %r = checked_convert %0 to i64"), "smallest number divided by -1 at node 8"),
         (stops("  %0 = bounds 3i64, 3u64 @9\n  %r = wrapping_convert %0 to i64"), "index out of bounds at node 9"),
         (stops("  %0 = bounds -1i64, 3u64 @10\n  %r = wrapping_convert %0 to i64"), "index out of bounds at node 10"),
+        // A narrow index is widened by its sign: -1 is past any length, and not 255.
+        (stops("  %0 = bounds -1i8, 1000u64 @15\n  %r = wrapping_convert %0 to i64"), "index out of bounds at node 15"),
         (stops("  %0 = checked_convert 300i64 to u8 @11\n  %r = checked_convert %0 to i64"), "fit the type it is converted to at node 11"),
         (stops("  %0 = checked_convert -1i32 to u64 @12\n  %r = wrapping_convert %0 to i64"), "fit the type it is converted to at node 12"),
         (stops("  %r = checked_convert 18446744073709551615u64 to i64 @13"), "fit the type it is converted to at node 13"),
@@ -151,6 +153,8 @@ fn each_kind_of_stop_stops_at_its_place_and_overflow_wraps() {
         (stops("  %r = wrapping_rem -9223372036854775808i64, -1i64"), "0"),
         (stops("  %0 = clamping_convert -5i64 to u8\n  %r = checked_convert %0 to i64"), "0"),
         (stops("  %0 = clamping_convert 18446744073709551615u64 to i32\n  %r = checked_convert %0 to i64"), "2147483647"),
+        // And a narrow index that is in bounds is itself.
+        (stops("  %0 = bounds 7i8, 1000u64\n  %r = wrapping_convert %0 to i64"), "7"),
     ];
     let programs: Vec<Program> = wraps.iter().map(|(text, _)| parse(text).unwrap()).collect();
     let wrong = differences("wraps", &programs).wrong;
