@@ -6,7 +6,8 @@ use std::sync::mpsc;
 use super::json::tests::random;
 use super::json::{Json, parse};
 use super::*;
-use crate::testgen::Rng;
+use crate::fixes::Options;
+use crate::testgen::{Rng, unread};
 
 const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
 
@@ -323,4 +324,43 @@ fn random_messages_never_stop_the_server() {
         }
     }
     assert!(errors > 1000 && results > 300, "{errors} errors, {results} results: too few to mean much");
+}
+
+/// Random programs with variables that nothing reads, a statement a line. The interpreter says what each does.
+#[test]
+fn fix_removes_unused_variables_and_changes_nothing_that_a_program_does() {
+    let caller = Caller::default();
+    let (mut made, mut same, mut stopped, mut kept) = (0, 0, 0, 0);
+    for seed in 0..1_200 {
+        // In every third there are comments, some of them inside a statement.
+        let (end, block) = if seed % 3 == 0 { (";// why\n", "({ /* how */ ") } else { (";\n", "({ ") };
+        let text = unread(seed).replace("; ", end).replace("({ ", block);
+        let Some(before) = crate::lower::fixes::does(&text) else { continue };
+        let mut program = Program::new();
+        program.add(Path::new("a.rok"), text.clone());
+        let mut context = Context::new("fix", false, &caller);
+        let mended = program.fix(Options::default(), &context);
+        let Some(program::Mended { fixed, .. }) = mended.first() else { continue };
+        let after = &fixed.text;
+        assert_eq!(crate::lower::fixes::does(after), Some(before.clone()), "seed {seed}:\n{text}\n{after}");
+        for comment in ["// why", "/* how */"] {
+            assert_eq!(after.matches(comment).count(), text.matches(comment).count(), "seed {seed}:\n{text}\n{after}");
+        }
+        // What is left would only get a name, or lose a comment.
+        program.report(true, &mut context);
+        for d in &context.diagnostics {
+            // There is no `_v1` to suggest where one is.
+            let Some(fix) = &d.fix else { continue };
+            let comment = fix.not_applied.as_deref() == Some("it would remove a comment");
+            assert!(comment || fix.message.starts_with("name it `_"), "seed {seed}: {d:?}\n{after}");
+            kept += usize::from(comment);
+        }
+        let calls = |text: &str| text.matches("p(").count() + text.matches("set(").count() + text.matches("print_i64(").count();
+        assert_eq!(calls(after), calls(&text), "seed {seed}:\n{text}\n{after}");
+        made += fixed.applied.len();
+        same += 1;
+        stopped += usize::from(before.1.is_some());
+    }
+    println!("{made} fixes in {same} programs, {stopped} stopped, {kept} kept for a comment");
+    assert!(made > 1_000 && same > 500 && stopped > 50 && kept > 10, "{made}, {same}, {stopped}, {kept}");
 }

@@ -54,7 +54,7 @@ pub fn get(port: i64) -> Response {
 8. **Folders may use each other in a circle.** Only what has no meaning is an error: a struct that contains itself, through however many folders. rok can
    show the circles. *Owner.* Projects may not use each other in a circle. *Ours.*
 9. **No re-exports.** `pub use` is refused with a message of its own. *Ours; can be added.*
-10. **A folder's name has to be a rok name:** `use` can't name `my-tool`. Upper and lower case count, even on a disk that ignores them. Hidden folders
+10. **A folder's name has to be a rok name:** `use` can't name `my-tool`, though a project may be called so ([below](#roktoml)). Upper and lower case count, even on a disk that ignores them. Hidden folders
     and symbolic links are never modules. *Ours.*
 11. **Between items there are only definitions:** a file has no values at its top, and none that change. Constants come with #31. *Ours.*
 
@@ -99,6 +99,8 @@ native = ["json"]                 # a library that may call code that isn't rok
 
 - **Every key can be left out,** and an empty file is right: it marks the project folder. The program is then named after the folder, which differs between
   worktrees, so `rok` suggests a `name`. *Owner: small, with a name and a version. The rest: ours.*
+- **A project may be named `my-tool`,** and code imports it as `my_tool`, as in Rust. *Owner, 2026-12-22.* Wherever the name is a file or a command, and in
+  messages, it stays `my-tool`: the program is `build/my-tool`. *Ours.*
 - **An unknown key is an error** with "did you mean": a typo in `optimize` must not just make a program slow. *Ours.*
 - **`native` names the libraries that may call code that isn't rok.** The project's own code always may (capabilities.md, #113). *Owner; its name: ours.*
 - **It is found** by going up from the path given, or from where rok runs, to the first folder that has one, but not past a folder with `.git`. A folder
@@ -108,9 +110,10 @@ native = ["json"]                 # a library that may call code that isn't rok
 
 What the reader of the file adds to this. *All of it ours:*
 
-- **Values:** `name` is a rok name of at most 100 characters and not `std`, since `use` has to be able to write it: `my-tool` is refused, and so far only a
-  file in `src/bin/` can give a program such a name. `version` is three numbers, `0.1.0`, with nothing after them. A folder in `optimize` has to have code, in
-  it or below it. The files directly in `src/` can't be named there, and neither can `bin` or `std`. `native` may not name the project itself. That a library
+- **Values:** `name` is a rok name of at most 100 characters and not `std`, but it may have `-` in it, one at a time and neither first nor last. So with `_`
+  for each `-` it is what a `use` can write. `native` has libraries by their own `name`, with the `-`, and no two that a `use` would write the same way, such
+  as `my-json` and `my_json`. `version` is three numbers, `0.1.0`, with nothing after them. A folder in `optimize` has to have code, in
+  it or below it. The files directly in `src/` can't be named there, and neither can `bin` or `std`. `native` may not name the project itself, with `-` or `_`. That a library
   in it exists can't be checked before there are dependencies.
 - **A key given twice, or an entry twice in one list,** is an error.
 - **Writing:** a text is in `"`, on one line and without escapes. Quoted and dotted keys, texts in `'` or `"""`, control characters, and
@@ -132,17 +135,17 @@ What the reader of the file adds to this. *All of it ours:*
 - **Two rok files or two folders in one place whose names differ only in letter case** are an error, since macOS and Windows take them for one. So are
   `Rok.toml` and `Src` where the disk finds them under the right names. `src/Main.rok` isn't `src/main.rok`, on any disk.
 - **The project has a program of its own only if there is a `src/main.rok`.** With `src/bin/main.rok` beside it there are two, `notes` and `main`. They
-  clash only if the names are equal, letter case aside.
+  clash only if the names are equal, letter case aside: `my-tool` and `my_tool` are two files on every disk, and nothing can `use` a program.
 - **A folder that can't be read,** or a rok file whose name isn't UTF-8, is an error, and the rest is still listed.
 
 ### Other projects
 
 A package registry is not planned ([design.md](design.md)). What has to be right **now**, because names, keys and symbols depend on it:
 
-- **The first part of a `use` is a folder of this project or the name of another project:** `use json.reader;`. If both exist, the `use` is an error. `std`
+- **The first part of a `use` is a folder of this project or the name of another project,** with `_` for each `-`: `use json.reader;`. If both exist, the `use` is an error. `std`
   is always the standard library ([library.md](library.md)).
 - **A project's identity is the `name` in its own `rok.toml`,** the same whoever uses it, so two users of `json` have the same `json.Value`. Two different
-  projects of one name in one program are an error.
+  projects of one name in one program are an error. So are two whose names differ only in `-` and `_`: a `use` couldn't tell them apart. *Ours.*
 - **A definition's key has room for the project** (below).
 
 **Later,** without changing a program: a table `[dependencies]` with paths, versions, a lock file, a store to fetch from, and `exports`, a list of the
