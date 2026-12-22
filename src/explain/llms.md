@@ -92,7 +92,7 @@ Inside a function a `let` can leave out the type. A plain number is then an `i64
 - A variable needs a value on every way that leads to its use.
 - `&mut x` needs `let mut x`. It is written in the call, `add_one(&mut n)`; a variable that is a `&mut` already is passed as it is, `fill(xs)`.
 - Until the last use of a reference, what it refers to can't be changed, and behind a `&mut` it can't be read either. Two fields are apart, two elements of an array aren't: pass the array and the indexes.
-- `f(&mut x, x)` is wrong: read `x` into a variable first.
+- A call's other arguments may read what it changes, `f(&mut x, x)`, but not change it: `let v = g(&mut x);` goes first.
 - A function returns only references that come from its reference parameters, never one to its own variable or its `alloc_array`.
 
 ### Operators, tightest first
@@ -123,5 +123,5 @@ Both sides have the same type, except of a shift. Arithmetic, shifts and `<` tak
 ## Documentation
 
 - [Language reference](docs/reference/language.md): the tokens and the whole grammar
-- [Error codes](docs/reference/errors.md): a page for each, with examples
+- [Error codes](docs/reference/errors.md): all of them, those of `rok.toml` too, with examples
 - [Formatting](docs/fmt.md): the one layout of `rok fmt`

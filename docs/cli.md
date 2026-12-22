@@ -58,6 +58,7 @@ what was meant (`Suggestion::is_safe` in `src/check/code.rs`). *Ours, not the ow
 | Take out a `;` that drops a block's value (`R0201`, `R0202`) | no | What should be returned may be missing instead |
 | Remove an unused variable with what is only for it, or name it `_x` (`R0223`) | no | What reads it may not be written yet |
 | `.copy()` (`R0304`, `R0305`) | no | It takes time and memory, and `&x` is often better |
+| Work an argument out on a line before the call (`R0306`) | no | It makes up a name, and two in one function would make up the same one |
 
 - **It works in rounds** (`src/fixes`). After each the code is checked again, so an error that only shows once another is gone is
   fixed too. A fix is refused if it would bring a syntax error, remove a comment, cut one from outside, or change anything but its own

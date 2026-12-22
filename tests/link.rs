@@ -11,6 +11,7 @@ mod entitlements;
 mod imports;
 mod macho;
 mod program;
+mod strip;
 
 use program::{MAIN, PANIC, Program, Rng, Step, data_name, function_name};
 use rok::artifact::{Artifact, ArtifactId, ArtifactKind, Artifacts, Origin, Prologue, Reloc, RelocKind, SymbolId};
@@ -96,7 +97,7 @@ fn the_same_input_gives_the_same_bytes_with_any_number_of_threads() {
 
 /// The bytes that `the_pinned_program_runs_on_macos` runs and `codesign` accepts, so a host without macOS
 /// checks the same file. After a change to the format, run that test on a Mac before changing this.
-const PINNED: &str = "814f6a71daaae309ed2ce6a4f977266e95cfbd7a3f4917d2101861bec9f6a8ab";
+const PINNED: &str = "2024c0b3df7e6d4fb4a145840b9e3fb3ab2958481607a028e81fab13e3d13079";
 
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().fold(String::new(), |hex, b| hex + &format!("{b:02x}"))

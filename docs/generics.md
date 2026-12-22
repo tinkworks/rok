@@ -146,9 +146,9 @@ ann.birthday();
    do, it is an error, and the fix writes `Show.f(&x)`. References are read through first; nothing else is tried. For a `T`, only its bounds count, and a
    private trait of another folder never does. A trait needs no `use` for this (*owner's*).
 4. **One name once for each type,** whatever the bounds, and only in the folder that defines the type. (*Ours.*)
-5. **`items.push(items.len())` is right** (*ours*). A receiver that is a variable, or a field of one, is borrowed when the call begins, after the arguments.
-   With an index in it, as in `rows[i].push(rows.len())`, it is borrowed first and this is an error: the index was checked before the arguments ran. This is
-   the one exception to rule 6 of borrow.md.
+5. **`items.push(items.len())` is right** (*owner's*, 2026-12-22). A receiver is an argument like any other: its place is found first, and it excludes other uses
+   from when the call begins (rule 6 of [borrow.md](borrow.md#what-arguments-may-do)). So `rows[i].push(rows.len())` is right too (*ours*): the index was checked before
+   the arguments ran, and they can't change `rows`.
 
 ## Closures
 

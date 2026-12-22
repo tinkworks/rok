@@ -76,6 +76,17 @@ fn with_more_references(text: &str) -> String {
     out + "fn least(a: &i64, b: &i64) -> i64 {\n    if *a < *b { *a } else { *b }\n}\n"
 }
 
+/// The program with each function's `&mut` before its number, which is read through it: every call has a `&mut` that waits for the
+/// argument after it (docs/borrow.md, "What arguments may do").
+fn with_reads_in_calls(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.replace("(a: i64, b: &mut [i64])", "(b: &mut [i64], a: i64)").replace("(x / 2, b)", "(b, b[0] / 2)");
+        let _ = writeln!(out, "{line}");
+    }
+    out
+}
+
 /// The same lines without any reference in them.
 fn with_more_numbers(text: &str) -> String {
     with_more_references(text)
@@ -160,6 +171,10 @@ fn main() {
         assert_eq!(errors(&text), 0);
         println!("with two more {what:>10}, 1 thread: {}", time(60, || borrows(&text, 1)));
     }
+    let reads = with_reads_in_calls(&text);
+    assert_ne!(reads, text);
+    assert_eq!(errors(&reads), 0);
+    println!("with reads in calls, 1 thread:  {}", time(60, || borrows(&reads, 1)));
     for n in [100, 300, 600] {
         let text = passed_round(n);
         println!("{n:>4} passed round in a loop, {} error(s): {}", errors(&text), time(10, || borrows(&text, 1)));

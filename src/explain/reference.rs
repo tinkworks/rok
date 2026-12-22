@@ -129,7 +129,8 @@ Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of the
 
 /// llms.md with its lists filled in, in the format of <https://llmstxt.org>.
 fn llms() -> String {
-    let errors = all().fold(String::new(), |out, e| out + e.code + ": " + e.title + "\n");
+    // Those of `rok.toml`, R11, are left out: this page is about programs, and doesn't say what the file holds.
+    let errors = all().filter(|e| !e.code.starts_with("R11")).fold(String::new(), |out, e| out + e.code + ": " + e.title + "\n");
     let lists = [
         ("{{keywords}}\n", code(&language::keywords()) + "\n"),
         ("{{operators}}\n", operators()),

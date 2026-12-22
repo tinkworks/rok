@@ -255,7 +255,8 @@ fn header(target: &Target, p: &Plan, libraries: &[Loaded<'_>]) -> Option<(Vec<u8
     Some((all.bytes, uuid))
 }
 
-/// The chained fixups: the names to bind, and where each page's chain of pointers starts.
+/// The chained fixups: the names to bind, and where each page's chain of pointers starts. Zeros after the last name
+/// make its size a multiple of 8, so that the symbols can start where it ends.
 fn fixups(p: &Plan, imported: &[Used<'_>]) -> Option<Vec<u8>> {
     // Offsets of the parts: starts per image, starts of the one segment that has any, imports, names.
     const IMAGE: u32 = 32;
@@ -289,6 +290,7 @@ fn fixups(p: &Plan, imported: &[Used<'_>]) -> Option<Vec<u8>> {
         text.push(0);
     }
     c.bytes.extend_from_slice(&text);
+    c.bytes.resize(c.bytes.len().next_multiple_of(8), 0);
     Some(c.bytes)
 }
 
@@ -455,6 +457,9 @@ impl<'a> Placed<'a> {
         p.got = cursor.take(p.imports.max(1).checked_mul(POINTER)?, p.page)?;
         p.fixups = cursor.take(0, p.page)?;
         p.fixups = cursor.take(u32::try_from(fixups(p, &self.uses.imports)?.len()).ok()?, p.page)?;
+        // Apple's tools, `strip` first, take the file only if each of these starts where the one before ends, in this
+        // order, and the signature on the next multiple of 16 (docs/link.md). So a part that needs no alignment of its
+        // own must have a size that suits the next.
         p.symtab = cursor.take(p.defined.checked_add(p.imports)?.checked_mul(NLIST)?, 8)?;
         p.indirect = cursor.take(p.functions.checked_add(p.imports)?.checked_mul(4)?, 4)?;
         p.strtab = cursor.take(u32::try_from(self.names.len()).ok()?, 1)?;

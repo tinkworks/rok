@@ -4,6 +4,12 @@
 //! Each piece of memory keeps, for each of its numbers, a stack of who may use it (Stacked Borrows, Jung et al.
 //! 2020). Making a reference puts it on top. Changing something takes away all that is above who does it, and
 //! reading takes away the `&mut`s above. Using a reference that was taken away is a broken rule.
+//!
+//! A `&mut` that is an argument is made in two steps, as Miri does for Rust's two-phase borrows: where it is written it is
+//! one that only reads, and when the call begins it is made anew from what it was borrowed from.
+//!
+//! An array has its length in memory, before its elements, as if it could grow. So `x.len()` reads something that whoever may
+//! change the whole array may change, and that isn't in any element.
 
 use crate::check::{BinOp, Body, Builtin, ExprId, ExprKind, List, SigKind, Ty, TypeKind, Types, UnOp};
 use crate::query::{DefId, View};
@@ -107,6 +113,14 @@ fn unit() -> V {
     V::Cells(Vec::new())
 }
 
+/// What is weakened, or `e`.
+fn strong(body: &Body, mut e: ExprId) -> ExprId {
+    while let ExprKind::Coerce(of) = body.expr(e).kind {
+        e = of;
+    }
+    e
+}
+
 fn number(v: &V) -> i64 {
     match v {
         V::Cells(c) => c[0].expect("only what holds a value is read"),
@@ -127,16 +141,16 @@ impl<'v> Machine<'v> {
         // The first three `bool`s are the seed's lowest bits, so eight seeds have them all.
         let mut bools = (0..64).map(|i| i64::from(seed >> i & 1 != 0));
         let mut rng = Rng(seed);
-        let mut some = |len: usize| (0..len).map(|_| Some([0, 1, 1, 2, 3][rng.below(5)])).collect();
+        let mut some = || [0, 1, 1, 2, 3][rng.below(5)];
         let mut args = Vec::new();
         for l in &body.locals[..body.params as usize] {
             args.push(match body.types.kind(l.ty) {
                 TypeKind::Ref { to, .. } => {
-                    let len = m.size(&body.types, to);
-                    V::Ref(m.allocate(some(len)))
+                    let cells = m.filled(&body.types, to, &mut some);
+                    V::Ref(m.allocate(cells))
                 }
                 _ if l.ty == Ty::BOOL => one(bools.next().unwrap()),
-                _ => V::Cells(some(m.size(&body.types, l.ty))),
+                _ => V::Cells(m.filled(&body.types, l.ty, &mut some)),
             });
         }
         match m.call(def, args) {
@@ -145,10 +159,27 @@ impl<'v> Machine<'v> {
         }
     }
 
+    /// A value of this type, its numbers from `some`.
+    fn filled(&self, types: &Types, ty: Ty, some: &mut dyn FnMut() -> i64) -> Vec<Option<i64>> {
+        match types.kind(ty) {
+            TypeKind::Scalar(_) => vec![Some(some())],
+            TypeKind::Array { elem, len } => {
+                let mut cells = vec![Some(i64::try_from(len).unwrap())];
+                (0..len).for_each(|_| cells.extend(self.filled(types, elem, some)));
+                cells
+            }
+            TypeKind::Struct(def) => {
+                let sig = self.view.signature(def).unwrap();
+                sig.fields().iter().flat_map(|f| self.filled(&sig.types, f.ty, some)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn size(&self, types: &Types, ty: Ty) -> usize {
         match types.kind(ty) {
             TypeKind::Scalar(_) => 1,
-            TypeKind::Array { elem, len } => self.size(types, elem) * usize::try_from(len).unwrap(),
+            TypeKind::Array { elem, len } => 1 + self.size(types, elem) * usize::try_from(len).unwrap(),
             TypeKind::Struct(def) => {
                 let sig = self.view.signature(def).unwrap();
                 sig.fields().iter().map(|f| self.size(&sig.types, f.ty)).sum()
@@ -310,7 +341,7 @@ impl<'v> Machine<'v> {
                 let (r, l) = self.place(f, base)?;
                 let index = number(&self.eval(f, index)?);
                 let len = self.size(&f.body.types, ty);
-                let start = usize::try_from(index).ok().and_then(|i| i.checked_mul(len)).filter(|at| at + len <= r.len);
+                let start = usize::try_from(index).ok().and_then(|i| i.checked_mul(len)).map(|at| at + 1).filter(|at| at + len <= r.len);
                 Ok((R { at: r.at + start.ok_or(Exit::Stopped)?, len, ..r }, l))
             }
             _ => {
@@ -379,6 +410,39 @@ impl<'v> Machine<'v> {
             f.ends.extend(values);
         }
         Ok(())
+    }
+
+    /// The reference that a variable holds, if this is the name of one.
+    fn named(f: &Frame<'v>, e: ExprId) -> Ran<Option<R>> {
+        let ExprKind::Local(l) = f.body.expr(e).kind else { return Ok(None) };
+        match f.locals[l.0 as usize] {
+            Local::Ref(Some(r)) => Ok(Some(r)),
+            _ => Err(Exit::Broken(Broken::Empty)),
+        }
+    }
+
+    /// An argument. If it is a `&mut` that is made here, it only reads until the call begins, when it is made again from the
+    /// second.
+    fn argument(&mut self, f: &mut Frame<'v>, e: ExprId) -> Ran<(V, Option<R>)> {
+        if !matches!(f.body.types.kind(f.body.expr(e).ty), TypeKind::Ref { mutable: true, .. }) {
+            return Ok((self.eval(f, e)?, None));
+        }
+        let of = strong(f.body, e);
+        let from = match (f.body.expr(of).kind, Self::named(f, of)?) {
+            (_, Some(r)) => r,
+            (ExprKind::Ref { to, .. }, _) => {
+                let (r, l) = self.place(f, to)?;
+                if l.is_some_and(|l| !f.body.locals[l].mutable) {
+                    return Err(Exit::Broken(Broken::NotMut));
+                }
+                if self.memory[r.memory].cells[r.at..r.at + r.len].contains(&None) {
+                    return Err(Exit::Broken(Broken::Empty));
+                }
+                r
+            }
+            _ => return Ok((self.eval(f, e)?, None)),
+        };
+        Ok((V::Ref(self.refer(from, false)?), Some(from)))
     }
 
     #[expect(clippy::too_many_lines, clippy::many_single_char_names, reason = "one arm for each kind of expression")]
@@ -457,19 +521,48 @@ impl<'v> Machine<'v> {
                 unit()
             }
             ExprKind::Call { def, args } => {
-                let args = body.list(args).iter().map(|&a| self.eval(f, a)).collect::<Ran<Vec<V>>>()?;
-                self.call(def, args)?
+                let mut all = Vec::new();
+                for &a in body.list(args) {
+                    all.push(self.argument(f, a)?);
+                }
+                // The call begins, and with it the `&mut`s.
+                let mut values = Vec::new();
+                for (v, from) in all {
+                    values.push(match (v, from) {
+                        (V::Ref(r), Some(from)) => {
+                            self.touch(r, false)?;
+                            V::Ref(self.refer(from, true)?)
+                        }
+                        (v, _) => v,
+                    });
+                }
+                self.call(def, values)?
             }
-            ExprKind::CallBuiltin { which: which @ (Builtin::Len | Builtin::Copy), args } => {
+            ExprKind::CallBuiltin { which: Builtin::Copy, args } => {
                 let V::Ref(r) = self.eval(f, body.list(args)[0])? else { panic!("it takes a reference") };
-                let cells = self.read(r)?;
-                if which == Builtin::Copy { V::Cells(cells) } else { one(i64::try_from(cells.len()).unwrap()) }
+                V::Cells(self.read(r)?)
+            }
+            ExprKind::CallBuiltin { which: Builtin::Len, args } => {
+                let of = strong(body, body.list(args)[0]);
+                let r = match (body.expr(of).kind, Self::named(f, of)?) {
+                    (_, Some(r)) => r,
+                    (ExprKind::Ref { to, .. }, _) => self.place(f, to)?.0,
+                    _ => match self.eval(f, of)? {
+                        V::Ref(r) => r,
+                        V::Cells(_) => panic!("it takes a reference"),
+                    },
+                };
+                V::Cells(self.read(R { len: 1, ..r })?)
             }
             ExprKind::CallBuiltin { which, args } => {
                 let x = self.cells(f, body.list(args).iter().copied())?;
                 if which == Builtin::AllocArray {
                     let len = usize::try_from(x[0].unwrap()).ok().filter(|&n| n < 100).ok_or(Exit::Stopped)?;
-                    V::Ref(self.allocate(vec![Some(0); len]))
+                    {
+                        let mut cells = vec![Some(0); len + 1];
+                        cells[0] = x[0];
+                        V::Ref(self.allocate(cells))
+                    }
                 } else {
                     unit()
                 }
@@ -487,11 +580,17 @@ impl<'v> Machine<'v> {
                 }
                 V::Cells(parts.concat())
             }
-            ExprKind::Array { elems } => V::Cells(self.cells(f, body.list(elems).iter().copied())?),
+            ExprKind::Array { elems } => {
+                let mut cells = vec![Some(i64::try_from(elems.len()).unwrap())];
+                cells.extend(self.cells(f, body.list(elems).iter().copied())?);
+                V::Cells(cells)
+            }
             ExprKind::Repeat { value } => {
                 let x = self.cells(f, std::iter::once(value))?;
-                let n = self.size(&body.types, ty).checked_div(x.len()).unwrap_or(0);
-                V::Cells(x.repeat(n))
+                let TypeKind::Array { len, .. } = body.types.kind(ty) else { panic!("an array") };
+                let mut cells = vec![Some(i64::try_from(len).unwrap())];
+                cells.extend(x.repeat(usize::try_from(len).unwrap()));
+                V::Cells(cells)
             }
             ExprKind::Block { stmts, value } => {
                 let n = f.ends.len();

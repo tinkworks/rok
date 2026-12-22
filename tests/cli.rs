@@ -455,6 +455,8 @@ mod fixing {
             // `*low = *high` was meant.
             "fn raise(low: &mut i64, high: &mut i64) { if *low < *high { low = high; } }\nfn main() { let mut a = 1; let mut b = 5; raise(&mut a, &mut b); print_i64(a); }\n",
             "fn main() { let mut a = 1; let mut b = 5; let low = &mut a; let high = &mut b; if *low < *high { low = high; } print_i64(*low); }\n",
+            // Both arguments would go into a variable of the same made-up name.
+            "fn add(to: &mut i64, n: i64) -> i64 { *to += n; *to }\nfn main() { let mut a = 1; let _ = add(&mut a, add(&mut a, 2) * 3); let _ = add(&mut a, add(&mut a, 4) * 5); }\n",
             // And `.copy()`, which only costs time and memory.
             "fn first(xs: [i64; 99]) { print_i64(xs[0]); }\nfn main() { let xs = [7; 99]; first(xs); first(xs); }\n",
         ];
