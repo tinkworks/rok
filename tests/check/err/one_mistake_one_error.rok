@@ -1,0 +1,36 @@
+struct S {
+    x: Missing,
+//     ^^^^^^^ R0102 unknown type `Missing`
+    y: i64,
+}
+
+fn broken(a: Missing) -> Nothing {
+// ------ defined here
+//           ^^^^^^^ R0102 unknown type `Missing`
+//                       ^^^^^^^ R0102 unknown type `Nothing`
+    a
+}
+
+fn f(s: S) -> i64 {
+    let a = unknown;
+//          ^^^^^^^ R0101 unknown name `unknown`
+    let b = a + 1;
+    let c = [a, b, true];
+    let d: bool = c[0];
+    let e = s.x.anything + s.y;
+    let g = broken(1);
+    g.field[2](3);
+    if a { g } else { a }
+    let h: Missing = 1;
+//         ^^^^^^^ R0102 unknown type `Missing`
+    while h { a = h; }
+    broken(a, b);
+//        ^^^^^^ R0204 `broken` takes 1 argument, found 2
+    print(a);
+    -a;
+    *a;
+    &a;
+    a = 1;
+    a.x = 1;
+    a()
+}

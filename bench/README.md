@@ -161,32 +161,48 @@ hyperfine -N --warmup 2 --runs 10 './fib0 35' './fib3 35' './sieve0 50000000' '.
 
 `query.rs` times the query core (#4, [../docs/query.md](../docs/query.md)) on the same 100k-line program:
 an edit inside one function body (`f5000`'s, a byte longer or shorter, so every item after it moves), then
-a check that asks every stage that exists, for every one of the 10,526 definitions, on 1, 4 and 16 threads.
-The stages after each definition's signature are still placeholders. It asserts first that an edit parses one
-definition again, then takes 200 edits after 10 to warm up, and 30 cold checks after 3.
+a check of every one of the 10,526 definitions, on 1, 4 and 16 threads: its parse, signature, names and types. It
+asserts first that an edit parses one definition again, then takes 200 edits after 10 to warm up, and 30 cold
+checks after 3.
 
-2026-12-21, 22:58 to 23:00 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 6.9 to 10.5
-(other builds running),
-rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs, each taken in turn
-with one of the commit before (9c8caea), which had one thread:
+2026-12-21, 23:29 to 23:32 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.9 to 10.6 (other
+builds were running), rustc 1.100.1, `cargo bench --bench query` (the release profile). Medians of three runs:
 
-| | Before | 1 thread | 4 threads | 16 threads |
-|---|---|---|---|---|
-| Edit and check | 5.16 to 5.46 ms | 5.24 to 5.86 ms | 5.26 to 5.68 ms | 5.31 to 5.90 ms |
-| Cold check: set the text, then every query | 19.4 to 20.3 ms | 21.2 to 22.0 ms | 12.6 to 13.6 ms | 9.0 to 10.5 ms |
+| | 1 thread | 4 threads | 16 threads |
+|---|---|---|---|
+| Edit and check | 5.74 to 6.30 ms | 5.57 to 6.17 ms | 5.81 to 6.17 ms |
+| Of it the check | 0.78 to 0.86 ms | 0.73 to 0.94 ms | 0.71 to 0.90 ms |
+| Cold check: set the text, then every query | 26.7 to 28.1 ms | 15.1 to 15.4 ms | 11.2 to 12.4 ms |
 
-**The 20 ms goal for an edit is met** for the stages that exist, on one thread. Of an edit, parsing the file takes
-4.3 ms, finding its items and comparing their text 0.4 ms, and checking the other 10,525 definitions' memos
-0.6 ms; the one definition's own queries take microseconds. An edit starts no thread, so more of them don't
-help it or cost it: the medians differ by noise, and the fastest edits took 5.00 to 5.26 ms on any number
-(4.89 to 4.91 before).
+**The 20 ms goal for an edit is met** for the stages that exist, on one thread. Parsing the file takes most of an
+edit (4.2 to 4.4 ms); the one definition's own queries, type check included, take a few microseconds, and the
+rest of the check finds that nothing else changed. An edit starts no thread, so more of them don't help it or cost it.
 
-**A cold check on one thread is 1.2 to 2.6 ms slower than before.** It runs one more query for each definition, its
-signature, and hashes each one's tokens where it hashed its text. On more threads, what doesn't get faster
-is parsing the one file and finding its items, about 7 ms; a program of several files parses them in parallel.
+With placeholders in place of names and types, and an idler machine (load 4.3 to 6.2, the same day), an edit took
+5.13 to 5.34 ms and a cold check on one thread 22.4 to 22.6 ms.
 
 Monitoring (#15): the counters are always on. Timing one run in 64 changed the cold check's median on one
-thread by −0.4% to +1.3% against timing none, within the noise.
+thread by −0.4% to +1.9% against timing none, within the noise.
+
+## Check
+
+`check.rs` times name resolution and type checking (#5, [../docs/types.md](../docs/types.md)) on the 100k-line
+program: each definition's signature, names and types, once each is parsed. It asserts first that the program has no
+error. Apple M3 Max, 2026-12-22, load 2.0 to 2.3, `cargo bench --bench check`, 60 runs of each after 6 to warm up.
+Medians of three runs, and the fastest run:
+
+| Threads | 1 | 2 | 4 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|
+| Median, ms | 15.0 to 15.3 | 10.2 to 10.6 | 6.0 to 6.1 | 3.5 to 3.6 | 2.5 to 2.6 | 2.3 to 2.4 |
+| Fastest, ms | 14.7 | 10.0 | 6.0 | 3.3 | 2.4 | 2.2 |
+
+**The 2 ms goal is not met**: 2.3 to 2.4 ms on 16 threads, and 15 ms on one, about 1.4 µs a definition. More threads
+help less and less; what they wait for has not been measured.
+
+- **Hello world**, from its text to a checked result: 2.4 µs.
+- **Names nobody defines.** Only looking for such a name takes a lock. The worst case is a program that uses nothing
+  else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
+  6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
 
 ## Code generation
 
@@ -224,6 +240,29 @@ mixed: plain, bit-parallel and SIMD, each in Rust and C++, the first two also in
 Apple M3 Max, 2026-12-21, 23:40 UTC, 1-minute load 9 to 13, the plain row on words of 4 to 64 letters takes 386 ms in Rust, 475 ms
 in Rust with overflow checks, and 392 ms in C++ (medians of 9). That page has the other rows, the method, the commands
 and what decides the speed.
+
+## MIR
+
+`mir.rs` times MIR ([../docs/mir.md](../docs/mir.md)) of the size of the 100k-line program. Lowering doesn't exist yet,
+so the program's 9,211 functions are made with the builder, by the calls that lowering their text would come to:
+248,697 operations, 27 a function, all of it on one thread. "Walk" is one pass that picks a register for every value and
+local, as docs/mir.md says a back end would, and counts instructions instead of writing them.
+
+2026-12-22, 00:29 to 00:30 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 6.6 to 6.8 (other
+builds running), rustc 1.100.1, `cargo bench --bench mir` (the release profile), three runs, the medians of 100 passes over the program
+and of 10,000 over one function:
+
+| | The whole program | One function |
+|---|---|---|
+| Build | 2.9 to 3.1 ms | 0.33 µs |
+| Walk | 1.0 to 1.1 ms | 0.08 to 0.13 µs |
+| Validate (debug builds and tests, and what is read back) | 10.7 to 11.7 ms | |
+| Encode and hash | 7.0 to 7.3 ms | |
+| Decode and validate | 18.8 to 19.9 ms | |
+
+**It takes 101 bytes a source line in memory,** 10.2 MB, and 22 a line stored. Of an edit's 20 ms, one function's
+MIR takes less than a microsecond. Reading a body back takes six times as long as building it, so storing it saves nothing
+unless the checks before it cost more. The interpreter runs `fib(20)`, 251,751 steps, in 2.1 to 2.3 ms.
 
 ## Link
 

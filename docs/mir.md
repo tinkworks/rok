@@ -1,0 +1,254 @@
+# rok: MIR
+
+MIR is the form of a function between the type checker (#5) and whatever runs it: a back end (#6), or the
+interpreter that runs plugins and compile-time functions (#16, #31). `src/mir/` holds the data, a builder, a
+validator, a text form, the interpreter and the stored bytes. Lowering from the typed body and borrow
+checking are the next step of #5; what they need is listed at the end.
+
+```text
+fn fib(_0: i64) -> i64 {
+  %0 = lt _0, 2i64
+  if %0 {
+    return _0
+  }
+  %1 = checked_sub _0, 1i64
+  %2 = call fib(%1)
+  %3 = checked_sub _0, 2i64
+  %4 = call fib(%3)
+  %5 = checked_add %2, %4
+  return %5
+}
+```
+
+## The form
+
+A `Body` is flat arrays indexed by typed `u32`s. `Body::insts` holds the operations in the order they happen: 16
+bytes each, and 4 for the node they come from. A node is one of the definition's own tree, never an offset.
+
+**A local** (`_0`) holds a value of any type. The parameters come first. Every other local begins with `live` and ends
+with `dead`, the last one begun first. That is where a drop goes later. Each says two things that a back end would
+otherwise have to look for, and that the builder knows when the local ends:
+
+- `addressed`: something takes a reference to it, so it has to be in memory;
+- `crosses_call`: something is called while it is live, so a register that a call may lose can't keep it.
+
+**A value** (`%0`) is what one operation gives: a scalar, a vector, a reference or a string, which is what fits in one
+register, or two for a slice or a string. **It is used exactly once, in the region it was made in.** So its register
+is free after its use, and no pass has to find out how long it lives. What is wanted twice, or in another region, goes
+to a local; so does an `if` with a value. `discard` uses up a value that nobody wants.
+
+**An operand** is a value, a constant with its type (`2i64`, `true`, `"text"`), a local's content as it is when the
+operation runs (`_0`), or the same taken out of it (`move _0`), after which the local holds nothing.
+
+**A place** (`_1.*[%4].0`) is a local and steps from it: `.*` follows a reference, `.0` is a field, `[%4]` an element.
+
+**Regions.** `if`, `loop` and `on_exit` open one, `}` closes it. `break`, `continue`, `return` and `exit` end the
+region they are in, and with it every local that began in the regions they leave. An `on_exit` of an exit that carries a
+value begins a local too, which holds it. `break` and `continue` name their loop,
+which may be any around them. There is no `goto`. A `while` is a `loop` that starts with `break '0 unless %c`. Nothing
+comes after code that never goes on.
+
+**Order.** Operations happen in the order they are written, so rok's rule, strictly left to right, is lowering's to
+keep. An operation reads all its operands, in order, before it writes. The interpreter and the back ends keep the
+order of whatever can be seen: calls, prints and stops.
+
+### Operations
+
+| Operation | Does |
+|---|---|
+| `live _1: T`, `dead _1` | begins and ends a local's storage |
+| `_1 = x` | writes a whole local |
+| `%0 = load p`, `p = x` | reads a value from a place; writes to a part of a local or through a reference |
+| `p = copy q` | from place to place, for a type that is no value |
+| `_1 = make(x, y)`, `_1 = fill x` | a struct or an array of its parts; an array of one element |
+| `%0 = ref p`, `ref mut p` | a reference to a place |
+| `%0 = coerce x to T` | `&mut T` as `&T`, or a reference to an array as one to a slice |
+| `%0 = len x` | the length of a slice or string, a `u64` |
+| `%0 = bounds i, n` | stops unless `i` is below `n`; the index as a `u64`. `i` is widened to 64 bits first, by its sign if it has one, and then read as unsigned: -1 is never below |
+| `checked_` or `wrapping_` `add` `sub` `mul` `div` `rem` `shl` `shr` `neg` | arithmetic that stops when the result doesn't fit, or keeps its low bits |
+| `and` `or` `xor` `not`, `eq` `ne` `lt` `le` `gt` `ge` | on bits and `bool`s; comparisons |
+| `checked_`, `wrapping_` or `clamping_convert x to T` | an integer as another type: stops, keeps the bits, or takes the nearest |
+| `call f(x)`, `_1 = call f(x)` | a call; the second form is for a result that is no value |
+| `print x`, `print_i64 x`, `alloc_array n to T` | the runtime's |
+| `discard %0` | uses up a value |
+| `if x {`, `} else {`, `loop '0 {`, `on_exit 1 {`, `on_exit 2, _3: T {`, `}` | regions |
+| `break '0`, `break '0 unless x`, `continue '0`, `return x`, `exit 1`, `exit 2, x` | ways out |
+
+- **The owner's rule is that overflow is checked in dev builds, the interpreter and `rok test`, and wraps in release builds**
+  (2026-12-21). The MIR is the same for all of them: lowering emits the `checked_` forms, and the back end of a release build
+  makes `checked_` `add`, `sub`, `mul`, `div`, `rem`, `shl`, `shr` and `neg` as `wrapping_`. The wrapping forms are for a later
+  operator such as `+%`, and wrap in every build. Neither is undefined, ever.
+- **What stops in every build:** dividing by zero, `bounds`, and `checked_convert`.
+- Dividing by zero stops in both forms, because no bits would be right. The smallest number by -1 overflows, for `rem`
+  as for `div`. A shift by an amount outside `0..bits` overflows, and wraps to the remainder.
+- **A bounds check is an operation of its own,** and a place's index is taken as checked. Where the compiler proves an
+  index, it leaves the `bounds` out. A constant index past the end of a fixed array is refused: that proof is wrong.
+- Later, on `Op::Binary`, which has two bytes free: a flag that a float operation may be reordered. Fused multiply-add will be
+  an operation.
+
+### Types, layouts and targets
+
+Types are `src/check/types.rs`': scalars and vectors as kind, bits and lanes, and an address space on every reference,
+which a `ref` takes over from its place. A back end refuses the ones it can't emit yet. No size and no offset is in the MIR,
+so one body serves every target: `Layouts::new(body, target)` gives them, in the order the fields are written.
+
+**A body is complete.** `Body::structs` has the fields of every struct it uses, an inner struct before the one it is
+in, and `Body::callees` the signature of everything it calls. A back end reads nothing else, and its query
+depends on nothing else.
+
+**What is called, and a struct, is a definition with the types it is given** (`Instance`), so that two instances of one
+generic definition can be in one body. Nothing gives types yet, and `validate` refuses them. A callee is a `Called`, whose
+one case is a function by its instance; a function that is only known when the program runs will be another. The bytes
+have both already, a list of types for each instance and a tag for each callee, and the text form will write them as
+`f<i64>(…)` and `call %0(…)`. Ask for a struct by its type (`Body::struct_of`, `Body::fields`) and for a callee's
+definition by `Callee::def`, which may be `None`. **Still to come from the type checker:** `TypeKind::Struct` holds a
+definition alone, and has to name the instance before two of one struct can be told apart.
+
+Each table holds only what is used. The builder adds an entry when it is first asked for, so the same calls make the same
+bytes, and what it made comes back the same from the text form, but for marks on types, which the text doesn't show.
+Another order of the types, structs or callees, or a constant that is there twice, is another body that does the same. `validate`
+takes it: only the builder's order is always the same.
+
+### Exits, and functions that fail
+
+A function may have other ways to leave than returning, numbered from 1, and each may carry a value of one type:
+`fn each(…) exits (_, i64)` has two, and the first carries nothing. Where none does, `exits 2` says how many there are.
+`exit 1` leaves by the first, `exit 2, x` by the second with `x`.
+
+Each call of such a function is followed by one `on_exit` region for every exit, in order, and each of them
+leaves itself: by `break`, `continue`, `return`, or an `exit` of its own that passes it on. `on_exit 2, _3: i64 {` begins the
+local `_3`, which holds what the exit carried. It is like any other local, but has no `dead`, since its region is always
+left. The call's own result isn't there in these regions.
+
+This is a closure's `break` and `return` from the function around it. `tests/mir/exits.mir` has both. Where the closure is
+inlined, an exit is a jump, and what it carries is written to a local first. Nothing unwinds.
+
+**`fails E`** fits the same shape, later:
+
+- the function has exit 1, which carries an `E`, and failing is `exit 1, x`;
+- `f()?` is the call and `on_exit 1, _4: E { … exit 1, _4 }`, after whatever has to be dropped;
+- a call that is matched goes on in one place or another: both inside a `loop` that each leaves by `break`.
+
+## How a back end walks it
+
+Once, forward, with no pass before. `quick` needs a register for each value (by `InstId`), a home for each live local, a
+stack of open regions and a set of free registers:
+
+- **`live`:** a register that calls keep if `crosses_call`, else one they lose, else a slot in the frame. A local that
+  is `addressed` or no value gets a slot. A home stays the same until `dead`, so both ends of a branch and of a loop
+  agree about it without moves. Slots are a stack, because locals are.
+- **An operand** that is a value frees its register. A result takes a free one, after its operands gave theirs back.
+- **A place** is an address: base, offset, and an index shifted by the element's size, often one `ldr`.
+- **One operation ahead is worth a look.** If the next one is the only use, which the rule above makes easy to see: a
+  comparison and its `if` become `cmp` and `b.cond`, and a result that is `set` to a local is made in its register.
+- **`if`, `loop`:** a label for each, and a list of branches to patch at its end. A value that isn't used yet has to be in
+  the same place on every way out of the region: `quick` puts it in the frame before the region opens.
+- **A call:** values that are not used yet are stored before it, and loaded where they are used.
+- **A function with exits** returns which way it left in a register of its own, 0 for returning. What an exit carries goes
+  where a result of its type goes, and the caller's room for a result in memory has to be large enough for each of them. A
+  plain exit costs the number and one comparison after the call.
+- **A check that fails** branches to a block after the function. Its message is `Why::message`, the interpreter's.
+
+Which registers `quick` uses for what, and how it calls: [codegen.md](codegen.md).
+
+What one operation at a time doesn't show:
+
+- **The prologue.** Which kept registers and how large a frame are known only at the end: patch it, or write it last.
+- **`bounds` of a local** needs a register of its own. It can share the local's only if nothing writes to
+  the local before the value is used, which takes looking ahead.
+- **`crosses_call` counts the MIR's calls.** One that the back end adds itself, such as a `memcpy` for `copy`, `fill` or `make`,
+  isn't in it: it has to keep the registers that a call may lose, or not be a call.
+- **A narrow signed index** is widened by its sign before the comparison, as the table above says.
+
+`bench/mir.rs` makes such a walk, without the machine code. Cranelift makes a variable of each local, and MSL or WGSL
+writes regions and locals as they are.
+
+## Building it
+
+`Builder` makes a body in one pass, for lowering, borrow checking and the text form's parser. Constants are given by value.
+Code that is never reached is left out: after a `break` or a `return`, the builder ignores what it is asked for
+until the region ends. `finish` checks the body in a debug build. Ask for a type (`Builder::ty`) just before the
+operation that needs it: a type that nothing uses is an error.
+
+`validate` refuses whatever breaks a rule on this page: types, nesting, values used twice, never, too early or in
+another region, storage, what is read and may hold nothing, tables with anything too many. It is one pass forward,
+loops included, and panics on nothing. Regions may nest as deep as an `else if` chain is long. What it remembers for
+each open region is a few bits for each local that is live there, and it refuses a body when that comes to more than
+32 MB in all: about 6,000 loops in each other with 6,000 live locals around them. It also stops once it has written 4
+GB of such bits, as for 50,000 `if`s in a row with 100,000 live locals. Such a body isn't known to be wrong, and
+`Invalid::is_limit` says so. A release build of the compiler doesn't check what it builds, so it compiles one, but
+`decode` never takes it, so it is made anew each time. In a debug build `Builder::try_finish` gives the error, and
+`finish` panics with it. `validate_calls` compares what a body says of its callees with them. The validator can't tell
+that an index was checked, or that a reference outlives what it refers to: the interpreter can.
+
+## The text form
+
+`print` writes it and `parse` reads it, so that a back end can be tested without a front end. `tests/mir/` has hello
+world, `fib`, `sieve`, structs by value, and exits. A text holds structs, functions, and functions that are only
+declared (`fn f(i64) -> i64;`), in any order.
+
+- A function's exits are how many there are (`exits 2`), or what each carries (`exits (_, i64)`), `_` for nothing.
+- Locals are numbered in the order they begin. Values and loops may have any name.
+- `@12` at the end of a line is its node. Without one it is node 0.
+- `//` starts a comment.
+- What `parse` returns was validated, and an error names its line.
+
+## The interpreter
+
+`run(code, target, limits, def, args)` runs a function on arguments given as the bytes they have on the target, and returns
+the result's bytes, what was printed and the number of steps. A back end is right if it does the same.
+
+- **Values are bytes in the target's layout.** What is between fields is zero, in an argument too, whatever was given there;
+  one with a `bool` that is neither 0 nor 1 is refused. A pointer is a buffer and an offset, so
+  nothing depends on an address, and one can't come from outside or be returned to it.
+- **It always ends.** A step is a bounded amount of work, so big copies cost several. Memory is counted by the room
+  that is held and not by what is in use: buffers, frames, output, and what is worked out about each function. While
+  something grows, its old and its new room both count, and the program stops when it can't grow by an eighth. Only 32
+  KB of freed buffers, kept for the next ones, come on top. A deep recursion reaches the memory limit and not the end
+  of the compiler's stack.
+- **It says why it stopped:** the program stopped itself, for a reason (`Why`) and at a node of a definition; a limit was
+  reached; or the MIR did something that no MIR may do, such as an index that nobody checked, which is a bug in the compiler.
+  It finds a reference to a local that is `dead`, but not one to a local that was moved: that reads the old value.
+- **What an exit of the first function carried** is in `Run::carried`.
+
+## Bytes and names
+
+`encode` and `decode` are what `Persist` needs (docs/query.md), and `src/query/mir.rs` ties them to a database. A
+definition is written by its key. Equal bodies have equal bytes, and `decode` accepts no other bytes for them; what it
+returns was validated. The hash is of those bytes. Two bodies that do the same may differ in the order of their tables, as said above.
+
+**Reading a body back costs more than building it** (bench/README.md). So the query for MIR should have a `Codec` only
+if type checking, borrow checking and lowering together turn out to cost more than that; codegen's artifact is
+what is worth storing.
+
+## What lowering and borrow checking need
+
+- **Signatures of what a body uses,** as `Defs`: a callee's parameters and result, and the fields of a struct and of every
+  struct inside it. All of them are `Sig`s. Reading them is what makes the MIR change when a layout does.
+- **Order.** Expressions are stored after the ones they are made of, but a block's code has to be made from the outside
+  in, since regions open before what is in them. So lowering recurses from `Body::root`, as deep as the parser allows.
+- **An operand that is a local is read when its operation runs.** If something in between may write to it, as in
+  `x + { x = 5; x }`, its value is loaded first (`%0 = load _0`).
+- **What is used twice** goes to a local: the index and the reference in `a[f()] += 1`.
+- **Every way out repeats the drops** of what is live there, so code grows with droppable locals times ways out, of which each
+  `?` is one. Measure it once drops exist. A local that is moved on one way only needs a `bool` local that says whether it
+  still has to be dropped.
+- **A value never owns anything,** because a way out leaves behind the values that are not used yet, and nothing drops them.
+  That is so today, since only scalars, references and strings are values. What owns memory, such as a `Box`, has to stay in a local.
+- **`&&` and `||`** are an `if` that writes to a `bool` local.
+- **Whether a type is copied or moved** decides between `_0` and `move _0`. The typed body doesn't say it yet.
+- **Borrow checking** can walk the finished MIR as the validator does. A reference in a value lives until its
+  use, one in a local until `dead`. The validator already refuses what is read after it was moved. Where a call returns a
+  reference, `Callee` doesn't say which argument it came from: that has to be added, or read from the signature.
+
+## Not yet
+
+- Drops, moves out of a field, and functions as values. A drop will be an operation before `dead` and before each way out.
+- Floats, comparisons of vectors, and access to one lane.
+- Code from another definition, when callees are inlined or fused: a node will need to say whose it is, best in a table beside
+  the operations, so that `Inst` doesn't grow.
+- A type parameter as a type, and indirect calls, for generics by tables of functions.
+- Skipping an access out of bounds, for GPU kernels: the place has to say that its index may be out of bounds, because the
+  link to its `bounds` is lost once the index is in a local, as in `a[i] += 1`. One body still serves every target.
+- Marks (`secret`) on what `eq`, `bounds` and `len` give: their types are fixed, so a mark on an operand is lost there.
+- Arguments that hold references, for plugins that are given syntax trees.

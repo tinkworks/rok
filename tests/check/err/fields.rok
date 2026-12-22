@@ -1,0 +1,30 @@
+struct Point {
+//     ----- defined here
+    height: i64,
+//  ------ the field is defined here
+    width: i64,
+}
+
+fn f(p: &Point, n: i64, xs: &[i64]) -> Point {
+    p.heigght;
+//    ^^^^^^^ R0105 `Point` has no field `heigght`: did you mean `height`?
+    p.z;
+//    ^ R0105 `Point` has no field `z`
+    n.x;
+//    ^ R0105 `i64` has no field `x`
+    xs.len;
+//     ^^^ R0105 `[i64]` has no field `len`
+    1.max;
+//    ^^^ R0105 an integer has no field `max`
+    let a = Point { height: 1 };
+//          ^^^^^ R0215 `Point` needs the field `width`
+    let b = Point { height: 1, widthh: 2 };
+//                             ^^^^^^ R0105 `Point` has no field `widthh`: did you mean `width`?
+    let c = Point {};
+//          ^^^^^ R0215 `Point` needs the fields `height`, `width`
+    let d = Point { height: true, width: 1 };
+//                          ^^^^ R0201 expected `i64`, found `bool`
+    let height = true;
+    Point { height, width: 1 }
+//          ^^^^^^ R0201 expected `i64`, found `bool`
+}
