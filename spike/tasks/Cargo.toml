@@ -1,0 +1,31 @@
+# A prototype of rok's task runtime, to measure it against tokio before the back end fixes a calling
+# convention (#57, ../../docs/tasks.md). A workspace of its own: rok's crate and CI don't build it.
+[workspace]
+
+[package]
+name = "rok-task-spike"
+description = "Prototype of rok's lightweight tasks, measured against tokio. Not part of rok."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "FSL-1.1-ALv2"
+publish = false
+
+[dependencies]
+libc = { version = "0.2", default-features = false }
+# What the prototype is compared with.
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"
+# A panic in a task ends the program, as in rok.
+panic = "abort"
