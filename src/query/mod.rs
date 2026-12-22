@@ -896,7 +896,7 @@ fn {b}() -> i64 {{ 1 }}
         for text in [
             "fn f() { /* @ */ }\nfn g() { f(); }\n",
             "fn f(/* @ */) { }\nfn g() { f(); }\n",
-            "fn f(a: i64, /* @ */) { }\nfn g() { f(1); }\n",
+            "fn f(_a: i64, /* @ */) { }\nfn g() { f(1); }\n",
             "struct S { x: i64 // @\n}\nfn g(s: S) -> i64 { s.x }\n",
             // With an error that is the definition's too.
             "fn f() { /* @ */ let x = ; }\nfn g() { f(); }\n",
