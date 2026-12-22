@@ -134,6 +134,18 @@ fn expression(rng: &mut Rng) -> (String, Tree, NodeId) {
 
 const HOLES: [&str; 3] = ["hole_0", "hole_1", "hole_2"];
 
+/// The same program with `t_` before every name.
+fn prefixed(t: &Tree, text: &str) -> String {
+    let mut out = String::new();
+    for i in 0..t.tokens().len() {
+        let gap = t.tokens().trivia_before(i);
+        out.push_str(&text[gap.start as usize..gap.end as usize]);
+        out.push_str(if t.tokens().kind(i) == Kind::Ident { "t_" } else { "" });
+        out.push_str(t.token_text(text, i));
+    }
+    out
+}
+
 /// Any expression in any hole of any template, called anywhere: the tree is the one that putting trees into
 /// trees gives, and it formats. The engine itself checks that its text reads back as its tree.
 #[test]
@@ -141,7 +153,12 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
     let mut rng = Rng(30);
     let (mut done, mut tight) = (0, 0);
     for _ in 0..6000 {
-        let (template_text, template_tree, top) = expression(&mut rng);
+        let (mut template_text, mut template_tree, top) = expression(&mut rng);
+        if rng.chance(70) {
+            // Names of its own, which nothing in the program hides.
+            template_text = prefixed(&template_tree, &template_text);
+            template_tree = tree(&template_text);
+        }
         let holes_at = choose(&mut rng, &template_tree, top, HOLES.len());
         let used: Vec<Hole> = HOLES[..holes_at.len()].iter().map(|h| hole(h, HoleKind::Expr)).collect();
         let args: Vec<(String, Tree, NodeId)> = holes_at.iter().map(|_| expression(&mut rng)).collect();
@@ -174,6 +191,8 @@ fn an_expansion_is_the_tree_that_substitution_gives() {
         }
         let e = match all.expand(&called_tree, &called, &called_tree.items(), None) {
             Ok(e) => e.expect("a call"),
+            // The template and the program are cut anywhere, so also between a loop and its `break`.
+            Err(e) if e.message.contains("can't leave each other's loops") || e.message.contains("hides it") => continue,
             Err(e) => panic!("{e}\n{called}\n{template}"),
         };
         assert_eq!(e.errors, []);
@@ -468,7 +487,7 @@ impl Meaning<'_> {
 fn names_mean_what_they_meant_where_they_were_written() {
     let holes = [hole("hole_0", HoleKind::Name), hole("hole_1", HoleKind::Expr), hole("hole_2", HoleKind::Stmt)];
     let mut rng = Rng(32);
-    let mut renamed = 0;
+    let (mut renamed, mut refused) = (0, 0);
     for _ in 0..5000 {
         let mut write = |holes: &[&str], calls: &[&str]| {
             let mut g = Names { rng: Rng(rng.next()), out: String::new() };
@@ -478,7 +497,9 @@ fn names_mean_what_they_meant_where_they_were_written() {
         // The first macro calls the second.
         let templates = [write(&["hole_0", "hole_1"], &["m1"]), write(&["hole_0", "hole_1"], &[]), write(&["hole_0", "hole_1"], &[])];
         let body = write(&[], &["m0", "m2"]);
-        let program = format!("fn f(@a: i64) {{ {body} }}");
+        // A parameter called `a` often hides what a template means, so half of the programs have none.
+        let param = rng.pick(&["@a", "p"]);
+        let program = format!("fn f({param}: i64) {{ {body} }}");
         let run = |prefixes: [&str; 4]| {
             let mut all = Macros::default();
             for (i, template) in templates.iter().enumerate() {
@@ -489,21 +510,35 @@ fn names_mean_what_they_meant_where_they_were_written() {
                 all.add(Macro::new(&name, Makes::Stmts, &[rule]).unwrap()).unwrap();
             }
             let text = program.replace('@', prefixes[0]);
-            match all.expand(&tree(&text), &text, &tree(&text).items(), None).unwrap() {
-                Some(e) => {
-                    assert_eq!(e.errors, [], "{text}\n{templates:#?}");
-                    e.text
+            match all.expand(&tree(&text), &text, &tree(&text).items(), None) {
+                Err(e) => {
+                    assert!(e.message.contains("whose parameter `a` hides it"), "{e}");
+                    None
                 }
-                None => text,
+                Ok(Some(e)) => {
+                    assert_eq!(e.errors, [], "{text}\n{templates:#?}");
+                    Some(e.text)
+                }
+                Ok(None) => Some(text),
             }
         };
         let clashing = run([""; 4]);
-        let apart = run(["x_", "m0_", "m1_", "m2_"]);
+        let apart = run(["x_", "m0_", "m1_", "m2_"]).expect("nothing hides another's name");
+        // `a` is the parameter, and stays. If a template means another `a`, outside, there is no way to write it.
+        let means_outer = Meaning::of(&apart).split([' ', '(', ')']).any(|w| w == "a");
+        let Some(clashing) = clashing else {
+            assert!(means_outer, "{apart}");
+            refused += 1;
+            continue;
+        };
+        assert!(param == "p" || !means_outer, "{clashing}");
+        let kept = format!("f ( {} : i64 )", param.replace('@', ""));
+        assert!(clashing.contains(&kept) || clashing == program.replace('@', ""), "{clashing}");
         assert!(!["_1", "_2"].iter().any(|n| apart.contains(&format!("a{n}"))), "{apart}");
         assert_eq!(Meaning::of(&clashing), Meaning::of(&apart), "{program}\n{templates:#?}\n{clashing}\n{apart}");
         renamed += usize::from(clashing.contains("_1"));
     }
-    assert!(renamed > 1000, "{renamed} programs with a clash");
+    assert!(renamed > 1000 && refused > 1000, "{renamed} programs with a clash, {refused} refused");
 }
 
 // Matching.

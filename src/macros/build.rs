@@ -1,8 +1,8 @@
 //! A template filled in. The result says which pieces of the call go where and not where the call is, so it is
 //! the same for every call of the same text, and can be kept.
 
-use super::define::{Makes, Rule, Side};
-use super::flat::{Elem, Mark, Node, Origin, Syntax, Token, has_commas, index};
+use super::define::{HoleKind, Makes, Rule, Side};
+use super::flat::{Elem, Mark, Node, Origin, Syntax, Token, has_commas, index, is_stmt};
 use super::matching::Bound;
 use crate::syntax::{Kind, Span};
 
@@ -111,10 +111,16 @@ impl Builder<'_> {
         self.check()?;
         let side = self.template;
         let plan = side.plan(node);
-        if let Some((hole, _)) = plan.hole {
+        if let Some((hole, takes)) = plan.hole {
             if let Some(Elem::Node(c)) = self.held(hole) {
                 let (token, node) = self.base;
+                let (start, first) = (index(self.out.tokens.len()), index(self.out.nodes.len()));
                 self.copy(self.call, c, |t, _| from_call(t.saturating_sub(token)), |i, _| from_call(i.saturating_sub(node)));
+                // An `if` that ended its block, and so was the block's value to the parser, is a statement here.
+                if takes == HoleKind::Stmt && !is_stmt(self.call.node(c).kind) {
+                    let origin = from_call(c.saturating_sub(node));
+                    self.out.nodes.push(Node { kind: Kind::ExprStmt, origin, start, end: index(self.out.tokens.len()), first });
+                }
             }
             return self.check();
         }
@@ -187,9 +193,5 @@ impl Recipe {
             }
         }
         out
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.syntax.tokens.len()
     }
 }

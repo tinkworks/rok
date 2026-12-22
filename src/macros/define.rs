@@ -1,5 +1,5 @@
 //! A macro from two pieces of ordinary rok, a pattern and a template, in which some names are declared to be
-//! holes. It stands in for the grammar of docs/macros.md, which isn't decided. Everything that can be wrong
+//! holes. It stands in for the grammar of docs/macros.md, which isn't built yet. Everything that can be wrong
 //! with a macro by itself is found here, once, so that a call can only fail to fit.
 
 use std::collections::HashMap;

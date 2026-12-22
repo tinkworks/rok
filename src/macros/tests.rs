@@ -164,17 +164,68 @@ fn f(mut tmp: i64, mut other: i64) {
     assert!(twice.contains("let tmp_2 = a;") && twice.contains("let tmp_3 = a;"), "{twice}");
 }
 
+fn log_macro() -> Macro {
+    one("log", Makes::Expr, &[expr("x")], "log(x)", "print_i64(x)")
+}
+
 #[test]
 fn a_function_the_template_calls_is_not_the_callers_variable() {
-    let m = macros(vec![one("log", Makes::Expr, &[expr("x")], "log(x)", "print_i64(x)")]);
-    let text = "fn f(print_i64: i64) -> P { log(print_i64); P { print_i64 } }";
+    let text = "fn f() -> P { let print_i64 = 1; log(print_i64); P { print_i64 } }";
     let expected = "\
-fn f(print_i64_1: i64) -> P {
+fn f() -> P {
+    let print_i64_1 = 1;
     print_i64(print_i64_1);
     P { print_i64: print_i64_1 }
 }
 ";
-    assert_eq!(shown(&m, text), expected);
+    assert_eq!(shown(&macros(vec![log_macro()]), text), expected);
+}
+
+/// The error for a whole text, and what it is at in the text of whoever wrote that.
+fn refused(m: &Macros, text: &str) -> Error {
+    let t = tree(text);
+    m.expand(&t, text, &t.items(), None).unwrap_err()
+}
+
+#[test]
+fn a_parameter_keeps_its_name() {
+    // A call may name it: `f(print_i64: 1)`.
+    let m = macros(vec![log_macro(), swap_macro(), one("let_a", Makes::Stmts, &[], "let_a()", "let a = 1; g(a);")]);
+    let e = refused(&m, "fn f(print_i64: i64) { log(1); }");
+    let why = "`print_i64` here is something outside the function, whose parameter `print_i64` hides it: rename the parameter";
+    assert_eq!((e.message.as_str(), &e.at.file), (why, &File::Template { name: "log".into(), rule: 0 }));
+    assert_eq!((e.at.span, e.trace.len()), (Span { start: 0, end: 9 }, 1));
+    // The template's own variable gives way, and so does one of the program that isn't the parameter's.
+    assert_eq!(shown(&m, "fn f(a: i64) { let_a(); }"), "fn f(a: i64) {\n    let a_1 = 1;\n    g(a_1);\n}\n");
+    // A template's function has parameters too.
+    let holes = [hole("name", HoleKind::Name), hole("p", HoleKind::Name), expr("e")];
+    let m = macros(vec![one("make", Makes::Items, &holes, "fn name(p: i64) { e; }", "fn name(p: i64, a: i64) { g(e); }")]);
+    let run = |text: &str| m.expand_items("make", &tree(text), text, &tree(text).items(), None);
+    assert_eq!(run("fn f(b: i64) { let a = 1; }").unwrap_err().message, "`make` expects an expression with `;` here, not a `let`");
+    assert!(run("fn f(b: i64) { b; }").unwrap().text.contains("a : i64"));
+    assert_eq!(run("fn f(b: i64) { a(b); }").unwrap_err().message, why.replace("print_i64", "a"));
+    assert_eq!(run("fn f(a: i64) { a; }").unwrap_err().message, "this makes two parameters named `a`");
+}
+
+#[test]
+fn an_ignored_value_stays_ignored() {
+    let m = macros(vec![one("ignore", Makes::Stmts, &[expr("e")], "ignore(e)", "let _ = e;")]);
+    assert_eq!(shown(&m, "fn f() { let _ = g(); ignore(h()); }"), "fn f() {\n    let _ = g();\n    let _ = h();\n}\n");
+}
+
+#[test]
+fn a_break_leaves_a_loop_of_who_wrote_it() {
+    let m = macros(vec![
+        one("repeat", Makes::Stmts, &[hole("s", HoleKind::Stmt)], "repeat({ /*each*/ s; })", "loop { /*each*/ s; }"),
+        one("stop", Makes::Stmts, &[], "stop()", "break;"),
+        one("once", Makes::Stmts, &[expr("e")], "once(e)", "loop { e; break; }"),
+    ]);
+    let ending = "is in a loop that someone else wrote: a macro's template and its call can't leave each other's loops";
+    assert_eq!(refused(&m, "fn f() { repeat({ if a { break; } }); }").message, format!("this `break` {ending}"));
+    assert_eq!(refused(&m, "fn f() { repeat({ continue; }); }").message, format!("this `continue` {ending}"));
+    assert_eq!(refused(&m, "fn f() { while a { stop(); } }").message, format!("this `break` {ending}"));
+    let own = shown(&m, "fn f() { repeat({ while a { break; } }); once(g()); }");
+    assert_eq!(own.matches("break;").count(), 2);
 }
 
 #[test]
@@ -256,19 +307,24 @@ fn derive_errors_name_the_field() {
     assert_eq!(&text[e.at.span.start as usize..e.at.span.end as usize], "[i64]");
 }
 
+fn too_big(limit: usize, unit: &str) -> String {
+    format!("with this, the macros in one definition expand to more than {limit} {unit}")
+}
+
 #[test]
 fn an_endless_macro_is_an_error() {
     let m = macros(vec![
         one("again", Makes::Expr, &[expr("e")], "again(e)", "again(e + 1)"),
+        one("ping", Makes::Expr, &[], "ping()", "pong()"),
+        one("pong", Makes::Expr, &[], "pong()", "ping()"),
         one("grow", Makes::Expr, &[expr("e")], "grow(e)", "f(grow(e), grow(e))"),
-        one("ping", Makes::Stmts, &[], "ping()", "pong();"),
-        one("pong", Makes::Stmts, &[], "pong()", "ping(); ping();"),
     ]);
-    for call in ["again(0)", "grow(0)", "ping()"] {
+    let deep = |name: &str| format!("`{name}` still expands to more calls after 128 expansions");
+    for (call, message) in [("again(0)", deep("again")), ("ping()", deep("ping")), ("grow(0)", too_big(MAX_WORK, "tokens"))] {
         let e = expand(&m, &format!("fn f() {{ {call}; }}"));
+        assert_eq!(e.errors.len(), 1);
         let error = &e.errors[0];
-        let deep = error.message.contains("still expands to more calls after 128 expansions");
-        assert!(deep || error.message == format!("this expands to more than {MAX_WORK} tokens"), "{error}");
+        assert_eq!(error.message, message);
         // The last step is the call in the program.
         let Some(Step { call: Place { file: File::Source, span }, .. }) = error.trace.last() else { panic!("{error:?}") };
         assert_eq!((span.start as usize, span.end as usize), (9, 9 + call.len()));
@@ -276,12 +332,61 @@ fn an_endless_macro_is_an_error() {
 }
 
 #[test]
+fn templates_may_call_each_other_128_deep() {
+    let names: Vec<String> = (0..=129).map(|i| format!("m{i}")).collect();
+    let chain = names.windows(2).map(|w| one(&w[0], Makes::Expr, &[], &format!("{}()", w[0]), &format!("{}()", w[1])));
+    let m = macros(chain.collect());
+    assert_eq!(shown(&m, "fn f() { m1(); }"), "fn f() {\n    m129();\n}\n");
+    assert_eq!(expand(&m, "fn f() { m0(); }").errors[0].message, "`m128` still expands to more calls after 128 expansions");
+}
+
+/// A call that is `2^n` calls of `g`, none of which a template wrote.
+fn twice(n: usize, inner: &str) -> String {
+    format!("{}{inner}{};", "twice(".repeat(n), ")".repeat(n))
+}
+
+fn twice_macro() -> Macros {
+    macros(vec![one("twice", Makes::Expr, &[expr("e")], "twice(e)", "g(e, e)")])
+}
+
+#[test]
 fn a_result_that_doubles_is_stopped_by_its_size() {
-    // Each call doubles its argument, and none is written by a template.
-    let m = macros(vec![one("twice", Makes::Expr, &[expr("e")], "twice(e)", "g(e, e)")]);
-    let nested = |n: usize| format!("fn f() {{ {}0{}; }}", "twice(".repeat(n), ")".repeat(n));
-    assert_eq!(expand(&m, &nested(10)).errors, []);
-    assert_eq!(expand(&m, &nested(60)).errors[0].message, format!("this expands to more than {MAX_WORK} tokens"));
+    let m = twice_macro();
+    assert_eq!(expand(&m, &format!("fn f() {{ {} }}", twice(10, "0"))).errors, []);
+    assert_eq!(expand(&m, &format!("fn f() {{ {} }}", twice(60, "0"))).errors[0].message, too_big(MAX_WORK, "tokens"));
+}
+
+#[test]
+fn the_limit_is_for_a_definition_and_not_for_a_call() {
+    let m = twice_macro();
+    let call = twice(12, "0");
+    let one = format!("fn f() {{ {call} }}\n");
+    assert_eq!(expand(&m, &one).errors, []);
+    // One error, where the limit was reached, and the calls after it are left.
+    let e = expand(&m, &format!("fn f() {{ {} }}", call.repeat(60)));
+    assert_eq!(e.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>(), [too_big(MAX_WORK, "tokens")]);
+    assert!(e.text.contains("twice") && e.text.contains("g ("));
+    assert!(e.tree.tokens().len() < MAX_WORK);
+    // Each definition has its own.
+    assert_eq!(expand(&m, &one.repeat(60)).errors, []);
+}
+
+#[test]
+fn the_limit_counts_bytes_too() {
+    let e = expand(&twice_macro(), &format!("fn f() {{ {} }}", twice(14, &format!("\"{}\"", "x".repeat(16_000)))));
+    assert_eq!(e.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>(), [too_big(MAX_BYTES, "bytes")]);
+    assert!(e.text.len() < 20_000);
+}
+
+/// Every use of a name is another expansion's. A list of them, searched for each, took a minute here.
+#[test]
+fn a_name_that_many_expansions_wrote_is_found_at_once() {
+    let holes = [expr("e")];
+    let m = macros(vec![one("t", Makes::Expr, &holes, "t(e)", "{ let x = e; x }")]);
+    let text = format!("fn f(x: i64) {{ {} }}", "t(x);".repeat(60_000));
+    let e = expand(&m, &text);
+    assert_eq!(e.errors, []);
+    assert!(e.text.contains("let x_60000 = x ;"), "{}", &e.text[e.text.len() - 80..]);
 }
 
 #[test]
@@ -451,4 +556,47 @@ fn a_statement_that_becomes_the_last_is_not_a_value() {
         text,
         "fn f() {\n    loop {\n        g();\n        if a {\n            1\n        } else {\n            2\n        };\n    };\n}\n"
     );
+}
+
+#[test]
+fn a_statement_from_the_end_of_a_block_is_not_a_value_either() {
+    let m = macros(vec![
+        one("once", Makes::Stmts, &[hole("s", HoleKind::Stmt)], "once({ /*each*/ s; })", "/*each*/ s;"),
+        one("forever", Makes::Stmts, &[hole("s", HoleKind::Stmt)], "forever({ /*each*/ s; })", "loop { /*each*/ s; }"),
+    ]);
+    let flat = |text: &str| shown(&m, text).split_whitespace().collect::<Vec<_>>().join(" ");
+    for (piece, end) in
+        [("if a { 1 } else { 2 }", ";"), ("{ 7 }", ";"), ("loop { break 3 }", ";"), ("if a { g(); }", ""), ("while a { g(); }", "")]
+    {
+        assert_eq!(flat(&format!("fn f() -> i64 {{ once({{ {piece} }}); }}")), format!("fn f() -> i64 {{ {piece}{end} }}"));
+        assert_eq!(
+            flat(&format!("fn f() -> i64 {{ forever({{ {piece} }}); 1 }}")),
+            format!("fn f() -> i64 {{ loop {{ {piece}{end} }} 1 }}")
+        );
+    }
+}
+
+#[test]
+fn a_stray_token_after_an_item_is_not_its_error() {
+    let m = macros(vec![assert_macro()]);
+    let run = |text: &str| {
+        let t = parse(text).unwrap();
+        m.expand(&t, text, &t.items()[..1], None).map(|e| e.is_some()).map_err(|e| e.message)
+    };
+    assert_eq!(run("fn f() { assert(a); }\n) fn h() {}"), Ok(true));
+    assert_eq!(run("fn f() { assert(a); if a { }\nfn h() {}"), Err("expected `}`".to_string()));
+    assert_eq!(run("fn f() { assert(a);"), Err("expected `}`".to_string()));
+    assert!(run("struct S { a: i64\nfn h() {}").is_err());
+}
+
+#[test]
+fn a_comma_has_its_own_place() {
+    let m = macros(vec![assert_macro()]);
+    let long = "a_long_name_for_an_argument";
+    let text = format!("fn f() {{ assert(g({long}, {long}, {long}, {long})); g(a, b,); }}");
+    let e = expand(&m, &text).formatted().unwrap();
+    let commas = (0..e.tree.tokens().len()).filter(|&t| e.tree.tokens().kind(t) == Kind::Comma);
+    let places: Vec<&str> = commas.map(|t| e.token_place(t).span).map(|s| &text[s.start as usize..s.end as usize]).collect();
+    // `rok fmt` broke the first list and put a comma at its end, and took the last one out of the second.
+    assert_eq!(places, [",", ",", ",", long, ","], "{}", e.text);
 }

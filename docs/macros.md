@@ -1,28 +1,39 @@
 # rok: macros
 
-Goal 14 of [design.md](design.md): hygienic pattern macros that match and produce typed syntax trees, pure,
-cached, formatted, and shown by `rok expand` (#30). This page has the ways a macro could be written, which are
-**the owner's to choose**, the decisions other parts of the compiler wait for, and the engine that exists.
+Goal 14 of [design.md](design.md): hygienic pattern macros that match and produce typed syntax trees, pure, cached,
+formatted, and shown by `rok expand` (#30). This page is the design of the form the owner chose on 2026-12-21, what
+is still open in it, and the engine that exists.
 
 What exists is the engine, `src/macros/`: it matches, expands, keeps names apart and says where everything came
 from. The language has no macros yet: no grammar, no `rok expand`, no query. Only the tests and a benchmark use it.
 
-## How a macro could look
+## The form
 
-Three macros in each form: an assert, equality derived for a struct, and a builder. `Eq`, `impl` and closures aren't
-in rok yet, and stand here for what they will be.
-
-### A. Rules written as code (recommended)
-
-A macro has a signature like a function's, with the kind of syntax each hole takes. The body is rok with `$` before
-each hole. `$( … )*` repeats. A call has a `!`, a derive is an attribute.
+A macro looks like a function over pieces of code. Its signature says what kind of syntax each piece is and what the
+macro makes. A call has a `!`.
 
 ```text
 macro assert(cond: expr) -> stmts {
-    if !$cond { panic(source($cond)); }
+    if !$cond { stop(); }
 }
 
-macro derive Eq(struct $T { $($field: $F),* }) -> items {
+assert!(total == 10);
+```
+
+**Why this one.** A reader sees at the call that it is a macro and at the signature what goes in and comes out, as
+goal 13 asks of every signature. The parser finds calls without knowing any macro, and expanding one needs no
+interpreter. The two others were a function from syntax to syntax that takes its argument apart with `when`, whose
+signature says nothing, and plain compile-time functions called without a mark. Both run code to expand (#16, #31).
+
+- **Kinds of pieces:** `expr`, `type`, `name`, `stmt` and `item`.
+- **What it makes:** `expr` goes wherever a call can be, `stmts` in place of a statement that is only the call, and
+  `items` between items.
+
+The rest of the notation is **open**. This is the proposal, with a derive and a builder; `impl` and traits aren't in
+rok yet:
+
+```text
+macro Eq(struct $T { $($field: $F),* }) -> items {
     impl Eq for $T {
         fn eq(a: &$T, b: &$T) -> bool {
             $( if a.$field != b.$field { return false; } )*
@@ -35,85 +46,38 @@ macro build(T: name, { $($field:name = $value:expr;)* }) -> expr {
     $T { $($field: $value),* }
 }
 
-assert!(x > 1);
-
 #[derive(Eq)]
 struct Point { x: i64, y: i64 }
 
 let p = build!(Point, { x = 1; y = 2; });
 ```
 
-- **For:** reads at once to a Rust programmer (later goal 4). The kinds are in the signature, as rok asks of every
-  signature (goal 13). One look at a call says that it is a macro.
-- **Against:** `$` and `$( … )*` are a second notation inside rok. A macro with several forms needs several
-  signatures of the same name.
+- **`$` before a piece in the body.** Without it, whether `cond` is a piece or a variable depends on the signature.
+- **`$( … )*` for a list,** with its separator before the `*`, as in Rust.
+- **A pattern as a parameter,** where a piece has a shape: a struct, or a block of assignments.
+- **`#[derive(…)]`,** or another way to give an item to a macro.
+- **Several forms of one macro,** such as an `assert` with a message: several macros of the same name, tried in order.
 
-### B. `match` over syntax
-
-A macro is a function from syntax to syntax. Patterns and results are quoted.
-
-```text
-macro assert(call: syntax) -> syntax {
-    match call {
-        '(($cond:expr)) => '{ if !$cond { panic(source($cond)); } },
-        '(($cond:expr, $why:expr)) => '{ if !$cond { panic($why); } },
-    }
-}
-
-macro Eq(item: syntax) -> syntax {
-    match item {
-        '{ struct $T:name { $($field:name: $F:type),* } } => '{ impl Eq for $T { … } },
-    }
-}
-```
-
-- **For:** several forms are the arms of one `match`, and ordinary code can stand between the pattern and the result,
-  which makes it one feature with compile-time functions (#31).
-- **Against:** the signature says nothing: `syntax -> syntax`. What a macro takes and makes is known only from its
-  body. Expanding one needs the interpreter (#16), so macros would wait for it and cost more. Quotes are new too.
-
-### C. Ordinary functions with a kind of parameter
-
-No new form at all: a compile-time function whose parameters are syntax, called without a mark.
-
-```text
-const fn assert(cond: Expr) -> Stmts {
-    quote { if !cond { panic(source(cond)); } }
-}
-
-const fn derive_eq(T: Struct) -> Items {
-    quote { fn eq(a: &T, b: &T) -> bool { each f in T.fields { if a.f != b.f { return false; } } true } }
-}
-
-assert(x > 1);
-derive_eq(Point);
-```
-
-- **For:** the smallest language, close to Zig's. No `$`.
-- **Against:** a call doesn't show that it is a macro, so a reader, an LLM and the parser can't tell that `x > 1`
-  may not run, or run twice. In `quote`, `cond` is a hole because of a declaration far away. Finding the calls needs
-  name resolution, which is what the next section wants to avoid.
-
-**Recommendation: A**, with B's several arms if they turn out to be needed: `macro assert { (cond: expr) -> stmts { … }
-(cond: expr, why: expr) -> stmts { … } }`. The engine takes any number of rules, and nothing in it depends on the
-choice. Computing in a macro is then #31's: a compile-time function called from the template.
+The engine has what all of these need: pieces with kinds, lists in lists, and several rules for a name. Code that runs
+inside a macro is not in it, and comes with compile-time functions (#31).
 
 ## What others get wrong
 
 | | For tools | For compile time |
 |---|---|---|
-| Rust `macro_rules!` [M1] | A call's content is loose tokens, which needn't be Rust: an editor can't format it, and guesses at completion inside it. A fragment passed on to a second macro is opaque there: `$l:expr` no longer matches `3`. Only locals and labels are hygienic; a function is looked up at the call. A macro defines any name, so name resolution has to expand first, to a fixed point. | Tokens are parsed again in each expansion. Parsing without lookahead makes tricks such as eating one token per recursion common, which are quadratic. Procedural macros are programs built first and run again on every build [R4]. |
-| Swift [M2, M3] | The best of the four: arguments are type checked before expansion, and an attached macro declares the names it makes. But it may declare `arbitrary`, and then lookup in that scope has to expand it. Names made by a macro aren't hygienic: `makeUniqueName` has to be called by hand. | A macro is a separate program linked to the parser library, swift-syntax. One user reports 20 s more for a debug build and over 4 minutes for a release build (**claim**, [M4]). |
+| Rust `macro_rules!` [M1] | A call's content is loose tokens, which needn't be Rust: an editor can't format it, and guesses at completion inside it. An expression passed on to a second macro is opaque there: `$l:expr` no longer matches `3`. (`ident`, `lifetime` and `tt` still match.) Only locals and labels are hygienic; a function is looked up at the call. A macro defines any name, so name resolution has to expand first, to a fixed point. | Tokens are parsed again in each expansion. Parsing without lookahead makes tricks such as eating one token per recursion common, which are quadratic. Procedural macros are programs built first and run again on every build [R4]. |
+| Swift [M2, M3] | The best of the four: arguments are type checked before expansion, and an attached macro declares the names it makes. But it may declare `arbitrary`, and then lookup in that scope has to expand it. Names made by a macro aren't hygienic: `makeUniqueName` has to be called by hand. | A macro is a separate program linked to the parser library, swift-syntax, which each project had to build first. In 2023 a user reported 20 s more for a debug build and over 4 minutes for a release build (**claim**, [M4]). Since Swift 6.2 its package manager can use a prebuilt one, which removes that step [M7]. The macro itself is still built and run as a program. |
 | Racket `syntax-parse` [M5] | The best errors: syntax classes name what was expected, and the error of the rule that got furthest is shown. But any macro can change what the rest of a module means, so nothing is known without running them all. | Expansion is running arbitrary code, module by module, and a new language is a feature. |
-| Zig `comptime` [M6] | No macros, so nothing to expand, but also nothing to show: what a type made by `comptime` holds is known only by evaluating it. Function bodies that nothing uses are only parsed, so an editor finds fewer errors. | The evaluator runs in semantic analysis, and a loop is stopped by a quota of 1,000 backwards branches that code raises for itself. |
+| Zig `comptime` [M6] | No macros, so nothing to expand, but also nothing to show: what a type made by `comptime` holds is known only by evaluating it. Code is analyzed only once something analyzed refers to it, so errors in the rest stay unseen. | The evaluator runs in semantic analysis, and a loop is stopped by a quota of 1,000 backwards branches that code raises for itself. |
 
 What rok takes: from Swift, names known from outside; from Racket, kinds for holes, and the furthest error; from
 Zig, compile-time functions for what isn't a pattern. What it leaves out: tokens, and separate programs.
 
 ## To settle early
 
-These touch the parser, the query core and the checker, and each is **open** until the owner decides. The engine takes
-the strict answer to each, because it can be relaxed later without breaking a program.
+These touch the parser, the query core and the checker. The `!` is decided; the rest is **open** until the owner
+decides. The engine takes the strict answer to 1 and 3, because it can be relaxed later without breaking a program. It
+doesn't have 2 yet: there, a call looks like a function's.
 
 ### 1. When macros expand, and which names they may define
 
@@ -146,7 +110,7 @@ The parser may use nothing but the text: it runs on several threads, on pieces c
   grammar, before anyone knows which macro it is. So the tree is complete without the macro, `rok fmt` formats
   a call like any other code, and a missing bracket is one error in one item. This gives up languages inside macros,
   such as SQL or HTML without quotes.
-- **A call has a mark of its own**, such as form A's `name!( … )`. Without one, `assert(x)` is a macro or a function
+- **A call has a mark of its own**, the `!` of `name!( … )` (decided). Without one, `assert(x)` is a macro or a function
   depending on names in other files. The parser would still work, but each body would need the names of all
   macros before resolution starts, and adding a macro named `max` would change what every `max(a, b)` means.
 
@@ -169,11 +133,18 @@ names mean what they mean where the macro is written.**
   not hidden by a caller's variable. Until rok has modules all files share one set of names, so "where the macro is
   written" and "at the call" are the same place. With modules, the mark gives the macro, and so its module.
 - A macro that should define a variable for its caller takes the name through a hole: `bind(x, 1)`.
+- **A parameter keeps its name.** Calls may name it (#118), and it is part of the signature's hash. So if a template uses
+  a function `log` inside a function with a parameter `log`, there is no name left for the function, and that is an error
+  at the template's `log` that asks to rename the parameter. Any other variable gets a new name instead. Once a
+  path can name something outside, the expansion can use that and the error can go.
 - Field names, and names of types and items, aren't local variables and have no hygiene.
+- **Names in `f"{x}"`** are inside a string's token. The lexer still refuses such strings. When they come, those names
+  have to be tokens of their own, or hygiene and pieces don't reach them.
 
-Not covered, and **open**: `break`, `continue` and `return`. A template's `return` leaves the caller's function, which an
-assert or `?` wants. A caller's `break` inside a loop that the template wrote leaves the template's loop, as in Rust. An
-error would be safer, but `repeat(3, { if done { break; } })` may be what people want.
+**`break`, `continue` and `return`, open:** a template's `return` leaves the caller's function, which an assert or `?`
+wants. A `break` or `continue` that a call and a template would share is an error in the engine: a caller's in a loop the
+template wrote, or a template's in the caller's loop. Rust lets it leave the template's loop, and
+`repeat!(3, { if done { break; } })` may be what people want. It can be allowed later, not taken back.
 
 ## The engine
 
@@ -196,18 +167,23 @@ Expanded                                a text, its Tree, the errors, and where 
   the tree isn't the one that was built, that is an error, never a wrong program.
 - **Names that clash get new ones** in the text, `tmp_1`, so that the rest of the compiler, a debugger and a reader of
   `rok expand` need no marks. A name without a clash stays. The program's own variable is renamed only when a template
-  uses its name for a function.
+  uses its name for a function, and a parameter never.
 - **Every token and node knows where it was written:** the program or a template, the span there, and the calls on
-  the way. After `rok fmt` too: the nodes keep their ids. The debugger needs exactly this map, once
+  the way. Parentheses that were added have the place of what is in them. After `rok fmt` too: the nodes keep their ids,
+  and a comma it adds has the place of the token before. The debugger needs exactly this map, once
   MIR refers to nodes.
-- **Limits.** 128 expansions that templates wrote, one from another, and 1,048,576 tokens for one call of the program,
-  those that were replaced again counted too. Both numbers are proposals.
-- **A call that fails stays in the tree** and the others are expanded, so an editor still sees the rest.
+- **Limits.** 128 expansions that templates wrote, one from another. For all the calls of one definition together,
+  1,048,576 tokens, those that were replaced again counted too, and 16,777,216 bytes of text. The numbers are proposals.
+- **A call that fails stays in the tree** and the others are expanded, so an editor still sees the rest. Past a limit,
+  the calls after it in that definition stay too, under the one error. Where the result has no right text, such as a
+  function hidden by a parameter, the whole definition isn't expanded.
+- **A statement stays one.** An `if` that ends the block it is given in is a statement to a `stmt` piece, and gets a `;`
+  where it would become the value of the block it is put in.
 - **Comments** in a call aren't in what it expands to.
 
 ## Caching
 
-The owner asked for a cache per call site. What a call becomes is kept as a recipe: which pieces of the call go where in
+Goal 14 proposes a cache for each call site. What a call becomes is kept as a recipe: which pieces of the call go where in
 the template. Its key is a BLAKE3 hash of the macro and of the call's tokens and tree, without its position,
 spacing or marks. So moving a function or formatting it expands nothing again. New names and parentheses depend on
 what is around the call, and are done after.
@@ -239,18 +215,26 @@ an argument that can be left out.
   formats, with the same nodes at the same places;
 - `id(e)` in place of any expressions, inside each other too, gives the program back token for token: no parentheses
   too many and no new name;
+- a key that differs for each part of a call, and limits with their exact message on both sides;
 - programs and macros over three names, compared with the same ones in which every name was first renamed by who wrote
   it, so that none can clash: every name has to mean the same variable or the same thing outside;
 - matching against a slow matcher that tries every length of every repetition;
 - macros without an end, or with a result that doubles, are errors; damaged programs never panic.
 
-## Still to do for #30
+## Next
 
-- The grammar, once chosen, in `src/syntax`; then definitions read from it instead of from `Macro::new`.
-- `rok expand`, and expansion as a query between `def_parse` and `resolve`, with the phase for items.
-- Spans of errors from later stages, taken through the map.
-- A way to write a call's own text, as `source($cond)` above, for an assert that shows its condition.
-- An optional hole, holes of literals, and a choice between forms inside a pattern.
+The pull requests that finish #30, in order:
+
+1. **The grammar** in `src/syntax`: the `macro` item, calls with `!`, and pieces with `$`, once the open notation above
+   is settled. With it, the new place to cut a file for parallel parsing, and `rok fmt` for all three. `Macro::new`
+   then reads a `macro` item instead of two texts with `/*each*/`.
+2. **Expansion as a query** of a definition, between parsing and name resolution (`def_parse` and `resolve`), and after
+   it the phase that adds rows for the names of items.
+3. **`rok expand`** and its MCP tool: the formatted expansion of a definition or of one call.
+4. **Errors and the debugger.** Every later error in expanded code is shown at the call, with the template's line and
+   the calls between. The debugger steps into a template through the same map. An assert that shows its condition
+   needs a way to write a piece's own text.
+5. **Macros that run code,** through the engine for compile-time functions (#31), with the cache for each call.
 
 ## Sources
 
@@ -264,3 +248,4 @@ Read on 2026-12-21. [R4] is in [inspiration.md](inspiration.md).
 | M4 | Swift forums, "Macro adoption concerns around SwiftSyntax", https://forums.swift.org/t/macro-adoption-concerns-around-swiftsyntax/66588 |
 | M5 | Racket documentation, "Parsing syntax: introduction", https://docs.racket-lang.org/syntax/stxparse-intro.html |
 | M6 | Zig 0.15.1 language reference, https://ziglang.org/documentation/0.15.1/ |
+| M7 | Swift blog, "Swift 6.2 Released", https://www.swift.org/blog/swift-6.2-released/ |

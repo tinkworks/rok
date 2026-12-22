@@ -1,5 +1,5 @@
 //! Typed syntax macros: a pattern over rok's syntax tree, and a template that is filled in with what the
-//! pattern's holes took. The design, and what isn't decided about it, is in docs/macros.md. The grammar has no
+//! pattern's holes took. The design, and what is still open in it, is in docs/macros.md. The grammar has no
 //! macros yet: a macro is made from two pieces of ordinary rok ([`Macro::new`]), a call looks like a call of
 //! a function, and nothing in the compiler uses this.
 //!
@@ -24,6 +24,6 @@ mod tests;
 
 pub use build::Recipe;
 pub use define::{DefineError, EACH, Hole, HoleKind, Macro, Makes, RuleText};
-pub use expand::{Cache, Error, File, MAX_DEPTH, MAX_WORK, Macros, Place, Step};
+pub use expand::{Cache, Error, File, MAX_BYTES, MAX_DEPTH, MAX_WORK, Macros, Place, Step};
 pub use finish::Expanded;
 pub use flat::{Mark, Origin};

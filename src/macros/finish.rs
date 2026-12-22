@@ -2,9 +2,10 @@
 //! means what it meant where it was written.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::expand::{Error, Place, Run, Sites, Step};
-use super::flat::{Mark, Origin, Syntax, index, is_block_like, is_stmt};
+use super::flat::{Mark, Origin, Syntax, index, is_block_like};
 use crate::fmt;
 use crate::syntax::{Kind, NodeId, Tree, parse};
 
@@ -48,12 +49,19 @@ impl Expanded {
         let text = fmt::format_tree(&self.tree, &self.text)?;
         let tree = parse(&text).map_err(|_| fmt::Error::TooLarge)?;
         let old = self.tree.tokens();
-        let mut from = (0..old.len()).filter(|&t| old.kind(t) != Kind::Comma);
+        let mut from = 0;
         let mut last = Origin::default();
         let tokens = (0..tree.tokens().len())
             .map(|t| {
-                if tree.tokens().kind(t) != Kind::Comma {
-                    last = from.next().and_then(|t| self.tokens.get(t).copied()).unwrap_or_default();
+                let comma = tree.tokens().kind(t) == Kind::Comma;
+                if !comma && old.kind(from) == Kind::Comma {
+                    // Left out in this layout.
+                    from = from.saturating_add(1);
+                }
+                // One that is new has the place of what it comes after.
+                if comma == (old.kind(from) == Kind::Comma) {
+                    last = self.tokens.get(from).copied().unwrap_or_default();
+                    from = from.saturating_add(1);
                 }
                 last
             })
@@ -67,10 +75,10 @@ pub(super) fn finish(run: &Run, s: &Syntax, errors: Vec<Error>) -> Result<Expand
     let mut items: Vec<u32> = s.children_rev(s.root()).collect();
     items.reverse();
     for item in items {
-        rename(run, s, item, &mut names);
+        rename(run, s, item, &mut names)?;
     }
     let mut w = Writer { run, s, names: &names, out: Out::default() };
-    w.write();
+    w.write()?;
     let Out { text, tokens, nodes } = w.out;
     let whole = s.node(s.root()).origin;
     let tree = parse(&text).map_err(|e| run.error(whole, e.to_string()))?;
@@ -93,19 +101,23 @@ pub(super) fn finish(run: &Run, s: &Syntax, errors: Vec<Error>) -> Result<Expand
 
 // Names.
 
-/// Finds the local variables of an item that would be taken for another of the same name, and gives them new
-/// names, in `names` by their tokens.
-///
-/// A variable is its text and its mark. If a text is used with one mark only, nothing can clash. Otherwise the
-/// variables a template declared are renamed, and the program's own only if a template uses the name for
-/// something outside, such as a function: that name has to stay.
-fn rename(run: &Run, s: &Syntax, item: u32, names: &mut HashMap<u32, String>) {
-    #[derive(Default)]
-    struct Seen {
-        marks: Vec<Mark>,
-        /// A template uses the name for something that isn't a local variable.
-        template_uses_outer: bool,
-    }
+/// How the names of an item are used.
+#[derive(Default)]
+struct Uses<'a> {
+    seen: HashMap<&'a str, Seen>,
+    /// The tokens that are local variables.
+    locals: Vec<(u32, (&'a str, Mark))>,
+}
+
+#[derive(Default)]
+struct Seen {
+    marks: Writers,
+    params: Writers,
+    /// Uses of the name for something that isn't a local variable.
+    outer: Writers,
+}
+
+fn uses<'a>(run: &Run<'a>, s: &Syntax, item: u32) -> Uses<'a> {
     let base = s.node(item).first;
     let mut opens = vec![0u32; item.saturating_sub(base).saturating_add(1) as usize];
     for i in base..=item {
@@ -119,9 +131,7 @@ fn rename(run: &Run, s: &Syntax, item: u32, names: &mut HashMap<u32, String>) {
     let mut scopes: Vec<usize> = Vec::new();
     let mut declared: Vec<(&str, Mark)> = Vec::new();
     let mut visible: HashMap<(&str, Mark), u32> = HashMap::new();
-    let mut seen: HashMap<&str, Seen> = HashMap::new();
-    // The tokens that are local variables.
-    let mut locals: Vec<(u32, (&str, Mark))> = Vec::new();
+    let mut uses = Uses::default();
     for i in base..=item {
         scopes.extend((0..opens[i.saturating_sub(base) as usize]).map(|_| declared.len()));
         let n = s.node(i);
@@ -142,31 +152,71 @@ fn rename(run: &Run, s: &Syntax, item: u32, names: &mut HashMap<u32, String>) {
             _ => continue,
         };
         let name = (run.text(s.token(token)), s.token(token).origin.mark);
+        if name.0 == "_" {
+            // `let _ = …` makes no variable.
+            continue;
+        }
         if is_new {
             declared.push(name);
             let count = visible.entry(name).or_default();
             *count = count.saturating_add(1);
         }
         let local = visible.get(&name).is_some_and(|&c| c > 0);
-        let entry = seen.entry(name.0).or_default();
-        if !entry.marks.contains(&name.1) {
-            entry.marks.push(name.1);
+        let entry = uses.seen.entry(name.0).or_default();
+        entry.marks.add(name.1, token);
+        if n.kind == Kind::Param {
+            entry.params.add(name.1, token);
         }
         if local {
-            locals.push((token, name));
+            uses.locals.push((token, name));
         } else {
-            entry.template_uses_outer |= name.1 != Mark::SOURCE;
+            entry.outer.add(name.1, token);
         }
     }
-    let clashes =
-        |(text, mark): &(&str, Mark)| seen.get(text).is_some_and(|e| e.marks.len() > 1 && (*mark != Mark::SOURCE || e.template_uses_outer));
+    uses
+}
+
+/// Finds the local variables of an item that would be taken for another of the same name, and gives them new
+/// names, in `names` by their tokens.
+///
+/// A variable is its text and its mark. If a text is used with one mark only, nothing can clash. Otherwise the
+/// variables a template declared are renamed, and the program's own only if a template uses the name for
+/// something outside, such as a function: that name has to stay.
+///
+/// A parameter is never renamed: calls may name it. If it hides something outside from someone else's name, there is
+/// no way to write what that name means, which is an error.
+fn rename(run: &Run, s: &Syntax, item: u32, names: &mut HashMap<u32, Rc<str>>) -> Result<(), Error> {
+    let Uses { seen, locals } = uses(run, s, item);
+    for i in s.children_rev(item).filter(|&c| s.node(c).kind == Kind::ParamList).flat_map(|list| s.children_rev(list)) {
+        let Some(entry) = param_name(s, i).and_then(|t| seen.get(run.text(s.token(t)))) else { continue };
+        let Some((mark, _)) = entry.params.first else { continue };
+        if let Some((_, other)) = entry.params.second {
+            let token = s.token(other);
+            return Err(run.error(token.origin, format!("this makes two parameters named `{}`", run.text(token))));
+        }
+        if let Some(outer) = entry.outer.other_than(mark) {
+            let token = s.token(outer);
+            let name = run.text(token);
+            let why = format!("`{name}` here is something outside the function, whose parameter `{name}` hides it: rename the parameter");
+            return Err(run.error(token.origin, why));
+        }
+    }
+    let clashes = |(text, mark): &(&str, Mark)| {
+        seen.get(text).is_some_and(|e| {
+            let stays = match e.params.first {
+                Some((param, _)) => *mark == param,
+                None => *mark == Mark::SOURCE && e.outer.other_than(Mark::SOURCE).is_none(),
+            };
+            e.marks.second.is_some() && !stays
+        })
+    };
     if !locals.iter().any(|(_, name)| clashes(name)) {
-        return;
+        return Ok(());
     }
     let root = s.node(item);
     let idents = s.tokens[root.start as usize..root.end as usize].iter().filter(|t| t.kind == Kind::Ident);
     let used: HashSet<&str> = idents.map(|t| run.text(t)).collect();
-    let mut fresh: HashMap<(&str, Mark), String> = HashMap::new();
+    let mut fresh: HashMap<(&str, Mark), Rc<str>> = HashMap::new();
     let mut next: HashMap<&str, u32> = HashMap::new();
     for (token, name) in locals.iter().filter(|(_, name)| clashes(name)) {
         let new = fresh.entry(*name).or_insert_with(|| {
@@ -175,12 +225,41 @@ fn rename(run: &Run, s: &Syntax, item: u32, names: &mut HashMap<u32, String>) {
                 *n = n.saturating_add(1);
                 let new = format!("{}_{n}", name.0);
                 if !used.contains(new.as_str()) {
-                    return new;
+                    return new.into();
                 }
             }
         });
         names.insert(*token, new.clone());
     }
+    Ok(())
+}
+
+/// Who uses a name in one way: the first two of them, each with a token. More make no difference.
+#[derive(Clone, Copy, Default)]
+struct Writers {
+    first: Option<(Mark, u32)>,
+    second: Option<(Mark, u32)>,
+}
+
+impl Writers {
+    fn add(&mut self, mark: Mark, token: u32) {
+        match self.first {
+            None => self.first = Some((mark, token)),
+            Some((first, _)) if first != mark && self.second.is_none() => self.second = Some((mark, token)),
+            _ => {}
+        }
+    }
+
+    /// The token of someone who isn't `mark`.
+    fn other_than(&self, mark: Mark) -> Option<u32> {
+        [self.first, self.second].into_iter().flatten().find(|(m, _)| *m != mark).map(|(_, token)| token)
+    }
+}
+
+/// The token of a parameter's name.
+fn param_name(s: &Syntax, param: u32) -> Option<u32> {
+    let n = s.node(param);
+    (n.start..n.end).find(|&t| s.token(t).kind == Kind::Ident)
 }
 
 // Text and tree.
@@ -288,20 +367,20 @@ struct Frame {
     parens: Option<u32>,
     /// It is the last statement of its block.
     last: bool,
-    /// It was its block's value, and now something follows it.
-    statement: bool,
+    /// Who wrote the loop it is in.
+    in_loop: Option<Mark>,
 }
 
 struct Writer<'a, 'r> {
     run: &'a Run<'r>,
     s: &'a Syntax,
-    names: &'a HashMap<u32, String>,
+    names: &'a HashMap<u32, Rc<str>>,
     out: Out,
 }
 
 impl Writer<'_, '_> {
     /// Walks the tree without recursion: a chain of operators is as deep as it is long.
-    fn write(&mut self) {
+    fn write(&mut self) -> Result<(), Error> {
         let root = self.s.root();
         let mut children: Vec<u32> = Vec::new();
         let mut stack = vec![self.enter(root, Around::default(), false, &mut children)];
@@ -315,13 +394,25 @@ impl Writer<'_, '_> {
                 let around = self.around(top, child);
                 let in_block = self.s.node(top.node).kind == Kind::Block;
                 let last = children.len() == top.children;
+                let in_loop = match self.s.node(top.node) {
+                    n if matches!(n.kind, Kind::WhileExpr | Kind::LoopExpr) => Some(n.origin.mark),
+                    _ => top.in_loop,
+                };
+                if matches!(c.kind, Kind::BreakExpr | Kind::ContinueExpr) && in_loop.is_some_and(|l| l != c.origin.mark) {
+                    let word = self.run.text(self.s.token(c.start));
+                    let why = format!(
+                        "this `{word}` is in a loop that someone else wrote: a macro's template and its call can't leave each other's loops"
+                    );
+                    return Err(self.run.error(c.origin, why));
+                }
                 let mut frame = self.enter(child, around, in_block && last, &mut children);
-                frame.statement = in_block && !last && !is_stmt(c.kind);
+                frame.in_loop = in_loop;
                 stack.push(frame);
             } else if let Some(frame) = stack.pop() {
                 self.exit(&frame);
             }
         }
+        Ok(())
     }
 
     fn enter(&mut self, node: u32, around: Around, last: bool, children: &mut Vec<u32>) -> Frame {
@@ -334,7 +425,7 @@ impl Writer<'_, '_> {
         let around = if parens.is_some() { Around::default() } else { around };
         let below = children.len();
         children.extend(self.s.children_rev(node));
-        Frame { node, token: n.start, children: below, around, start: self.out.at(), parens, last, statement: false }
+        Frame { node, token: n.start, children: below, around, start: self.out.at(), parens, last, in_loop: None }
     }
 
     fn exit(&mut self, frame: &Frame) {
@@ -365,9 +456,6 @@ impl Writer<'_, '_> {
             self.out.token(Kind::RParen, ")", n.origin);
             self.out.node(Kind::ParenExpr, start, n.origin);
         }
-        if frame.statement {
-            self.out.node(Kind::ExprStmt, frame.start, n.origin);
-        }
     }
 
     /// A `while`, or an `if` without `else`, as a statement without a `;`.
@@ -384,7 +472,7 @@ impl Writer<'_, '_> {
             let token = self.s.token(t);
             // In `S { x }` the name is the field's too, which stays.
             let new = self.names.get(&t).filter(|_| of != Kind::FieldInit);
-            self.out.token(token.kind, new.map_or_else(|| self.run.text(token), String::as_str), token.origin);
+            self.out.token(token.kind, new.map_or_else(|| self.run.text(token), |name| &**name), token.origin);
         }
     }
 

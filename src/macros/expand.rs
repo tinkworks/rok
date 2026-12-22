@@ -8,15 +8,18 @@ use super::build::{Recipe, build};
 use super::define::{Macro, Makes, callee};
 use super::finish::{Expanded, finish};
 use super::flat::{Mark, Origin, Syntax, Token, index};
-use super::matching::{Matcher, Miss, describe, expected};
+use super::matching::{Bound, Matcher, Miss, describe, expected};
 use crate::syntax::{Kind, NodeId, Span, Tree};
 
 /// How many expansions deep a call may be that a template wrote.
 pub const MAX_DEPTH: u32 = 128;
 
-/// How many tokens expanding one call of the program may write, those replaced again later included. It
-/// bounds the time, the memory and the size of the result.
+/// How many tokens expanding all the calls of one definition may write, those replaced again later included. With
+/// `MAX_BYTES` it bounds the time, the memory and the size of the result.
 pub const MAX_WORK: usize = 1 << 20;
+
+/// How many bytes of text those tokens may stand for: one token can be a long string.
+pub const MAX_BYTES: usize = 1 << 24;
 
 /// The macros that calls may name.
 #[derive(Debug, Default)]
@@ -122,8 +125,8 @@ impl Macros {
     }
 
     /// Expands the calls in items of a file that follow each other, such as one of `tree.items()`. `None` if there
-    /// are no calls. A call that
-    /// can't be expanded stays as it is, with an error in [`Expanded::errors`].
+    /// are no calls. A call that can't be expanded stays as it is, with an error in [`Expanded::errors`]. So do
+    /// the calls after one that went over a limit, up to the end of its item, without an error of their own.
     pub fn expand(&self, tree: &Tree, text: &str, items: &[NodeId], cache: Option<&mut Cache>) -> Result<Option<Expanded>, Error> {
         let mut run = Run::new(self, text, cache);
         let Some((syntax, errors)) = run.replaced(tree, items)? else { return Ok(None) };
@@ -162,6 +165,18 @@ impl Macros {
     }
 }
 
+/// Whether an item has the `}` it ends with.
+fn closed(tree: &Tree, item: NodeId) -> bool {
+    tree.children_rev(item).next().is_some_and(|body| {
+        let (start, end) = tree.token_range(body);
+        // Not the `}` of the last thing in it.
+        let inside = tree.children_rev(body).next().map_or(start.saturating_add(1), |c| tree.token_range(c).1);
+        matches!(tree.kind(body), Kind::Block | Kind::FieldList)
+            && inside < end
+            && tree.tokens().kind(end.saturating_sub(1)) == Kind::RBrace
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Call {
     node: u32,
@@ -175,13 +190,16 @@ pub(super) struct Run<'a> {
     source: &'a str,
     pub(super) sites: Sites,
     cache: Option<&'a mut Cache>,
-    /// How many tokens the current call of the program may still write.
+    /// How many tokens and bytes the current item may still write.
     work: usize,
+    bytes: usize,
+    /// The current item went over a limit.
+    spent: bool,
 }
 
 impl<'a> Run<'a> {
     fn new(macros: &'a Macros, source: &'a str, cache: Option<&'a mut Cache>) -> Self {
-        Run { macros, source, sites: Sites::default(), cache, work: 0 }
+        Run { macros, source, sites: Sites::default(), cache, work: MAX_WORK, bytes: MAX_BYTES, spent: false }
     }
 
     /// The items, if they parsed without an error: a pattern says nothing about a tree with holes in it.
@@ -190,9 +208,11 @@ impl<'a> Run<'a> {
             return Err(self.error(Origin::default(), "no items to expand".to_string()));
         };
         let from = tree.span(first).start;
-        // Something missing at an item's end is reported at the token after it.
-        let to = tree.tokens().span(tree.token_range(last).1).start;
-        match tree.diagnostics().iter().find(|d| d.span.start >= from && d.span.start <= to) {
+        // Something missing at an item's end is reported at the token after it. If nothing is missing, an error
+        // there is about what follows.
+        let after = tree.tokens().span(tree.token_range(last).1).start;
+        let to = if closed(tree, last) { tree.span(last).end } else { after.saturating_add(1) };
+        match tree.diagnostics().iter().find(|d| d.span.start >= from && d.span.start < to) {
             Some(d) => Err(self.error(Origin { mark: Mark::SOURCE, span: d.span }, d.message.to_string())),
             None => Ok(Syntax::of_items(tree, items)),
         }
@@ -207,7 +227,16 @@ impl<'a> Run<'a> {
         }
         let mut parts = Vec::with_capacity(calls.len());
         let mut errors = Vec::new();
+        let mut items: Vec<u32> = syntax.children_rev(syntax.root()).collect();
         for call in calls {
+            // Each item has its own limits: what one expands to doesn't depend on the others.
+            while items.last().is_some_and(|&item| item < call.replaces) {
+                items.pop();
+                (self.work, self.bytes, self.spent) = (MAX_WORK, MAX_BYTES, false);
+            }
+            if self.spent {
+                continue;
+            }
             match self.whole(&syntax, call) {
                 Ok(part) => parts.push((call.replaces, part)),
                 Err(e) => errors.push(e),
@@ -266,7 +295,6 @@ impl<'a> Run<'a> {
 
     /// What a call of the program becomes in the end.
     fn whole(&mut self, s: &Syntax, call: Call) -> Result<Syntax, Error> {
-        self.work = MAX_WORK;
         let mut out = self.once(s, call)?;
         loop {
             let calls = self.calls(&out);
@@ -279,19 +307,24 @@ impl<'a> Run<'a> {
                 parts.push((call.replaces, self.once(&out, call)?));
             }
             out = out.splice(&parts);
-            self.spend(out.tokens.len(), first)?;
+            self.spend(out.tokens.len(), 0, first)?;
         }
     }
 
-    fn spend(&mut self, tokens: usize, call: Origin) -> Result<(), Error> {
+    fn spend(&mut self, tokens: usize, bytes: usize, call: Origin) -> Result<(), Error> {
         // One more, so that expanding to nothing isn't free.
-        match self.work.checked_sub(tokens.saturating_add(1)) {
-            Some(left) => {
-                self.work = left;
-                Ok(())
-            }
-            None => Err(self.error(call, format!("this expands to more than {MAX_WORK} tokens"))),
-        }
+        let Some(work) = self.work.checked_sub(tokens.saturating_add(1)) else {
+            return Err(self.over(call, format!("{MAX_WORK} tokens")));
+        };
+        let Some(bytes) = self.bytes.checked_sub(bytes) else { return Err(self.over(call, format!("{MAX_BYTES} bytes"))) };
+        (self.work, self.bytes) = (work, bytes);
+        Ok(())
+    }
+
+    #[cold]
+    fn over(&mut self, call: Origin, limit: String) -> Error {
+        self.spent = true;
+        self.error(call, format!("with this, the macros in one definition expand to more than {limit}"))
     }
 
     /// Replaces a call once. What it becomes may have calls in it.
@@ -313,9 +346,12 @@ impl<'a> Run<'a> {
         let key = self.cache.is_some().then(|| self.key(called, s, call.node));
         let kept = key.and_then(|k| self.cache.as_ref()?.recipes.get(&k).cloned());
         let hit = kept.is_some();
-        let recipe = match kept {
-            Some(recipe) => recipe,
-            None => Arc::new(self.recipe(called, s, call.node, at)?),
+        let recipe = if let Some(recipe) = kept {
+            recipe
+        } else {
+            let (rule, bound) = self.fit(called, s, call.node, at)?;
+            let built = build((&called.rules[rule as usize], rule), called.makes, (s, call.node), &bound, self.work);
+            Arc::new(built.map_err(|_| self.over(at, format!("{MAX_WORK} tokens")))?)
         };
         if let (Some(key), Some(cache)) = (key, self.cache.as_mut()) {
             if hit {
@@ -325,21 +361,23 @@ impl<'a> Run<'a> {
                 cache.recipes.insert(key, recipe.clone());
             }
         }
-        self.spend(recipe.len(), at)?;
+        // It holds no text yet, so its size is still to be checked before there is any.
+        let out = recipe.fill(s, node.start, node.first, Mark(index(self.sites.0.len()).saturating_add(1)));
+        let bytes = out.tokens.iter().map(|t| t.origin.span.end.saturating_sub(t.origin.span.start) as usize);
+        self.spend(out.tokens.len(), bytes.fold(0, usize::saturating_add), at)?;
         self.sites.0.push(Site { name: called.name.clone(), called: call.called, rule: recipe.rule, call: node.origin, depth });
-        Ok(recipe.fill(s, node.start, node.first, Mark(index(self.sites.0.len()))))
+        Ok(out)
     }
 
     /// Fits the call to the first rule that takes it. If none does, the error is where the rule that got
     /// furthest stopped.
-    fn recipe(&self, called: &Macro, s: &Syntax, node: u32, at: Origin) -> Result<Recipe, Error> {
+    fn fit(&self, called: &Macro, s: &Syntax, node: u32, at: Origin) -> Result<(u32, Bound), Error> {
         let mut furthest: Option<Miss> = None;
         let mut wanted: Vec<String> = Vec::new();
         for (i, rule) in called.rules.iter().enumerate() {
             let mut m = Matcher::new(rule, s, |t| self.text(s.token(t)));
             let Err(miss) = m.node(rule.pattern.syntax.root(), node) else {
-                return build((rule, index(i)), called.makes, (s, node), &m.bound, self.work)
-                    .map_err(|_| self.error(at, format!("this expands to more than {MAX_WORK} tokens")));
+                return Ok((index(i), m.bound));
             };
             if furthest.is_none_or(|f| miss.progress > f.progress) {
                 furthest = Some(miss);
@@ -399,5 +437,51 @@ impl<'a> Run<'a> {
             }
         }
         *blake3::hash(&bytes).as_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macros::{Hole, HoleKind, RuleText};
+    use crate::syntax::parse;
+
+    /// Each part of a call's key by itself: a part left out would give one call the expansion of another.
+    #[test]
+    fn a_key_names_every_part_of_the_call_and_not_its_place() {
+        let holes = [Hole { name: "e", kind: HoleKind::Expr }];
+        let make = |template| Macro::new("m", Makes::Expr, &[RuleText { holes: &holes, pattern: "m(e)", template }]).unwrap();
+        let (one, other) = (make("e"), make("[e]"));
+        let macros = Macros::default();
+        let text = "fn f() { let x = m(a + 1); }  m(b + 1)";
+        let tree = parse(text).unwrap();
+        let run = Run::new(&macros, text, None);
+        let s = Syntax::of_items(&tree, &tree.items()[..1]);
+        let call = index(s.nodes.iter().position(|n| n.kind == Kind::CallExpr).unwrap());
+        let key = run.key(&one, &s, call);
+        assert_ne!(key, run.key(&other, &s, call));
+        let n = *s.node(call);
+        let changed = |change: &dyn Fn(&mut Syntax)| {
+            let mut s = s.clone();
+            change(&mut s);
+            run.key(&one, &s, call)
+        };
+        for t in n.start as usize..n.end as usize {
+            assert_ne!(key, changed(&|s| s.tokens[t].kind = Kind::Eof), "the kind of token {t}");
+        }
+        for i in n.first as usize..=call as usize {
+            assert_ne!(key, changed(&|s| s.nodes[i].kind = Kind::Error), "the kind of node {i}");
+            assert_eq!(key, changed(&|s| s.nodes[i].origin.mark = Mark(7)));
+        }
+        let inner = n.first as usize;
+        assert_ne!(key, changed(&|s| s.nodes[inner].start += 1));
+        assert_ne!(key, changed(&|s| s.nodes[inner].end += 1));
+        assert_ne!(key, changed(&|s| s.nodes[inner + 1].first -= 1));
+        // `a` read from where `b` is.
+        let (a, b) = (index(text.find('a').unwrap()), index(text.find('b').unwrap()));
+        let name = s.tokens.iter().position(|t| t.origin.span.start == a).unwrap();
+        assert_ne!(key, changed(&|s| s.tokens[name].origin.span = Span { start: b, end: b + 1 }));
+        // The same tokens somewhere else, by someone else.
+        assert_eq!(key, changed(&|s| s.tokens[name].origin.mark = Mark::SOURCE));
     }
 }
