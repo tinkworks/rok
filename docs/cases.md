@@ -21,25 +21,25 @@ fn find(users: &[User], id: i64) -> &User? {         // a reference to a user, o
     none
 }
 
-fn load(path: Path) -> Config fails LoadError {      // a `Config`, or it fails with a `LoadError`
+fn load(path: &str) -> Config fails LoadError {      // a `Config`, or it fails with a `LoadError`
     let text = read(path)?;                          // `read` fails with a `LoadError` too: passed on
-    if text.len() == 0 { fail LoadError.BadLine(1) }
-    parse(text)?
+    if text.is_empty() { fail LoadError.BadLine(line: 1) }
+    parse(&text)?
 }
 ```
 
-Rules are marked as in [types.md](types.md): **owner** (decided 2026-12-21), **ours**, **refusal** (an error now, can be allowed
+Rules are marked as in [types.md](types.md): **owner** (decided 2026-12-21 or 22), **ours**, **refusal** (an error now, can be allowed
 later without breaking a program) or **open** (a question at the end; the text follows our recommendation). *(owner)* stands behind what design.md already has.
 
 ## Rules
 
 ### Enums
 
-1. **Declaring.** `enum Name { … }`, cases separated by commas. A case may have parts, each with a name and a type. *Open (5).* Two cases
+1. **Declaring.** `enum Name { … }`, cases separated by commas. A case may have parts, each with a name and a type (*owner*). Two cases
    of one name, a case without a capital first letter, and an enum that contains itself without a `Box` or `Vec` between are errors. An enum
    without cases is a *refusal*.
-2. **Making one.** `Payment.Cash`, `Payment.Card(5, bank)`, `Payment.Card(number: 5, bank: b)`: like a call, with the rules of
-   named arguments (#118). *Open (3).*
+2. **Making one** is written with the enum's name and the parts' names: `Payment.Cash`, `Payment.Card(number: 42, bank: home)`. *Owner.* The short name,
+   `Cash`, works only in a pattern of a `when`, where the parts go by position. A part without its name is an error with a fix. *Ours.*
 3. **Copied or moved** as a struct is (owner): copied by itself if simple and at most 64 bytes. An enum counts as its largest case, and `T?` as `T`:
    which case it is isn't counted, so `User?` is copied exactly when `User` is. *Ours.*
 4. `==` works on enums whose cases have no parts. Others wait for traits (#109). *Refusal.*
@@ -56,9 +56,9 @@ later without breaking a program) or **open** (a question at the end; the text f
    | `none`, `ok(user)` | a missing value; one that is there |
    | `ok(c)`, `NotFound`, `LoadError(e)` | after a call that can fail: its result, one case of a failure, or the whole failure |
    | `7`, `-1`, `true` | that number or `bool`. A range follows when slices have settled how one is written |
-   | `Cash, Voucher(_)` | any of these. Each has to name the same variables, with the same types. *Open (6)* |
+   | `Cash, Voucher(_)` | any of these. Each has to name the same variables, with the same types (*owner*). Inside a case the comma separates parts, so write two arms there |
 
-   A name with a capital first letter is a case, any other is a new variable. *Open (4).* At the top of an arm a variable is an error: `else` is
+   A name with a capital first letter is a case, any other is a new variable (*owner*). At the top of an arm a variable is an error: `else` is
    for the rest (design.md: a bare name there is a case). So a misspelt case can't become a variable that takes everything.
    Patterns for structs, strings and floats are a *refusal*: use a condition.
 7. **A variable named after another part is an error**: `Card(bank, number)`. The two are swapped. *Ours.*
@@ -68,6 +68,8 @@ later without breaking a program) or **open** (a question at the end; the text f
 9. **Numbers** are covered by an `else`, unless the values listed are all there are, as for `bool` or a `u8` by ranges. `when { … }` needs an `else`
    unless its result is `()`: the compiler doesn't reason about conditions. *Ours.*
 10. **Order.** The value is worked out once, then the first arm from the top that fits runs. A condition runs only if its pattern fits.
+    **Until an arm is chosen, the value counts as borrowed with `&`.** So a condition that changes it, moves it or lends it as `&mut` is `R0306`, also if the value would
+    be copied. Without that, `Card(_, _) if { p = Payment.Cash; false } -> 0` would let the next arm read a part that is gone. *Ours.*
 11. **What an arm's names are.** *Ours:*
     - `when payment { … }`: the parts themselves. One that is copied by itself is copied. If any arm names a part that has to be moved, `payment` is moved, in every arm.
     - `when &payment { … }`: small simple parts are copied, others are `&`. `payment` stays. The same if `payment` is a `&` already, such as a parameter.
@@ -79,10 +81,10 @@ later without breaking a program) or **open** (a question at the end; the text f
 12. **`T?` is `none` or a `T`.** `?` binds last: `&User?` is a reference that may be missing, `&(User?)` one to a value that may be. *Ours; the slicing and iterator
     examples in docs/borrow.md (#123) read it so.* The type grammar gets parentheses.
 13. **A `T` is accepted where a `T?` is wanted**, since nothing is lost, also between the arms of an `if`: `if c { user } else { none }` is a `User?`.
-    `let x = none;` alone is an error that asks for a type. *Ours.*
+    `let x = none;` alone is an error that asks for a type. A `User` given to a generic's `x: T?` makes `T` a `User`. *Ours.*
 14. **`x else y`** is what `x` holds, or `y`, which runs only then. `y` may leave: `let user = find(id) else return;` (owner). It binds less than every
     operator but `=`, and to the right: `a else b else c`. `else` followed by `->` always starts the last arm of a `when`.
-15. **`if let user = x { … } else { … }`** (owner), and `while let`, name what is there for the block. After `let` comes only a name; for more, `when`.
+15. **`if let user = x { … } else { … }`** (owner), and `while let` (*ours*), name what is there for the block. After `let` comes only a name; for more, `when`.
     `if let u = &mut x.user` gives a `&mut` to the value inside, as in rule 11. *Joining it with `&&` is a refusal.*
 16. **Using a `T?` as a `T` is an error at the use**, with the three ways out as fixes. There is no smart cast: `if x == none { return }` is refused with a hint. #106
     asks that the check holds after a `return` and is lost when the value may change. A new name does both: `user` is a plain `User`
@@ -100,14 +102,14 @@ later without breaking a program) or **open** (a question at the end; the text f
     - `load(path)?` passes on whatever fails. Each type the callee lists has to be in this function's list. Nothing is converted.
     - `load(path) else default()` drops the failure. `y` as in rule 14.
     - `when load(path) { ok(c) -> c … }` covers `ok` and every case of every listed enum. If two have a case of one name, write
-      `LoadError.NotFound`. `LoadError(e)` takes a whole enum, to wrap it: `LoadError(e) -> fail AppError.Load(e)`.
+      `LoadError.NotFound`. `LoadError(e)` takes a whole enum, to wrap it: `LoadError(e) -> fail AppError.Load(cause: e)`.
 21. **`?` stands right after a call and nowhere else.** On a type it is a type, on a call it passes a failure on; no place can hold both. On a value that may be missing it is
     an error that suggests `else return none`. *Refusal.*
 22. **A call that can fail and may find nothing**, `-> User? fails DbError`: `find(id)? else return` says both. `find(id) else …` is refused, as it doesn't say which
     of the two it means. `when` takes `ok(none)`, `ok(ok(user))` and the failures.
 23. **In a closure that is only passed down, `?` and `fail` leave the function around it,** as `return` does (owner's rule for `return`):
     `users.each(|u| save(u)?)` passes on `save`'s failure, and `each` needs no `fails`. A stored closure has a list of its own.
-24. **`main` can't fail** yet. *Refusal: what is printed, and which exit code, is still to say.*
+24. **`fn main() fails LoadError`** is an error until the owner has said what then happens. *Open (3).* Until then `main` handles every failure itself.
 
 ### One into another
 
@@ -117,8 +119,8 @@ later without breaking a program) or **open** (a question at the end; the text f
 | `T?` | `T` | `x else y`, `if let` |
 | `T?` | a failure | `x else fail LoadError.NotFound` |
 | a failing call | `T?` | `load(path) else none` |
-| a failing call | another failure | `when load(path) { ok(c) -> c  LoadError(e) -> fail AppError.Load(e) }` |
-| a failing call | an enum of your own | `when load(path) { ok(c) -> Loaded.Yes(c)  LoadError(e) -> Loaded.No(e) }` |
+| a failing call | another failure | `when load(path) { ok(c) -> c  LoadError(e) -> fail AppError.Load(cause: e) }` |
+| a failing call | an enum of your own | `when load(path) { ok(c) -> Loaded.Yes(config: c)  LoadError(e) -> Loaded.No(why: e) }` |
 
 There is no `Result` type. A failure is a way out of a call and not a value, so it can't be stored or forgotten. A library can add such an enum once there are generics.
 
@@ -150,10 +152,10 @@ in the order written, as a struct's fields do, and **the tag goes in the first b
 | `Card(number: i64, foreign: bool)`, `Cash` | 16 | the tag is in byte 9; put first, it would take 24 |
 | `Card(foreign: bool, number: i64)`, `Cash` | 16 | the tag is in byte 1 |
 
-- That a value is at offset 0 whether or not there is a tag has two uses: `&(T?)` becomes `&T?` without arithmetic, and a generic compiled once can treat both alike.
+- That a value is at offset 0 whether or not there is a tag has two uses: `&(T?)` becomes `&T?` without arithmetic, and a generic's body can treat both alike.
 - The gaps *inside* a part that is a struct aren't used, for a write through `&mut` to that part writes them. Swift has to keep every write out of them [C1].
 - Padding, and the bytes of a case that aren't its own, are zero in the interpreter; compiled code may leave anything there. So nothing compares or hashes a value's bytes.
-- `alloc_array` gives zeros, which may be no value: it refuses types that hold an enum or a `T?`.
+- `alloc_array` gives zeros, which may be no value: it refuses types that own memory, or hold a reference, an enum or a `T?`.
 
 **In registers** the calling convention stays as it is: up to 16 bytes in one or two, the bytes as they are in memory. So `&User?` is one register, `i64?` two, and an enum
 without parts one, widened as a number is.
@@ -163,11 +165,11 @@ without parts one, widened as a number is.
 **In a signature** a list of types, in the order written. It joins the hash. So a new type in the list checks every caller again; a new *case* in a listed
 enum does too, through the enum's signature, but only the callers that name its cases or depend on its size make other code.
 
-**In the MIR** it is what [mir.md](mir.md) has: the function's exits 1, 2, … carry the listed types, one exit for each. A closure's `break` and `return` come after them.
-So several failures need no union type, no conversion and no second tag.
+**In the MIR** it is what [mir.md](mir.md) has: the function's exits 1, 2, … carry the listed types, one exit for each.
+A function with a `fn` parameter that isn't fused has one exit more, after those, which carries nothing (#109). So several failures need no union type, no conversion and no second tag.
 
 ```text
-fn setup(_0: Path) -> i64 exits (LoadError, NetError) {
+fn setup(_0: &str) -> i64 exits (LoadError, NetError) {
   %0 = call load(_0)                  // exits (LoadError)
   on_exit 1, _1: LoadError {
     exit 1, move _1                   // `?`: drops go before this line
@@ -180,8 +182,8 @@ fn setup(_0: Path) -> i64 exits (LoadError, NetError) {
 - `load(p) else y` is a `loop` that both ways leave by `break`: the call sets the result, the exit's region drops the failure and works out `y`.
 - An `ensures` holds when a function returns, not when it fails (for #18).
 
-**In registers** as built: x8 is 0, or the exit's number; what the exit carries goes where a result would. `quick` should see one more pair
-ahead: an `on_exit` whose region is only the same `exit` of the same value is `cbnz x8` straight to the epilogue, since everything is in place.
+**In registers** x2 is 0, or the exit's number; what the exit carries goes where a result would, in x0 and x1 or in memory. Today `quick` uses x8, which Cranelift can't return: it
+has x0 to x7. `quick` should see one more pair ahead: an `on_exit` whose region is only the same `exit` of the same value is `cbnz x2` straight to the epilogue, since everything is in place.
 
 **What it costs when nothing fails.** Two functions, each called once a round, the inner one with a test that never holds. Best of 15, twice, on an Apple
 M3 Max with rustc 1.100.1, 2026-12-21, load 10 to 12 (`bench/rules/fails.rs`; its first lines say how to run it):
@@ -189,11 +191,11 @@ M3 Max with rustc 1.100.1, 2026-12-21, load 10 to 12 (`bench/rules/fails.rs`; it
 | Way | A round |
 |---|---|
 | can't fail, no test (written by hand) | 1.37 ns |
-| **the number in x8**, or the carry flag in its place (by hand) | 1.37 to 1.38 ns |
+| **the number in a register**, x8 when this was measured, or the carry flag in its place (by hand) | 1.37 to 1.38 ns |
 | Rust `-O`, `Result<u64, E>`, `E` an enum of two cases | 3.08 to 3.09 ns: rustc returns this one through memory |
 | Rust `-O`, `Result<[u64; 5], E>`; the 40 bytes by address and the number apart, as rok does it | 4.06 to 4.08 ns; 3.95 to 3.97 ns |
 
-So the test can't be measured here, and we keep x8: the flag gains nothing, and a drop between would lose it. The code by hand shows what the convention costs, not what `quick`
+So the test can't be measured here, and we keep a register: the flag gains nothing, and a drop between would lose it. That x2 costs the same is assumed, not measured. The code by hand shows what the convention costs, not what `quick`
 makes: #107's measurement against Rust has to be done again with its output. A failure over 16 bytes makes each caller give an address, so keep failures small.
 
 ## `when` in the compiler
@@ -232,7 +234,7 @@ The groups become the code. The MIR gets a branch with many ways, because a chai
   %0 = case _0                        // which case a value is in, as a number
   switch %0 {
   of 0 {                              // Card
-    _2 = load _0@0.0                  // part 0 of case 0
+    _2 = load _0@0.0                  // part 0 of case 0, a number. One that owns: `_3 = move _0@0.1`
     …
   }
   of 1, 2 { … }
@@ -247,11 +249,12 @@ The groups become the code. The MIR gets a branch with many ways, because a chai
 | `_1 = make 0(x, y)` | a value of that case; `1 as E` is a constant one, where no case has parts |
 | the step `@0` in a place | goes into a case. The interpreter stops if the value is in another: that is a bug in the compiler |
 | `switch x {`, `of a..b, c {`, `else {` | one region is entered. Without `else` the validator wants all cases of the type named |
+| `validate` at `dead _0` | after `case _0`, it knows in the region of case *k* that `_0` is that case, until something writes to `_0`. There `_0` is empty once every part of *k* that owns was moved out, or if *k* has none. In a region for several cases that holds for each of them. Elsewhere `_0` needs its `drop` |
 
-- **A type that fits a register stays a value:** an enum without parts, `&T?`, `Box<T>?`. Others, `i64?` too, are locals, as a struct is. If iterators show that `i64?` costs too much in dev builds,
-  it can become a value of two words, as a slice is.
+- **What is a value:** an enum without parts and `&T?` in one word, `&[T]?` and `&str?` in two. **What owns is always in a local**, `Box<T>?` too, since a value never owns (#111): else a way out before its use would lose the drop. Others, `i64?` too, are locals, as a struct is. If iterators show that `i64?` costs too much in dev builds,
+  it can become a value of two words.
 - **An arm is written once.** One that a single group reaches is in that region. If several do, as an `else` after an arm with a condition, those regions fall out of
-  the `switch`, and the arm comes after it. If there are several such arms, a local holds which, and a second `switch` picks.
+  the `switch`, and the arm comes after it. If there are several such arms, a local holds which, and a second `switch` picks. The names of such an arm get their values before the region is left, while the case is known.
 - **A condition that fails** goes on with the next arm of its group: each such arm is a `loop` that is left by `break`.
 - **`quick` picks the way** from the labels: up to 8, one comparison after the other; more, and at least a quarter of the range used, a table; else a search by halves.
   The table holds distances from itself and lies after the function's code, so it needs no relocation.
@@ -279,7 +282,7 @@ A wrong guess of the processor costs more than a few comparisons, so halves, whi
 | `resolve` | the names of types. A case is looked up by the checker, in the type that it has, so `resolve` lists none and a new case resolves nothing again |
 | `signature` | an enum's: its cases in order, with the names and types of their parts. A function's: its `fails` |
 | `type_check` | patterns become a tree with types, `when` has its groups, `T` into `T?` is a `Coerce`. `none` is a `T?` with `T` unknown: the one unknown that a type may have already |
-| `borrow_check` | rule 11. An arm is one side of a branch. In `when payment` that moves, `payment` holds nothing afterwards. A name for a part is a reference into the value, as `&p.x` is. A failure can't hold a reference, nor can an enum, until there are `view enum`s |
+| `borrow_check` | rules 10 and 11. An arm is one side of a branch. In `when payment` that moves, `payment` holds nothing afterwards. A name for a part is a reference into the value, as `&p.x` is. A failure can't hold a reference, nor can an enum, until there are `view enum`s |
 | `mir` | reads the signatures of the enums in the types it uses, as of structs |
 | Drops (#111) | in an arm the case is known, so its parts are dropped without a test: those named at the arm's end, those behind `_` too. Elsewhere one function for each enum tests the tag, then drops |
 | Debugger | shows `Card(number: 5, …)`: numbers from the layout, names from the signature. It stops at an arm's value, and `step` goes from the `when` to the arm that was taken |
@@ -298,11 +301,11 @@ atom     = … | when | 'none' | 'fail' expr
 cond     = expr | 'let' 'mut'? ident '=' expr
 when     = 'when' cond? '{' arm* '}'
 arm      = ((pattern (',' pattern)* ('if' expr)?) | expr | 'else') '->' expr
-pattern  = '_' | ident | (ident '.')? ident ('(' pattern (',' pattern)* ','? ')')? | '-'? int | 'true' | 'false' | 'none'
+pattern  = '_' | ident | (ident '.')* ident ('(' pattern (',' pattern)* ','? ')')? | '-'? int | 'true' | 'false' | 'none'
 ```
 
 A type `&T?` is `(&T)?`: `type0` reads `&` and then another `type0`. The parser takes any expression as a pattern's
-stand-in where it can't tell, and says what is wrong.
+stand-in where it can't tell, and says what is wrong. A case's full name has at most three parts, as `pay.LoadError.NotFound` with its folder.
 
 ### Errors
 
@@ -328,7 +331,7 @@ Adding to a function's `fails` breaks its callers, so `rok fix` changes one func
 - **An edit to an enum** checks again every definition that uses it. A private one is used in one module; for the kinds of a syntax tree it may be hundreds of functions.
   A new last case without parts changes neither a tag nor an offset, but the MIR says how many cases there are, so a function that only passes the type on is lowered and compiled again, and gets the same code.
 - **MIR:** a `?` is 2 or 3 operations of 16 bytes and a local. This is the part to watch, for real programs have many: count them in the first ones.
-- **Generics (#109):** a generic compiled once finds out if a `T?` is missing from the unused pattern in `T`'s table: four numbers, beside size and alignment. No call.
+- **Generics (#109):** the unused pattern is part of `T`'s shape, so each shape's code tests for `none` as if it knew `T`. No table, no call.
 
 ## Compared, where it changed a choice
 
@@ -336,7 +339,7 @@ Adding to a function's `fails` breaks its callers, so `rok fix` changes one func
 - **Rust** also uses unused patterns; its tag is in front and it reorders fields to fill the gap. rok lays out fields as written, so it moves the tag instead. In Rust a misspelt case in a `match` becomes a variable, with a warning; rules 6 and 7 make it an error.
   `?` converts through `From`, which takes a search for an impl at each `?` and hides which failure becomes which.
 - **Swift** passes an error in a register of its own that the caller sets to 0 and a call keeps [C6], so a function that can't fail can stand in for one that can. It costs every caller the instruction and the register.
-  rok's callee sets x8, so such a function needs a small wrapper when it is passed as one that can fail; that is rare.
+  rok's callee sets the number, so such a function needs a small wrapper when it is passed as one that can fail; that is rare.
 - **Zig** can infer a function's errors. Its manual lists the price: such a function is generic, and recursion doesn't work [C7]. In rok a signature never depends on a body, which keeps edits cheap. So the list is written.
 
 Sources, read 2026-12-21: [C1] [Swift's type layout](https://github.com/swiftlang/swift/blob/main/docs/ABI/TypeLayout.rst). [C2] Maranget, [Warnings for pattern matching](http://moscova.inria.fr/~maranget/papers/warn/index.html), as rustc cites it.
@@ -345,35 +348,40 @@ Sources, read 2026-12-21: [C1] [Swift's type layout](https://github.com/swiftlan
 
 ## What the neighbors have to agree with
 
-- **Generics (#109):** a type's table holds its unused pattern (offset, width, first, how many). `fails` lists types and no type parameter at first; rule 23 is why `each` needs none. A trait's method and its impl list the same failures in the same order, since the exit's number is part of the call.
-- **Memory (#111):** the address in a `Box`, `Vec` or `String` is never 0, also when empty. A drop comes before each `exit`. A `take(&mut x.user)` that leaves `none` behind belongs in the library, because nothing moves out of a field.
+- **Generics (#109):** a type's shape holds its unused pattern (offset, width, first, how many). `fails` lists types and no type parameter at first; rule 23 is why `each` needs none. A trait's method and its impl list the same failures in the same order, since the exit's number is part of the call.
+- **Memory (#111):** the address in a `Box`, `Vec` or `String` is never 0, also when empty. A drop comes before each `exit`. Nothing moves out from behind a reference: there `replace(&mut x.user, none)` takes the value. The move of a part and the rule at `dead` are its operations, with the row on `validate` above.
 - **Modules (#108):** a `pub` enum shows all its cases. A new case then breaks other projects' `when`s, which is the rule working; a mark for "more may come" can be added with packages.
+- **Error codes:** `R04` is this document's; the capabilities' move to `R05`.
 - **Tasks (goal 15):** a cancelled wait fails with an ordinary enum, listed like any other.
 
 ## The order to build it in
 
-Each is a pull request with tests. Those in one row can go at the same time; what a row needs is above it.
+The five designs of this milestone share one order, so that no two pull requests meet in a file. The letters are its lanes: A grammar, B checker, D borrow
+checking and lowering, E MIR, F `quick`, J tools. These are the ones this document asks for. Paths are under `src/`.
 
-| | Pull request | Files |
-|---|---|---|
-| 1a | Grammar: `enum`, `when`, patterns; the arms in the form's hash; `rok fmt` | `src/syntax`, `src/query` (form), `src/fmt` |
-| 1b | `src/check/cover.rs`: the walk alone, on patterns as data, with its bound and the test against every value; from `bench/rules/cover.rs` | new file |
-| 1c | MIR: enum types, `T?`, `case`, `make`, `@`, `switch`; layouts, validator, text form, interpreter, generator | `src/mir` |
-| 2a | Grammar: `T?`, `none`, `else`, `if let`, `fails`, `fail`, `?` after a call | `src/syntax`, `src/fmt` |
-| 2b | Enums in signatures; making one; `when` in the checker with 1b; errors | `src/check` (new `cases.rs`, `when.rs`) |
-| 2c | `quick`: `case`, `make`, `switch` by comparisons, search and table | `src/codegen/quick/cases.rs`, `arm64/asm.rs` for the table |
-| 3a | Borrow checking of arms; lowering of `when`. **Enums run** (#104) | `src/borrow`, `src/lower/when.rs` |
-| 3b | `T?` in the checker | `src/check/missing.rs` |
-| 3c | `fails` in signatures and calls, in the checker | `src/check/fails.rs`, `signature.rs` |
-| 4a | `else`, `if let` lowered. **Missing values run** (#106) | `src/lower/missing.rs`, `src/borrow` |
-| 4b | `fail`, `?`, `else` and `when` on a call lowered; the pair in `quick`. **Failures run** (#107) | `src/lower/fails.rs`, `src/codegen/quick/region.rs` |
-| 5 | Fixes, language server, debugger names; each alone | `src/lsp`, `src/debug`, `src/check/code.rs` |
+| | Pull request | Files | Waits for |
+|---|---|---|---|
+| A1 | The words and `?`, with those of the other designs | `syntax/{kind,lexer,string}.rs` | #126, #94 |
+| A3, A4, A5 | `enum`; `fails`; `T?` and `(T)` | `syntax/parser/` and `fmt/`: `items.rs`; `first_line.rs`; `types.rs` | A1, and A2, which splits the parser |
+| A6 | `else`, `fail`, `?` after a call | `parser/exprs.rs`, `fmt/exprs.rs` | A2 |
+| A7 | `when`, patterns, `if let`; where arms begin, in the form's hash | `parser/patterns.rs`, `fmt/patterns.rs`, `query/text.rs` | A2 |
+| B1 | The walk that checks covering, with its bound and the test against every value | `check/cover.rs` | |
+| B5 | Enums in signatures, making one, `when` | `check/{signature,cases,when}.rs` | A7, B1, B4 (`needs`) |
+| B6 | `fails`, then `T?` | `check/{signature,fails,missing}.rs` | A6, B5 |
+| E2 | Enum types, `T?`, `case`, `make`, `@`, `switch`; layouts, interpreter, generator | `mir/` | E1 (type arguments) |
+| F1 | The exit's number moves from x8 to x2 | `codegen/quick/{convention,call,region}.rs` | |
+| F2 | `case`, `make`, `switch` by comparisons, search and table | `quick/cases.rs`, `arm64/asm.rs` | E2 |
+| D3 | Borrow checking of arms and conditions, lowering of `when`. **Enums run** (#104) | `borrow/`, `lower/when.rs` | B5, E2, F2 |
+| D5 | `else`, `if let`, `fail`, `?`. **Missing values and failures run** (#106, #107) | `lower/{missing,fails}.rs`, `borrow/` | D4 (drops), B6, F1 |
+| J6 | Fixes, language server, debugger | `lsp/`, `debug/` | what each shows |
 
-Tests that matter most: a `when` in generated programs, run in the interpreter, in the emulator and by walking the typed body, as lowering is tested now; layouts against a second, slow way to find a free byte; no two cases of any generated type with the same bytes; and with #111 a model that counts drops on each way out.
+E3, `drop` and the move of a part, brings the row on `validate`; until then no enum may own.
+
+Tests that matter most: a `when` in generated programs, run in the interpreter, in the emulator and by walking the typed body, as lowering is tested now; layouts against a second, slow way to find a free byte; no two cases of any generated type with the same bytes; a condition that changes its value is refused; and with #111 a model that counts drops on each way out.
 
 ## Questions for the owner
 
-Each is a word or a form in every program, so hard to change later. We recommend the first option of each.
+Each shows in nearly every program, so it is hard to change later. We recommend the first option of each.
 
 1. **How does a function say that it fails?**
    (a) `fail LoadError.NotFound`: matches `fails` in the first line, and stands out when reading. One more reserved word.
@@ -383,18 +391,9 @@ Each is a word or a form in every program, so hard to change later. We recommend
    (a) Names of enums: `fails LoadError, NetError`. The first line stays short, and a new kind of failure is added in one place. You have to declare the enum first.
    (b) The cases themselves: `fails NotFound, Denied`. Nothing to declare, and it says exactly what can happen; but deep in a program the lists get long, and a new failure changes every first line above it.
    (c) Both: most flexible, and two ways to write one thing.
-3. **How is a case written when making one?** In `when` it is always short, as you chose: `Cash -> 0`.
-   (a) With its enum: `let p = Payment.Cash;`. Always clear, searchable, and two enums may both have a `Cash`. Longer.
-   (b) Short wherever the type is known: `pay(Cash)`, `fail NotFound`. Pleasant to write, but a reader, or a tool, has to look up what `pay` takes. Can be allowed later; (a) can't be made the rule later.
-   (c) With a dot, as in Swift: `pay(.Cash)`. Short, and shows that something is left out.
-4. **In `Paid(x)`, is `x` a case or a new name?** `Card(number, bank)` gives new names, but `Paid(Cash)` should mean the case.
-   (a) The first letter says it: `Cash` is a case, `cash` a new name. So cases must start with a capital, and a typing mistake is always caught. No other name in rok has a rule about capitals yet.
-   (b) A dot marks a case inside another: `Paid(.Cash)`. No rule about capitals, one more sign to learn.
-   (c) A case if there is one with that name, else a new name, as in Rust. Nothing to learn, but `Paid(Chash)` quietly takes everything.
-5. **Do a case's parts have names?**
-   (a) Always: `Card(number: i64, bank: Bank)`. Says what each is, shows in the debugger, and swapped names are caught. A little more to write for `Circle(radius: f64)`.
-   (b) Never: `Card(i64, Bank)`, as mostly in Rust. Short; which `i64` it is has to be guessed or commented.
-   (c) As you like: short for one part, clear for many; two ways to write one thing.
-6. **How do two cases share one arm?**
-   (a) A comma, as in Kotlin: `Cash, Voucher -> 0`. Reads as a list. Inside a case it isn't possible, for the comma separates parts there: write two arms.
-   (b) A bar, as in Rust: `Cash | Voucher -> 0`. Works inside too: `Paid(Cash | Voucher)`. The same sign means "or" on bits elsewhere.
+3. **What happens when `main` fails?** Nearly every tool wants `fn main() needs Fs fails LoadError`, so that `load(path)?` works there too.
+   (a) It may. The program prints the failure to the error output, `error: LoadError.BadLine(line: 3)`, and ends with the number 1. Short tools stay short, and a script sees that something went wrong. The text is for a programmer, not for a user of the tool, and `secret` and private parts show as hidden.
+   (b) It may not: `main` handles everything itself, as `load(path) else { print("can't read it"); return 1 }`. Every message is written on purpose; every small program has those lines.
+   (c) It may, and each failure can choose its own text and number. Good for finished tools; one more thing to declare, and it can be added to (a) later.
+
+The owner answered four more on 2026-12-22, each as we recommended: how a case is made (rule 2), that a capital first letter means a case (6), that parts have names (1), and the comma between cases that share an arm (6).
