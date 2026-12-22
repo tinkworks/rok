@@ -2,7 +2,7 @@
 //! blocks and branches SPIR-V wants of them.
 
 use super::module::{EVERYWHERE, Error, FunctionId, Mark, Module, Row, Ty, Value, decorate, emit};
-use super::op::{BUFFER_MEMORY, BuiltIn, Decoration, GROUP_MEMORY, Kind, Num, Op, Storage, WORKGROUP_SCOPE};
+use super::op::{BUFFER_MEMORY, BuiltIn, Decoration, GROUP_MEMORY, Kind, Num, Op, Storage, WORKGROUP_SCOPE, limit};
 use super::types::Type;
 
 /// A step from an address into what is there.
@@ -54,6 +54,8 @@ pub struct Function<'m> {
     /// The label, then the variables: SPIR-V wants them all at the start.
     start: Vec<u32>,
     code: Vec<u32>,
+    /// How many variables are in `start`.
+    locals: usize,
     decorations: Vec<u32>,
     marks: Vec<Mark>,
     regions: Vec<Region>,
@@ -91,6 +93,7 @@ impl<'m> Function<'m> {
             params,
             start,
             code: Vec::new(),
+            locals: 0,
             decorations: Vec::new(),
             marks: Vec::new(),
             regions: Vec::new(),
@@ -168,6 +171,10 @@ impl<'m> Function<'m> {
         if !self.module.types.is_plain(ty.0) {
             return Err(Error::HasLayout);
         }
+        if self.locals == limit::LOCALS {
+            return Err(Error::TooLarge);
+        }
+        self.locals += 1;
         let pointer = self.module.declare(Type::Pointer { storage: Storage::Function, to: ty.0 })?;
         let id = self.module.id();
         emit(&mut self.start, Op::Variable, &[pointer, id, Storage::Function as u32])?;
@@ -181,28 +188,25 @@ impl<'m> Function<'m> {
         self.load(variable)
     }
 
-    /// The address some steps into what `base` points to.
+    /// The address some steps into what `base` points to. A constant index past the end of an array is an error.
     pub fn access(&mut self, base: Value, steps: &[Step]) -> Result<Value, Error> {
         self.live()?;
         let (row, storage, mut ty) = self.target(base, Op::AccessChain)?;
+        if steps.len() > limit::STEPS {
+            return Err(Error::TooLarge);
+        }
         let mut operands = vec![base.0];
         for step in steps {
-            let (field, index) = match *step {
-                Step::Field(field) => (Some(field), None),
-                Step::Index(index) => (None, Some(index)),
-            };
-            if (field.is_some()) != matches!(self.module.types.get(ty), Some(Type::Struct { .. })) {
-                return Err(Error::WrongType(Op::AccessChain));
-            }
-            ty = self.module.types.step(ty, field).ok_or(Error::WrongType(Op::AccessChain))?;
-            let index = match index {
-                Some(index) => index,
-                None => self.module.constant(Num::I32, field.unwrap_or_default().into())?,
+            let index = match *step {
+                Step::Field(field) => self.module.constant(Num::I32, field.into())?,
+                Step::Index(index) => index,
             };
             let num = self.num_of(index, Op::AccessChain)?;
-            if num.kind != Kind::Int || num.lanes != 1 {
+            let is_field = matches!(step, Step::Field(_));
+            if num.kind != Kind::Int || num.lanes != 1 || is_field != matches!(self.module.types.get(ty), Some(Type::Struct { .. })) {
                 return Err(Error::WrongType(Op::AccessChain));
             }
+            ty = self.module.types.step(ty, self.module.int(index)).ok_or(Error::WrongType(Op::AccessChain))?;
             operands.push(index.0);
         }
         let pointer = self.module.declare(Type::Pointer { storage, to: ty })?;
@@ -334,12 +338,18 @@ impl<'m> Function<'m> {
         emit(&mut self.code, Op::Branch, &[to])
     }
 
+    /// Regions can't be in each other without end: an `else if` puts one in the last one's `else`.
+    fn room(&self) -> Result<(), Error> {
+        if self.regions.len() < limit::REGION_DEPTH { Ok(()) } else { Err(Error::TooLarge) }
+    }
+
     /// Opens a region that runs when `condition` holds.
     pub fn if_(&mut self, condition: Value) -> Result<(), Error> {
         self.live()?;
         if self.num_of(condition, Op::BranchConditional)? != Num::BOOL {
             return Err(Error::WrongType(Op::BranchConditional));
         }
+        self.room()?;
         let (then, merge) = (self.module.id(), self.module.id());
         emit(&mut self.code, Op::SelectionMerge, &[merge, 0])?;
         emit(&mut self.code, Op::BranchConditional, &[condition.0, then, merge])?;
@@ -371,6 +381,7 @@ impl<'m> Function<'m> {
     /// Opens a region that runs again and again, until a `break_` or `return_`.
     pub fn loop_(&mut self) -> Result<(), Error> {
         self.live()?;
+        self.room()?;
         let (header, body, next, merge) = (self.module.id(), self.module.id(), self.module.id(), self.module.id());
         self.branch(header)?;
         self.label(header)?;

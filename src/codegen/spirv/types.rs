@@ -2,7 +2,7 @@
 //! they can't disagree about what a buffer may hold.
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
-use super::op::{Kind, Num, Storage};
+use super::op::{Kind, Num, Storage, limit};
 
 /// A type. Ids name types declared before it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -52,6 +52,8 @@ struct Row {
     is_plain: bool,
     has_8_bits: bool,
     has_16_bits: bool,
+    /// How many structs are in each other here.
+    depth: u32,
 }
 
 /// The rows by id. An id that isn't a type has none.
@@ -89,21 +91,35 @@ impl Types {
         self.row(id).map_or((false, false), |row| (row.has_8_bits, row.has_16_bits))
     }
 
-    /// The type a pointer to `id` points to after a step into field or element `field`: a constant for a struct.
-    pub(super) fn step(&self, id: u32, field: Option<u32>) -> Option<u32> {
+    /// The type a pointer to `id` points to after a step into field or element `at`, if that is a constant. A struct
+    /// needs one, and one past an array's end is refused, which SPIR-V itself doesn't do.
+    pub(super) fn step(&self, id: u32, at: Option<u64>) -> Option<u32> {
         match self.get(id)? {
-            Type::Array { of, .. } | Type::Slice { of, .. } => Some(*of),
-            Type::Struct { members, .. } => members.get(field? as usize).copied(),
+            Type::Array { of, len, .. } => at.is_none_or(|at| at < u64::from(*len)).then_some(*of),
+            Type::Slice { of, .. } => Some(*of),
+            Type::Struct { members, .. } => members.get(usize::try_from(at?).ok()?).copied(),
             _ => None,
         }
     }
 
-    pub(super) fn add(&mut self, id: u32, ty: Type) {
-        let parts: &[u32] = match &ty {
-            Type::Array { of, .. } | Type::Slice { of, .. } => std::slice::from_ref(of),
-            Type::Struct { members, .. } => members,
-            Type::Void | Type::Num(_) | Type::Pointer { .. } | Type::Function { .. } => &[],
+    /// How many structs would be in each other in this type.
+    fn depth(&self, ty: &Type) -> u32 {
+        let deepest = parts(ty).iter().filter_map(|&part| self.row(part)).map(|row| row.depth).max().unwrap_or(0);
+        deepest.saturating_add(u32::from(matches!(ty, Type::Struct { .. })))
+    }
+
+    /// It is more than SPIR-V's limits allow.
+    pub(super) fn is_too_large(&self, ty: &Type) -> bool {
+        let count = match ty {
+            Type::Struct { members, .. } => members.len() > limit::FIELDS,
+            Type::Function { takes, .. } => takes.len() > limit::PARAMETERS,
+            _ => false,
         };
+        count || self.depth(ty) > limit::STRUCT_DEPTH
+    }
+
+    pub(super) fn add(&mut self, id: u32, ty: Type) {
+        let parts = parts(&ty);
         let num = if let Type::Num(num) = ty { Some(num.bits) } else { None };
         let small = parts.iter().map(|&part| self.small(part)).fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
         let without_layout = match &ty {
@@ -117,6 +133,7 @@ impl Types {
             is_plain: without_layout && parts.iter().all(|&part| self.is_plain(part)),
             has_8_bits: small.0 || num == Some(8),
             has_16_bits: small.1 || num == Some(16),
+            depth: self.depth(&ty),
             ty,
         };
         let at = id as usize;
@@ -180,6 +197,15 @@ impl Types {
             Some(Type::Struct { members, .. }) => members.last().is_some_and(|&last| matches!(self.get(last), Some(Type::Slice { .. }))),
             _ => false,
         }
+    }
+}
+
+/// The types an aggregate is made of.
+fn parts(ty: &Type) -> &[u32] {
+    match ty {
+        Type::Array { of, .. } | Type::Slice { of, .. } => std::slice::from_ref(of),
+        Type::Struct { members, .. } => members,
+        Type::Void | Type::Num(_) | Type::Pointer { .. } | Type::Function { .. } => &[],
     }
 }
 

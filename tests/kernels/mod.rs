@@ -188,6 +188,7 @@ pub(crate) fn rest() -> Result<Spirv, Error> {
     let (x, by) = (f.param(0).ok_or(Error::OutOfScope)?, f.param(1).ok_or(Error::OutOfScope)?);
     let turns = f.local(u32_)?;
     let (zero, one, ten) = (f.constant(Num::I32, 0)?, f.constant(Num::I32, 1)?, f.constant(Num::I32, 10)?);
+    let three = f.constant(Num::I32, 3)?;
     f.store(turns, zero)?;
     f.loop_()?;
     let n = f.load(turns)?;
@@ -203,8 +204,13 @@ pub(crate) fn rest() -> Result<Spirv, Error> {
     f.end()?;
     f.continuing()?;
     let n = f.load(turns)?;
-    let n = f.binary(Op::IAdd, n, one)?;
-    f.store(turns, n)?;
+    let next = f.binary(Op::IAdd, n, one)?;
+    f.store(turns, next)?;
+    // A condition in a continuing part.
+    let is_three = f.binary(Op::IEqual, next, three)?;
+    f.if_(is_three)?;
+    f.store(turns, ten)?;
+    f.end()?;
     f.end()?;
     let scale = f.finish()?;
 

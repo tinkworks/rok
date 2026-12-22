@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::op::Op;
+use super::op::{Op, limit};
 use super::read::{Instruction, Invalid};
 use super::validate::Checked;
 
@@ -17,6 +17,19 @@ enum Region {
     /// The `continuing` part of the loop which that block opened.
     Continuing(usize),
 }
+
+/// Where a block is.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    region: Region,
+    /// How many regions it is in.
+    depth: usize,
+    /// The block that opened the innermost loop it can leave. What is outside a `continuing` part can't be left from it.
+    innermost_loop: Option<usize>,
+    is_in_continuing: bool,
+}
+
+const OUTSIDE: Place = Place { region: Region::Function, depth: 0, innermost_loop: None, is_in_continuing: false };
 
 /// What a merge instruction names.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +68,44 @@ fn at<T: Copy + Default>(all: &[T], n: usize) -> T {
 fn set<T>(all: &mut [T], n: usize, to: T) {
     if let Some(slot) = all.get_mut(n) {
         *slot = to;
+    }
+}
+
+/// The tree of dominators while it grows. Each block also has one that is further up, chosen by Myers' skew-binary
+/// numbers, so that finding where two paths up meet takes steps in the logarithm of the depth.
+struct Tree {
+    up: Vec<usize>,
+    jump: Vec<usize>,
+    depth: Vec<usize>,
+}
+
+impl Tree {
+    /// Adds the next block, below `up`.
+    fn add(&mut self, up: usize) {
+        let depth = |n: usize| at(&self.depth, n);
+        let first = at(&self.jump, up);
+        let second = at(&self.jump, first);
+        let is_even = depth(up).saturating_sub(depth(first)) == depth(first).saturating_sub(depth(second));
+        self.jump.push(if is_even { second } else { up });
+        self.depth.push(depth(up).saturating_add(1));
+        self.up.push(up);
+    }
+
+    fn meet(&self, mut a: usize, mut b: usize) -> usize {
+        if at(&self.depth, a) < at(&self.depth, b) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let level = at(&self.depth, b);
+        while at(&self.depth, a) > level {
+            let jump = at(&self.jump, a);
+            a = if at(&self.depth, jump) >= level { jump } else { at(&self.up, a) };
+        }
+        // Equally deep, so what they jump to is too.
+        while a != b {
+            let (far, other) = (at(&self.jump, a), at(&self.jump, b));
+            (a, b) = if far == other { (at(&self.up, a), at(&self.up, b)) } else { (far, other) };
+        }
+        a
     }
 }
 
@@ -143,70 +194,23 @@ impl<'i, 'w> Blocks<'i, 'w> {
         self.all.get(n).into_iter().flat_map(Block::leads_to)
     }
 
-    /// The blocks in the order that a walk from the first leaves them.
-    fn walk(&self) -> Checked<Vec<usize>> {
-        let mut order = Vec::new();
-        let mut seen = vec![false; self.all.len()];
-        set(&mut seen, 0, true);
-        let mut open = vec![(0, self.leads_to(0).collect::<Vec<_>>())];
-        while let Some((n, left)) = open.last_mut() {
-            if let Some(to) = left.pop() {
-                if !at(&seen, to) {
-                    set(&mut seen, to, true);
-                    open.push((to, self.leads_to(to).collect()));
-                }
-            } else {
-                order.push(*n);
-                open.pop();
-            }
-        }
-        match seen.iter().position(|seen| !seen) {
-            Some(n) => self.error(n, "a block that nothing leads to"),
-            None => Ok(order),
-        }
-    }
-
-    /// Each block's nearest dominator, by Cooper, Harvey and Kennedy's algorithm: the nearest one that all ways here
-    /// share, again until nothing changes. A block has to come after its dominator.
+    /// Each block's nearest dominator: the nearest one that all ways here share, which is where their paths up the tree of
+    /// dominators meet. Blocks have to come after those that lead to them, but for the way back of a loop. That way never
+    /// matters: `check_regions` takes it only from a block that the loop's start dominates. So one pass forward is enough.
     fn dominators(&self) -> Checked<Vec<usize>> {
-        let order = self.walk()?;
-        let mut rank = vec![0; self.all.len()];
-        for (place, &n) in order.iter().enumerate() {
-            set(&mut rank, n, place);
-        }
-        let mut from = vec![Vec::new(); self.all.len()];
+        let mut tree = Tree { up: vec![0], jump: vec![0], depth: vec![0] };
+        let mut found: Vec<Option<usize>> = vec![None; self.all.len()];
         for n in 0..self.all.len() {
-            for to in self.leads_to(n) {
-                if let Some(slot) = from.get_mut(to) {
-                    slot.push(n);
-                }
+            if n > 0 {
+                let Some(up) = at(&found, n) else { return self.error(n, "a block that nothing before it leads to") };
+                tree.add(up);
+            }
+            for to in self.leads_to(n).filter(|&to| to > n) {
+                let shared = at(&found, to).map_or(n, |other| tree.meet(other, n));
+                set(&mut found, to, Some(shared));
             }
         }
-        let mut above: Vec<Option<usize>> = vec![None; self.all.len()];
-        set(&mut above, 0, Some(0));
-        let mut changes = true;
-        while changes {
-            changes = false;
-            for &n in order.iter().rev().skip(1) {
-                let known = from.get(n).into_iter().flatten().copied().filter(|&n| at(&above, n).is_some());
-                let shared = known.reduce(|mut a, mut b| {
-                    while a != b {
-                        let lower = if at(&rank, a) < at(&rank, b) { &mut a } else { &mut b };
-                        *lower = at(&above, *lower).unwrap_or_default();
-                    }
-                    a
-                });
-                if at(&above, n) != shared {
-                    set(&mut above, n, shared);
-                    changes = true;
-                }
-            }
-        }
-        let above: Vec<_> = above.into_iter().map(Option::unwrap_or_default).collect();
-        match above.iter().enumerate().skip(1).find(|(n, above)| *above >= n) {
-            Some((n, _)) => self.error(n, "a block before the one that leads to it"),
-            None => Ok(above),
-        }
+        Ok(tree.up)
     }
 
     /// Numbers the tree of dominators, so that `dominates` is two comparisons.
@@ -232,8 +236,8 @@ impl<'i, 'w> Blocks<'i, 'w> {
         self.all.get(n).and_then(|block| block.opens)
     }
 
-    /// The region each block is in. It follows from its dominator's, which comes first.
-    fn regions(&self, above: &[usize]) -> Checked<Vec<Region>> {
+    /// Where each block is. It follows from its dominator's place, which comes first.
+    fn places(&self, above: &[usize]) -> Checked<Vec<Place>> {
         let mut named = HashSet::new();
         for n in 0..self.all.len() {
             for to in self.opens(n).into_iter().flat_map(|opens| [Some(opens.merge), opens.next]).flatten() {
@@ -242,44 +246,51 @@ impl<'i, 'w> Blocks<'i, 'w> {
                 }
             }
         }
-        let mut regions = vec![Region::Function];
+        let mut places = vec![OUTSIDE];
         for (n, &up) in above.iter().enumerate().skip(1) {
-            let around = regions.get(up).copied().unwrap_or(Region::Function);
-            regions.push(match self.opens(up) {
-                Some(opens) if opens.merge == n => around,
-                Some(opens) if opens.next == Some(n) => Region::Continuing(up),
-                Some(_) => Region::Body(up),
-                None => around,
-            });
+            let around = places.get(up).copied().unwrap_or(OUTSIDE);
+            let place = match self.opens(up) {
+                Some(opens) if opens.merge != n => self.inside(around, up, opens.next == Some(n)),
+                _ => around,
+            };
+            if place.depth > limit::REGION_DEPTH {
+                return self.error(n, "more regions in each other than SPIR-V's limit");
+            }
+            places.push(place);
         }
-        Ok(regions)
+        Ok(places)
+    }
+
+    /// The place in the region that block `opener` opens, which is itself at `around`.
+    fn inside(&self, around: Place, opener: usize, is_continuing: bool) -> Place {
+        let depth = around.depth.saturating_add(1);
+        if is_continuing {
+            return Place { region: Region::Continuing(opener), depth, innermost_loop: None, is_in_continuing: true };
+        }
+        let is_loop = self.opens(opener).is_some_and(|opens| opens.next.is_some());
+        let innermost_loop = if is_loop { Some(opener) } else { around.innermost_loop };
+        Place { region: Region::Body(opener), depth, innermost_loop, ..around }
     }
 
     /// Every branch stays in its region or leaves it in a way SPIR-V has: to its merge block, or to the merge or
     /// `continuing` block of the innermost loop. Every loop has one way back, from its `continuing` part.
     fn check_regions(&self, above: &[usize]) -> Checked {
-        let regions = self.regions(above)?;
-        let region_of = |n: usize| regions.get(n).copied().unwrap_or(Region::Function);
+        let places = self.places(above)?;
+        let place_of = |n: usize| places.get(n).copied().unwrap_or(OUTSIDE);
         let mut turns = HashSet::new();
         for (n, block) in self.all.iter().enumerate() {
-            let region = if block.opens.is_some() { Region::Body(n) } else { region_of(n) };
-            // The regions around it, from the inside. Nothing leaves a `continuing` part, so the search ends there.
-            let mut outer = region;
-            let mut innermost_loop = None;
-            while let Region::Body(opener) = outer {
-                innermost_loop = innermost_loop.or(self.opens(opener).filter(|opens| opens.next.is_some()));
-                outer = region_of(opener);
-            }
-            if block.next.is_empty() && outer != Region::Function {
+            let place = if block.opens.is_some() { self.inside(place_of(n), n, false) } else { place_of(n) };
+            if block.next.is_empty() && place.is_in_continuing {
                 return self.error(n, "a function left from a loop's continuing part");
             }
+            let innermost_loop = place.innermost_loop.and_then(|opener| self.opens(opener));
             for &to in &block.next {
-                let merges = matches!(region, Region::Body(opener) if self.opens(opener).is_some_and(|opens| opens.merge == to));
+                let merges = matches!(place.region, Region::Body(opener) if self.opens(opener).is_some_and(|opens| opens.merge == to));
                 let leaves = innermost_loop.is_some_and(|opens| opens.merge == to || opens.next == Some(to));
                 let fits = if to <= n {
-                    region == Region::Continuing(to) && turns.insert(to)
+                    place.region == Region::Continuing(to) && turns.insert(to)
                 } else {
-                    region_of(to) == region || merges || leaves
+                    place_of(to).region == place.region || merges || leaves
                 };
                 if !fits {
                     return self.error(n, "a branch that leaves its region in a way SPIR-V doesn't have");

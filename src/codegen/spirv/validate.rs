@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::blocks::Blocks;
-use super::op::{BUFFER_MEMORY, BuiltIn, Capability, Decoration, FloatRule, GROUP_MEMORY, Kind, Mode, Num, Op, Storage, WORKGROUP_SCOPE};
+use super::op::{
+    BUFFER_MEMORY, BuiltIn, Capability, Decoration, FloatRule, GROUP_MEMORY, Kind, Mode, Num, Op, Storage, WORKGROUP_SCOPE, limit,
+};
 use super::read::{Instruction, Invalid, read, string};
 use super::types::{Type, Types};
 
@@ -86,9 +88,13 @@ struct Checker {
     defined: HashSet<u32>,
     /// The words of constants, to find two that are the same.
     constants: HashSet<(Op, Vec<u32>)>,
-    /// 32-bit ints.
-    ints: HashMap<u32, u32>,
+    ints: HashMap<u32, u64>,
     values: HashMap<u32, Made>,
+    /// The values made in the function being read, which end with it.
+    inner: Vec<u32>,
+    /// How many there are outside functions.
+    variables: usize,
+    builtins: HashSet<BuiltIn>,
     inputs: BTreeSet<u32>,
     bindings: HashSet<(u32, u32)>,
     has_push_constants: bool,
@@ -133,7 +139,7 @@ impl Checker {
                 }
             }
             Op::EntryPoint => {
-                if self.entry.is_some() || string(i.field(2)).is_none_or(|name| name.is_empty()) {
+                if self.entry.is_some() || string(i.field(2)).is_none_or(|name| name.is_empty() || name.len() > limit::NAME_BYTES) {
                     return i.error("a second kernel, or one without a name");
                 }
                 self.entry = Some((i.word(1), i.field(3).to_vec()));
@@ -187,7 +193,7 @@ impl Checker {
                 num(of.kind, of.bits.into(), i.word(1))
             }
             Op::TypeArray => {
-                let len = self.ints.get(&i.word(1)).copied().filter(|&len| len > 0)?;
+                let len = self.int(i.word(1)).filter(|&len| len > 0)?;
                 Some(Type::Array { of: i.word(0), len, stride: self.take(id, Decoration::ArrayStride) })
             }
             Op::TypeRuntimeArray => Some(Type::Slice { of: i.word(0), stride: self.take(id, Decoration::ArrayStride) }),
@@ -221,6 +227,9 @@ impl Checker {
                 returns_well && takes.iter().all(|&ty| self.types.num(ty).is_some())
             }
         };
+        if self.types.is_too_large(&ty) {
+            return i.error("a type larger than SPIR-V's limits");
+        }
         if !fits {
             return i.error("a type made of parts that don't fit, or laid out as Vulkan doesn't allow");
         }
@@ -252,8 +261,8 @@ impl Checker {
         if !self.constants.insert((i.op, [&[ty], words].concat())) {
             return i.error("a constant declared twice");
         }
-        if let ([word], Num::I32) = (words, num) {
-            self.ints.insert(id, *word);
+        if num.kind == Kind::Int && num.lanes == 1 {
+            self.ints.insert(id, words.iter().rev().fold(0, |all, &word| all << 32 | u64::from(word)));
         }
         self.values.insert(id, Made { ty, block: None, is_read_only: true });
         Ok(())
@@ -261,6 +270,10 @@ impl Checker {
 
     fn variable(&mut self, i: &Instruction<'_>) -> Checked {
         let id = self.define(i)?;
+        self.variables = self.variables.saturating_add(1);
+        if self.variables > limit::GLOBALS {
+            return i.error("more variables than SPIR-V's limit");
+        }
         let ty = i.ty().unwrap_or_default();
         let Some(Type::Pointer { storage, to }) = self.types.get(ty).cloned() else { return i.error("a variable without an address") };
         if storage as u32 != i.word(0) {
@@ -286,7 +299,7 @@ impl Checker {
             Storage::Input => {
                 self.inputs.insert(id);
                 let builtin = self.take(id, Decoration::BuiltIn).and_then(BuiltIn::from_number);
-                builtin.is_some_and(|builtin| self.types.num(to) == Some(builtin.num()))
+                builtin.is_some_and(|builtin| self.types.num(to) == Some(builtin.num()) && self.builtins.insert(builtin))
             }
             Storage::Function => false,
         };
@@ -331,8 +344,10 @@ impl Checker {
         for param in params {
             let id = self.define(param)?;
             self.values.insert(id, Made { ty: param.ty().unwrap_or_default(), block: Some(0), is_read_only: true });
+            self.inner.push(id);
         }
         let blocks = Blocks::new(head, body)?;
+        let mut locals = 0usize;
         for (n, code) in blocks.code().enumerate() {
             let mut can_declare = n == 0;
             for i in code {
@@ -340,10 +355,16 @@ impl Checker {
                 if i.op == Op::Variable && !can_declare {
                     return i.error("a variable that isn't at the start of its function");
                 }
+                locals = locals.saturating_add(usize::from(i.op == Op::Variable));
+                if locals > limit::LOCALS {
+                    return i.error("more variables than SPIR-V's limit");
+                }
                 self.instruction(i, n, &blocks, returns)?;
             }
         }
-        self.values.retain(|_, made| made.block.is_none());
+        for id in self.inner.drain(..) {
+            self.values.remove(&id);
+        }
         self.functions.insert(id, head.word(1));
         Ok(())
     }
@@ -351,6 +372,11 @@ impl Checker {
     /// The scalar or vector type of a value.
     fn num(&self, id: u32) -> Option<Num> {
         self.types.num(self.values.get(&id)?.ty)
+    }
+
+    /// The value of a constant of 32 bits.
+    fn int(&self, id: u32) -> Option<u32> {
+        self.ints.get(&id).filter(|_| self.num(id) == Some(Num::I32)).and_then(|&int| u32::try_from(int).ok())
     }
 
     fn pointer(&self, id: u32) -> Option<(Storage, u32)> {
@@ -383,6 +409,7 @@ impl Checker {
                     op => op != Op::Variable,
                 };
                 self.values.insert(id, Made { ty: i.ty().unwrap_or_default(), block: Some(block), is_read_only });
+                self.inner.push(id);
             }
         }
         Ok(())
@@ -408,10 +435,14 @@ impl Checker {
             Op::AccessChain => {
                 let step = |to: u32, index: &u32| {
                     let is_index = self.num(*index).is_some_and(|num| num.kind == Kind::Int && num.lanes == 1);
-                    self.types.step(to, self.ints.get(index).copied()).filter(|_| is_index)
+                    // A field is a constant of 32 bits.
+                    let is_struct = matches!(self.types.get(to), Some(Type::Struct { .. }));
+                    let at = if is_struct { self.int(*index).map(u64::from) } else { self.ints.get(index).copied() };
+                    self.types.step(to, at).filter(|_| is_index)
                 };
                 let there = self.pointer(i.word(0)).and_then(|(storage, to)| Some((storage, i.field(1).iter().try_fold(to, step)?)));
-                there.is_some_and(|(storage, to)| self.types.get(ty) == Some(&Type::Pointer { storage, to }))
+                i.field(1).len() <= limit::STEPS
+                    && there.is_some_and(|(storage, to)| self.types.get(ty) == Some(&Type::Pointer { storage, to }))
             }
             Op::ArrayLength => {
                 let of = self.pointer(i.word(0)).filter(|(storage, _)| *storage == Storage::StorageBuffer);
@@ -428,7 +459,8 @@ impl Checker {
             Op::CompositeExtract => self
                 .num(i.word(0))
                 .is_some_and(|of| of.lanes > 1 && num == Some(of.lanes(1)) && matches!(i.field(1), [lane] if *lane < of.lanes.into())),
-            // A function is known once it has ended, so none can call itself.
+            // A function is known once it has ended, so none can call itself. The kernel can't be called at all.
+            Op::FunctionCall if self.entry.as_ref().is_some_and(|entry| entry.0 == i.word(0)) => false,
             Op::FunctionCall => match self.functions.get(&i.word(0)).and_then(|&ty| self.types.get(ty)) {
                 Some(Type::Function { returns, takes }) => {
                     let given = i.field(1).iter().map(|id| self.values.get(id).map(|made| made.ty));
@@ -437,7 +469,7 @@ impl Checker {
                 _ => false,
             },
             Op::ControlBarrier => {
-                let int = |n: usize| self.ints.get(&i.word(n)).copied();
+                let int = |n: usize| self.int(i.word(n));
                 let scopes = int(0) == Some(WORKGROUP_SCOPE) && int(1) == Some(WORKGROUP_SCOPE);
                 scopes && matches!(int(2), Some(GROUP_MEMORY | BUFFER_MEMORY))
             }

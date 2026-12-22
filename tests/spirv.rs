@@ -3,12 +3,15 @@
 
 mod kernels;
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-use rok::codegen::spirv::{Access, BuiltIn, Capability, Error, Fence, FloatRule, Module, Num, Op, Spirv, Step, Value, text, validate};
+use rok::codegen::spirv::{
+    Access, BuiltIn, Capability, Error, Fence, FloatRule, Function, FunctionId, Module, Num, Op, Spirv, Step, Value, text, validate,
+};
 use sha2::{Digest, Sha256};
 
 fn fixture(name: &str) -> PathBuf {
@@ -16,6 +19,9 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn module(name: &str) -> Spirv {
+    if name == "limits" {
+        return largest();
+    }
     let (_, write) = kernels::ALL.iter().find(|kernel| kernel.0 == name).expect("a kernel");
     write().expect("a module")
 }
@@ -56,7 +62,7 @@ fn marks_are_where_their_code_starts() {
 }
 
 /// A module with one buffer of `u32` and an open kernel, for one wrong use.
-fn wrong(use_it: impl FnOnce(&mut rok::codegen::spirv::Function<'_>, Value, Value) -> Result<(), Error>) -> Error {
+fn wrong(use_it: impl FnOnce(&mut Function<'_>, Value, Value) -> Result<(), Error>) -> Error {
     let mut m = Module::new([]);
     let u32_ = m.num(Num::I32).expect("u32");
     let buffer = m.buffer(0, 0, u32_, 4, Access::ReadOnly).expect("a buffer");
@@ -87,7 +93,7 @@ fn a_wrong_use_in_a_function_is_an_error() {
 
 #[test]
 fn a_wrong_region_is_an_error() {
-    let yes = |f: &mut rok::codegen::spirv::Function<'_>| f.constant(Num::BOOL, 1);
+    let yes = |f: &mut Function<'_>| f.constant(Num::BOOL, 1);
     assert_eq!(wrong(|f, _, _| f.break_()), Error::NotInLoop);
     assert_eq!(wrong(|f, _, _| f.end()), Error::WrongRegion);
     assert_eq!(wrong(|f, _, _| f.else_()), Error::WrongRegion);
@@ -185,6 +191,83 @@ fn a_wrong_declaration_is_an_error() {
     assert_eq!(Module::new([]).finish(), Err(Error::NoKernel));
 }
 
+/// A module with `params` parameters on a function, `fields` in a struct, `structs` in each other and `regions` in
+/// each other, each region in the last one's `else` or, for a loop, in its body.
+fn sized(params: usize, fields: usize, structs: usize, regions: usize) -> Result<Spirv, Error> {
+    let mut m = Module::new([]);
+    let u32_ = m.num(Num::I32)?;
+    m.function(&vec![u32_; params], None)?.finish()?;
+    m.structure(&vec![u32_; fields])?;
+    let mut nested = m.structure(&[u32_])?;
+    for _ in 1..structs {
+        nested = m.structure(&[nested])?;
+    }
+    let mut f = m.kernel("sized", [1, 1, 1])?;
+    let yes = f.constant(Num::BOOL, 1)?;
+    for n in 0..regions {
+        if n % 8 == 7 {
+            f.loop_()?;
+            f.if_(yes)?;
+            f.break_()?;
+            f.end()?;
+        } else {
+            f.if_(yes)?;
+            f.else_()?;
+        }
+    }
+    for _ in 0..regions {
+        f.end()?;
+    }
+    f.finish()?;
+    m.finish()
+}
+
+/// As large as SPIR-V's limits allow.
+fn largest() -> Spirv {
+    sized(255, 16_383, 255, 1023).expect("a module")
+}
+
+#[test]
+fn a_module_up_to_the_limits_is_valid_and_one_past_them_is_an_error() {
+    assert_eq!(validate(&largest().words), Ok(()));
+    for (params, fields, structs, regions) in [(256, 1, 1, 1), (1, 16_384, 1, 1), (1, 1, 256, 1), (1, 1, 1, 1024)] {
+        assert_eq!(sized(params, fields, structs, regions), Err(Error::TooLarge));
+    }
+    // 256 steps into arrays, which count for no limit but this one.
+    let mut m = Module::new([]);
+    let mut deep = m.num(Num::I32).expect("u32");
+    for _ in 0..256 {
+        deep = m.array(deep, 1, None).expect("an array");
+    }
+    let shared = m.workgroup(deep).expect("a variable");
+    let mut f = m.kernel("deep", [1, 1, 1]).expect("a kernel");
+    let zero = f.constant(Num::I32, 0).expect("0");
+    assert!(f.access(shared, &[Step::Index(zero); 255]).is_ok());
+    assert_eq!(f.access(shared, &[Step::Index(zero); 256]), Err(Error::TooLarge));
+}
+
+/// SPIR-V allows it. rok's MIR refuses it too: whoever proved the index was wrong.
+#[test]
+fn a_constant_index_past_an_array_is_an_error() {
+    let write = |index| {
+        let mut m = Module::new([Capability::Int64]);
+        let u32_ = m.num(Num::I32)?;
+        let four = m.array(u32_, 4, None)?;
+        let shared = m.workgroup(four)?;
+        let mut f = m.kernel("index", [1, 1, 1])?;
+        let index = f.constant(Num::I64, index)?;
+        f.access(shared, &[Step::Index(index)])?;
+        f.finish()?;
+        m.finish()
+    };
+    assert_eq!(write(4), Err(Error::WrongType(Op::AccessChain)));
+    let mut all = split(&write(3).expect("a module").words);
+    let is_three = |i: &Vec<u32>| i[0] == 5 << 16 | Op::Constant as u32 && i[3] == 3;
+    let at = all.iter().position(is_three).expect("3");
+    all[at][3] = 4;
+    assert_eq!(validate(&all.concat()).map_err(|error| error.what), Err("operands that don't fit the instruction"));
+}
+
 type Instructions = Vec<Vec<u32>>;
 
 fn split(words: &[u32]) -> Instructions {
@@ -207,7 +290,19 @@ fn find(all: &Instructions, op: Op, n: usize) -> usize {
 /// A mistake put into a kernel: its name, the kernel, and the change.
 type Mistake = (&'static str, &'static str, fn(&mut Instructions));
 
-/// Each is refused by our validator and by `spirv-val`.
+/// Adds a word to an instruction.
+fn grow(i: &mut Vec<u32>, word: u32) {
+    i.push(word);
+    i[0] += 1 << 16;
+}
+
+/// The next free id.
+fn fresh(all: &mut Instructions) -> u32 {
+    all[0][3] += 1;
+    all[0][3] - 1
+}
+
+/// Each is refused by our validator and by `spirv-val`. The kernel `limits` is `largest`.
 const MISTAKES: &[Mistake] = &[
     ("a missing capability", "rest", |all| drop(all.remove(find(all, Op::Capability, 3)))),
     ("a missing extension", "rest", |all| drop(all.remove(find(all, Op::Extension, 0)))),
@@ -293,6 +388,71 @@ const MISTAKES: &[Mistake] = &[
         let at = find(all, Op::ControlBarrier, 0);
         all[at][1] = one;
     }),
+    ("a function that calls the kernel", "rest", |all| {
+        let kernel = all[find(all, Op::EntryPoint, 0)][2];
+        let (at, id) = (find(all, Op::FunctionEnd, 0) + 1, [(); 4].map(|()| fresh(all)));
+        let (nothing, takes_nothing) = (all[find(all, Op::Function, 1)][1], all[find(all, Op::Function, 1)][4]);
+        let end = all.len();
+        assert!(at < end);
+        all.extend([
+            vec![5 << 16 | Op::Function as u32, nothing, id[0], 0, takes_nothing],
+            vec![2 << 16 | Op::Label as u32, id[1]],
+            vec![4 << 16 | Op::FunctionCall as u32, nothing, id[2], kernel],
+            vec![1 << 16 | Op::Return as u32],
+            vec![1 << 16 | Op::FunctionEnd as u32],
+        ]);
+    }),
+    ("two inputs for one built-in value", "add", |all| {
+        let at = all.iter().position(|i| i[0] & 0xffff == Op::Decorate as u32 && i[2] == 11).expect("a built-in value");
+        let (mut mark, input, id) = (all[at].clone(), all[at][1], fresh(all));
+        mark[1] = id;
+        let mut twin = all.iter().find(|i| i[0] & 0xffff == Op::Variable as u32 && i[2] == input).expect("its variable").clone();
+        twin[2] = id;
+        let functions = find(all, Op::Function, 0);
+        all.insert(functions, twin);
+        all.insert(at, mark);
+        let entry = find(all, Op::EntryPoint, 0);
+        grow(&mut all[entry], id);
+    }),
+    ("a return from a continuing part", "rest", |all| {
+        // One side of the condition in it.
+        let (at, by) = (find(all, Op::Store, 2) + 1, all[find(all, Op::FunctionParameter, 0)][2]);
+        assert_eq!(all[at][0] & 0xffff, Op::Branch as u32);
+        all[at] = vec![2 << 16 | Op::ReturnValue as u32, by];
+    }),
+    ("256 parameters", "limits", |all| {
+        let at = find(all, Op::TypeFunction, 0);
+        let (u32_, param) = (all[at][3], fresh(all));
+        grow(&mut all[at], u32_);
+        let label = find(all, Op::Label, 0);
+        all.insert(label, vec![3 << 16 | Op::FunctionParameter as u32, u32_, param]);
+    }),
+    ("16,384 fields", "limits", |all| {
+        let at = find(all, Op::TypeStruct, 0);
+        let u32_ = all[at][2];
+        grow(&mut all[at], u32_);
+    }),
+    ("256 structs in each other", "limits", |all| {
+        let last = all.iter().rposition(|i| i[0] & 0xffff == Op::TypeStruct as u32).expect("a struct");
+        let one_more = vec![3 << 16 | Op::TypeStruct as u32, fresh(all), all[last][1]];
+        all.insert(last + 1, one_more);
+    }),
+    ("1,024 regions in each other", "limits", |all| {
+        // In the innermost, the last to be opened.
+        let last = all.iter().rposition(|i| i[0] & 0xffff == Op::SelectionMerge as u32).expect("a condition");
+        let yes = all[last + 1][1];
+        let label = (last..all.len()).filter(|&at| all[at][0] & 0xffff == Op::Label as u32).nth(1).expect("its else");
+        let (inside, after) = (fresh(all), fresh(all));
+        let one_more = [
+            vec![3 << 16 | Op::SelectionMerge as u32, after, 0],
+            vec![4 << 16 | Op::BranchConditional as u32, yes, inside, after],
+            vec![2 << 16 | Op::Label as u32, inside],
+            vec![2 << 16 | Op::Branch as u32, after],
+            vec![2 << 16 | Op::Label as u32, after],
+        ];
+        let after = all.split_off(label + 1);
+        all.extend(one_more.into_iter().chain(after));
+    }),
 ];
 
 fn mistaken(kernel: &str, change: fn(&mut Instructions)) -> Vec<u32> {
@@ -329,8 +489,51 @@ impl Random {
 
 /// A module made by random calls, most of them wrong, and how many the writer took. `None`: a region that can't be closed,
 /// because a loop's continuing part can't reach its end.
-#[expect(clippy::many_single_char_names, reason = "a module, its function and operands")]
 fn random(seed: u64) -> Option<(Spirv, usize)> {
+    let mut random = Random(seed);
+    let mut m = Module::new([Capability::Int64]);
+    let types = NUMS.map(|num| m.num(num).expect("a type"));
+    let [u32_, f32_, ..] = types;
+    let pair = m.laid_out(&[(u32_, 0), (f32_, 4)]).expect("a struct");
+    let pairs = m.array(pair, 3, Some(8)).expect("an array");
+    let plain = m.structure(&[f32_, u32_]).expect("a struct");
+    let plain = m.array(plain, 5, None).expect("an array");
+    let mut everywhere = vec![
+        m.buffer(0, 0, u32_, 4, Access::ReadWrite).expect("a buffer"),
+        m.buffer(0, 1, pairs, 24, Access::ReadWrite).expect("a buffer"),
+        m.buffer(2, 0, f32_, 4, Access::ReadOnly).expect("a buffer"),
+        m.push_constants(&[(u32_, 0), (pair, 4)]).expect("push constants"),
+        m.workgroup(plain).expect("the group's memory"),
+    ];
+    let constants = [(Num::I32, 1), (Num::BOOL, 1), (Num::BOOL, 0), (Num::F32, 0), (Num::I64, 7)];
+    everywhere.extend(constants.map(|(num, bits)| m.constant(num, bits).expect("a constant")));
+    let yes = everywhere[6];
+    let mut functions = Vec::new();
+    let mut taken = 0;
+    for _ in 0..random.below(3) {
+        let mut f = m.function(&[u32_, f32_], None).expect("a function");
+        let mut values = everywhere.clone();
+        values.extend([f.param(0), f.param(1)].into_iter().flatten());
+        taken += fill(&mut f, &mut random, values, yes, &functions, 60)?;
+        functions.push(f.finish().expect("finished"));
+    }
+    let mut f = m.kernel("random", [8, 1, 1]).expect("a kernel");
+    taken += fill(&mut f, &mut random, everywhere, yes, &functions, 200)?;
+    f.finish().expect("finished");
+    Some((m.finish().expect("a module"), taken))
+}
+
+const NUMS: [Num; 5] = [Num::I32, Num::F32, Num::BOOL, Num::I64, Num::F32.lanes(3)];
+
+/// Writes a function of `calls` random calls with `values`, of which `yes` is true. `None` as for `random`.
+fn fill(
+    f: &mut Function<'_>,
+    random: &mut Random,
+    mut values: Vec<Value>,
+    yes: Value,
+    functions: &[FunctionId],
+    calls: usize,
+) -> Option<usize> {
     const OPS: [Op; 14] = [
         Op::IAdd,
         Op::ShiftLeftLogical,
@@ -347,29 +550,19 @@ fn random(seed: u64) -> Option<(Spirv, usize)> {
         Op::Bitcast,
         Op::Select,
     ];
-    let mut random = Random(seed);
-    let mut m = Module::new([Capability::Int64]);
-    let nums = [Num::I32, Num::F32, Num::BOOL, Num::I64, Num::F32.lanes(3)];
-    let types = nums.map(|num| m.num(num).expect("a type"));
-    let buffer = m.buffer(0, 0, types[0], 4, Access::ReadWrite).expect("a buffer");
-    let mut values = vec![buffer, m.buffer(0, 1, types[1], 4, Access::ReadOnly).expect("a buffer")];
-    let mut taken = 0;
-    let mut f = m.kernel("random", [8, 1, 1]).expect("a kernel");
-    values.extend(
-        [(Num::I32, 3), (Num::BOOL, 1), (Num::BOOL, 0), (Num::F32, 0)].map(|(num, bits)| f.constant(num, bits).expect("a constant")),
-    );
+    let types = NUMS.map(|num| f.num(num).expect("a type"));
     values.extend(types.map(|ty| f.local(ty).expect("a local")));
-    let yes = values[3];
-    let mut depth = 0usize;
-    for _ in 0..200 {
+    let (mut taken, mut depth) = (0, 0usize);
+    for _ in 0..calls {
         let (a, b, c) = (random.pick(&values), random.pick(&values), random.pick(&values));
-        let made = match random.below(20) {
+        let made = match random.below(22) {
             0..=2 => f.load(a),
             3..=5 => f.binary(OPS[random.below(OPS.len())], a, b),
             6 => f.access(a, &[Step::Field(0), Step::Index(b)]),
+            20 => f.access(a, &[Step::Index(b), Step::Field(1)]),
             7 => f.select(a, b, c),
-            8 => f.convert(OPS[random.below(OPS.len())], a, nums[random.below(nums.len())]),
-            9 => f.builtin(BuiltIn::GlobalInvocationId),
+            8 => f.convert(OPS[random.below(OPS.len())], a, NUMS[random.below(NUMS.len())]),
+            9 => f.builtin([BuiltIn::GlobalInvocationId, BuiltIn::LocalInvocationIndex][random.below(2)]),
             10 => f.lane(a, 1),
             11 => f.vector(&[a, b, c]),
             other => {
@@ -383,6 +576,8 @@ fn random(seed: u64) -> Option<(Spirv, usize)> {
                         1..=3 => f.continue_(),
                         _ => f.break_(),
                     },
+                    21 if random.below(2) == 0 => f.barrier(Fence::GroupAndBuffers),
+                    21 if !functions.is_empty() => f.call(functions[random.below(functions.len())], &[a, b]).map(drop),
                     18 => {
                         // A way out first: a loop that nothing leaves would end it all.
                         if f.if_(yes).is_ok() {
@@ -414,8 +609,7 @@ fn random(seed: u64) -> Option<(Spirv, usize)> {
     for _ in 0..depth {
         f.end().ok()?;
     }
-    f.finish().expect("finished");
-    Some((m.finish().expect("a module"), taken))
+    Some(taken)
 }
 
 #[test]
@@ -431,20 +625,43 @@ fn what_the_writer_takes_is_valid() {
 }
 
 fn whole() -> Vec<Instructions> {
-    kernels::ALL.iter().map(|(_, write)| split(&write().expect("a module").words)).collect()
+    let kernels = kernels::ALL.iter().map(|(_, write)| write().expect("a module"));
+    let random = (0..40).filter_map(|seed| Some(random(seed)?.0));
+    kernels.chain(random).map(|module| split(&module.words)).collect()
 }
 
-/// A kernel with one word changed, or one instruction gone, doubled or moved.
+/// A module with one to three changes: a word, or an instruction that is gone, doubled, moved or taken from another
+/// place, with an id of its own.
 fn damaged(random: &mut Random, whole: &[Instructions]) -> Vec<u32> {
     let mut all = whole[random.below(whole.len())].clone();
+    for _ in 0..=random.below(3) {
+        damage(random, &mut all);
+    }
+    all.concat()
+}
+
+fn damage(random: &mut Random, all: &mut Instructions) {
     let bound = all[0][3] as usize;
     let at = 1 + random.below(all.len() - 1);
-    match random.below(6) {
+    let other = 1 + random.below(all.len() - 1);
+    match random.below(8) {
         0 => drop(all.remove(at)),
         1 => all.insert(at, all[at].clone()),
-        2 => {
-            let to = 1 + random.below(all.len() - 1);
-            all.swap(at, to);
+        2 => all.swap(at, other),
+        3 => {
+            // Where the result's id is, if it has one: after its type.
+            let mut twin = all[at].clone();
+            let id = 2.min(twin.len() - 1);
+            twin[id] = fresh(all);
+            all.insert(at + 1, twin);
+        }
+        4 => {
+            // The same kind of instruction, from elsewhere: two entries of a list become alike.
+            let (from, len) = (all[other].clone(), all[at].len());
+            if from[0] == all[at][0] && len > 1 {
+                let word = 1 + random.below(len - 1);
+                all[at][word] = from[word];
+            }
         }
         _ => {
             let word = random.below(all[at].len());
@@ -456,7 +673,6 @@ fn damaged(random: &mut Random, whole: &[Instructions]) -> Vec<u32> {
             };
         }
     }
-    all.concat()
 }
 
 #[test]
@@ -478,7 +694,8 @@ fn damage_never_stops_the_reader() {
 
 /// A line for each module and each mistake: what `spirv-val` has to say, and of which bytes.
 fn verdicts() -> Vec<(String, bool, Vec<u32>)> {
-    let kernels = kernels::ALL.iter().map(|(name, write)| ((*name).to_owned(), true, write().expect("a module").words));
+    let names = kernels::ALL.iter().map(|kernel| kernel.0).chain(["limits"]);
+    let kernels = names.map(|name| (name.to_owned(), true, module(name).words));
     let mistakes = MISTAKES.iter().map(|(name, kernel, change)| (format!("{kernel}, {name}"), false, mistaken(kernel, *change)));
     kernels.chain(mistakes).collect()
 }
@@ -520,20 +737,22 @@ fn spirv_val_agrees() {
     // What our validator accepts, spirv-val does too.
     let mut random = Random(4747);
     let whole = whole();
-    let mut accepted = 0;
+    let mut seen: HashSet<Vec<u32>> = whole.iter().map(|module| module.concat()).collect();
+    let before = seen.len();
     let mut wrong = Vec::new();
-    for _ in 0..50_000 {
+    for _ in 0..400_000 {
         let words = damaged(&mut random, &whole);
-        if validate(&words).is_ok() && whole.iter().all(|kernel| kernel.concat() != words) {
-            accepted += 1;
+        if validate(&words).is_ok() && !seen.contains(&words) {
             let (says, why) = says_valid("damaged.spv", &words);
             if !says {
                 fs::write(folder.join(format!("wrong-{}.spv", wrong.len())), bytes(&words)).expect("write a module");
                 wrong.push(why);
             }
+            seen.insert(words);
         }
     }
-    assert!(wrong.is_empty(), "{} of {accepted} damaged modules: {wrong:#?}", wrong.len());
-    assert!(accepted > 100, "{accepted}");
-    println!("{accepted} damaged modules that both accept");
+    let accepted = seen.len() - before;
+    println!("{accepted} different damaged modules that ours accepts");
+    assert!(wrong.is_empty(), "{}: {:#?}", wrong.len(), wrong.iter().take(20).collect::<Vec<_>>());
+    assert!(accepted > 10_000, "{accepted}");
 }

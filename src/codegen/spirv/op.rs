@@ -478,6 +478,25 @@ pub(super) fn name_of(list: Names, n: u32) -> Option<&'static str> {
     }
 }
 
+/// SPIR-V's own limits (its section 2.17), which every device and validator may hold a module to.
+pub(super) mod limit {
+    /// One more than the largest id.
+    pub(in super::super) const BOUND: u32 = 4_194_303;
+    pub(in super::super) const NAME_BYTES: usize = 65_535;
+    /// Variables outside functions.
+    pub(in super::super) const GLOBALS: usize = 65_535;
+    /// Variables of one function.
+    pub(in super::super) const LOCALS: usize = 524_287;
+    pub(in super::super) const PARAMETERS: usize = 255;
+    /// Steps of one access.
+    pub(in super::super) const STEPS: usize = 255;
+    pub(in super::super) const FIELDS: usize = 16_383;
+    /// Structs in each other.
+    pub(in super::super) const STRUCT_DEPTH: u32 = 255;
+    /// Conditions and loops in each other.
+    pub(in super::super) const REGION_DEPTH: usize = 1023;
+}
+
 /// Pointers are not numbers.
 pub(super) const LOGICAL: u32 = 0;
 pub(super) const GLSL450: u32 = 1;

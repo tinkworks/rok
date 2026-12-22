@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use super::op::{Decoration, Mode, Names, Op, Operand, decoration_numbers, mode_numbers, name_of};
+use super::op::{Decoration, Mode, Names, Op, Operand, decoration_numbers, limit, mode_numbers, name_of};
 use super::{HEADER, MAGIC, VERSION};
 
 /// Why a module isn't one rok could have written, and where. SPIR-V may still allow it.
@@ -80,6 +80,9 @@ pub(super) fn read(words: &[u32]) -> Result<Vec<Instruction<'_>>, Invalid> {
     // Each id has an instruction, so a larger bound is a mistake, and tables by id stay small.
     if bound as usize > words.len() {
         return Err(header("the bound is larger than the module"));
+    }
+    if bound > limit::BOUND {
+        return Err(header("more ids than SPIR-V's limit"));
     }
     let mut all = Vec::new();
     while let Some(&first) = rest.first() {

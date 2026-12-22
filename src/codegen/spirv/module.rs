@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::function::Function;
 use super::op::{
-    BuiltIn, Capability, Decoration, FloatRule, GL_COMPUTE, GLSL450, Kind, LOGICAL, Mode, Num, Op, Storage, decoration_numbers,
+    BuiltIn, Capability, Decoration, FloatRule, GL_COMPUTE, GLSL450, Kind, LOGICAL, Mode, Num, Op, Storage, decoration_numbers, limit,
 };
 use super::types::{Type, Types};
 use super::{HEADER, MAGIC, VERSION};
@@ -58,6 +58,8 @@ pub enum Error {
     BadName,
     /// A size or length of 0.
     Empty,
+    /// More than SPIR-V's own limits allow: of ids, variables, fields, parameters, steps, or regions or structs in
+    /// each other.
     TooLarge,
 }
 
@@ -81,7 +83,7 @@ impl fmt::Display for Error {
             Self::NoKernel => write!(f, "the module has no kernel"),
             Self::BadName => write!(f, "a name can't be empty or hold a zero byte"),
             Self::Empty => write!(f, "a size or length can't be 0"),
-            Self::TooLarge => write!(f, "too large for SPIR-V"),
+            Self::TooLarge => write!(f, "more than SPIR-V's limits allow"),
         }
     }
 }
@@ -140,6 +142,10 @@ pub struct Module {
     type_ids: HashMap<Type, u32>,
     constants: HashMap<(u32, Vec<u32>), u32>,
     values: HashMap<u32, Row>,
+    /// The constant ints, as indices need them.
+    ints: HashMap<u32, u64>,
+    /// How many there are outside functions.
+    variables: usize,
     bindings: BTreeSet<(u32, u32)>,
     has_push_constants: bool,
     /// The variables of built-in values, in the order of their first use.
@@ -166,6 +172,8 @@ impl Module {
             type_ids: HashMap::new(),
             constants: HashMap::new(),
             values: HashMap::new(),
+            ints: HashMap::new(),
+            variables: 0,
             bindings: BTreeSet::new(),
             has_push_constants: false,
             inputs: Vec::new(),
@@ -267,19 +275,20 @@ impl Module {
 
     /// A struct for a variable. The device lays it out.
     pub fn structure(&mut self, fields: &[Ty]) -> Result<Ty, Error> {
-        let members: Vec<_> = fields.iter().map(|ty| ty.0).collect();
-        too_many(members.len())?;
+        let members = fields.iter().map(|ty| ty.0).collect();
         self.aggregate(Type::Struct { members, offsets: None, block: false }, false)
     }
 
     fn fields(&mut self, fields: &[(Ty, u32)], block: bool) -> Result<Ty, Error> {
-        too_many(fields.len())?;
         let (members, offsets) = fields.iter().map(|(ty, offset)| (ty.0, *offset)).unzip();
         self.aggregate(Type::Struct { members, offsets: Some(offsets), block }, true)
     }
 
     /// Declares an aggregate once it is known to be right: `Types` works out what it may be used for.
     fn aggregate(&mut self, ty: Type, is_laid_out: bool) -> Result<Ty, Error> {
+        if self.types.is_too_large(&ty) {
+            return Err(Error::TooLarge);
+        }
         let mut parts = match &ty {
             Type::Array { of, .. } => std::slice::from_ref(of),
             Type::Struct { members, .. } => members.as_slice(),
@@ -308,7 +317,13 @@ impl Module {
         match (num.kind, low) {
             (Kind::Bool, 0) => self.constant_once(Op::ConstantFalse, ty, words, false),
             (Kind::Bool, _) => self.constant_once(Op::ConstantTrue, ty, words, false),
-            _ => self.constant_once(Op::Constant, ty, words, true),
+            (kind, _) => {
+                let value = self.constant_once(Op::Constant, ty, words, true)?;
+                if kind == Kind::Int {
+                    self.ints.insert(value.0, bits);
+                }
+                Ok(value)
+            }
         }
     }
 
@@ -351,8 +366,17 @@ impl Module {
         self.values.get(&value.0).copied()
     }
 
+    /// The value of a constant int.
+    pub(super) fn int(&self, value: Value) -> Option<u64> {
+        self.ints.get(&value.0).copied()
+    }
+
     /// A variable outside functions, and the type of its address.
     fn variable(&mut self, storage: Storage, ty: u32, is_writable: bool) -> Result<Value, Error> {
+        if self.variables == limit::GLOBALS {
+            return Err(Error::TooLarge);
+        }
+        self.variables += 1;
         let pointer = self.declare(Type::Pointer { storage, to: ty })?;
         let id = self.id();
         emit(&mut self.globals, Op::Variable, &[pointer, id, storage as u32])?;
@@ -437,7 +461,9 @@ impl Module {
         if name.is_empty() || name.contains('\0') {
             return Err(Error::BadName);
         }
-        too_many(name.len())?;
+        if name.len() > limit::NAME_BYTES {
+            return Err(Error::TooLarge);
+        }
         if size.contains(&0) {
             return Err(Error::Empty);
         }
@@ -447,7 +473,9 @@ impl Module {
     /// A function the kernel can call. It takes and gives scalars and vectors: a pointer into a buffer can't be passed.
     /// It can be called once it is finished, so nothing can call itself, which SPIR-V doesn't allow.
     pub fn function(&mut self, takes: &[Ty], returns: Option<Ty>) -> Result<Function<'_>, Error> {
-        too_many(takes.len())?;
+        if takes.len() > limit::PARAMETERS {
+            return Err(Error::TooLarge);
+        }
         if !takes.iter().chain(&returns).all(|ty| self.types.num(ty.0).is_some()) {
             return Err(Error::WrongType(Op::Function));
         }
@@ -461,6 +489,9 @@ impl Module {
     /// The module, in the order SPIR-V wants.
     pub fn finish(self) -> Result<Spirv, Error> {
         let (kernel, name, size) = self.kernel.ok_or(Error::NoKernel)?;
+        if self.next > limit::BOUND {
+            return Err(Error::TooLarge);
+        }
         let mut words = vec![MAGIC, VERSION, 0, self.next, 0];
         debug_assert_eq!(words.len(), HEADER);
         for capability in &self.used {
@@ -491,11 +522,6 @@ impl Module {
 
 pub(super) fn low_word(bits: u64) -> u32 {
     u32::try_from(bits & u64::from(u32::MAX)).unwrap_or_default()
-}
-
-/// An instruction has at most 65,535 words. This leaves room for the ones beside a list.
-fn too_many(len: usize) -> Result<(), Error> {
-    if len > 0xff00 { Err(Error::TooLarge) } else { Ok(()) }
 }
 
 pub(super) fn emit(words: &mut Vec<u32>, op: Op, operands: &[u32]) -> Result<(), Error> {
