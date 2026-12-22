@@ -44,6 +44,11 @@ path = "bench/lower.rs"
 harness = false
 
 [[bench]]
+name = "lsp"
+path = "bench/lsp.rs"
+harness = false
+
+[[bench]]
 name = "mir"
 path = "bench/mir.rs"
 harness = false
