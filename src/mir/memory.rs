@@ -83,14 +83,17 @@ fn pointers_cost(n: usize) -> u64 {
     if n == 0 { 0 } else { 192 + 64 * n as u64 }
 }
 
-/// Makes room for `more`, at least doubling it, and takes it from what is left. While it is copied, both are there.
+/// Makes room for `more`, and takes it from what is left. While it is copied, both are there. It grows to twice its size,
+/// or by an eighth where that is all that fits. By less it doesn't, or adding a little each time would copy all of it each
+/// time: this way what is copied is at most some nine times what is added.
 fn reserve<T>(left: &mut u64, v: &mut Vec<T>, more: usize) -> Result<(), MemoryError> {
     let need = v.len().checked_add(more).ok_or(MemoryError::Limit)?;
     if need <= v.capacity() {
         return Ok(());
     }
     let cost = |n: usize| (n as u64).saturating_mul(size_of::<T>() as u64);
-    for room in [need.max(v.capacity().saturating_mul(2)).max(4), need] {
+    let grown = |by: usize| need.max(v.capacity().saturating_add(by)).max(4);
+    for room in [grown(v.capacity()), grown(v.capacity().div_ceil(8))] {
         if let Some(rest) = left.checked_sub(cost(room)) {
             let mut new = Vec::with_capacity(room);
             new.append(v);
@@ -370,6 +373,27 @@ mod tests {
         m.free(b);
         let c = m.alloc(8).unwrap();
         assert_eq!(m.load(Addr { buf: c, at: 0 }, 8), Ok(Val::default()));
+    }
+
+    /// However little is left, what is added a little at a time isn't copied each time.
+    #[test]
+    fn what_grows_near_the_limit_is_copied_a_few_times() {
+        for other in [0, 24 << 20, 40 << 20, 60 << 20, (64 << 20) - 100] {
+            let mut m = Memory::new(64 << 20);
+            m.charge(other).unwrap();
+            let (mut v, mut copied, mut growths) = (Vec::<u8>::new(), 0, 0);
+            loop {
+                let (len, room) = (v.len(), v.capacity());
+                if m.reserve(&mut v, 1).is_err() {
+                    break;
+                }
+                if v.capacity() != room {
+                    (copied, growths) = (copied + len, growths + 1);
+                }
+                v.push(0);
+            }
+            assert!(growths < 60 && copied <= 9 * v.len() && !v.is_empty(), "{growths} growths, {copied} of {} copied", v.len());
+        }
     }
 
     /// What is taken from the limit is what is held, after any order of buffers that come and go.

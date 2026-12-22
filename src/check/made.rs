@@ -54,16 +54,18 @@ impl Types {
         ty.made_index().is_none_or(|i| i < self.more.len())
     }
 
-    /// The type of this shape and these marks.
-    pub(crate) fn add(&mut self, data: TypeData) -> Ty {
-        if data.marks == Marks::default() {
-            return self.intern(data.kind);
+    /// The type of this shape and these marks, which is at `found` in [`Types::made`] if it is there.
+    pub(crate) fn add(&mut self, data: TypeData, found: Option<usize>) -> Ty {
+        // What is made of an error is one.
+        if let TypeKind::Array { elem: of, .. } | TypeKind::Slice { elem: of } | TypeKind::Ref { to: of, .. } = data.kind
+            && of == Ty::ERROR
+        {
+            return Ty::ERROR;
         }
-        let i = self.more.iter().position(|t| *t == data).unwrap_or_else(|| {
+        Ty::made(found.unwrap_or_else(|| {
             self.more.push(data);
             self.more.len() - 1
-        });
-        Ty::made(i)
+        }))
     }
 
     pub(crate) fn add_kind(&mut self, kind: TypeKind) -> Ty {
@@ -81,8 +83,8 @@ mod tests {
         let slice = TypeKind::Slice { elem: Ty::I64 };
         assert_eq!(t.add_kind(slice).made_index(), Some(0));
         let marked = TypeData { kind: slice, marks: Marks::from_bits(1) };
-        let m = t.add(marked);
-        assert_eq!((m.made_index(), t.add(marked), t.get(m)), (Some(1), m, marked));
+        let m = t.add(marked, None);
+        assert_eq!((m.made_index(), t.add(marked, Some(1)), t.get(m)), (Some(1), m, marked));
         assert_eq!(Ty::STR.made_index(), None);
     }
 }

@@ -433,8 +433,29 @@ fn what_is_deep_or_long_is_no_trouble() {
         b.take()
     };
     assert_eq!(validate(&nested(&mut b, 1000)), Ok(()));
-    let why = validate(&nested(&mut b, 40_000)).unwrap_err().why;
+    let too_deep = validate(&nested(&mut b, 40_000)).unwrap_err();
+    assert!(too_deep.is_limit());
+    let why = too_deep.why;
     assert_eq!(why, "too many locals are live in regions nested too deep");
+}
+
+/// A program that a debug build can't check is no mistake of whoever lowered it.
+#[test]
+#[cfg(debug_assertions)]
+fn a_body_too_large_to_check_is_an_error() {
+    let mut b = Builder::new();
+    for i in 0..40_000 {
+        let l = b.local(Ty::I64);
+        b.set(l, Arg::i64(i));
+    }
+    let loops: Vec<_> = (0..1000).map(|_| b.begin_loop()).collect();
+    loops.iter().rev().for_each(|&l| {
+        b.break_(l);
+        b.end();
+    });
+    assert!(b.try_finish().unwrap_err().is_limit());
+    // The builder is empty again.
+    assert_eq!(b.try_finish().unwrap().insts.len(), 1);
 }
 
 /// What a local holds is followed through loops, exactly: a turn may take it away if the next puts something back
