@@ -111,6 +111,9 @@ references and algebraic effects, not anomalyco's.
 | O10 | anomalyco/tear, https://github.com/anomalyco/tear | MIT | Property and model tests with shrinking and saved failures |
 | O11 | Aeneas, https://github.com/AeneasVerif/aeneas | Apache-2.0 | A pure functional model of safe code, proved in Lean |
 | O12 | Charon, https://github.com/AeneasVerif/charon | Apache-2.0 | The intermediate form Aeneas reads |
+| O13 | Lean Language Reference, "Recursive Definitions", partial fixpoints, https://lean-lang.org/doc/reference/latest/Definitions/Recursive-Definitions/, read 2026-12-22 | Apache-2.0 (leanprover/reference-manual) | `partial_fixpoint` for loops and recursion in the Lean export |
+| O14 | Son Ho and Jonathan Protzenko, "Aeneas: Rust Verification by Functional Translation", ICFP 2022, https://arxiv.org/abs/2206.07185, read 2026-12-22 | Paper | A `&mut` modeled by the values given back, stops as results, integers as bounded numbers |
+| O15 | lean4 issue 16987, https://github.com/leanprover/lean4/issues/16987, read 2026-12-22 | GitHub terms | No `partial_correctness` theorem for monads built on `Option` |
 
 ### Targets rok designs for
 

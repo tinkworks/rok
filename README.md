@@ -11,4 +11,5 @@ A new Rust-like language and its compiler, built for compile and run speed: quer
 - [The arm64 machine layer](docs/codegen.md)
 - [The linker](docs/link.md)
 - [Monitoring](docs/monitor.md)
+- [The Lean export, the first part of `rok verify`](docs/verify.md)
 - [Benchmarks and the rustc baseline](bench/README.md)

@@ -15,3 +15,4 @@ pub mod syntax;
 pub mod target;
 #[cfg(test)]
 mod testgen;
+pub mod verify;
