@@ -60,6 +60,12 @@ codes! {
     OutsideLoop = "R0217", "`break` or `continue` outside a loop's body";
     BreakValue = "R0218", "only `loop` gives the value of a `break`";
     MainSignature = "R0219", "`main` takes no parameters, and returns nothing or an `i64`";
+    // Statements, `_` and methods.
+    UnusedValue = "R0220", "a value is computed and nothing uses it";
+    NoName = "R0221", "`_` is used as a name";
+    UnknownMethod = "R0222", "the type has no such method";
+    UnusedVariable = "R0223", "nothing reads a variable or a parameter";
+    NotCopyable = "R0224", "`.copy()` of something that can't be copied";
     // The compiler's own.
     Internal = "R0901", "a mistake in the compiler, not in the program";
 }
@@ -75,6 +81,10 @@ pub enum Part {
     End,
     /// The definition's own name, whatever the node, so that it stays when the body changes.
     Item,
+    /// The name that a `let` defines, and the `mut` before it.
+    Binding,
+    /// Nothing, right before its first token: where a fix puts something in.
+    Before,
 }
 
 /// A place in a definition: by node, never by offset, so that it outlives edits elsewhere and formatting.
@@ -119,9 +129,18 @@ pub struct Diagnostic {
     pub fix: Option<Fix>,
 }
 
-/// What to write in the definition in place of what is there, to make the error go away: for a tool to apply.
+/// What makes the error go away: for a tool to apply, all of its edits or none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fix {
+    /// What it does, such as "write `0u64`".
+    pub message: String,
+    /// In the order of the text. None is inside another.
+    pub edits: Vec<Edit>,
+}
+
+/// What to write in the definition in place of what is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
     pub at: Place,
     pub with: String,
 }
@@ -133,6 +152,12 @@ pub struct Unknown {
     pub name: Box<str>,
     /// The closest variable there was.
     pub near: Option<Box<str>>,
+}
+
+impl Fix {
+    pub(super) fn one(message: impl Into<String>, at: Place, with: impl Into<String>) -> Fix {
+        Fix { message: message.into(), edits: vec![Edit { at, with: with.into() }] }
+    }
 }
 
 impl Diagnostic {

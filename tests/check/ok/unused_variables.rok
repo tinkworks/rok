@@ -1,0 +1,37 @@
+struct P {
+    x: i64,
+}
+
+// A name that begins with `_` may be unused, and may be used.
+fn parameters(_a: i64, mut _b: i64) -> i64 {
+    _b = 1;
+    2
+}
+
+fn variables(n: i64, r: &mut P, xs: &mut [i64]) -> i64 {
+    let _a = n;
+    let _b = 2;
+    let b = _b;
+    // What a reference points to is another's.
+    r.x = 1;
+    xs[0] = b;
+    let mut y = 1;
+    let to = &mut y;
+    *to = 2;
+    // It reads itself.
+    let mut i = 0;
+    i = i + 1;
+    // Only a reader that never runs.
+    let c = 3;
+    if false {
+        print_i64(c);
+    }
+    return n;
+    print_i64(4);
+}
+
+fn main() {
+    let mut p = P { x: 1 };
+    let _ = parameters(1, 2);
+    let _ = variables(1, &mut p, &mut [0; 2]);
+}
