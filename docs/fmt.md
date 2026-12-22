@@ -101,7 +101,7 @@ from the outside in, and where the author broke it doesn't matter. The rules are
 - **Operators:** a line break before each operator of one precedence (`a + b - c`), one level deeper. An
   operand that binds tighter is broken only if it doesn't fit on its own line, a level deeper again.
 - **Chains** of two or more `.`: a line break before each, one level deeper, but not after a first name of up
-  to 4 columns: `self.items` stays together. With a single `.`, the call's arguments are broken instead,
+  to 4 columns: `list.items` stays together. With a single `.`, the call's arguments are broken instead,
   unless what is before them doesn't fit.
 - **Values** after `=`, an assignment operator or a field's `:` go on the next line, one level deeper, if they
   fit there whole; otherwise they start on the line of the `=` and are broken by the rules above.
@@ -115,9 +115,9 @@ fn f() -> i64 {
         + second_long_condition_name * weight_of_second
         + third_value;
     if first_long_condition_name && second_long_condition_name
-        || third_long_condition(with, some, arguments) && fourth
+        || third_long_condition(both, some, arguments) && fourth
     {
-        self.items
+        list.items
             .filter(first_argument_value)
             .map(second_argument_value)
             .fold(third_argument_value, 12)

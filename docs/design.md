@@ -565,12 +565,13 @@ Not decided by the owner, but taken as usual unless they object:
   inside brackets or the next one starts with a binary operator or `.`; so a case can't start with one of those, and a
   pattern or condition that would is put in parentheses. `|` may stand inside a part, `Paid(Cash | Voucher)`;
 - a name that touches a quote is an error, so that string prefixes can be added;
-- the words of the language. Reserved, beside those the lexer has (`break`, `continue`, `else`, `false`, `fn`, `if`,
-  `let`, `loop`, `mut`, `return`, `struct`, `true`, `while`), and all in one change before milestone 1 ends: `const`,
+- the words of the language. Reserved, beside those in use (`break`, `continue`, `else`, `false`, `fn`, `if`,
+  `let`, `loop`, `mut`, `return`, `struct`, `true`, `while`): `const`,
   `dyn`, `enum`, `extern`, `for`, `impl`, `in`, `move`, `none`, `pub`, `self`, `Self`, `throw`, `throws`, `trait`,
   `type`, `use`, `when`, `where` and `with`. Special only in their place, and free as names elsewhere: `as`, `check`,
   `ensures`, `framework`, `kernel`, `macro`, `model`, `needs`, `ok`, `old`, `op`, `property`, `requires`, `result`,
-  `secret` and `view`. After `->`, `needs`, `requires` and `ensures` begin a clause and are never a type's name;
+  `secret` and `view`. After `->`, `needs`, `requires` and `ensures` begin a clause if something other than the body
+  or another clause follows; otherwise they name a type;
 - `rok fmt` turns neither `for` nor `each` into the other, and the body of a `for` is checked as a loop's body, so a
   view of something made in one turn can't outlive it;
 - a parameter's name is part of the signature's hash; defaults have a query of their own, so a changed one recompiles

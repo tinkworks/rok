@@ -1,12 +1,30 @@
-# Which changes run the job `macos` of .github/workflows/ci.yml. Its job `changes` asks ci-verdict
-# (https://github.com/tinkworks/ci-verdict). In a glob, `*` stops at `/` and `**` doesn't. A renamed file
-# counts at both its paths, and a change to this file runs the job.
+# Which changes run the job `macos` of .github/workflows/ci.yml, and which install an emulator for tests/elf.rs in its job
+# `rust`. The jobs `changes` and `rust` ask ci-verdict (https://github.com/tinkworks/ci-verdict). In a glob, `*` stops at `/`
+# and `**` doesn't. A renamed file counts at both its paths, and a change to this file runs both checks.
 
-# Any other file doesn't need it. A path in `paths` counts even though it is here too.
+# Any other file needs neither. A path in `paths` counts even though it is here too.
 nothing = ["**"]
 
 # `changes` decides for another job, so an edit anywhere in ci.yml counts, not only one to its own lines.
 workflow_readers = ["changes"]
+
+# What can change a Linux executable or how it is tested. tests/macos_paths.rs fails when the linker uses a file that isn't here.
+[check.elf]
+paths = [
+    ".cargo/**",
+    ".config/nextest.toml",
+    ".github/workflows/ci.yml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "rust-toolchain.toml",
+    "src/artifact.rs",
+    "src/lib.rs",
+    "src/link/**",
+    "src/query/hash.rs",
+    "src/target.rs",
+    "tests/elf.rs",
+]
 
 # What can change an executable or how it is tested on a Mac, and what can change what clippy says there but not on
 # Linux. tests/macos_paths.rs fails when the linker uses a file that isn't here. It knows exact paths and `folder/**`.
@@ -22,6 +40,7 @@ paths = [
     ".github/workflows/ci.yml",
     "Cargo.lock",
     "Cargo.toml",
+    "bench/compare/programs/**",
     "build.rs",
     "clippy.toml",
     "rust-toolchain.toml",
