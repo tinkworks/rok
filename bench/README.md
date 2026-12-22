@@ -387,3 +387,14 @@ rustc -C opt-level=3 -C target-cpu=native -o /tmp/cost bench/rules/cost.rs && /t
 | Sum of 4,096 `i64` | checked at each step: 1,098 ns | wrapping: 264 ns |
 | Dot product of 4,096 `f32` | strict order: 2,907 ns | groups of 32: 204 ns |
 | Passing a 64 KB struct | by copy: 606 ns | by reference: under 1 ns |
+
+## Memory and text
+
+`memory/map.rs` times, in Rust, a map that keeps the order of its entries beside `HashMap`, each with SipHash and with a fast keyed
+hash, and what keys that were made to collide cost. `memory/text.rs` times ways to put values into a text, the check for UTF-8,
+cutting, and growing a list by 1.5 and by 2. [docs/memory.md](../docs/memory.md) has the results and what was chosen from them.
+
+```bash
+rustc -C opt-level=3 --edition 2024 -o /tmp/map bench/memory/map.rs && /tmp/map
+rustc -C opt-level=3 --edition 2024 -o /tmp/text bench/memory/text.rs && /tmp/text
+```
