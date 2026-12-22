@@ -49,7 +49,8 @@ without breaking a program, or **proposed**.
    before = row; row = t;` for a table of which two rows are kept.
 
 5. **Two fields are apart, two elements aren't.** `swap(&mut p.a, &mut p.b)` is right. `swap(&mut xs[0], &mut xs[1])`
-   is refused, for nothing here knows two indexes to differ, not even two literals. *Refusal.*
+   is refused, for nothing here knows two indexes to differ, not even two literals. *Refusal.* The library has
+   `xs.swap(0, 1)`, and `xs.with_two(i, j, |a, b| { … })`, which checks that they differ ([generics.md](generics.md)).
 
 6. **Arguments are borrowed from left to right and all needed when the call begins.** `add(&mut x, x)` is wrong, and so is
    `add(&mut x, &x)`: read `x` into a variable first. *Proposed; as in Rust.* The same holds for `add(p, p.a)` where `p` is a `&mut`
@@ -355,5 +356,5 @@ it says so.
    programs are refused for it. (b) A word on the parameter that says so. (c) The first one, as a convention.
 3. **A function that returns `alloc_array`'s result.** (a) Refused; recommended, since `Vec` will be returned as a
    value. (b) Allowed: it is safe, for that memory is never given back, but it is a second rule to take back later.
-4. **`&mut xs[0]` and `&mut xs[1]`.** (a) Refused. (b) Two different literals are apart. Recommended: (a), and a `swap`
-   and a `split` in the library.
+4. **`&mut xs[0]` and `&mut xs[1]`.** (a) Refused. (b) Two different literals are apart. Decided 2026-12-22: (a), with
+   `swap` and `with_two` in the library.

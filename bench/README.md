@@ -211,27 +211,53 @@ program, which comes out as 136,843 lines, and on the tree of what it printed: a
 as `rok fmt --check` sees in CI. It formats a string in memory: no file is read or written. The goal is
 parsing and formatting together in at most 1.5 times the parse.
 
-2026-12-21, 22:39 to 22:41 UTC, the same Apple M3 Max, macOS, 1-minute load 5, rustc 1.100.1, `cargo bench --bench parse`, three runs:
+2026-12-22, 10:40 UTC, the same Apple M3 Max, macOS, 1-minute load 11.2 before and 12.5 after, rustc 1.100.1,
+`cargo bench --bench parse`, one run, on one thread:
 
 | Phase | Min | Median | Median / lex and parse |
 |---|---|---|---|
-| Lex and parse | 4.11 to 4.15 ms | 4.37 to 4.43 ms | |
-| Format the tree | 5.20 to 5.34 ms | 5.62 to 5.68 ms | 1.27 to 1.30 |
-| The same with `// é` as a first line | 5.27 to 5.49 ms | 5.56 to 5.64 ms | |
-| Lex, parse and format | 9.58 to 9.89 ms | 9.98 to 10.04 ms | 2.26 to 2.30 |
-| Format the tree of the formatted text | 5.00 to 5.06 ms | 5.32 to 5.34 ms | 1.20 to 1.21 |
+| Lex and parse | 4.39 ms | 4.47 ms | |
+| Format the tree | 3.32 ms | 3.39 ms | 0.76 |
+| The same with `// é` as a first line | 3.26 ms | 3.38 ms | |
+| Lex, parse and format | 7.65 ms | 7.81 ms | 1.75 |
+| Format the tree of the formatted text | 2.85 ms | 2.91 ms | 0.64 |
 
-One character that isn't ASCII used to make the whole format a quarter slower (median 7.15 to 7.30 ms against
-5.64 to 5.69 ms, three runs the same day at 22:31 UTC, load 16 to 21): every token's characters were counted.
+On several threads (`format_on`: `parse_on`, then the items split over as many), the same run:
 
-**The goal is not met**: together they take about 2.3 times the parse.
-Formatting alone would have to take half the time of the parse, and takes 1.3 times as long.
+| Threads | Lex, parse and format, min | Median | Median / lex and parse on as many | On one |
+|---|---|---|---|---|
+| 1 | 7.66 ms | 7.91 ms | 1.79 | 1.77 |
+| 2 | 4.35 ms | 4.49 ms | 1.68 | 1.00 |
+| 4 | 2.53 ms | 2.80 ms | 1.76 | 0.63 |
+| 8 | 1.76 ms | 1.92 ms | 1.73 | 0.43 |
+| 16 | 1.62 ms | 1.88 ms | 1.82 | 0.42 |
+
+**The goal is met on several threads**, which is how the owner reads the speed goals: on two threads both take as long
+as the parse on one, and less on more, when that many cores are free. On one thread it is not met, at 1.75 to 1.79,
+nor against the parse on as many threads, mostly 1.6 to 1.8. Three runs earlier that day, before main was merged
+(00:38 to 00:40 UTC, load 11 to 13), gave 1.75 to 1.86 on one thread and 0.98 to 1.16 on two.
+
+Where the time of one thread goes, by timing each part (load 8 to 23): 0.9 ms to mark the tokens from the
+nodes, 1.0 ms to look at the space before each token, and 1.3 ms for the rest: starting lines, printing those that
+change, and copying. It is instructions, about 6 a cycle, not cache misses: a 16 KiB text takes about as long a token.
+To meet it on one thread would take another 1 ms less.
 
 No line of this program is too wide, so this doesn't time breaking lines. The first version took 16.6 ms (median,
-same machine and command, 2026-12-21 20:48 UTC, load 5 to 9). What made the difference: the space between two
-tokens from a table of their kinds; runs of text that are formatted already copied at once, line breaks
-included; comments found by a search for `//` and `/*` rather than gap by gap; and a line that fits as it is
-printed without looking for the lists and operators in it.
+same machine and command, 2026-12-21 20:48 UTC, load 5 to 9), the second 5.6 ms: the space between two tokens
+from a table of their kinds, and runs of text that are formatted already copied at once. From there to 3.3 ms:
+
+- A line's tokens are checked without a branch for each, and the line is copied if every gap is right.
+- Such a line holds no comment, so comments are looked for only in gaps that aren't right, not in the whole text.
+- A line break with its indentation is one 16-byte comparison, also around a line comment.
+- The items are found while marking, not by a walk of their own, which took 0.5 ms in cache misses.
+
+Tried and dropped: the tokens and nodes as slices rather than through `kind(i)` and `span(i)`, no faster; one
+pass over all tokens that notes the lines without a loop for each, 1.14 ms instead of 0.95.
+
+## rok against rustc
+
+`cargo bench --bench compare` times rok and rustc on six programs: compile, rebuild after an edit, run,
+size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
 
 ## rustc baseline
 

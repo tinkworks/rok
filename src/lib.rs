@@ -7,7 +7,9 @@ pub mod check;
 pub mod cli;
 pub mod codegen;
 pub mod debug;
+pub mod explain;
 pub mod files;
+pub mod fixes;
 pub mod fmt;
 pub mod link;
 pub mod lower;
@@ -20,3 +22,4 @@ pub mod target;
 #[cfg(test)]
 mod testgen;
 pub mod testing;
+pub mod verify;
