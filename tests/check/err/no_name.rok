@@ -1,43 +1,43 @@
 struct _ {}
-//     ^ R0220 a struct needs a name, and `_` isn't one
+//     ^ R0221 a struct needs a name, and `_` isn't one
 
 struct P {
     _: i64,
-//  ^ R0220 a field needs a name, and `_` isn't one
+//  ^ R0221 a field needs a name, and `_` isn't one
     _: i64,
-//  ^ R0220 a field needs a name, and `_` isn't one
+//  ^ R0221 a field needs a name, and `_` isn't one
     x: i64,
 }
 
 fn _() {}
-// ^ R0220 a function needs a name, and `_` isn't one
+// ^ R0221 a function needs a name, and `_` isn't one
 
 fn f(_: i64, _: bool, n: i64) -> i64 {
-//   ^ R0220 a parameter needs a name, and `_` isn't one
-//           ^ R0220 a parameter needs a name, and `_` isn't one
+//   ^ R0221 a parameter needs a name, and `_` isn't one
+//           ^ R0221 a parameter needs a name, and `_` isn't one
     let _ = n;
     let a = _ + 1;
-//          ^ R0220 `_` isn't a name, so there is nothing to read from it
+//          ^ R0221 `_` isn't a name, so there is nothing to read from it
     let b = a + 1;
     print_i64(_);
-//            ^ R0220 `_` isn't a name, so there is nothing to read from it
+//            ^ R0221 `_` isn't a name, so there is nothing to read from it
     let _;
-//      ^ R0220 `_` isn't a name, so nothing can give it a value later: write `let _ = …`
+//      ^ R0221 `_` isn't a name, so nothing can give it a value later: write `let _ = …`
     let _: i64;
-//      ^ R0220 `_` isn't a name, so nothing can give it a value later: write `let _ = …`
+//      ^ R0221 `_` isn't a name, so nothing can give it a value later: write `let _ = …`
     let mut _ = 1;
-//          ^ R0220 `_` keeps no value, so it can't be `mut`: write `let _`
+//          ^ R0221 `_` keeps no value, so it can't be `mut`: write `let _`
     _ = n;
-//  ^ R0220 `_` isn't a variable: to ignore a value, write `let _ = …`
+//  ^ R0221 `_` isn't a variable: to ignore a value, write `let _ = …`
     _ = n + 1;
-//  ^ R0220 `_` isn't a variable: to ignore a value, write `let _ = …`
+//  ^ R0221 `_` isn't a variable: to ignore a value, write `let _ = …`
     _ += 1;
-//  ^ R0220 `_` isn't a name, so there is nothing to read from it
+//  ^ R0221 `_` isn't a name, so there is nothing to read from it
     let c: _ = 1;
-//         ^ R0220 `_` isn't a type: write the type, or leave it out if this is a `let`
+//         ^ R0221 `_` isn't a type: write the type, or leave it out if this is a `let`
     let p = P { x: 1 };
     _(1);
-//  ^ R0220 `_` isn't a name, so there is nothing to read from it
+//  ^ R0221 `_` isn't a name, so there is nothing to read from it
     _
-//  ^ R0220 `_` isn't a name, so there is nothing to read from it
+//  ^ R0221 `_` isn't a name, so there is nothing to read from it
 }

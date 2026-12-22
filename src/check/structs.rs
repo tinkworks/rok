@@ -1,6 +1,8 @@
 //! What is checked of a struct beside its fields' types: that each has a name of its own, and that the
 //! struct doesn't contain itself, for then it would have no size.
 
+use std::collections::HashMap;
+
 use super::Env;
 use super::ast::NO_NAME;
 use super::code::{Code, Diagnostic, Place};
@@ -31,6 +33,38 @@ pub(super) fn check<'a>(env: &mut impl Env<'a>, def: DefId, sig: &'a Sig, wrong:
     }
     wrong.push(d);
     Ok(())
+}
+
+/// Whether the structs in these types, and all that are in those, are right: each has a size then. What is wrong
+/// with one is reported there.
+pub(super) fn sound<'a>(env: &mut impl Env<'a>, types: &Types) -> Result<bool, Cycle> {
+    let named = |types: &Types| {
+        let defs = types.more.iter().filter_map(|t| if let TypeKind::Struct(def) = t.kind { Some((def, false)) } else { None });
+        defs.collect::<Vec<_>>()
+    };
+    let mut todo = named(types);
+    // Of each found so far, whether all that is in it was looked at. One found again before that contains itself.
+    let mut found: HashMap<DefId, bool> = HashMap::new();
+    while let Some((def, done)) = todo.pop() {
+        if done {
+            found.insert(def, true);
+            continue;
+        }
+        match found.get(&def) {
+            Some(true) => continue,
+            Some(false) => return Ok(false),
+            None => {}
+        }
+        let sig = env.signature(def)?;
+        if sig.broken {
+            return Ok(false);
+        }
+        found.insert(def, false);
+        todo.push((def, true));
+        // A field's type names no struct but what is in the field.
+        todo.extend(named(&sig.types));
+    }
+    Ok(true)
 }
 
 /// The struct whose value is in a value of this type.

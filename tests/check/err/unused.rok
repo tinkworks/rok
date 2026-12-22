@@ -10,58 +10,58 @@ fn nothing() {}
 
 fn f(n: i64, p: P, xs: &[i64]) {
     compute(n);
-//  ^^^^^^^^^^ R0219 what `compute` returns is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^^^ R0220 what `compute` returns is never used: write `let _ = …` if that is meant
 //  + let _ =
     n + 1;
-//  ^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     n == 2;
-//  ^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     n;
-//  ^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     p.x;
-//  ^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     -1;
-//  ^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     "text";
-//  ^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     P { x: 1 };
-//  ^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     &n;
-//  ^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     alloc_array(3);
-//  ^^^^^^^^^^^^^^ R0219 what `alloc_array` returns is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^^^^^^^ R0220 what `alloc_array` returns is never used: write `let _ = …` if that is meant
 //  + let _ =
     xs.len();
-//  ^^^^^^^^ R0219 what `len` returns is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^ R0220 what `len` returns is never used: write `let _ = …` if that is meant
 //  + let _ =
     i64(n);
-//  ^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     (compute(n) + 1);
-//  ^^^^^^^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^^^^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     {
-//  ^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
         compute(n)
     };
     if n == 1 { compute(1) } else { 2 };
-//  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     loop { break n; };
-//  ^^^^^^^^^^^^^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^^^^^^^^^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
     let k = {
         compute(3);
-//      ^^^^^^^^^^ R0219 what `compute` returns is never used: write `let _ = …` if that is meant
+//      ^^^^^^^^^^ R0220 what `compute` returns is never used: write `let _ = …` if that is meant
 //      + let _ =
         4
     };
@@ -106,7 +106,7 @@ fn one_semicolon_too_many(n: i64) -> i64 {
 fn another_type(n: i64) -> bool {
 //                      ------- expected because of this return type
     n + 1;
-//  ^^^^^ R0219 this value is never used: write `let _ = …` if that is meant
+//  ^^^^^ R0220 this value is never used: write `let _ = …` if that is meant
 //  + let _ =
 }
 //^ R0202 the body ends without a value: expected `bool`

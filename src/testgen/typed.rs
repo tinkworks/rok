@@ -56,17 +56,58 @@ struct Gen {
     vars: Vec<(String, T)>,
     next: usize,
     loops: usize,
+    /// How many expressions that never give a value there are.
+    nevers: usize,
     ret: T,
     out: String,
     /// In `out`.
     mistakes: Vec<(usize, usize, &'static str)>,
 }
 
-/// What an expression's place says of its type: whether a literal without a suffix gets the right one.
+/// What an expression's place says of its type, and so what can be written there.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Typed,
-    Free,
+#[expect(clippy::struct_excessive_bools, reason = "each allows one thing")]
+struct Place {
+    /// A literal without a suffix gets the right type, and one of another type is an error.
+    typed: bool,
+    /// What never gives a value can be here.
+    never: bool,
+    /// What can have several types can be here, such as an element of `alloc_array(n)`.
+    unknown: bool,
+    /// The same of the elements, if this is an array.
+    inner: bool,
+}
+
+impl Place {
+    const TYPED: Place = Place { typed: true, never: true, unknown: true, inner: true };
+    /// Of an operator, whose other operand has a type.
+    const OPERAND: Place = Place { typed: true, never: true, unknown: false, inner: false };
+    const PLAIN: Place = Place { typed: true, never: false, unknown: false, inner: false };
+    /// Behind an `&` whose type is known.
+    const BEHIND: Place = Place { typed: true, never: false, unknown: true, inner: true };
+    /// Behind an `&` that is to be one to a slice.
+    const SLICED: Place = Place { typed: true, never: false, unknown: false, inner: true };
+    const FREE: Place = Place { typed: false, never: false, unknown: false, inner: false };
+
+    fn operand(self) -> Place {
+        if self.never {
+            Place::OPERAND
+        } else if self.typed {
+            Place::PLAIN
+        } else {
+            Place::FREE
+        }
+    }
+
+    fn element(self) -> Place {
+        if self.inner {
+            Place::TYPED
+        } else if self.typed {
+            Place::PLAIN
+        } else {
+            Place::FREE
+        }
+    }
 }
 
 impl Gen {
@@ -137,13 +178,13 @@ impl Gen {
         let start = self.out.len();
         let word = match t {
             T::Bool => self.rng.pick(&["true", "false"]),
-            T::I64 if place == Place::Typed => self.rng.pick(&["0", "1", "7i64", "0xff"]),
+            T::I64 if place.typed => self.rng.pick(&["0", "1", "7i64", "0xff"]),
             T::I64 => self.rng.pick(&["0", "1", "7i64", "0xff"]),
-            _ if place == Place::Typed => self.rng.pick(&["0", "1", "7u64", "18446744073709551615"]),
+            _ if place.typed => self.rng.pick(&["0", "1", "7u64", "18446744073709551615"]),
             _ => self.rng.pick(&["0u64", "0xffu64"]),
         };
         self.put(word);
-        if place == Place::Typed {
+        if place.typed {
             self.mistakes.push((start, self.out.len(), if *t == T::Bool { "0" } else { "true" }));
         }
     }
@@ -160,7 +201,7 @@ impl Gen {
     fn call(&mut self, f: usize, depth: usize) {
         let params = self.funcs[f].params.clone();
         self.put(&format!("f{f}("));
-        self.list(params.len(), |g, i| g.expr(&params[i], depth, Place::Typed));
+        self.list(params.len(), |g, i| g.expr(&params[i], depth, Place::TYPED));
         self.put(")");
     }
 
@@ -176,7 +217,7 @@ impl Gen {
         if depth > 0 {
             let d = depth - 1;
             let funcs: Vec<usize> = (0..self.funcs.len()).filter(|&f| self.funcs[f].ret == *t).collect();
-            match self.rng.below(8) {
+            match self.rng.below(12) {
                 0 if !funcs.is_empty() => {
                     let f = funcs[self.rng.below(funcs.len())];
                     return self.call(f, d);
@@ -197,9 +238,14 @@ impl Gen {
                 }
                 3 => {
                     self.put("loop { break ");
+                    // A `break` in there would be this loop's.
+                    let loops = std::mem::take(&mut self.loops);
                     self.expr(t, d, place);
+                    self.loops = loops;
                     return self.put("; }");
                 }
+                5 | 6 if place.never => return self.never(d),
+                7 | 8 => return self.temporary(t, d, place),
                 4 => {
                     self.put("{ ");
                     self.scoped(|g| {
@@ -213,23 +259,23 @@ impl Gen {
         }
         match t {
             T::I64 | T::U64 if depth > 0 => self.number(t, depth - 1, place),
-            T::Bool if depth > 0 => self.truth(depth - 1),
+            T::Bool if depth > 0 => self.truth(depth - 1, place),
             T::Struct(s) => {
                 let fields = self.structs[*s].clone();
                 self.put(&format!("(S{s} {{ "));
                 self.list(fields.len(), |g, i| {
                     g.put(&format!("f{i}: "));
-                    g.expr(&fields[i], depth.saturating_sub(1), Place::Typed);
+                    g.expr(&fields[i], depth.saturating_sub(1), Place::TYPED);
                 });
                 self.put(" })");
             }
             T::Array(elem, n) => {
                 self.put("[");
                 if self.rng.chance(30) {
-                    self.expr(elem, depth.saturating_sub(1), place);
+                    self.expr(elem, depth.saturating_sub(1), place.element());
                     self.put(&format!("; {n}"));
                 } else {
-                    self.list(*n, |g, _| g.expr(elem, depth.saturating_sub(1), place));
+                    self.list(*n, |g, _| g.expr(elem, depth.saturating_sub(1), place.element()));
                 }
                 self.put("]");
             }
@@ -254,6 +300,62 @@ impl Gen {
         true
     }
 
+    /// What never gives a value, in parentheses.
+    fn never(&mut self, d: usize) {
+        self.nevers += 1;
+        match self.rng.below(4) {
+            0 => self.put("(loop {})"),
+            1 if self.loops > 0 => {
+                let text = self.rng.pick(&["(break)", "(continue)", "{ break; }"]);
+                self.put(text);
+            }
+            n => {
+                let ret = self.ret.clone();
+                self.put(if n == 2 { "{ return " } else { "(return " });
+                if ret != T::Unit {
+                    self.expr(&ret, d, Place::TYPED);
+                }
+                self.put(if n == 2 { "; }" } else { ")" });
+            }
+        }
+    }
+
+    /// A part of a value that no variable holds.
+    fn temporary(&mut self, t: &T, d: usize, place: Place) {
+        match self.rng.below(3) {
+            0 => {
+                let sign = self.rng.pick(&["(*&(", "(*&mut ("]);
+                self.put(sign);
+                self.expr(t, d, Place { never: false, ..place });
+                self.put("))");
+            }
+            1 if place.unknown || (*t == T::I64 && !place.typed) => {
+                self.put("alloc_array(");
+                self.index(d);
+                self.put(")[");
+                self.index(d);
+                self.put("]");
+            }
+            _ => {
+                self.put("[");
+                let n = 1 + self.rng.below(2);
+                self.list(n, |g, _| g.expr(t, d, place.element()));
+                self.put("][");
+                self.index(d);
+                self.put("]");
+            }
+        }
+    }
+
+    /// Of either type, or none.
+    fn index(&mut self, d: usize) {
+        if self.rng.chance(10) {
+            return self.never(d.min(1));
+        }
+        let t = self.index_type();
+        self.expr(&t, d.min(1), Place::FREE);
+    }
+
     fn number(&mut self, t: &T, d: usize, place: Place) {
         if *t == T::I64 && self.rng.chance(25) && self.length() {
             return;
@@ -262,53 +364,60 @@ impl Gen {
             0 => {
                 self.put(if *t == T::I64 { "i64(" } else { "u64(" });
                 let of = if self.rng.chance(50) { T::I64 } else { T::U64 };
-                if of == T::I64 && *t == T::U64 {
-                    // A literal with a `-` alone would be an error.
-                    self.put("0 + ");
+                if self.rng.chance(10) {
+                    self.never(d);
+                } else {
+                    self.expr(&of, d, Place::FREE);
                 }
-                self.expr(&of, d, Place::Free);
                 self.put(")");
             }
             1 if *t == T::I64 => {
-                self.put("-(");
-                self.expr(t, d, place);
+                // `u64(-1)` is an error, but this is an `i64` first.
+                self.put(if place.typed { "-(" } else { "-(0 + " });
+                self.expr(t, d, place.operand());
                 self.put(")");
             }
             2 | 3 => {
                 self.put("(");
                 let op = self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]);
-                self.expr(t, d, place);
+                self.expr(t, d, place.operand());
                 self.put(&format!(" {op} "));
                 // How far to shift needn't be of the same type, so nothing says of which a literal is.
-                self.expr(t, d, if matches!(op, "<<" | ">>") { Place::Free } else { place });
+                self.expr(t, d, if matches!(op, "<<" | ">>") { Place::FREE } else { place.operand() });
                 self.put(")");
             }
             _ => self.literal(t, place),
         }
     }
 
-    fn truth(&mut self, d: usize) {
+    fn truth(&mut self, d: usize, place: Place) {
         self.put("(");
         match self.rng.below(3) {
             0 => {
                 let t = if self.rng.chance(50) { T::I64 } else { T::U64 };
                 let op = self.rng.pick(&["==", "!=", "<", "<=", ">", ">="]);
-                self.expr(&t, d, Place::Free);
+                self.expr(&t, d, Place::FREE);
                 self.put(&format!(" {op} "));
-                self.expr(&t, d, Place::Typed);
+                self.expr(&t, d, Place::OPERAND);
             }
             1 => {
                 self.put("!");
                 self.put("(");
                 // `!0` is right too.
-                self.expr(&T::Bool, d, Place::Free);
+                if place.never && self.rng.chance(15) {
+                    self.never(d);
+                } else {
+                    self.expr(&T::Bool, d, Place::FREE);
+                }
                 self.put(")");
             }
             _ => {
                 let op = self.rng.pick(&["&&", "||", "&", "|", "^", "==", "!="]);
-                self.expr(&T::Bool, d, Place::Typed);
+                // The others take integers too, so one side has to say that it is a `bool`.
+                let (left, right) = if matches!(op, "&&" | "||") { (Place::TYPED, Place::TYPED) } else { (Place::FREE, Place::OPERAND) };
+                self.expr(&T::Bool, d, left);
                 self.put(&format!(" {op} "));
-                self.expr(&T::Bool, d, Place::Typed);
+                self.expr(&T::Bool, d, right);
             }
         }
         self.put(")");
@@ -328,18 +437,19 @@ impl Gen {
             let way = ways.swap_remove(self.rng.below(ways.len()));
             return self.put(&way);
         }
-        if let T::Slice(elem) = to
-            && self.rng.chance(30)
-        {
+        if matches!(to, T::Slice(_)) && self.rng.chance(30) {
             // `&mut` whatever is wanted.
             self.put("alloc_array(");
-            let (index, _) = (self.index_type(), elem);
-            self.expr(&index, depth.min(1), Place::Free);
+            self.index(depth);
             return self.put(")");
         }
         self.put(if mutable { "&mut (" } else { "&(" });
-        let value = if let T::Slice(elem) = to { T::Array(elem.clone(), 1 + self.rng.below(3)) } else { to.clone() };
-        self.expr(&value, depth.min(1), Place::Typed);
+        if let T::Slice(elem) = to {
+            let value = T::Array(elem.clone(), 1 + self.rng.below(3));
+            self.expr(&value, depth.min(1), Place::SLICED);
+        } else {
+            self.expr(to, depth.min(1), Place::BEHIND);
+        }
         self.put(")");
     }
 
@@ -350,7 +460,7 @@ impl Gen {
     /// Of an `if`: in parentheses, so that what it starts with doesn't matter.
     fn condition(&mut self, depth: usize) {
         self.put("(");
-        self.expr(&T::Bool, depth, Place::Typed);
+        self.expr(&T::Bool, depth, Place::TYPED);
         self.put(")");
     }
 
@@ -370,15 +480,15 @@ impl Gen {
 
     fn stmt(&mut self, depth: usize) {
         let d = depth.saturating_sub(1);
-        match self.rng.below(if depth == 0 { 4 } else { 10 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 11 }) {
             0..=2 => {
                 let t = self.param_type();
                 // Sometimes one that hides another.
                 let n = if self.next > 0 && self.rng.chance(20) { self.rng.below(self.next) } else { self.next };
                 self.next += 1;
                 self.put(&format!("let mut v{n}"));
-                let place = if matches!(t, T::Ref(..)) || self.rng.chance(50) { Place::Typed } else { Place::Free };
-                if place == Place::Typed {
+                let place = if matches!(t, T::Ref(..)) || self.rng.chance(50) { Place::TYPED } else { Place::FREE };
+                if place.typed {
                     self.put(&format!(": {}", t.show()));
                 }
                 self.put(" = ");
@@ -389,10 +499,12 @@ impl Gen {
             3 | 4 => {
                 let t = self.index_type();
                 if let Some(var) = self.found(&t) {
-                    let op = self.rng.pick(&["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]);
+                    let op = self.rng.pick(ASSIGN);
                     self.put(&format!("{var} {op} "));
-                    self.expr(&t, depth, if matches!(op, "<<=" | ">>=") { Place::Free } else { Place::Typed });
+                    self.expr(&t, depth, if op == "=" { Place::TYPED } else { assigned(op) });
                     self.put("; ");
+                } else {
+                    self.assign_temporary(&t, d);
                 }
             }
             5 => {
@@ -407,7 +519,10 @@ impl Gen {
             }
             6 => {
                 self.put("while ");
+                // No `break` can be in there.
+                let loops = std::mem::take(&mut self.loops);
                 self.condition(d);
+                self.loops = loops;
                 self.put(" ");
                 self.loops += 1;
                 self.block(d);
@@ -421,38 +536,86 @@ impl Gen {
                 let ret = self.ret.clone();
                 self.put("if true { return ");
                 if ret != T::Unit {
-                    self.expr(&ret, d, Place::Typed);
+                    self.expr(&ret, d, Place::TYPED);
                 }
                 self.put("; } ");
             }
             8 => {
                 let t = self.param_type();
-                let start = self.out.len();
                 if matches!(t, T::Ref(..)) || self.rng.chance(30) {
                     self.put(&format!("let _: {} = ", t.show()));
-                    self.expr(&t, d, Place::Typed);
+                    self.expr(&t, d, Place::TYPED);
                 } else {
-                    self.put("let _ = ");
-                    self.mistakes.push((start, self.out.len(), ""));
-                    self.expr(&t, d, Place::Free);
+                    self.ignored(|g| g.expr(&t, d, Place::FREE));
                 }
                 self.put("; ");
+            }
+            9 => {
+                let t = self.index_type();
+                self.assign_temporary(&t, d);
             }
             _ => {
                 if !self.funcs.is_empty() {
                     let f = self.rng.below(self.funcs.len());
-                    if self.funcs[f].ret != T::Unit {
-                        let start = self.out.len();
-                        self.put("let _ = ");
-                        self.mistakes.push((start, self.out.len(), ""));
+                    if self.funcs[f].ret == T::Unit {
+                        self.call(f, d);
+                    } else {
+                        self.ignored(|g| g.call(f, d));
                     }
-                    self.call(f, d);
                     self.put("; ");
                 }
                 let text = self.rng.pick(&["print(\"é\\n\"); ", "print(\"\"); ", "print_i64(1); "]);
                 self.put(text);
             }
         }
+    }
+
+    /// A value that nothing uses. It has to say so, unless control never comes out of it.
+    fn ignored(&mut self, value: impl FnOnce(&mut Self)) {
+        let (start, nevers) = (self.out.len(), self.nevers);
+        self.put("let _ = ");
+        let end = self.out.len();
+        value(self);
+        if self.nevers == nevers {
+            self.mistakes.push((start, end, ""));
+        }
+    }
+
+    /// An assignment to a part of a value that no variable holds. One of its two sides says of which type it is.
+    fn assign_temporary(&mut self, t: &T, d: usize) {
+        let op = self.rng.pick(ASSIGN);
+        let (left, right) = match op {
+            // Either side can say it, so no word in them is surely wrong.
+            "=" => (Place::FREE, Place::FREE),
+            "<<=" | ">>=" => (Place::FREE, assigned(op)),
+            _ if self.rng.chance(50) => (Place::PLAIN, Place::FREE),
+            _ => (Place::FREE, assigned(op)),
+        };
+        match self.rng.below(3) {
+            0 => {
+                self.put("*&mut (");
+                self.expr(t, d, left);
+                self.put(")");
+            }
+            1 if *t == T::I64 || op == "=" => {
+                self.put("alloc_array(");
+                self.index(d);
+                self.put(")[");
+                self.index(d);
+                self.put("]");
+            }
+            _ => {
+                self.put("(&mut [");
+                let n = 1 + self.rng.below(2);
+                self.list(n, |g, _| g.expr(t, d, left));
+                self.put("])[");
+                self.index(d);
+                self.put("]");
+            }
+        }
+        self.put(&format!(" {op} "));
+        self.expr(t, d, right);
+        self.put("; ");
     }
 
     fn func(&mut self, f: usize) {
@@ -475,11 +638,122 @@ impl Gen {
         if ret != T::Unit {
             // In parentheses, for an expression that starts with a block would end there.
             self.put("(");
-            self.expr(&ret, 3, Place::Typed);
+            self.expr(&ret, 3, Place::TYPED);
             self.put(")");
         }
         self.put("\n}\n\n");
     }
+}
+
+const ASSIGN: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+
+/// The place after an operator that assigns, when what is before it has a type.
+fn assigned(op: &str) -> Place {
+    if matches!(op, "<<=" | ">>=") { Place::FREE } else { Place::OPERAND }
+}
+
+/// Expressions of every kind, `@` where another goes. The first few have no other in them.
+const FORMS: &[&str] = &[
+    "x",
+    "p",
+    "r",
+    "s",
+    "m",
+    "a",
+    "1",
+    "2u64",
+    "18446744073709551615",
+    "true",
+    "return",
+    "loop {}",
+    "[]",
+    "break",
+    "alloc_array(1)[0]",
+    "*@",
+    "*&@",
+    "*&mut @",
+    "&@",
+    "&mut @",
+    "-@",
+    "!@",
+    "@[@]",
+    "@.f",
+    "@.g",
+    "@(@)",
+    "h(@, @)",
+    "S { f: @, g: @ }",
+    "[@]",
+    "[@, @]",
+    "[@; 2]",
+    "alloc_array(@)",
+    "*alloc_array(@)",
+    "i64(@)",
+    "print_i64(@)",
+    "print(\"\")",
+    "@.len()",
+    "a.len()",
+    "r.len()",
+    "{ @ }",
+    "{ @; }",
+    "{ let _ = @; }",
+    "{ let _ = @; @ }",
+    "if @ { @ } else { @ }",
+    "if @ { @ }",
+    "while @ { @ }",
+    "while @ { let _ = @; break; }",
+    "loop { @ }",
+    "loop { let _ = @; break @; }",
+    "loop { if @ { break @; } break @; }",
+    "return @",
+    "break @",
+    "continue",
+    "@ + @",
+    "@ == @",
+    "@ < @",
+    "@ && @",
+    "@ << @",
+    "@ & @",
+    "@ = @",
+    "@ += @",
+    "@ <<= @",
+    "{ let v = @; v }",
+    "{ let mut v = @; v = @; v }",
+    "{ let v: i64 = @; @ }",
+    "{ let v: [u64; 1] = @; v }",
+    "{ let v: &[bool] = @; v }",
+];
+const LEAVES: usize = 15;
+
+/// A function of expressions put together without a look at their types, and right as syntax: most are wrong, and
+/// a few are right in ways that nobody would write.
+pub(crate) fn mixed(seed: u64) -> String {
+    fn fill(rng: &mut Rng, depth: usize, out: &mut String) {
+        let n = if depth == 0 { LEAVES } else { FORMS.len() };
+        // In parentheses, so that what is around it doesn't matter.
+        out.push('(');
+        for (i, part) in FORMS[rng.below(n)].split('@').enumerate() {
+            if i > 0 {
+                fill(rng, depth - 1, out);
+            }
+            out.push_str(part);
+        }
+        out.push(')');
+    }
+    let mut rng = Rng(seed);
+    let mut out = String::from("struct S { f: i64, g: [u64; 1] }\nfn h(x: u64, r: &[i64]) -> bool { true }\n");
+    let ret = rng.pick(&["", " -> i64", " -> [u64; 1]", " -> &[i64]", " -> S"]);
+    out.push_str(&format!("fn f(mut x: i64, p: &mut S, r: &mut [i64], mut s: S, m: &u64, mut a: [u64; 1]){ret} {{ "));
+    for _ in 0..rng.below(2) {
+        out.push_str(if rng.chance(80) { "let _ = " } else { "" });
+        fill(&mut rng, 2, &mut out);
+        out.push_str("; ");
+    }
+    let start = rng.pick(&["", "", "let _ = ", "return "]);
+    out.push_str(start);
+    let depth = 1 + rng.below(3);
+    fill(&mut rng, depth, &mut out);
+    out.push_str(if start.is_empty() && rng.chance(75) { " }\n" } else { "; }\n" });
+    out
 }
 
 /// A program of a few structs and functions that use each other, whichever file they are in.
@@ -491,6 +765,7 @@ pub(crate) fn typed(seed: u64) -> Program {
         vars: Vec::new(),
         next: 0,
         loops: 0,
+        nevers: 0,
         ret: T::Unit,
         out: String::new(),
         mistakes: Vec::new(),

@@ -3,6 +3,8 @@
 //! statements, so what they named ends there.
 
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use super::ast::{Ast, NO_NAME};
 use super::body::Builtin;
@@ -45,7 +47,15 @@ struct Binding {
     /// The name, in the definition's text.
     at: Span,
     local: u32,
+    /// The one before it in scope with this hash, once there is a table of them.
+    before: Option<u32>,
 }
+
+/// Above this many variables in scope, a table finds them. Nearly every body has fewer, and is searched.
+const MANY: usize = 64;
+
+/// So many unknown names of a definition say which variable is close to them. Each looks at all in scope.
+const NEAR: usize = 50;
 
 /// What a name looked for in the workspace means, `node` being the first that has it.
 struct Seen {
@@ -59,6 +69,8 @@ struct Seen {
 #[derive(Default)]
 struct Room {
     scope: Vec<Binding>,
+    /// The newest variable in scope with each hash, once there were [`MANY`].
+    newest: HashMap<u32, u32, BuildHasherDefault<names::NameHasher>>,
     seen: Vec<Seen>,
     refs: Vec<(NodeId, Res)>,
 }
@@ -74,15 +86,18 @@ struct Resolver<'e, 'a, E> {
     /// How many variables there were so far.
     locals: u32,
     body: NodeId,
+    /// Every `let` of the body by its name, once an unknown name asked.
+    lets: Option<HashMap<&'a str, Vec<NodeId>>>,
     wrong: Vec<Diagnostic>,
 }
 
 pub(crate) fn resolve<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId) -> Resolved {
     let mut room = ROOM.take();
     room.scope.clear();
+    room.newest.clear();
     room.seen.clear();
     room.refs.clear();
-    let mut r = Resolver { ast, env, room, locals: 0, body: NodeId(0), wrong: Vec::new() };
+    let mut r = Resolver { ast, env, room, locals: 0, body: NodeId(0), lets: None, wrong: Vec::new() };
     r.own_name(def);
     if ast.item().is_some_and(|i| ast.kind(i) == Kind::Fn) {
         for p in ast.members(Kind::ParamList, Kind::Param) {
@@ -90,7 +105,7 @@ pub(crate) fn resolve<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, def: DefId) -> R
             if name == Some(NO_NAME) {
                 r.no_name(p, "a parameter needs a name, and `_` isn't one");
                 r.locals += 1;
-            } else if let Some(first) = r.room.scope.iter().find(|b| ast.name(b.node) == name) {
+            } else if let Some(first) = name.and_then(|n| r.variable(n, names::hash(n))) {
                 // The name stays the first's.
                 let d =
                     Diagnostic::new(Code::NamedTwice, Place::name(p), format!("two parameters are named `{}`", name.unwrap_or_default()));
@@ -136,20 +151,41 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
     }
 
     fn bind(&mut self, node: NodeId) {
-        match self.ast.name(node) {
+        let name = self.ast.name(node);
+        if name == Some(NO_NAME) {
             // A variable that can't be found.
-            Some(NO_NAME) => {
-                if self.ast.is_mut(node) {
-                    self.no_name(node, "`_` keeps no value, so it can't be `mut`: write `let _`");
-                }
+            if self.ast.is_mut(node) {
+                self.no_name(node, "`_` keeps no value, so it can't be `mut`: write `let _`");
             }
-            Some(name) => {
-                let at = self.ast.span(Place::name(node));
-                self.room.scope.push(Binding { hash: names::hash(name), node, at, local: self.locals });
+        } else if let Some(name) = name {
+            let at = self.ast.span(Place::name(node));
+            self.room.scope.push(Binding { hash: names::hash(name), node, at, local: self.locals, before: None });
+            // The table has those from before too when it is made, and then each as it comes.
+            let n = self.room.scope.len();
+            let from = if !self.room.newest.is_empty() {
+                n - 1
+            } else if n > MANY {
+                0
+            } else {
+                n
+            };
+            for i in from..n {
+                let b = &mut self.room.scope[i];
+                b.before = self.room.newest.insert(b.hash, index(i));
             }
-            None => {}
         }
         self.locals += 1;
+    }
+
+    /// The variable of this name: the newest, for a `let` hides the ones before it.
+    fn variable(&self, name: &str, hash: u32) -> Option<&Binding> {
+        let Room { scope, newest, .. } = &self.room;
+        let is = |b: &&Binding| b.hash == hash && self.ast.text_at(b.at) == name;
+        if newest.is_empty() {
+            return scope.iter().rev().find(is);
+        }
+        let at = |i: u32| &scope[i as usize];
+        std::iter::successors(newest.get(&hash).map(|&i| at(i)), |b| b.before.map(at)).find(is)
     }
 
     fn node(&mut self, node: NodeId) {
@@ -168,7 +204,13 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
             Kind::Block => {
                 let start = self.ast.first_token(node);
                 while self.room.scope.last().is_some_and(|b| self.ast.first_token(b.node) > start) {
-                    self.room.scope.pop();
+                    let Some(b) = self.room.scope.pop() else { break };
+                    if !self.room.newest.is_empty() {
+                        match b.before {
+                            Some(i) => self.room.newest.insert(b.hash, i),
+                            None => self.room.newest.remove(&b.hash),
+                        };
+                    }
                 }
             }
             _ => {}
@@ -189,9 +231,7 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
             return;
         }
         let hash = names::hash(name);
-        // Newest first: a `let` hides the ones before it.
-        let local = self.room.scope.iter().rev().find(|b| b.hash == hash && self.ast.text_at(b.at) == name);
-        let res = local.map(|b| Res::Local(b.local));
+        let res = self.variable(name, hash).map(|b| Res::Local(b.local));
         let res = if let Some(res) = res { res } else { self.global(Namespace::Value, node, name, hash) };
         self.room.refs.push((node, res));
     }
@@ -231,18 +271,27 @@ impl<'a, E: Env<'a>> Resolver<'_, 'a, E> {
             return d.with(Some(def), Place::ITEM, "defined here");
         }
         let what = if called { "function" } else { "name" };
-        let near = names::closest(name, self.room.scope.iter().filter_map(|b| self.ast.name(b.node)));
+        let near = if self.wrong.len() < NEAR { self.room.scope.as_slice() } else { &[] };
+        let near = names::closest(name, near.iter().map(|b| self.ast.text_at(b.at)));
         Diagnostic::new(Code::UnknownName, at, format!("unknown {what} `{name}`")).unknown(Namespace::Value, name, near)
     }
 
     /// The `let` of this name that comes after `node` in a block around it: the name is right, the order isn't.
-    fn later(&self, node: NodeId, name: &str) -> Option<NodeId> {
+    fn later(&mut self, node: NodeId, name: &str) -> Option<NodeId> {
         let ast = self.ast;
         let (use_start, _) = ast.tree.token_range(node);
-        let lets = (node.0 + 1..self.body.0).map(NodeId).filter(|&n| ast.kind(n) == Kind::LetStmt && ast.name(n) == Some(name));
+        let body = self.body.0;
+        let lets = self.lets.get_or_insert_with(|| {
+            let mut lets: HashMap<&str, Vec<NodeId>> = HashMap::new();
+            for n in (0..body).map(NodeId).filter(|&n| ast.kind(n) == Kind::LetStmt) {
+                lets.entry(ast.name(n).unwrap_or_default()).or_default().push(n);
+            }
+            lets
+        });
+        let lets = lets.get(name).into_iter().flatten().copied().filter(|&n| n > node);
         let block_of = |l: NodeId| {
             let start = ast.first_token(l);
-            (l.0 + 1..=self.body.0).map(NodeId).find(|&b| ast.kind(b) == Kind::Block && ast.first_token(b) < start)
+            (l.0 + 1..=body).map(NodeId).find(|&b| ast.kind(b) == Kind::Block && ast.first_token(b) < start)
         };
         lets.filter(|&l| block_of(l).is_some_and(|b| ast.first_token(b) < use_start)).min_by_key(|&l| ast.first_token(l))
     }

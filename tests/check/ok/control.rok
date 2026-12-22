@@ -66,3 +66,9 @@ fn searches(xs: &[i64], n: i64) -> i64 {
     }
     found
 }
+
+fn conditions(c: bool) -> i64 {
+    while loop { break c; } {}
+    while { while c { break; } loop { if c { continue; } break; } c } {}
+    while return 1 {};
+}

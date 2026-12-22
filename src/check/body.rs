@@ -297,6 +297,43 @@ impl Body {
         &self.inits[list.start as usize..][..list.len()]
     }
 
+    /// What an expression is made of, in the order it runs. A loop's `breaks` are parts of its body.
+    pub(super) fn parts(&self, kind: ExprKind, mut part: impl FnMut(ExprId)) {
+        match kind {
+            ExprKind::Error
+            | ExprKind::Int { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Local(_)
+            | ExprKind::Continue
+            | ExprKind::Break(None)
+            | ExprKind::Return(None)
+            | ExprKind::Let { init: None, .. } => {}
+            ExprKind::Field { base: x, .. }
+            | ExprKind::Deref(x)
+            | ExprKind::Ref { to: x, .. }
+            | ExprKind::Coerce(x)
+            | ExprKind::Unary { of: x, .. }
+            | ExprKind::Repeat { value: x }
+            | ExprKind::Convert { of: x, .. }
+            | ExprKind::Let { init: Some(x), .. }
+            | ExprKind::Loop { body: x, .. }
+            | ExprKind::Break(Some(x))
+            | ExprKind::Return(Some(x)) => part(x),
+            ExprKind::Index { base: a, index: b }
+            | ExprKind::Binary { left: a, right: b, .. }
+            | ExprKind::Assign { to: a, value: b }
+            | ExprKind::AssignOp { to: a, value: b, .. }
+            | ExprKind::While { cond: a, body: b } => [a, b].into_iter().for_each(part),
+            ExprKind::Call { args, .. } | ExprKind::CallBuiltin { args, .. } | ExprKind::Array { elems: args } => {
+                self.list(args).iter().copied().for_each(part);
+            }
+            ExprKind::Struct { inits } => self.inits(inits).iter().for_each(|i| part(i.value)),
+            ExprKind::Block { stmts, value } => self.list(stmts).iter().copied().chain(value).for_each(part),
+            ExprKind::If { cond, then, other } => [cond, then].into_iter().chain(other).for_each(part),
+        }
+    }
+
     /// The text of a string literal, its escapes read.
     pub fn string(&self, i: u32) -> &str {
         &self.strings[i as usize]
@@ -310,7 +347,8 @@ pub struct Checked {
     pub(super) body: Option<Body>,
     /// In the order of their places.
     pub diagnostics: Vec<Diagnostic>,
-    /// It must not be compiled: it has an error here, or a syntax error, which the file's parse reports.
+    /// It must not be compiled: it has an error here, or a syntax error, which the file's parse reports, or
+    /// something it uses has one that its users can see, which is reported there.
     pub broken: bool,
 }
 
@@ -319,7 +357,9 @@ impl Checked {
         Checked { body: None, diagnostics: Vec::new(), broken: true }
     }
 
-    /// The body, for the stages that make code from it: none if anything is wrong.
+    /// The body, for the stages that make code from it: none if anything is wrong. In this one every type is
+    /// settled, there is no error, every value has a size, and the end isn't reached without the value that the
+    /// function returns (`flaw.rs`).
     pub fn body(&self) -> Option<&Body> {
         self.body.as_ref().filter(|_| !self.broken)
     }
