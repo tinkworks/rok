@@ -9,7 +9,7 @@ pub(super) static COMMAND: Command = Command {
     name: "help",
     summary: "Prints what rok, or one of its commands, does and takes.",
     details: "With `--json`, each command's summary and the JSON Schemas of its input and output: those that `rok mcp` lists.",
-    args: &[Arg { name: "command", help: "The command to describe. By default, all of them", kind: Kind::Word }],
+    args: &[Arg { name: "command", help: "The command to describe. By default, all of them", kind: Kind::Word("NAME") }],
     run: Run::Tool {
         run,
         output: &[Field::new(

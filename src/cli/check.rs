@@ -23,19 +23,29 @@ fn run(args: &Args, context: &mut Context) -> Answer {
 /// The program that the command's paths make, once everything that is wrong with it is reported. The exit code says
 /// whether anything is.
 pub(super) fn checked(args: &Args, context: &mut Context) -> (Program, Exit) {
+    let (mut program, mut exit) = read(args, context);
+    if context.cancelled() {
+        return (program, exit);
+    }
+    let whole = exit == Exit::Done;
+    exit = exit.max(program.report(whole, context));
+    (program, exit)
+}
+
+/// The program that the command's paths make, with nothing said of what is in it. The exit code says whether every file
+/// could be read.
+pub(super) fn read(args: &Args, context: &mut Context) -> (Program, Exit) {
     context.all = args.flag("all-errors");
     let mut program = Program::new();
     let (files, mut exit) = input::find(args.paths("paths"), context);
     for path in &files {
         if context.cancelled() {
-            return (program, exit);
+            break;
         }
         match input::read(path, context) {
             Some(text) => program.add(path, text),
             None => exit = Exit::Input,
         }
     }
-    let whole = exit == Exit::Done;
-    exit = exit.max(program.report(whole, context));
     (program, exit)
 }

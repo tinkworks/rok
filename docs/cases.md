@@ -1,7 +1,7 @@
 # rok: values with cases
 
-One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Nothing of it
-is built. They are one design because the compiler needs one thing for all of them: to know which case a value is in,
+One design for three things: enums and `when` (#104), values that may be missing (#106), and calls that can throw (#107). Of it only the
+check that a `when` covers every case is built, and nothing calls it yet. They are one design because the compiler needs one thing for all of them: to know which case a value is in,
 branch on it, and use the parts of that case only there.
 
 ```rok
@@ -211,14 +211,15 @@ makes: #107's measurement against Rust has to be done again with its output. A f
 
 One walk over the arms answers three questions: what is missing, which arm never runs, and in what order to test. It looks at one part at a time, from the left: it
 sorts the arms by the case they name there, puts an arm that names none under each of them, and goes on inside each group; the cases nobody names are one
-group more. **Patterns joined by `|` count as an arm each, in their order, where they stand, at the top or in a part,** so one that can never fit is found too: `Cash | Cash`. In a group
+group more. **Each of the patterns joined by `|` is looked at by itself, in their order, where they stand, at the top or in a part,** so one that can never fit is found too: `Cash | Cash`. They aren't written out as arms, and groups that have the same left to do go on as one, so `x | y` in many parts doesn't multiply. In a group
 where an arm is there twice, only the first counts, also with a condition. Numbers are cut into pieces at the ends of the patterns. An arm with a condition is marked as reached and doesn't end its group.
 
 This is Maranget's usefulness check as a decision tree [C2]. The problem is NP-complete, which rustc's source says of its own check too [C3], and Swift's gives up on some large
-switches [C4]. So **the bound is a number of steps, not a time:** a step is one arm looked at in one group, and at 100,000 the `when` is an error of its own (`R0406`): "too many combinations:
+switches [C4]. So **the bound is a number of steps, not a time:** a step is one arm looked at in one group, or one test it still has to make there, and at 100,000 the `when` is an error of its own (`R0406`): "too many combinations:
 split it into smaller ones". An `else` wouldn't help. It is the same on every machine, and it bounds the code that is made too, since the code follows the groups.
 
-A prototype, `bench/rules/cover.rs`, agrees with trying every value on 300,000 random `when`s, on what is missing and on which arms, and
+The check is `src/check/cover.rs`; its times are in [bench/README.md](../bench/README.md#covering-a-when). Before it, a prototype, `bench/rules/cover.rs`, which counted
+steps in another way and did write out `|`, agreed with trying every value on 300,000 random `when`s, on what is missing and on which arms, and
 patterns joined by `|`, never run. Best of 50, same machine, 2026-12-22 06:06 UTC, load 2 to 3:
 
 | `when` | Steps | Time |
@@ -232,7 +233,8 @@ patterns joined by `|`, never run. Best of 50, same machine, 2026-12-22 06:06 UT
 | the same with 24 | over 1,000,000 | 20 ms at that many |
 | made to be hard: `true \| false` in each of 16 parts | 524,285 | 26 ms |
 
-So 100,000 steps are about 5 ms at worst, and 11 times what the largest ordinary one here needs.
+The compiler's check also gives reasons and the order to test in. It takes longer on ordinary `when`s, 281 to 287 µs for 1,000 cases, and about 3 ms to reach the limit of 100,000 steps. The last row
+is small there. Where each side of `|` has a variable, each such part doubles the steps: 11 parts take 59,452, and 12 reach the limit.
 
 A `when` reads the signatures of the enums in it, never a body. So one definition is still checked by itself.
 

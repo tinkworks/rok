@@ -70,6 +70,8 @@ fn an_argument_means_the_same_on_the_command_line_and_in_a_call() {
         ("run a -- --check -- b", r#"{"paths":["a"],"args":["--check","--","b"]}"#),
         ("run --timeout 5 a", r#"{"paths":["a"],"timeout":5}"#),
         ("help fmt", r#"{"command":"fmt"}"#),
+        ("explain R0306", r#"{"code":"R0306"}"#),
+        ("fix --diff a b", r#"{"diff":true,"paths":["a","b"]}"#),
         ("version", "{}"),
     ] {
         let mut matches = clap().try_get_matches_from(["rok"].into_iter().chain(line.split(' '))).unwrap();

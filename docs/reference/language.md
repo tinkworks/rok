@@ -18,7 +18,7 @@ The first subset of rok. [llms.txt](../../llms.txt) has the rules in prose, and 
 
 Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of them.
 
-1. before a value: `!` `&` `*` `-` `&&`
+1. before a value: `!` `&` `*` `-`
 2. `%` `*` `/`
 3. `+` `-`
 4. `<<` `>>`

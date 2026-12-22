@@ -5,6 +5,9 @@ mod args;
 mod build;
 mod check;
 mod diagnostic;
+mod diff;
+mod explain;
+mod fix;
 mod fmt;
 mod help;
 mod input;
@@ -26,15 +29,24 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use args::{Arg, Args};
-use diagnostic::shown;
 pub use diagnostic::{Diagnostic, Edit, Fix, Place, Position, Range, Related, Severity, Source};
+use diagnostic::{PLACE, shown};
 use json::Json;
 use program::Program;
 use schema::{Field, Shape};
 
 /// Every command, in the order help lists them. A new one is an entry here and a file with its [`Command`].
-static COMMANDS: &[&Command] =
-    &[&build::BUILD, &build::RUN, &check::COMMAND, &fmt::COMMAND, &mcp::COMMAND, &help::COMMAND, &version::COMMAND];
+static COMMANDS: &[&Command] = &[
+    &build::BUILD,
+    &build::RUN,
+    &check::COMMAND,
+    &fix::COMMAND,
+    &fmt::COMMAND,
+    &explain::COMMAND,
+    &mcp::COMMAND,
+    &help::COMMAND,
+    &version::COMMAND,
+];
 
 struct Command {
     name: &'static str,
@@ -74,7 +86,7 @@ enum Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Exit {
     Done,
-    /// The answer to what was asked is no: `rok fmt --check` found a file that isn't formatted.
+    /// The answer to what was asked is no: `rok fmt --check` found a file that isn't formatted, or `rok fix --check` something to fix.
     No,
     /// The command line makes no sense. clap exits with this too.
     Usage,
