@@ -9,8 +9,11 @@ mod fmt;
 mod help;
 mod input;
 pub mod json;
+mod launch;
 mod mcp;
 pub mod output;
+mod process;
+pub mod program;
 pub mod schema;
 #[cfg(test)]
 mod tests;
@@ -26,6 +29,7 @@ use args::{Arg, Args};
 use diagnostic::shown;
 pub use diagnostic::{Diagnostic, Edit, Fix, Place, Position, Range, Related, Severity, Source};
 use json::Json;
+use program::Program;
 use schema::{Field, Shape};
 
 /// Every command, in the order help lists them. A new one is an entry here and a file with its [`Command`].
@@ -68,19 +72,34 @@ enum Effect {
 
 /// The exit codes of all commands. With several reasons, the highest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
 enum Exit {
-    Done = 0,
+    Done,
     /// The answer to what was asked is no: `rok fmt --check` found a file that isn't formatted.
-    No = 1,
+    No,
     /// The command line makes no sense. clap exits with this too.
-    Usage = 2,
+    Usage,
     /// The rok code has errors.
-    Source = 3,
+    Source,
     /// There was no input, or a file couldn't be read or written.
-    Input = 4,
-    /// The command is declared but doesn't exist yet. Temporary: it goes away with `rok build` (#28).
-    NotBuilt = 5,
+    Input,
+    /// There is no back end for this system. Temporary: it goes away when there is one for each.
+    Unsupported,
+    /// The program that `rok run` ran exited with this.
+    Program(u8),
+}
+
+impl Exit {
+    fn code(self) -> u8 {
+        match self {
+            Exit::Done => 0,
+            Exit::No => 1,
+            Exit::Usage => 2,
+            Exit::Source => 3,
+            Exit::Input => 4,
+            Exit::Unsupported => 5,
+            Exit::Program(code) => code,
+        }
+    }
 }
 
 /// The fields of every command's JSON output.
@@ -88,7 +107,7 @@ const COMMON: &[Field] = &[
     Field::new(
         "exit",
         Shape::Integer,
-        "The exit code: 0 done, 1 the answer is no, 2 usage, 3 the code has errors, 4 no input or a file that can't be read or written; for now also 5, not built yet. `run` exits with the program's own code once that ran.",
+        "The exit code: 0 done, 1 the answer is no, 2 usage, 3 the code has errors, 4 no input or a file that can't be read or written; for now also 5, a system that rok can't build for yet. `run` exits with the program's own code once that ran.",
     ),
     Field::new(
         "diagnostics",
@@ -104,11 +123,30 @@ struct Answer {
     fields: Vec<(&'static str, Json)>,
 }
 
+/// Who waits for an answer.
+#[derive(Debug, Default)]
+struct Caller {
+    /// It wants none any more.
+    cancelled: AtomicBool,
+    /// It closed its end, so it may be there or not. What takes long isn't worth going on with.
+    gone: AtomicBool,
+}
+
+impl Caller {
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+}
+
 /// What a running command reports to. As text, that is printed at once; as JSON, it is collected.
 struct Context<'a> {
     command: &'static str,
     text: bool,
-    cancelled: &'a AtomicBool,
+    caller: &'a Caller,
     diagnostics: Vec<Diagnostic>,
     /// Whether to report every error in the code, however many.
     all: bool,
@@ -124,8 +162,8 @@ const PER_FILE: usize = 100;
 const PER_ANSWER: usize = 1000;
 
 impl<'a> Context<'a> {
-    fn new(command: &'static str, text: bool, cancelled: &'a AtomicBool) -> Context<'a> {
-        Context { command, text, cancelled, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, read: 0 }
+    fn new(command: &'static str, text: bool, caller: &'a Caller) -> Context<'a> {
+        Context { command, text, caller, diagnostics: Vec::new(), all: false, reported: 0, omitted: 0, read: 0 }
     }
 
     /// How many of a file's `errors` to report. The rest count as left out. It is never none of them, so that
@@ -170,9 +208,17 @@ impl<'a> Context<'a> {
         exit
     }
 
+    /// Ends the use of a program, once the work on it is done. As text, the process ends after this command, so giving its
+    /// memory back piece by piece would only take time: a quarter of a build of 100,000 lines.
+    fn finish(&self, program: Program) {
+        if self.text {
+            std::mem::forget(program);
+        }
+    }
+
     /// Whether nobody waits for the answer any more. A command asks before each file.
     fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.caller.cancelled()
     }
 }
 
@@ -234,11 +280,11 @@ fn clap() -> clap::Command {
 }
 
 /// A command's whole JSON output. `run` is a tool's.
-fn answer_json(run: fn(&Args, &mut Context) -> Answer, command: &Command, args: &Args, cancelled: &AtomicBool) -> (Exit, Json) {
-    let mut context = Context::new(command.name, false, cancelled);
+fn answer_json(run: fn(&Args, &mut Context) -> Answer, command: &Command, args: &Args, caller: &Caller) -> (Exit, Json) {
+    let mut context = Context::new(command.name, false, caller);
     let answer = run(args, &mut context);
     let diagnostics = Json::Array(context.diagnostics.iter().map(Diagnostic::to_json).collect());
-    let exit = usize::from(answer.exit as u8);
+    let exit = usize::from(answer.exit.code());
     let common = [("exit", exit.into()), ("diagnostics", diagnostics), ("omitted", context.omitted.into())];
     (answer.exit, Json::object(common.into_iter().chain(answer.fields)))
 }
@@ -247,18 +293,18 @@ fn answer_json(run: fn(&Args, &mut Context) -> Answer, command: &Command, args: 
 pub fn main() -> ExitCode {
     let mut matches = clap().get_matches();
     let Some((command, mut matches)) = matches.remove_subcommand().and_then(|(name, m)| Some((find(&name)?, m))) else {
-        return ExitCode::from(Exit::Usage as u8);
+        return ExitCode::from(Exit::Usage.code());
     };
     let args = Args::from_matches(command.args, &mut matches);
-    let cancelled = AtomicBool::new(false);
+    let caller = Caller::default();
     let exit = match command.run {
         Run::Server(run) => run(&args),
         Run::Tool { run, .. } if matches.get_flag(JSON) => {
-            let (exit, json) = answer_json(run, command, &args, &cancelled);
+            let (exit, json) = answer_json(run, command, &args, &caller);
             if print(command.name, &json.to_string()) { exit } else { exit.max(Exit::Input) }
         }
         Run::Tool { run, .. } => {
-            let mut context = Context::new(command.name, true, &cancelled);
+            let mut context = Context::new(command.name, true, &caller);
             let exit = run(&args, &mut context).exit;
             if context.omitted > 0 {
                 complain(&format!("rok {}: {} more not shown: `--all-errors` shows every one", command.name, context.omitted));
@@ -266,5 +312,5 @@ pub fn main() -> ExitCode {
             exit
         }
     };
-    ExitCode::from(exit as u8)
+    ExitCode::from(exit.code())
 }
