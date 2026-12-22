@@ -14,6 +14,7 @@ pub mod fmt;
 pub mod link;
 pub mod lower;
 pub mod lsp;
+pub mod macros;
 pub mod mir;
 pub mod monitor;
 pub mod num;

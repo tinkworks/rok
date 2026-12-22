@@ -259,6 +259,44 @@ pass over all tokens that notes the lines without a loop for each, 1.14 ms inste
 `cargo bench --bench compare` times rok and rustc on six programs: compile, rebuild after an edit, run,
 size and memory. Programs, method and the baseline: [compare/README.md](compare/README.md).
 
+## Macros
+
+`macros.rs` expands 10,000 macro calls in 2,500 functions, one function at a time, with the engine of
+[docs/macros.md](../docs/macros.md) (#30): an `assert`, a `swap` whose variable needs hygiene, a `max` and a loop over
+statements. No two calls are the same. 475,832 bytes and 195,001 tokens become 717,776 bytes and 275,000 tokens.
+
+2026-12-22, 12:40 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 21 to 27, rustc 1.100.1,
+`cargo bench --bench macros`, three runs of 100 each, on one thread:
+
+| Phase | Min | Median | Median for a call |
+|---|---|---|---|
+| Parse the program | 1.16 to 1.17 ms | 1.16 to 1.18 ms | 0.12 µs |
+| Replace the calls, no cache | 10.74 to 11.01 ms | 11.36 to 11.48 ms | 1.14 to 1.15 µs |
+| Replace the calls, cache empty at first | 15.95 to 16.37 ms | 16.83 to 17.62 ms | 1.68 to 1.76 µs |
+| Replace the calls, every one in the cache | 7.88 to 8.01 ms | 8.12 to 8.35 ms | 0.81 to 0.84 µs |
+| The whole expansion, no cache | 29.48 to 29.73 ms | 31.73 to 32.95 ms | 3.17 to 3.30 µs |
+| The whole expansion, every one in the cache | 27.22 to 27.33 ms | 27.88 to 29.53 ms | 2.79 to 2.95 µs |
+| Of that, parse the text it makes | 1.96 to 1.99 ms | 1.97 to 2.03 ms | 0.20 µs |
+
+**A cache of what each call became saves 0.2 to 0.5 µs of 3.2**, and costs 0.5 to 0.6 µs where it misses: hashing a call
+takes most of the time that matching it does. Not expanding a function that didn't change saves all of it. Two thirds
+of the time is after the calls are replaced: which names clash, where parentheses go, and writing the text. None of it
+has been tuned.
+
+**The time follows what comes out.** `twice(e)` => `g(e, e)`, nested 14 deep around `0`, is 16,383 calls of `g`. The
+same runs, the median of 5 in each:
+
+| Source | Tokens out | Time | For a token |
+|---|---|---|---|
+| 1 function with 1 call, 112 bytes | 81,924 | 12.8 to 14.2 ms | 0.16 to 0.17 µs |
+| 10 functions with 1 call each, 1,120 bytes | 819,240 | 127 to 135 ms | 0.15 to 0.16 µs |
+| 60 functions with 1 call each, 6,720 bytes | 4,915,440 | 0.85 to 1.08 s | 0.17 to 0.22 µs |
+| 1 function with 10 calls, 1,012 bytes | 327,939, and the error that the limit is reached | 63 to 88 ms | 0.19 to 0.27 µs |
+| 1 function with 60 calls, 6,012 bytes | 330,139, and the same error | 65 to 93 ms | 0.20 to 0.28 µs |
+
+The last two are stopped by the limit of 1,048,576 tokens for a definition, which also counts what is expanded again:
+4 of the calls fit.
+
 ## rustc baseline
 
 Two small programs, timed with rustc so that rok's first milestone has a number to beat. The compiled
