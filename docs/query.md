@@ -14,7 +14,8 @@ Work alternates between two phases, and the borrow checker keeps them apart:
 2. **`View`** (shared, `Copy`) is what it returns. Queries are asked of it, from any number of threads. No
    input changes while one exists, so a query reads inputs and finds memos without a lock.
 
-So **every key is made in a sync**, but for names nobody has defined (below). What makes keys as it runs is a phase of its own: a plugin or macro that
+So **every key is made in a sync**, but for names nobody has defined (below) and calls that run while compiling, which `Db::call` makes
+between two views. What makes keys as it runs is a phase of its own: a plugin or macro that
 generates definitions runs as queries, a sync adds their rows, and the queries after it see them; the
 instances of generic functions are collected after type checking the same way. That costs a barrier per
 phase, and gives indices and results that don't depend on which thread came first.
@@ -76,6 +77,7 @@ phase, and gives indices and results that don't depend on which thread came firs
 | `borrow_check` | definition | `type_check`, the `signature` of the structs in it, and `def_form` to word an error | what is wrong with how it uses values and references ([borrow.md](borrow.md)) |
 | `mir` | definition | `borrow_check`, `type_check`, and the `signature` of what it calls and of the structs it uses | its MIR, or why it has none ([mir.md](mir.md)) |
 | `codegen` | definition | `mir` | its machine code, as an `Object` ([codegen.md](codegen.md)), or why it has none |
+| `comptime` | a call | the `mir` of each function that runs | its value, or why it has none ([comptime.md](comptime.md)) |
 
 **A signature is a query of its own**, so an edit in a body is cut off there and doesn't check its callers
 again (`an_edit_in_a_body_does_not_check_its_callers_again`). Type checking a body may read any
@@ -214,7 +216,7 @@ name 0 was the alternative: it grows with every variant, and two writers must me
 - **`Store`** is the trait #13 implements: `get` and `put` of bytes by name. Only tests have one now, in memory.
 - **Entries** end with a hash of their name, kind and bytes: one that was cut short, added to, damaged, of
   another kind or put under another name is a miss, and the run after it writes it again.
-- **What is stored:** queries with a `Codec`, today `resolve`, `type_check` and `codegen`. A definition's form isn't: parsing
+- **What is stored:** queries with a `Codec`, today `resolve`, `type_check`, `codegen` and the values of `comptime`. A definition's form isn't: parsing
   costs less than reading it. A member of a cycle isn't either.
 - A result that holds a `DefId` must write the key's name, so `Persist` gets the `Db`.
 - **The compiler's build** is a hash of its own executable, because the version is the same for every

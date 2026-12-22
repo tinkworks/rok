@@ -104,6 +104,10 @@ fn put_key(out: &mut Vec<u8>, key: KeyName<'_>) {
             out.push(4);
             put_str(out, name);
         }
+        KeyName::Call(name) => {
+            out.push(5);
+            out.extend_from_slice(&name.0);
+        }
     }
 }
 
@@ -204,6 +208,7 @@ impl<'a> Bytes<'a> {
                 nth: u32::from_le_bytes(self.array()?),
             }),
             [4] => KeyName::Name(self.str()?),
+            [5] => KeyName::Call(ContentHash(self.array()?)),
             _ => return None,
         })
     }

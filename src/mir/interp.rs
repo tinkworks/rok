@@ -8,7 +8,7 @@
 #![expect(clippy::many_single_char_names, reason = "a body, a frame, a scalar and two operands")]
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use super::memory::{Addr, BufId, Memory, MemoryError, Val, size};
@@ -87,6 +87,8 @@ pub enum Stop {
     Steps { def: DefId, node: NodeId },
     /// It took more memory than it may.
     Memory { def: DefId, node: NodeId },
+    /// It called more functions inside each other than it may.
+    Depth { def: DefId, node: NodeId },
     /// A function is called that has no body.
     NoBody(DefId),
     /// It did what no MIR may do: a bug in what made it, not in the program.
@@ -102,13 +104,37 @@ pub struct Run {
     pub carried: Vec<u8>,
     pub output: Vec<u8>,
     pub steps: u64,
+    /// If it stopped itself or was stopped, the calls that it was in the middle of, the first first. Of more than
+    /// [`MAX_CALLS`], only the first and the last ones.
+    pub calls: Vec<CallSite>,
+    /// How many calls are left out in the middle of those.
+    pub calls_left_out: u64,
 }
+
+/// A call that hasn't returned: a node of a definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CallSite {
+    pub def: DefId,
+    pub node: NodeId,
+    /// How many times in a row, each inside the one before: a function that calls itself.
+    pub times: u64,
+}
+
+/// How many entries [`Run::calls`] has at most.
+pub const MAX_CALLS: usize = 16;
 
 /// Runs a function on arguments, each the bytes of a value in the target's layout. None can hold a reference,
 /// since there is nothing outside to refer to.
 pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &[&[u8]]) -> Run {
+    run_within(code, target, limits, u64::MAX, def, args)
+}
+
+/// [`run`], with at most `depth` functions inside each other, the first included.
+pub fn run_within(code: &dyn Code, target: &Target, limits: Limits, depth: u64, def: DefId, args: &[&[u8]]) -> Run {
     let mut it = Interp::new(code, target, limits);
+    it.depth = depth;
     let mut carried = Vec::new();
+    let (mut calls, mut calls_left_out) = (Vec::new(), 0);
     let result = match it.start(def, args).and_then(|()| it.run()) {
         Ok(None) => Ok(std::mem::take(&mut it.result)),
         Ok(Some(exit)) => {
@@ -116,18 +142,20 @@ pub fn run(code: &dyn Code, target: &Target, limits: Limits, def: DefId, args: &
             Err(Stop::Exit(exit))
         }
         Err(halt) => {
+            (calls, calls_left_out) = it.calls(matches!(halt, Halt::NoBody(_)));
             let at = it.frames.last().map(|f| (&it.loaded[f.code as usize], f.pc as usize));
             let (def, node) = at.map_or((def, NodeId(0)), |(l, pc)| (l.def, l.body.insts.get(pc).map_or(NodeId(0), |i| i.node)));
             Err(match halt {
                 Halt::Panic(why) => Stop::Panic { why, def, node },
                 Halt::Steps => Stop::Steps { def, node },
                 Halt::Memory => Stop::Memory { def, node },
+                Halt::Depth => Stop::Depth { def, node },
                 Halt::NoBody(def) => Stop::NoBody(def),
                 Halt::Wrong(what) => Stop::Wrong { what, def, node },
             })
         }
     };
-    Run { result, carried, output: it.output, steps: limits.steps - it.steps }
+    Run { result, carried, output: it.output, steps: limits.steps - it.steps, calls, calls_left_out }
 }
 
 /// More than each entry of a body's tables takes in [`Loaded`].
@@ -139,6 +167,7 @@ enum Halt {
     Panic(Why),
     Steps,
     Memory,
+    Depth,
     NoBody(DefId),
     Wrong(&'static str),
 }
@@ -222,6 +251,8 @@ struct Interp<'c> {
     slots: Vec<Val>,
     memory: Memory,
     steps: u64,
+    /// The most frames there may be.
+    depth: u64,
     output: Vec<u8>,
     result: Vec<u8>,
 }
@@ -238,9 +269,37 @@ impl<'c> Interp<'c> {
             slots: Vec::new(),
             memory: Memory::new(limits.memory),
             steps: limits.steps,
+            depth: u64::MAX,
             output: Vec::new(),
             result: Vec::new(),
         }
+    }
+
+    /// The calls that haven't returned, and how many of them are left out. Where it stopped is no call, unless what is
+    /// called there isn't (`last`).
+    fn calls(&self, last: bool) -> (Vec<CallSite>, u64) {
+        let (mut first, mut rest) = (Vec::<CallSite>::new(), VecDeque::<CallSite>::new());
+        let mut left_out = 0;
+        for f in &self.frames[..self.frames.len().saturating_sub(usize::from(!last))] {
+            let l = &self.loaded[f.code as usize];
+            let node = l.body.insts.get(f.pc as usize).map_or(NodeId(0), |i| i.node);
+            match rest.back_mut().or(first.last_mut()) {
+                Some(c) if (c.def, c.node) == (l.def, node) => c.times += 1,
+                _ => {
+                    let call = CallSite { def: l.def, node, times: 1 };
+                    if first.len() < MAX_CALLS / 2 {
+                        first.push(call);
+                        continue;
+                    }
+                    if rest.len() == MAX_CALLS / 2 {
+                        left_out += rest.pop_front().map_or(0, |c| c.times);
+                    }
+                    rest.push_back(call);
+                }
+            }
+        }
+        first.extend(rest);
+        (first, left_out)
     }
 
     /// Pays for some steps.
@@ -709,6 +768,9 @@ impl<'c> Interp<'c> {
     // Calls and regions.
 
     fn push_frame(&mut self, code: u32) -> Do {
+        if self.frames.len() as u64 >= self.depth {
+            return Err(Halt::Depth);
+        }
         let l = &self.loaded[code as usize];
         let (vals, slots) = (l.body.insts.len(), l.locals.len());
         self.work(64 + ((vals + slots) * size_of::<Val>()) as u64)?;
