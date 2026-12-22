@@ -812,6 +812,232 @@ fn failed_checks_of_a_kind_share_one_call_and_the_source_map_says_where_each_is(
     assert_eq!((f.epilogues[0].start, f.epilogues[0].end), (52, 56));
 }
 
+/// The emulator's calls keep what the convention says they keep, and no more: arguments in x0 to x8, results in x0,
+/// x1 and x8, and x19 to x28, which a callee has to save to change.
+#[test]
+fn a_call_in_the_emulator_loses_what_the_convention_lets_it_and_must_keep_the_rest() {
+    let nothing = |a: &mut Asm, _: &mut Artifacts| a.ret();
+    let keeps = |r: Reg| {
+        move |a: &mut Asm, store: &mut Artifacts| {
+            if r == X19 {
+                a.save(r);
+            }
+            a.constant(r, 5);
+            call(a, store, "nothing");
+            a.put(mov(W64, X0, r));
+            print(a);
+            a.ret();
+        }
+    };
+    for r in [X2, X3, X7, X9, X15, X16, X17, X19] {
+        let main = keeps(r);
+        let ended = emulator::execute(build(&[("main", &main), ("nothing", &nothing)]).image.bytes(), Writes::ALL, |_, _| {});
+        assert_eq!(ended.output == b"5\n", r == X19, "x{}: {ended:?}", r.number());
+    }
+    // Nine arguments in, three results out.
+    let sum = |a: &mut Asm, _: &mut Artifacts| {
+        for r in [X1, X2, X3, X4, X5, X6, X7, X8] {
+            a.put(add(W64, X0, X0, r));
+        }
+        a.constant(X1, 7);
+        a.constant(X8, 3);
+        a.ret();
+    };
+    let main = |a: &mut Asm, store: &mut Artifacts| {
+        for (i, r) in [X0, X1, X2, X3, X4, X5, X6, X7, X8].into_iter().enumerate() {
+            a.constant(r, 1 << i);
+        }
+        call(a, store, "sum");
+        for r in [X1, X8] {
+            a.put(add(W64, X0, X0, r));
+        }
+        print(a);
+        a.ret();
+    };
+    assert_eq!(run(&build(&[("main", &main), ("sum", &sum)])), ok("521\n"));
+    // A callee that changes x19 without saving it.
+    let spoils = |a: &mut Asm, _: &mut Artifacts| {
+        a.constant(X19, 5);
+        a.ret();
+    };
+    let main = |a: &mut Asm, store: &mut Artifacts| {
+        call(a, store, "spoils");
+        a.ret();
+    };
+    let built = build(&[("main", &main), ("spoils", &spoils)]);
+    let stopped = std::panic::catch_unwind(|| emulator::execute(built.image.bytes(), Writes::ALL, |_, _| {}));
+    let message = *stopped.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("x19 changed in the call of "), "{message}");
+    // A callee that returns where it should, with another stack pointer.
+    let moves = |a: &mut Asm, _: &mut Artifacts| {
+        a.add_imm(W64, SP, SP, -16);
+        a.put(ret());
+    };
+    let main = |a: &mut Asm, store: &mut Artifacts| {
+        call(a, store, "moves");
+        a.ret();
+    };
+    let built = build(&[("main", &main), ("moves", &moves)]);
+    let stopped = std::panic::catch_unwind(|| emulator::execute(built.image.bytes(), Writes::ALL, |_, _| {}));
+    let message = *stopped.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("returns with another stack pointer"), "{message}");
+}
+
+/// Flags kept across a call of the system, of a function that only returns, and of one that calls such a one: each
+/// condition that reads Z, C or V then reads otherwise for one of the comparisons. Mi and Pl read N alone.
+#[test]
+fn a_call_in_the_emulator_loses_the_flags() {
+    let nothing = |a: &mut Asm, _: &mut Artifacts| a.ret();
+    let write = |a: &mut Asm, store: &mut Artifacts| {
+        a.constant(X0, 1);
+        a.add_imm(W64, X1, SP, 0);
+        a.constant(X2, 0);
+        a.call(store.intern("_write", Origin::System).unwrap());
+    };
+    let nested = |a: &mut Asm, store: &mut Artifacts| {
+        call(a, store, "nothing");
+        a.ret();
+    };
+    let across: [(&str, Body<'_>); 4] = [
+        ("no call", &|_, _| {}),
+        ("_write", &write),
+        ("nothing", &|a, store| call(a, store, "nothing")),
+        ("nested", &|a, store| call(a, store, "nested")),
+    ];
+    let conds = {
+        use Cond::*;
+        [Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le]
+    };
+    let read = |cond: Cond, (n, m): (u64, u64), between: Body<'_>| {
+        let main = |a: &mut Asm, store: &mut Artifacts| {
+            let (taken, done) = (a.label(), a.label());
+            a.constant(X9, n);
+            a.cmp(Int::I64, X9, Operand::Imm(m));
+            between(a, store);
+            a.b_if(cond, taken);
+            a.constant(X0, 0);
+            a.b(done);
+            a.bind(taken);
+            a.constant(X0, 1);
+            a.bind(done);
+            print(a);
+            a.ret();
+        };
+        run(&build(&[("main", &main), ("nothing", &nothing), ("nested", &nested)])).output
+    };
+    for (name, between) in &across[1..] {
+        for cond in conds {
+            let noticed = [(1, 2), (2, 1), (2, 2)].into_iter().any(|pair| read(cond, pair, *between) != read(cond, pair, across[0].1));
+            assert_eq!(noticed, !matches!(cond, Cond::Mi | Cond::Pl), "{cond:?} across {name}");
+        }
+    }
+}
+
+/// Places of two definitions inlined into one function, of two kinds, mixed: each kind of each definition has its call,
+/// in the order of its first place, and the others go back to it.
+#[test]
+fn failed_checks_of_inlined_definitions_have_a_call_for_each_kind_and_definition_in_the_order_they_came() {
+    let (store, id) = one(|a, store| {
+        let (f, g) = (rok(store, "f"), rok(store, "g"));
+        for (source, of, bounds) in [(1, f, false), (2, g, true), (3, f, true), (4, g, false), (5, f, false), (6, g, true)] {
+            a.mark(source, of);
+            if bounds {
+                a.check_bounds(X0, Operand::Reg(X1));
+            } else {
+                a.add_checked(Int::I64, X0, X0, Operand::Reg(X1));
+            }
+        }
+        a.ret();
+    })
+    .unwrap();
+    let f = store.get(id).unwrap();
+    let (overflow, bounds) = (Rt::PanicOverflow.name(), Rt::PanicBounds.name());
+    assert_eq!(f.calls().map(|s| store.name(s)).collect::<Vec<_>>(), [overflow, bounds, bounds, overflow]);
+    let end = f.epilogues[0].end;
+    let sites: Vec<(u32, &str)> = f.source_map.iter().filter(|m| m.code >= end).map(|m| (m.source, store.name(m.of))).collect();
+    // A call that two places share is no place's.
+    let expected = [(1, "f"), (0, "f"), (5, "f"), (2, "g"), (0, "g"), (6, "g"), (3, "f"), (4, "g")];
+    assert_eq!(sites, expected);
+}
+
+/// The same order, below and from the number of places where `Asm` sorts them rather than search.
+#[test]
+fn failed_checks_come_in_the_order_of_their_first_place_however_many_there_are() {
+    for n in [6, 31, 32, 33, 100] {
+        let mut rng = Rng(u64::from(n));
+        let places: Vec<(u32, &str, bool)> = (1..=n).map(|source| (source, ["f", "g", "h"][rng.below(3)], rng.below(2) == 0)).collect();
+        let (store, id) = one(|a, store| {
+            for &(source, of, bounds) in &places {
+                a.mark(source, rok(store, of));
+                if bounds {
+                    a.check_bounds(X0, Operand::Reg(X1));
+                } else {
+                    a.add_checked(Int::I64, X0, X0, Operand::Reg(X1));
+                }
+            }
+            a.ret();
+        })
+        .unwrap();
+        // The model: a group for each kind and definition, in the order of its first place.
+        let mut groups: Vec<(&str, bool, Vec<u32>)> = Vec::new();
+        for &(source, of, bounds) in &places {
+            match groups.iter_mut().find(|(o, b, _)| (*o, *b) == (of, bounds)) {
+                Some(group) => group.2.push(source),
+                None => groups.push((of, bounds, vec![source])),
+            }
+        }
+        let mut expected = Vec::new();
+        for (of, _, sources) in &groups {
+            expected.push((sources[0], *of));
+            if sources.len() > 1 {
+                expected.push((0, *of));
+            }
+            expected.extend(sources[1..].iter().map(|&s| (s, *of)));
+        }
+        let kind = |bounds: bool| if bounds { Rt::PanicBounds.name() } else { Rt::PanicOverflow.name() };
+        let f = store.get(id).unwrap();
+        let calls: Vec<&str> = groups.iter().map(|g| kind(g.1)).collect();
+        assert_eq!(f.calls().map(|s| store.name(s)).collect::<Vec<_>>(), calls, "{n} places");
+        let end = f.epilogues[0].end;
+        let sites: Vec<(u32, &str)> = f.source_map.iter().filter(|m| m.code >= end).map(|m| (m.source, store.name(m.of))).collect();
+        assert_eq!(sites, expected, "{n} places");
+    }
+}
+
+/// The bytes of a function with a failed check in each of `defs` definitions inlined into it, and the least time of
+/// three to make them.
+fn inlined(defs: u32) -> (usize, std::time::Duration) {
+    let mut store = Artifacts::new(Target::AARCH64_MACOS);
+    let mut a = Asm::new(&mut store).unwrap();
+    let symbols: Vec<SymbolId> = (0..defs).map(|d| rok(&mut store, &format!("d{d:05}"))).collect();
+    let f = rok(&mut store, "f");
+    let mut made = (0, std::time::Duration::MAX);
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let id = a
+            .function(&mut store, f, |a, _| {
+                for &of in &symbols {
+                    a.mark(1, of);
+                    a.add_checked(Int::I64, X0, X0, Operand::Reg(X1));
+                }
+                a.ret();
+            })
+            .unwrap();
+        made = (store.get(id).unwrap().bytes.len(), made.1.min(start.elapsed()));
+    }
+    made
+}
+
+/// Sixteen times the definitions take sixteen times the bytes. The times are printed, not compared, as a busy machine
+/// would fail a bound: searching for each kind and definition's places among all took 77 times as long for 16,000 as
+/// for 1,000, and sorting them 9 to 15 times (docs/codegen.md).
+#[test]
+fn failed_checks_of_many_inlined_definitions_take_bytes_in_proportion() {
+    let ((small, fast), (large, slow)) = (inlined(1000), inlined(16_000));
+    println!("1,000 definitions: {small} bytes, {fast:?}; 16,000: {large} bytes, {slow:?}");
+    assert_eq!((small / 1000, large / 16_000), (small / 1000, small / 1000), "{small} and {large} bytes");
+}
+
 /// The code of a function's body and what follows, without the prologue, in instructions.
 fn code(body: impl Fn(&mut Asm, &mut Artifacts)) -> Vec<u32> {
     let (store, id) = one(body).unwrap();
@@ -938,7 +1164,7 @@ fn slots_are_apart_while_they_are_in_use_and_used_again_after() {
 #[test]
 fn what_an_emitter_gets_wrong_is_an_error_and_no_function() {
     type Bad = fn(&mut Asm, &mut Artifacts);
-    let cases: [(Bad, AsmError); 21] = [
+    let cases: [(Bad, AsmError); 22] = [
         (|a, _| a.put_fitting(add_imm(W64, X0, X1, 4097)), AsmError::Operand),
         (|a, _| a.add_imm(W32, X0, X1, 1 << 32), AsmError::Operand),
         (|a, _| a.add_imm(W32, X0, X1, i64::from(i32::MIN) - 1), AsmError::Operand),
@@ -984,6 +1210,8 @@ fn what_an_emitter_gets_wrong_is_an_error_and_no_function() {
             },
             AsmError::Frame,
         ),
+        // A slot that no function took.
+        (|a, _| a.release(Slot::default()), AsmError::Frame),
         (|a, _| a.store(Store::B64, X16, X17, 1 << 20), AsmError::Scratch),
         (|a, _| a.mul_checked(Int::I64, X0, X16, Operand::Reg(X17)), AsmError::Scratch),
     ];
@@ -1016,6 +1244,21 @@ fn what_an_emitter_gets_wrong_is_an_error_and_no_function() {
     })
     .unwrap();
     assert_eq!(a.function(&mut store, f, |a, _| a.b(kept.unwrap())), Err(AsmError::Label));
+    // A slot of another function, even where this one has a slot of its size: given again, it would overlap that.
+    let mut kept = None;
+    a.function(&mut store, f, |a, _| {
+        kept = Some(a.slot(8, 8));
+        a.ret();
+    })
+    .unwrap();
+    let foreign = |a: &mut Asm, _: &mut Artifacts| {
+        let own = a.slot(8, 8);
+        a.release(kept.unwrap());
+        let again = a.slot(8, 8);
+        assert_ne!(own.offset(), again.offset());
+        a.ret();
+    };
+    assert_eq!(a.function(&mut store, f, foreign), Err(AsmError::Frame));
     let mut other = Artifacts::new(Target::AARCH64_MACOS);
     let g = rok(&mut other, "g");
     assert!(matches!(a.function(&mut store, f, |a, _| a.call(g)), Err(AsmError::Artifact(_))));
