@@ -211,7 +211,7 @@ pub(crate) fn signature<'a>(ast: Ast<'a>, env: &mut impl Env<'a>, wrong: &mut Ve
 
 /// Whether there is a syntax error before the body. One in a body changes no signature.
 fn header_syntax(ast: Ast<'_>) -> bool {
-    let errors = ast.tree.diagnostics();
     // What is missing before the body is missing at its `{`.
-    !errors.is_empty() && ast.part(Kind::Block).is_none_or(|b| errors.iter().any(|d| d.span.start <= ast.span(Place::whole(b)).start))
+    let before = |start| ast.part(Kind::Block).is_none_or(|b| start <= ast.span(Place::whole(b)).start);
+    ast.errors().any(|d| before(d.span.start))
 }

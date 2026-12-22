@@ -25,12 +25,22 @@ const MAX_HELD: usize = 1 << 22;
 /// The same, but all that is ever written, so that a long body with many live locals ends too: 4 GB.
 const MAX_WORK: usize = 1 << 29;
 
+const TOO_DEEP: &str = "too many locals are live in regions nested too deep";
+const TOO_LONG: &str = "too many locals are live in too many regions";
+
 /// What is wrong with a body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invalid {
     /// The operation; `None` for something in a table.
     pub at: Option<InstId>,
     pub why: String,
+}
+
+impl Invalid {
+    /// Whether nothing is known to be wrong, but the body is too large to check.
+    pub fn is_limit(&self) -> bool {
+        self.why == TOO_DEEP || self.why == TOO_LONG
+    }
 }
 
 impl fmt::Display for Invalid {
@@ -938,13 +948,13 @@ impl<'b> Checker<'b> {
         self.loops[flow].held += words;
         self.held += words;
         self.work(words)?;
-        ensure!(self.held <= MAX_HELD, "too many locals are live in regions nested too deep");
+        ensure!(self.held <= MAX_HELD, "{TOO_DEEP}");
         Ok(())
     }
 
     fn work(&mut self, words: usize) -> Check {
         self.work += words;
-        ensure!(self.work <= MAX_WORK, "too many locals are live in too many regions");
+        ensure!(self.work <= MAX_WORK, "{TOO_LONG}");
         Ok(())
     }
 

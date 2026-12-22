@@ -6,10 +6,10 @@
 //! lowers a body needn't know what is reached, but may ask ([`Builder::reachable`]) to save the work.
 
 use super::{
-    ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, List, Local, LocalId, Op, Operand,
-    Overflow, Place, PlaceId, Step, Struct, Use, index, is_value,
+    ArgsId, BinOp, Body, Builtin, Called, Callee, CalleeId, CmpOp, Const, ConstId, Fit, Inst, InstId, Invalid, List, Local, LocalId, Op,
+    Operand, Overflow, Place, PlaceId, Step, Struct, Use, index, is_value, seen::Seen,
 };
-use crate::check::{ScalarKind, Ty, TypeData, TypeKind, Types};
+use crate::check::{Marks, ScalarKind, Ty, TypeData, TypeKind, Types};
 use crate::query::DefId;
 use crate::syntax::NodeId;
 
@@ -111,6 +111,10 @@ pub struct Builder {
     calls: u32,
     /// Types of a list that is being made.
     tys: Vec<Ty>,
+    // Where the entries of the body's tables are.
+    seen_types: Seen<TypeData>,
+    seen_structs: Seen<DefId>,
+    seen_callees: Seen<Called>,
 }
 
 impl Default for Builder {
@@ -145,6 +149,9 @@ impl Builder {
             live: Vec::new(),
             calls: 0,
             tys: Vec::new(),
+            seen_types: Seen::default(),
+            seen_structs: Seen::default(),
+            seen_callees: Seen::default(),
         }
     }
 
@@ -175,11 +182,15 @@ impl Builder {
     }
 
     /// The struct that a type is or is made of, if the table doesn't have it.
-    fn missing(&self, from: &Types, mut ty: Ty) -> Option<DefId> {
+    fn missing(&mut self, from: &Types, mut ty: Ty) -> Option<DefId> {
         loop {
             match from.kind(ty) {
                 TypeKind::Array { elem: of, .. } | TypeKind::Slice { elem: of } | TypeKind::Ref { to: of, .. } => ty = of,
-                TypeKind::Struct(def) => return (!self.body.structs.iter().any(|s| s.of.def == def)).then_some(def),
+                TypeKind::Struct(def) => {
+                    let structs = &self.body.structs;
+                    let found = self.seen_structs.find(def, structs.len(), |i| structs[i].of.def);
+                    return if found.is_none() { Some(def) } else { None };
+                }
                 _ => return None,
             }
         }
@@ -220,12 +231,18 @@ impl Builder {
             TypeKind::Ref { space, mutable, to } => TypeKind::Ref { space, mutable, to: self.import(from, to) },
             kind => kind,
         };
-        self.body.types.add(TypeData { kind, marks })
+        self.add_type(TypeData { kind, marks })
+    }
+
+    fn add_type(&mut self, data: TypeData) -> Ty {
+        let made = self.body.types.made();
+        let found = self.seen_types.find(data, made.len(), |i| made[i]);
+        self.body.types.add(data, found)
     }
 
     /// The type of this shape, made of types of this table. As [`Builder::ty`], only when it is needed.
     pub fn kind(&mut self, kind: TypeKind) -> Ty {
-        if self.reachable { self.body.types.add_kind(kind) } else { Ty::ERROR }
+        if self.reachable { self.add_type(TypeData { kind, marks: Marks::default() }) } else { Ty::ERROR }
     }
 
     /// The types so far.
@@ -292,8 +309,17 @@ impl Builder {
     /// The body, whose end returns if the function returns nothing. The builder is empty again.
     ///
     /// # Panics
-    /// If a region is open, and in debug builds if the body isn't valid.
+    /// As [`Builder::try_finish`], and in debug builds if that gives an error.
     pub fn finish(&mut self) -> Body {
+        self.try_finish().unwrap_or_else(|e| panic!("the MIR can't be checked: {e}"))
+    }
+
+    /// The same, for code that may be of any size: an error if the body is too large to check
+    /// ([`Invalid::is_limit`]). Only debug builds check it, so others never give one.
+    ///
+    /// # Panics
+    /// If a region is open, and in debug builds if the body isn't valid.
+    pub fn try_finish(&mut self) -> Result<Body, Invalid> {
         assert!(self.regions.is_empty() && self.skipped == 0, "a region is open");
         if self.body.ret == Ty::UNIT {
             self.ret(None);
@@ -301,9 +327,12 @@ impl Builder {
         let body = self.take();
         #[cfg(debug_assertions)]
         if let Err(e) = super::validate(&body) {
+            if e.is_limit() {
+                return Err(e);
+            }
             panic!("the MIR is wrong: {e}\n{}", super::print(&[(DefId(0), &body)], &|d| format!("d{}", d.0)));
         }
-        body
+        Ok(body)
     }
 
     /// What there is, valid or not.
@@ -323,6 +352,9 @@ impl Builder {
         b.steps.clear();
         b.args.clear();
         b.consts.clear();
+        self.seen_types.clear();
+        self.seen_structs.clear();
+        self.seen_callees.clear();
         self.node = NodeId(0);
         self.regions.clear();
         (self.skipped, self.reachable, self.calls) = (0, true, 0);
@@ -539,7 +571,8 @@ impl Builder {
 
     fn callee(&mut self, def: DefId, defs: &dyn Defs) -> CalleeId {
         let of = Called::Fn(def.into());
-        if let Some(i) = self.body.callees.iter().position(|c| c.of == of) {
+        let callees = &self.body.callees;
+        if let Some(i) = self.seen_callees.find(of, callees.len(), |i| callees[i].of) {
             return CalleeId(index(i));
         }
         let params = self.parts(def, defs, |i| defs.part(def, i));
