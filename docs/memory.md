@@ -136,7 +136,7 @@ map.)
 **A map has no fixed order** (*owner's, 2026-12-22*), as in Rust: what is printed or written from one should be sorted first. The rest is *ours*:
 
 - **The hash's secret is drawn once, when the program starts,** and not for each map. So in one run a map that nobody changes gives the same order each time,
-  and so do two maps that were made by the same steps. The next run gives another.
+  and so do its `copy()` and two maps that were made by the same steps. Two equal maps made in other ways may differ, and the next run gives another.
 - **In compile-time functions, compiler plugins and `rok test` the secret is fixed,** so what they give is the same every time, and can be kept in the cache.
 - **Going through one map while filling another** meets the keys in the order of their hashes, which can crowd the new table. So the bits that choose a
   place depend on the table's size too. A test fills maps this way.
@@ -314,7 +314,7 @@ line.fields(",");`, then `parse<i64>(row[2])?`.
   definition's body for any of this, so one function is still checked by itself.
 - **Debugger.** A drop has the source mark of the `}` or the `return` that causes it, and "step" goes over it. Lists, maps and texts are shown by what they
   hold; a `secret` never. In the editor, a hint at a branch shows rule 3's early drops.
-- **Errors** (`R07…`, but for the borrow checker's): moving out of an element suggests `remove`, `swap` or `replace`; a value without `Show`, the `impl` to
+- **Errors** (`R10…`, but for the borrow checker's): moving out of an element suggests `remove`, `swap` or `replace`; a value without `Show`, the `impl` to
   write; a list of borrowed texts, `fields` or `.copy()`.
 - **Compile time, not measured:** one look at `owns` for a type that doesn't. Else a list the borrow checker already knows, and an operation for each drop. We
   propose a limit of 5% more for checking and lowering 100,000 lines with a `String` in a tenth of the functions (step 3).
@@ -329,7 +329,7 @@ Small pull requests. Those in one row can be done side by side.
 | 1a | `drop`, moves out of fields and the rule at `dead`, in MIR: validator, text, interpreter | `src/mir/{mod,validate,interp,print,parse}.rs` | |
 | 1b | `Raw<T>`, `alloc`, `grow`, `free` in MIR and interpreter; `quick` calls the runtime, which calls `malloc` | `src/mir/heap.rs`, new; `src/codegen/{quick,arm64/runtime.rs}` | |
 | 1c | Lexer and parser: `f"…"`, `'a'`, `a..b`; `rok fmt` | `src/syntax`, `src/fmt.rs`, `docs/syntax.md` | |
-| 2 | `owns` in signatures; the borrow checker's list of drops; early ends | `src/check/{signature,structs}.rs`, `src/borrow` | borrow checking (#123) |
+| 2 | `owns` in signatures; the borrow checker's list of drops; early ends | `src/check/{signature,structs}.rs`, `src/borrow` | |
 | 3 | Lowering writes drops: scopes, exits, temporaries, assignments. With `Box` alone, by a built-in | `src/lower/drops.rs`, new | 1a, 1b, 2 |
 | 4a | `&str` and `char` as types; `bytes()`, `find`, cutting, comparing | `src/check/types.rs`, the library | 1c |
 | 4b | `drop_of`, and drops of deep structures by a list of work | `src/query/drops.rs`, new | 3 |
