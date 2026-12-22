@@ -2,8 +2,11 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
+
+use super::{VERSION, private};
 
 /// Something in a folder.
 pub(super) struct Found {
@@ -23,6 +26,8 @@ pub(super) trait Open: Send + Sync {
 }
 
 pub(super) trait Files: Send + Sync {
+    /// Makes the cache's folder if it is gone, and sees that it still is this user's alone.
+    fn prepare(&self) -> io::Result<()>;
     /// What is in a folder. What goes away meanwhile, or has a name that isn't UTF-8, is left out.
     fn list(&self, dir: &Path) -> io::Result<Vec<Found>>;
     /// Makes a folder that only this user can enter; fine if it is there.
@@ -39,8 +44,32 @@ pub(super) trait Files: Send + Sync {
     fn now(&self) -> SystemTime;
 }
 
-/// The real one.
-pub(super) struct Disk;
+/// The real one, for the cache in the folder `root`.
+pub(super) struct Disk {
+    pub(super) root: PathBuf,
+    /// Where [`private::prepare`] found it.
+    pub(super) all: PathBuf,
+}
+
+/// A file that is opened for each read, so that a cache of many packs doesn't use up the open files a process may
+/// have. Once its name is gone it can't be read.
+pub(super) struct Reopened {
+    pub(super) files: Arc<dyn Files>,
+    pub(super) path: PathBuf,
+    pub(super) len: u64,
+}
+
+impl Open for Reopened {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> io::Result<()> {
+        let file = self.files.open(&self.path)?;
+        // Another file with the same results may have the name by now.
+        if file.len() == self.len { file.read_at(out, at) } else { Err(io::ErrorKind::NotFound.into()) }
+    }
+}
 
 struct OnDisk {
     file: File,
@@ -72,6 +101,11 @@ impl Open for OnDisk {
 }
 
 impl Files for Disk {
+    fn prepare(&self) -> io::Result<()> {
+        let all = private::prepare(&self.root, VERSION).map_err(|e| io::Error::other(e.to_string()))?;
+        if all == self.all { Ok(()) } else { Err(io::Error::other("the cache's folder is another one now")) }
+    }
+
     fn list(&self, dir: &Path) -> io::Result<Vec<Found>> {
         let mut found = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -85,6 +119,8 @@ impl Files for Disk {
     }
 
     fn create_dir(&self, dir: &Path) -> io::Result<()> {
+        // Not made anew where another user could have put something since.
+        self.prepare()?;
         create_private_dir(dir)
     }
 

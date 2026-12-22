@@ -6,7 +6,7 @@ use std::io::{self, Read as _};
 use std::time::{Duration, SystemTime};
 
 use super::size;
-use crate::query::{ContentHash, StableHasher};
+use crate::query::{ContentHash, StableHasher, is_running};
 
 /// A build of the compiler. Two that could give different results are never the same one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,12 +38,14 @@ impl Compiler {
     /// The compiler whose own executable is running, by a hash of the file. Only for the `rok` program itself, which
     /// passes the time at the start of `main`.
     ///
-    /// The file must be the one that runs. One put in its place, or written over it, since shortly before the
-    /// process started is an error, so a compiler run just after it was built shares nothing that once.
+    /// The file at the program's path must be a build of the same sources as what runs, which a mark in both says: a
+    /// symlink or folder that leads to another version by now is an error. So is a file that was changed since shortly
+    /// before the process started, and a compiler run just after it was built shares nothing that once.
     pub fn of_this_program(started: SystemTime) -> Result<Self, UnknownCompiler> {
         identify(&File::open(std::env::current_exe()?)?, started, |mut file| {
             let mut code = Vec::new();
-            file.read_to_end(&mut code).map(|_| code)
+            file.read_to_end(&mut code)?;
+            if is_running(&code) { Ok(code) } else { Err(io::Error::other("another build is in its place")) }
         })
     }
 

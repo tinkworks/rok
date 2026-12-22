@@ -29,13 +29,21 @@ pub(super) fn if_due(files: &dyn Files, all: &Path, cap: u64) {
         None => files.write_new(&mark, &[]),
     };
     if marked.is_ok() {
-        sweep(files, all, &found, cap);
+        sweep(files, all, &found, |total| if total > cap { cap - cap / 10 } else { total });
     }
 }
 
-/// Removes packs until they are a tenth under `cap` together, if they are over it, and what killed runs left. A
+/// Sweeps at once, because the disk is full, down to half of what is there: whatever else is being written needs the
+/// room more.
+pub(super) fn make_room(files: &dyn Files, all: &Path) {
+    if let Ok(found) = files.list(all) {
+        sweep(files, all, &found, |total| total / 2);
+    }
+}
+
+/// Removes packs until all together are no more than `goal` says for their size, and what killed runs left. A
 /// reader that has one open still reads it, or on a system where that can't be, the pack stays.
-fn sweep(files: &dyn Files, all: &Path, found: &[Found], cap: u64) {
+fn sweep(files: &dyn Files, all: &Path, found: &[Found], goal: impl Fn(u64) -> u64) {
     let now = files.now();
     let mut packs: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let folders: Vec<PathBuf> = found.iter().filter(|f| !f.is_file).map(|f| all.join(&f.name)).collect();
@@ -50,15 +58,14 @@ fn sweep(files: &dyn Files, all: &Path, found: &[Found], cap: u64) {
         }
     }
     let mut total = packs.iter().fold(0u64, |n, p| n.saturating_add(p.1));
-    if total > cap {
-        packs.sort();
-        for (_, len, path) in packs {
-            if total <= cap - cap / 10 {
-                break;
-            }
-            if files.remove(&path).is_ok() {
-                total = total.saturating_sub(len);
-            }
+    let goal = goal(total);
+    packs.sort();
+    for (_, len, path) in packs {
+        if total <= goal {
+            break;
+        }
+        if files.remove(&path).is_ok() {
+            total = total.saturating_sub(len);
         }
     }
     // Fails for one with something in it. A writer makes its folder again.

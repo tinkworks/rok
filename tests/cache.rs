@@ -4,9 +4,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
+use std::time::{Duration, SystemTime};
 
 use rok::cache::{Cache, Compiler, DEFAULT_CAP};
-use rok::query::{Db, QueryKind, Stage, Store as _, hash_str};
+use rok::check::Checked;
+use rok::query::{Db, QueryKind, ResultKey, Store as _, hash_str};
 
 /// An empty folder of one test.
 fn scratch(name: &str) -> PathBuf {
@@ -27,7 +29,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Checks a worktree's files with the cache, as a build would: the results, how many were made and how many found.
-fn check(worktree: &Path, root: &Path) -> (Vec<Stage>, u64, u64) {
+fn check(worktree: &Path, root: &Path) -> (Vec<Checked>, u64, u64) {
     let cache = Arc::new(open(root));
     let mut db = Db::new();
     db.set_store(cache.clone());
@@ -38,7 +40,7 @@ fn check(worktree: &Path, root: &Path) -> (Vec<Stage>, u64, u64) {
     let view = db.sync();
     view.check();
     let defs = view.files().iter().flat_map(|&f| view.items(f).defs.iter().copied());
-    let results = defs.map(|d| *view.type_check(d).unwrap()).collect();
+    let results = defs.map(|d| view.type_check(d).unwrap().clone()).collect();
     cache.flush().unwrap();
     let stats = [QueryKind::Resolve, QueryKind::TypeCheck].map(|k| db.stats().get(k));
     (results, stats.iter().map(|s| s.executed).sum(), stats.iter().map(|s| s.loaded).sum())
@@ -111,7 +113,7 @@ fn runs_at_once_find_right_results_and_lose_none() {
     assert!(files(&root).iter().all(|f| f.extension().is_none_or(|e| e != "tmp")));
 }
 
-/// A pack this large is read in parts at first, and whole after some lookups.
+/// A pack this large is read in parts at first, and whole after many lookups.
 #[test]
 fn a_large_pack_gives_each_result_and_no_other() {
     let root = scratch("large");
@@ -164,4 +166,118 @@ fn the_folder_is_this_users_alone_or_not_used() {
     assert!(refused(&root).unwrap().contains("new/rok/v1 is not a folder"));
     fs::write(dir.join("file"), "").unwrap();
     assert!(refused(&dir.join("file")).unwrap().ends_with("file is not a folder"));
+}
+
+/// A folder that went away in the middle of a run, and is there again but open to others, isn't written in.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_was_made_anew_during_a_run_is_checked_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = scratch("anew").join("rok");
+    let cache = open(&root);
+    cache.put(hash_str("a"), b"a");
+    fs::remove_dir_all(&root).unwrap();
+    cache.flush().unwrap();
+    assert_eq!(open(&root).get(hash_str("a")).as_deref(), Some(&b"a"[..]), "only gone: it is made again");
+
+    let folder = fs::read_dir(root.join("v1")).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(root.join("v1"), fs::Permissions::from_mode(0o777)).unwrap();
+    cache.put(hash_str("b"), b"b");
+    assert!(cache.flush().unwrap_err().to_string().contains("is open to other users"));
+    assert_eq!(files(&root).len(), 0);
+}
+
+/// Not a test of its own: the program that [`a_running_compiler_never_takes_another_builds_identity`] starts. It says who it is
+/// once its input ends.
+#[test]
+#[ignore = "started by another test"]
+fn says_which_compiler_it_is() {
+    println!("started");
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+    // The file is older than this, so only what is in it can tell.
+    let later = SystemTime::now() + Duration::from_hours(1);
+    let folder = Compiler::of_this_program(later).map(|c| format!("{c:?}"));
+    let mut db = Db::new();
+    db.set_source("a.rok", "fn a() {}\n".into()).unwrap();
+    let view = db.sync();
+    let key = view.content_key(&ResultKey::Resolve(view.items(view.files()[0]).defs[0]));
+    println!("folder: {}", folder.unwrap_or_else(|e| format!("none, {e}")));
+    println!("engine: {}", key.map_or_else(|e| format!("none, {e}"), |k| k.to_string()));
+}
+
+/// The path a compiler was started by leads to another build while it runs, as when a version manager switches.
+#[cfg(unix)]
+#[test]
+fn a_running_compiler_never_takes_another_builds_identity() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    let dir = scratch("switched");
+    let exe = std::env::current_exe().unwrap();
+    let mut other = fs::read(&exe).unwrap();
+    let mark = b"rok, a compiler built from this:";
+    let marks: Vec<_> = other.windows(mark.len()).enumerate().filter(|(_, w)| w == mark).map(|(at, _)| at).collect();
+    assert_ne!(marks.len(), 0);
+    for at in marks {
+        other[at + mark.len()] ^= 1;
+    }
+    let said = |by: &str, switch: &dyn Fn(&Path)| {
+        let at = dir.join(by);
+        for (version, code) in [("v1", None), ("v2", Some(&other))] {
+            fs::create_dir_all(at.join(version)).unwrap();
+            match code {
+                None => _ = fs::copy(&exe, at.join(version).join("rok")).unwrap(),
+                Some(code) => fs::write(at.join(version).join("rok"), code).unwrap(),
+            }
+        }
+        symlink("v1", at.join("now")).unwrap();
+        symlink("v1/rok", at.join("rok")).unwrap();
+        let path = match by {
+            "folder link" => "now/rok",
+            "file link" => "rok",
+            _ => "v1/rok",
+        };
+        let mut child = Command::new(at.join(path))
+            .args(["--ignored", "--exact", "--nocapture", "says_which_compiler_it_is"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("started") {
+            line.clear();
+            assert_ne!(out.read_line(&mut line).unwrap(), 0, "it starts");
+        }
+        switch(&at);
+        drop(child.stdin.take());
+        let mut rest = String::new();
+        out.read_to_string(&mut rest).unwrap();
+        assert!(child.wait().unwrap().success(), "{rest}");
+        ["folder: ", "engine: "].map(|part| rest.lines().find_map(|l| l.strip_prefix(part)).unwrap().to_string())
+    };
+    let link = |to: &str, at: PathBuf| {
+        fs::remove_file(&at).unwrap();
+        symlink(to, at).unwrap();
+    };
+    let right = said("nothing", &|_| {});
+    assert!(right.iter().all(|r| !r.starts_with("none")), "{right:?}");
+    for (by, switch) in [
+        ("folder link", &(|at: &Path| link("v2", at.join("now"))) as &dyn Fn(&Path)),
+        ("file link", &|at| link("v2/rok", at.join("rok"))),
+        ("renamed", &|at| {
+            fs::rename(at.join("v1"), at.join("old")).unwrap();
+            fs::rename(at.join("v2"), at.join("v1")).unwrap();
+        }),
+    ] {
+        for (got, right) in said(by, switch).iter().zip(&right) {
+            // Linux still knows the file that runs.
+            assert!(got == right || got.starts_with("none, "), "{by}: {got}, not {right}");
+            assert!(!cfg!(target_os = "macos") || got.contains("another build is in its place"), "{by}: {got}");
+        }
+    }
 }

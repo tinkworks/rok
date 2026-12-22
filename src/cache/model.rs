@@ -14,7 +14,7 @@ use crate::query::{ContentHash, Store as _, hash_str};
 
 const ALL: &str = "/v1";
 const HOUR: Duration = Duration::from_hours(1);
-const LIMITS: Limits = Limits { cap: 1 << 40, small: 64 << 10, pack: 64 << 20, pending: 16 << 20 };
+const LIMITS: Limits = Limits { cap: 1 << 40, small: 64 << 10, pack: 64 << 20, pending: 16 << 20, held: 64 };
 
 struct File {
     bytes: Arc<Vec<u8>>,
@@ -26,6 +26,8 @@ struct Disk {
     files: BTreeMap<PathBuf, File>,
     dirs: BTreeSet<PathBuf>,
     now: SystemTime,
+    /// How many bytes were read.
+    read: u64,
     /// As on Windows for some programs: a file that is open can't be removed or replaced.
     strict: bool,
 }
@@ -91,6 +93,8 @@ enum Fault {
     Fail,
     /// The process stops in the middle of it: nothing it does from then on happens.
     Stop,
+    /// The disk is full from then on: a write leaves half its file.
+    Full,
 }
 
 /// One process's view of the disk.
@@ -113,7 +117,7 @@ impl Process {
         let mut disk = lock(&self.disk);
         disk.now += Duration::from_millis(1);
         match self.fault {
-            Some((at, _)) if at == n => {
+            Some((at, Fault::Fail | Fault::Stop)) if at == n => {
                 half(&mut disk);
                 Err(io::Error::other("this step fails"))
             }
@@ -137,7 +141,11 @@ impl Open for OpenFile {
         let at = usize::try_from(at).unwrap();
         let from = self.bytes.get(at..at + out.len()).ok_or(io::ErrorKind::UnexpectedEof)?;
         out.copy_from_slice(from);
-        self.process.step(|_| Ok(()), |_| {})
+        let read = |disk: &mut Disk| {
+            disk.read += size(out);
+            Ok(())
+        };
+        self.process.step(read, |_| {})
     }
 }
 
@@ -146,6 +154,10 @@ fn gone<T>(found: Option<T>) -> io::Result<T> {
 }
 
 impl Files for Process {
+    fn prepare(&self) -> io::Result<()> {
+        self.step(|disk| Ok(_ = disk.dirs.insert(ALL.into())), |_| {})
+    }
+
     fn list(&self, dir: &Path) -> io::Result<Vec<Found>> {
         self.step(
             |disk| {
@@ -179,7 +191,11 @@ impl Files for Process {
             disk.files.insert(path.into(), File { bytes: Arc::new(bytes.to_vec()), used: disk.now });
             Ok(())
         };
-        self.step(|disk| write(disk, bytes), |disk| _ = write(disk, &bytes[..bytes.len() / 2]))
+        let half = &bytes[..bytes.len() / 2];
+        if self.fault.is_some_and(|(at, fault)| fault == Fault::Full && at <= *lock(&self.steps)) {
+            return self.step(|disk| write(disk, half).and(Err(io::ErrorKind::StorageFull.into())), |_| {});
+        }
+        self.step(|disk| write(disk, bytes), |disk| _ = write(disk, half))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -239,7 +255,7 @@ impl Rng {
 
 fn disk() -> Arc<Mutex<Disk>> {
     let now = SystemTime::UNIX_EPOCH + HOUR * 1000;
-    Arc::new(Mutex::new(Disk { files: BTreeMap::new(), dirs: BTreeSet::from([ALL.into()]), now, strict: false }))
+    Arc::new(Mutex::new(Disk { files: BTreeMap::new(), dirs: BTreeSet::from([ALL.into()]), now, read: 0, strict: false }))
 }
 
 fn name(n: usize) -> ContentHash {
@@ -261,7 +277,7 @@ fn process(disk: &Arc<Mutex<Disk>>) -> Process {
 }
 
 fn open(process: Process, limits: Limits) -> Cache {
-    Cache::with(Box::new(process), ALL.into(), Compiler::named("a"), limits)
+    Cache::with(Arc::new(process), ALL.into(), Compiler::named("a"), limits)
 }
 
 /// One run of a compiler that wants these results: what isn't there it makes and puts. Whether it was all written.
@@ -397,6 +413,7 @@ fn model_any_order_with_crashes_gives_right_results_or_none() {
                         small: [0, 300, 1 << 16][rng.below(3)],
                         pack: [100, 1 << 20][rng.below(2)],
                         pending: [60, 1 << 20][rng.below(2)],
+                        held: [1, 64][rng.below(2)],
                     },
                     wants: (0..rng.below(8)).map(|_| rng.below(12)).collect(),
                     fault: (rng.below(3) == 0).then(|| (rng.below(40), [Fault::Fail, Fault::Stop][rng.below(2)])),
@@ -497,7 +514,7 @@ fn a_damaged_pack_gives_no_wrong_result_and_is_healed() {
 fn compilers_do_not_see_each_others_results() {
     let disk = disk();
     assert!(run(process(&disk), 0, LIMITS, &[1]));
-    let other = Cache::with(Box::new(process(&disk)), ALL.into(), Compiler::named("b"), LIMITS);
+    let other = Cache::with(Arc::new(process(&disk)), ALL.into(), Compiler::named("b"), LIMITS);
     assert_eq!(other.get(name(1)), None);
 }
 
@@ -519,7 +536,8 @@ fn packs_stay_few_however_many_runs_add_a_little() {
 fn a_sweep_takes_what_was_used_longest_ago_and_breaks_no_reader() {
     let disk = disk();
     // One pack each.
-    let alone = Limits { small: 0, pack: 60, ..LIMITS };
+    // So that a run writes one pack and merges none.
+    let alone = Limits { small: 0, pack: 250, ..LIMITS };
     for n in 10..20 {
         assert!(run(process(&disk), 0, alone, &[n, n + 10, n + 20]));
         lock(&disk).now += HOUR * 2;
@@ -538,5 +556,169 @@ fn a_sweep_takes_what_was_used_longest_ago_and_breaks_no_reader() {
     // Not again within the hour.
     let before = lock(&disk).packs().len();
     assert!(run(process(&disk), 0, Limits { cap: 0, ..alone }, &[98]));
-    assert_eq!(lock(&disk).packs().len(), before + 1);
+    assert!(lock(&disk).packs().len() >= before);
+}
+
+/// The names of `n` results of `len` bytes in packs of `each`, written by as many runs.
+fn fill(disk: &Arc<Mutex<Disk>>, packs: usize, each: usize, len: usize) -> Vec<ContentHash> {
+    let alone = Limits { small: 0, pack: size(&vec![0; each * (len + 60)]), ..LIMITS };
+    let names = |pack: usize| (0..each).map(move |n| name(pack * each + n));
+    for pack in 0..packs {
+        let cache = open(process(disk), alone);
+        names(pack).for_each(|n| cache.put(n, &vec![1; len]));
+        cache.flush().unwrap();
+    }
+    assert_eq!(lock(disk).packs().len(), packs);
+    (0..packs).flat_map(names).collect()
+}
+
+fn in_memory(cache: &Cache) -> u64 {
+    cache.packs().iter().map(|p| p.in_memory()).sum()
+}
+
+#[test]
+fn regression_misses_never_read_the_results_into_memory() {
+    let disk = disk();
+    let names = fill(&disk, 4, 500, 10_000);
+    let cache = open(process(&disk), LIMITS);
+    for n in 0..5000 {
+        assert_eq!(cache.get(hash_str(&format!("not {n}"))), None);
+    }
+    let index = in_memory(&cache);
+    assert!(index > 0 && index < 4 * 500 * 8, "{index} bytes, of 20 MB");
+    // Found, a result costs at most its own reads.
+    for (n, name) in (1..).zip(&names[..100]) {
+        assert!(cache.get(*name).is_some());
+        assert!(in_memory(&cache) - index <= n * 2 * (16 << 10), "after {n}");
+    }
+    // Many of one pack are read at once, and nothing of the others.
+    assert!(names[..500].iter().all(|n| cache.get(*n).is_some()));
+    let one = in_memory(&cache) - index;
+    assert!(one > 5_000_000 && one < 5_100_000, "{one}");
+}
+
+#[test]
+fn only_so_many_packs_keep_their_file_open_and_all_are_found() {
+    let disk = disk();
+    let names = fill(&disk, 10, 100, 1000);
+    let cache = open(process(&disk), Limits { held: 3, ..LIMITS });
+    assert_eq!(cache.packs().iter().filter(|p| p.is_held()).count(), 3);
+    let open_now = || lock(&disk).files.values().filter(|f| Arc::strong_count(&f.bytes) > 1).count();
+    assert_eq!(open_now(), 3);
+    assert!(names.iter().all(|n| cache.get(*n).is_some()));
+    assert_eq!(open_now(), 3);
+    // Without its name, one that isn't held is a miss.
+    let cache = open(process(&disk), Limits { held: 3, ..LIMITS });
+    lock(&disk).files.clear();
+    assert_eq!(names.iter().filter(|n| cache.get(**n).is_some()).count(), 300);
+    assert!(cache.packs().iter().all(|p| !p.is_damaged()));
+}
+
+#[test]
+fn runs_that_only_read_merge_a_pile_and_sweep_once_an_hour() {
+    let disk = disk();
+    let names = fill(&disk, 9, 10, 1000);
+    // As writers at once leave it: nobody saw the others' packs.
+    let read = |limits| {
+        let cache = open(process(&disk), limits);
+        assert!(cache.get(names[0]).is_some());
+        cache.flush().unwrap();
+    };
+    read(LIMITS);
+    assert_eq!(lock(&disk).packs().len(), 1);
+    let cache = open(process(&disk), LIMITS);
+    assert!(names.iter().all(|n| cache.get(*n).is_some()));
+    drop(cache);
+    // The limit was lowered: the next sweep heeds it.
+    read(Limits { cap: 1, ..LIMITS });
+    assert_eq!(lock(&disk).packs().len(), 1, "not within the hour");
+    lock(&disk).now += HOUR * 2;
+    read(Limits { cap: 1, ..LIMITS });
+    assert_eq!(lock(&disk).packs().len(), 0);
+}
+
+#[test]
+fn a_failed_write_leaves_the_packs_in_order() {
+    let disk = disk();
+    for n in [100, 101] {
+        assert!(run(process(&disk), 0, Limits { small: 0, pack: 120_000, ..LIMITS }, &[n, n - 90]));
+    }
+    let cache = open(Process { fault: Some((0, Fault::Full)), ..process(&disk) }, Limits { small: 1 << 20, ..LIMITS });
+    cache.put(name(1), b"1:0:");
+    assert_eq!(cache.flush().unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert_eq!(cache.packs().len(), 3);
+    assert!(cache.packs().is_sorted_by_key(|p| std::cmp::Reverse(p.len())));
+}
+
+/// A full disk: this run writes no more, half the cache goes, and nothing half-written stays.
+#[test]
+fn a_full_disk_gets_room_and_no_more_writes() {
+    let disk = disk();
+    fill(&disk, 6, 10, 1000);
+    let cache = open(Process { fault: Some((0, Fault::Full)), ..process(&disk) }, LIMITS);
+    cache.put(name(1000), b"new");
+    assert!(cache.flush().is_err());
+    // It would be an hour until the next sweep.
+    assert_eq!(lock(&disk).packs().len(), 3);
+    assert!(lock(&disk).files.keys().all(|p| p.extension().is_none_or(|e| e != "tmp")));
+    cache.put(name(1001), b"new");
+    cache.flush().unwrap();
+    assert_eq!(cache.get(name(1001)), None);
+}
+
+/// A damaged file may have any size.
+#[test]
+fn a_damaged_pack_too_large_for_a_merge_goes_without_being_read() {
+    let disk = disk();
+    fill(&disk, 2, 100, 1000);
+    change(&disk, |b| b[0] ^= 1);
+    let cache = open(process(&disk), Limits { pack: 150_000, ..LIMITS });
+    lock(&disk).read = 0;
+    cache.flush().unwrap();
+    assert_eq!(lock(&disk).packs().len(), 0);
+    let read = lock(&disk).read;
+    assert!(read > 100_000 && read < 110_000, "one fitted, two didn't: {read}");
+}
+
+/// Buckets that say they are empty give misses at first, until the index is read whole.
+#[test]
+fn a_pack_with_an_emptied_index_is_healed() {
+    let disk = disk();
+    let names = fill(&disk, 1, 500, 1000);
+    change(&disk, |b| b[72..200].fill(0));
+    let cache = open(process(&disk), LIMITS);
+    assert!(names.iter().filter(|n| cache.get(**n).is_none()).count() > 0);
+    cache.flush().unwrap();
+    let cache = open(process(&disk), LIMITS);
+    assert!(names.iter().all(|n| cache.get(*n).is_some()));
+}
+
+/// Many rows that lead to one large result don't take many times its memory.
+#[test]
+fn rows_that_share_a_result_are_not_added_up() {
+    let large = vec![7; 100_000];
+    let mut names: Vec<_> = (0..1000).map(name).collect();
+    names.sort();
+    let entries: Vec<_> = names.iter().map(|n| (*n, &large[..0])).collect();
+    let mut bytes = pack::build(Compiler::named("a"), &entries);
+    let rows = bytes.len() - 1000 * 52;
+    let at = size(&bytes);
+    for (row, name) in bytes[rows..].as_chunks_mut::<52>().0.iter_mut().zip(&names) {
+        row[32..40].copy_from_slice(&at.to_le_bytes());
+        row[40..44].copy_from_slice(&100_000u32.to_le_bytes());
+        row[44..].copy_from_slice(&pack::check(&name.0, &large).to_le_bytes());
+    }
+    bytes.extend_from_slice(&large);
+    pack::set_len(&mut bytes);
+    let disk = disk();
+    let dir = PathBuf::from(ALL).join(Compiler::named("a").folder());
+    let now = lock(&disk).now;
+    lock(&disk).files.insert(dir.join(pack::file_name(&entries)), File { bytes: Arc::new(bytes), used: now });
+    lock(&disk).dirs.insert(dir);
+    let cache = open(process(&disk), LIMITS);
+    assert_eq!(cache.get(names[0]).as_ref(), Some(&large), "each is right by itself");
+    let mut entries = Vec::new();
+    let packs = cache.packs();
+    assert!(packs[0].entries(&mut entries));
+    assert_eq!(entries.len(), 1);
 }

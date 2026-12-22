@@ -18,12 +18,12 @@ mod sweep;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 pub use compiler::{Compiler, UnknownCompiler};
-pub use place::{NoPlace, place};
+pub use place::{BadSize, NoPlace, cap, place};
 pub use private::Refused;
 
 use crate::query::{ContentHash, Store};
@@ -40,6 +40,9 @@ const VERSION: &str = "v1";
 /// How long a pack's time of last use may be out of date, which saves a write in nearly every run.
 const USE_NOTED: Duration = Duration::from_hours(1);
 
+/// So many packs that would merge into one are merged by a run that has nothing to write, too.
+const PILE: usize = 8;
+
 #[derive(Clone, Copy)]
 struct Limits {
     /// The size of all packs together, of every compiler.
@@ -50,11 +53,13 @@ struct Limits {
     pack: u64,
     /// Results in memory before they are written without being asked.
     pending: u64,
+    /// How many packs keep their file open, the largest. macOS lets a process have 256 files unless told otherwise.
+    held: usize,
 }
 
 /// One compiler's results on disk.
 pub struct Cache {
-    files: Box<dyn Files>,
+    files: Arc<dyn Files>,
     /// Holds a folder for each compiler.
     all: PathBuf,
     /// This compiler's.
@@ -66,6 +71,8 @@ pub struct Cache {
     /// What was put and isn't written yet, spread by name so that threads seldom wait for each other.
     pending: [Mutex<Entries>; SHARDS],
     pending_bytes: AtomicU64,
+    /// The disk has no room, so this run writes nothing more.
+    full: AtomicBool,
     /// Held while this process writes. Other processes don't see it.
     flushing: Mutex<()>,
 }
@@ -87,13 +94,14 @@ impl Cache {
     /// another user could read or change what is in it. A sweep keeps all packs together under `cap` bytes.
     pub fn open(root: &Path, compiler: Compiler, cap: u64) -> Result<Self, Refused> {
         let all = private::prepare(root, VERSION)?;
-        let limits = Limits { cap, small: 64 << 10, pack: 64 << 20, pending: 16 << 20 };
-        Ok(Self::with(Box::new(Disk), all, compiler, limits))
+        let limits = Limits { cap, small: 64 << 10, pack: 64 << 20, pending: 16 << 20, held: 64 };
+        let disk = Disk { root: root.into(), all: all.clone() };
+        Ok(Self::with(Arc::new(disk), all, compiler, limits))
     }
 
-    fn with(files: Box<dyn Files>, all: PathBuf, compiler: Compiler, limits: Limits) -> Self {
+    fn with(files: Arc<dyn Files>, all: PathBuf, compiler: Compiler, limits: Limits) -> Self {
         let dir = all.join(compiler.folder());
-        let packs = open_packs(&*files, &dir, compiler, &[]);
+        let packs = open_packs(&files, &dir, compiler, limits.held, &[]);
         Cache {
             files,
             all,
@@ -103,6 +111,7 @@ impl Cache {
             packs: RwLock::new(packs),
             pending: std::array::from_fn(|_| Mutex::default()),
             pending_bytes: AtomicU64::new(0),
+            full: AtomicBool::new(false),
             flushing: Mutex::default(),
         }
     }
@@ -123,27 +132,56 @@ impl Cache {
         let _one = lock(&self.flushing);
         self.pending_bytes.store(0, Ordering::Relaxed);
         let new: Vec<_> = self.pending.iter().flat_map(|shard| std::mem::take(&mut *lock(shard))).collect();
-        let write = !new.is_empty() || self.packs().iter().any(|p| p.is_damaged());
+        let packs = self.packs();
+        let write = !new.is_empty() || packs.iter().any(|p| p.is_damaged()) || self.mergeable(&packs, 0) >= PILE;
+        let now = self.files.now();
+        let used = |p: &&Arc<Pack>| p.take_used() && now.duration_since(p.stamp()).is_ok_and(|age| age > USE_NOTED);
+        let used: Vec<_> = packs.iter().filter(used).collect();
+        if !write && used.is_empty() {
+            return Ok(());
+        }
+        // Something may have removed the folder since, and another user may have made it anew.
+        self.files.prepare()?;
         let written = if write { self.write(new) } else { Ok(()) };
-        self.note_use();
-        if write {
+        for p in used {
+            // Gone if it was merged.
+            let _ = self.files.touch(&self.dir.join(p.file_name()), now);
+        }
+        if written.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)) {
+            self.full.store(true, Ordering::Relaxed);
+            sweep::make_room(&*self.files, &self.all);
+        } else {
             sweep::if_due(&*self.files, &self.all, self.limits.cap);
         }
         written
     }
 
+    /// How many of the packs, from the smallest, are worth merging with `total` new bytes; if there are none, with
+    /// the first of them.
+    ///
+    /// Each is at most four times what is merged before it. So the sizes of the packs that stay grow by more than
+    /// that from one to the next, there are few, and a result is copied few times in its life.
+    fn mergeable(&self, packs: &[Arc<Pack>], mut total: u64) -> usize {
+        let worth = |p: &&Arc<Pack>| {
+            let most = if total == 0 { u64::MAX } else { self.limits.small.max(total.saturating_mul(4)) };
+            total = total.saturating_add(p.len());
+            p.len() <= most && total <= self.limits.pack
+        };
+        packs.iter().rev().take_while(worth).count()
+    }
+
     fn write(&self, mut new: Vec<(ContentHash, Vec<u8>)>) -> io::Result<()> {
         // Those that others wrote or merged since are seen here.
-        let mut packs = open_packs(&*self.files, &self.dir, self.compiler, &self.packs());
+        let mut packs = open_packs(&self.files, &self.dir, self.compiler, self.limits.held, &self.packs());
         let mut written = Ok(());
         loop {
             let mut bytes = 0u64;
             let fits = new.iter().take_while(|(_, e)| {
-                bytes = bytes.saturating_add(size(e));
+                bytes = bytes.saturating_add(pack::cost(e));
                 bytes <= self.limits.pack
             });
-            // `put` keeps no result larger than a pack, so there is always one that fits.
-            let rest = new.split_off(fits.count());
+            // One that is as large as a pack has one of its own.
+            let rest = new.split_off(fits.count().max(1).min(new.len()));
             written = written.and(self.write_pack(&new, &mut packs));
             if rest.is_empty() || new.is_empty() {
                 break;
@@ -155,20 +193,18 @@ impl Cache {
     }
 
     /// Writes one pack of `new` and of the packs worth merging with it, and removes those, and damaged ones.
-    ///
-    /// Each merged pack is at most four times what is merged before it. So the sizes of the packs that stay grow by
-    /// more than that from one to the next, there are few, and a result is copied few times in its life.
     fn write_pack(&self, new: &[(ContentHash, Vec<u8>)], packs: &mut Vec<Arc<Pack>>) -> io::Result<()> {
-        let mut total = new.iter().fold(0u64, |n, (_, e)| n.saturating_add(size(e)));
-        let (mut old, mut stay): (Vec<_>, Vec<_>) = packs.drain(..).partition(|p| p.is_damaged());
-        while let Some(p) = stay.last() {
+        let mut total = new.iter().fold(0u64, |n, (_, e)| n.saturating_add(pack::cost(e)));
+        let (damaged, mut stay): (Vec<_>, Vec<_>) = packs.drain(..).partition(|p| p.is_damaged());
+        // What is whole in a damaged pack is kept if there is room. Nothing says how large such a file may be, so one
+        // that doesn't fit goes without being read.
+        let (mut old, dropped): (Vec<_>, Vec<_>) = damaged.into_iter().partition(|p| {
             let after = total.saturating_add(p.len());
-            if p.len() > self.limits.small.max(total.saturating_mul(4)) || after > self.limits.pack {
-                break;
-            }
-            total = after;
-            old.extend(stay.pop());
-        }
+            let fits = after <= self.limits.pack;
+            total = if fits { after } else { total };
+            fits
+        });
+        old.extend(stay.split_off(stay.len() - self.mergeable(&stay, total)));
         let mut entries: Vec<(ContentHash, &[u8])> = new.iter().map(|(n, e)| (*n, &**e)).collect();
         let (old, unread): (Vec<_>, Vec<_>) = old.iter().partition(|p| p.entries(&mut entries) || p.is_damaged());
         // Stable, so of two with one name the new one stays.
@@ -182,21 +218,21 @@ impl Cache {
                 let written = self.write_file(&name, &pack::build(self.compiler, &entries));
                 if let Err(e) = written {
                     // All stay as they were.
-                    stay.extend(old.into_iter().chain(unread).cloned());
-                    *packs = stay;
+                    stay.extend(old.into_iter().chain(unread).chain(&dropped).cloned());
+                    *packs = largest_first(stay);
                     return Err(e);
                 }
             }
             // Gone if another process merged it already.
-            stay.extend(Pack::open(&*self.files, &self.dir, &name, self.files.now(), self.compiler).map(Arc::new));
+            let held = stay.iter().filter(|p| p.is_held()).count() < self.limits.held;
+            stay.extend(Pack::open(&self.files, &self.dir, &name, self.files.now(), self.compiler, held).map(Arc::new));
         }
         // Only now that what they held is in the new one.
-        for p in old.iter().filter(|p| p.file_name() != name) {
+        for p in old.into_iter().chain(&dropped).filter(|p| p.file_name() != name) {
             let _ = self.files.remove(&self.dir.join(p.file_name()));
         }
         stay.extend(unread.into_iter().cloned());
-        stay.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        *packs = stay;
+        *packs = largest_first(stay);
         Ok(())
     }
 
@@ -230,16 +266,6 @@ impl Cache {
             }
         }
     }
-
-    /// The sweep removes what was used longest ago.
-    fn note_use(&self) {
-        let now = self.files.now();
-        for p in self.packs() {
-            if p.take_used() && now.duration_since(p.stamp()).is_ok_and(|age| age > USE_NOTED) {
-                let _ = self.files.touch(&self.dir.join(p.file_name()), now);
-            }
-        }
-    }
 }
 
 impl Store for Cache {
@@ -254,7 +280,7 @@ impl Store for Cache {
 
     fn put(&self, name: ContentHash, entry: &[u8]) {
         let bytes = size(entry);
-        if bytes > self.limits.pack {
+        if bytes > self.limits.pack || self.full.load(Ordering::Relaxed) {
             return;
         }
         let entry = entry.to_vec();
@@ -268,14 +294,17 @@ impl Store for Cache {
     }
 }
 
-/// The packs in a folder, the largest first. One of `known` isn't opened again.
-fn open_packs(files: &dyn Files, dir: &Path, compiler: Compiler, known: &[Arc<Pack>]) -> Vec<Arc<Pack>> {
+/// The packs in a folder, the largest first, of which `held` keep their file open. One of `known` isn't opened again.
+fn open_packs(files: &Arc<dyn Files>, dir: &Path, compiler: Compiler, held: usize, known: &[Arc<Pack>]) -> Vec<Arc<Pack>> {
     let mut packs = Vec::new();
     // One that went away between the listing and its opening was merged into one that wasn't listed yet.
     for _ in 0..4 {
         packs.clear();
         let mut gone = false;
-        for found in files.list(dir).unwrap_or_default() {
+        let mut listed = files.list(dir).unwrap_or_default();
+        listed.sort_by_key(|f| std::cmp::Reverse(f.len));
+        let mut open = known.iter().filter(|p| p.is_held()).count();
+        for found in listed {
             if !found.is_file || !pack::is_file_name(&found.name) {
                 continue;
             }
@@ -283,8 +312,11 @@ fn open_packs(files: &dyn Files, dir: &Path, compiler: Compiler, known: &[Arc<Pa
                 packs.push(p.clone());
                 continue;
             }
-            match Pack::open(files, dir, &found.name, found.used, compiler) {
-                Ok(p) => packs.push(Arc::new(p)),
+            match Pack::open(files, dir, &found.name, found.used, compiler, open < held) {
+                Ok(p) => {
+                    open += usize::from(p.is_held());
+                    packs.push(Arc::new(p));
+                }
                 Err(e) => gone |= e.kind() == io::ErrorKind::NotFound,
             }
         }
@@ -292,6 +324,10 @@ fn open_packs(files: &dyn Files, dir: &Path, compiler: Compiler, known: &[Arc<Pa
             break;
         }
     }
+    largest_first(packs)
+}
+
+fn largest_first(mut packs: Vec<Arc<Pack>>) -> Vec<Arc<Pack>> {
     packs.sort_by_key(|p| std::cmp::Reverse(p.len()));
     packs
 }
