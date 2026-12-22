@@ -212,7 +212,7 @@ half a cycle, since a cycle has room for only so many branches.
 ## Tests
 
 - `tests/quick.rs` runs MIR three ways that have to end the same, stops with their message and place included: in the interpreter, in the
-  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and 300 on the Mac.
+  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and of the first 400 most on the Mac.
   `tests/trouble` makes them: more values and locals than registers, values that wait across calls and regions, up to 14
   arguments, structs of 0 to 328 bytes, and exits. It makes a program that fails small. `src/codegen/quick/tests.rs` does it in the emulator with the 3,000
   of the MIR's own generator.
@@ -221,6 +221,9 @@ half a cycle, since a cycle has room for only so many branches.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
 - `tests/codegen.rs` runs programs made with the assembler in `tests/emulator`, checks the frame at every instruction, and
   that no write to the stack skips a page. On a Mac the same programs run on the processor and must end the same.
+- **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at
+  most five such programs there, and leaves the others to the emulator. `ROK_CRASHES=500 cargo test --test quick --test codegen on_macos`
+  runs more.
 
 ## Not yet
 
