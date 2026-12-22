@@ -1,0 +1,36 @@
+fn f(n: i64) -> i64 {
+    let a = n +;
+    let b: bool = 1;
+//         ---- expected because of this type
+//                ^ R0201 expected `bool`, found an integer
+    a + 1;
+    let c: i64 = true true;
+    let = 3;
+    unknown;
+    n + true
+//      ^^^^ R0203 `+` takes integers, found `bool`
+}
+
+fn cut(n: i64) -> i64 {
+    let a: i64 = false;
+//         --- expected because of this type
+//               ^^^^^ R0201 expected `i64`, found `bool`
+    n[1];
+
+fn header(a: , b: Missing) -> i64 {
+    b + true + 1;
+//      ^^^^ R0203 `+` takes integers, found `bool`
+    1 + true
+//      ^^^^ R0203 `+` takes integers, found `bool`
+}
+
+struct S {
+    x: Missing,
+    y
+}
+
+fn fine() -> i64 {
+//        ------ expected because of this return type
+    true
+//  ^^^^ R0201 expected `i64`, found `bool`
+}

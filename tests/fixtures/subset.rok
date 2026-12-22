@@ -1,5 +1,5 @@
 // Every construct of docs/syntax.md once, in the layout of docs/fmt.md: `rok fmt --check` in CI
-// and the formatter's tests keep it formatted.
+// and the formatter's tests keep it formatted. It type checks, too.
 struct Point {
     x: i64,
     y: u64,
@@ -44,7 +44,7 @@ fn sum(xs: &[i64], out: &mut i64, mut k: u64) {
         break 7
     };
     print("a string: // é \"\u{1F600}\"\n");
-    print_i64(alloc_array(4)[0] + v + -z[1] + !true);
+    print_i64(alloc_array(4)[0] + v + -z[1] + !0);
     ;
 }
 
@@ -56,7 +56,16 @@ fn wide(
     third && first_argument_with_a_long_name > 0 // the last expression is the value
 }
 
+fn another_function(limit: i64, table: [i64; 26]) -> i64 {
+    table[limit]
+}
+
 fn broken(grid: Grid, first_condition: bool, second_condition: bool) -> i64 {
+    let first_long_factor_name = 2;
+    let second_long_factor_name = 3;
+    let weight_of_first = 5;
+    let weight_of_second = 7;
+    let third_value = 11;
     let total = first_long_factor_name * weight_of_first
         + second_long_factor_name * weight_of_second
         + third_value;
