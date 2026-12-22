@@ -393,7 +393,9 @@ breaking code. The subset under First milestone says what is built first; most o
   ([bench](../bench/README.md#what-the-rules-cost)).
 - **A conversion is automatic only when no value can be lost,** such as `i32` to `i64`. Any other is written out and
   says what happens. `u64(x)` stops the program if the value doesn't fit, and `i64(1.9)` stops because of the fraction:
-  `round`, `floor` and `trunc` say how to drop it.
+  `round`, `floor` and `trunc` say how to drop it. `u64.wrap(x)`
+  keeps the low bits and `u64.clamp(x)` gives the nearest value that fits. `f32(x)` rounds to the nearest `f32`, and
+  stops only if the value is too large.
 - **`let x = 0;` is an `i64` from its own line (for now).** Comparing it with a `u64` later is an error that suggests
   `0u64`.
 - **Lengths and positions are `i64`,** so `let mut i = 0; while i < items.len()` needs no conversion. A negative
@@ -457,7 +459,8 @@ breaking code. The subset under First milestone says what is built first; most o
   ordinary return, with no unwinding. It isn't in milestone 1; the MIR leaves room for a function with two ways out.
 - **A failure can be handled on the spot:** `load(path) else default_config()`, or `when load(path) { ok(c) -> c … }`
   to treat each kind on its own. Every kind has to be covered.
-- **`User?` is a value that may be missing.** After a check, it is used as a plain `User`.
+- **`User?` is a value that may be missing,** and `none` is the missing one. `let user = find(id) else return` and
+  `if let user = find(id) { … }` give the found value a name, as a plain `User`.
 - **Contracts are written under the signature,** one condition a line (#18). `result` is what the function returns, and
   `old(x)` is `x` as it was at the call:
 
@@ -513,9 +516,7 @@ Not decided by the owner, but taken as usual unless they object:
 - modules that a dev build optimizes still check overflow, and their generics are specialized;
 - the build folder is `build/` where `rok build` runs.
 
-Not decided yet: how a missing value is written and checked, whether `print` needs a capability, whether a decimal
-conversion that rounds, such as `f32(0.1)`, stops, the names for wrapping and clamping, how a private value behaves in
-`f"…"` (#65), what overflow, division by zero and failed conversions do in a GPU kernel, how a loop opts in to grouped
+Not decided yet: whether `print` needs a capability, how a private value behaves in `f"…"` (#65), what overflow, division by zero and failed conversions do in a GPU kernel, how a loop opts in to grouped
 float sums, and whether "foreign" in the rule about traits means another module or another project.
 
 ## Benchmarks
