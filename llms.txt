@@ -1,0 +1,209 @@
+# rok
+
+> rok is a small language that looks like Rust and compiles to native code. This page is all you need to write programs in its first subset. If it doesn't mention something, rok doesn't have it, even if Rust does.
+
+The compiler is unfinished. This describes the language it is being built to accept first.
+
+### An example
+
+```rok
+struct Stats {
+    count: i64,
+    largest: i64,
+}
+
+fn stats(xs: &[i64]) -> Stats {
+    let mut largest = xs[0];
+    let mut i = 1;
+    while i < xs.len() {
+        if xs[i] > largest {
+            largest = xs[i];
+        }
+        i += 1;
+    }
+    Stats { count: xs.len(), largest: largest }
+}
+
+fn fill(xs: &mut [i64]) {
+    let mut i = 0;
+    while i < xs.len() {
+        xs[i] = i * i % 7;
+        i += 1;
+    }
+}
+
+fn add_one(x: &mut i64) {
+    *x += 1;
+}
+
+fn main() {
+    let xs: &mut [i64] = alloc_array(10);
+    fill(xs);
+    let s = stats(xs);
+    let mut n = if s.largest > 5 { s.largest } else { 0 };
+    add_one(&mut n);
+    let small = [3, 1, 2];
+    let first_even = loop {
+        if n % 2 == 0 {
+            break n;
+        }
+        n += small[1];
+    };
+    print("the first even number:");
+    print_i64(first_even);
+}
+```
+
+### Definitions
+
+- A file holds only `fn` and `struct` definitions, in any order. The program starts at `fn main()`, which can return an `i64` to exit with.
+- All files of a program share one set of names. There are no imports.
+- Every parameter, field and result has a type. A function that returns nothing has no `->`.
+- Between the signature and the `{`, `requires a > 0` and then `ensures result > a`, each with one condition, are a contract. Nothing checks it yet.
+- Comments are `//` and `/* */`, which nest.
+- These words can't be names: `break` `continue` `else` `false` `fn` `if` `let` `loop` `mut` `return` `struct` `true` `while`
+
+### Types
+
+- `i64`: an integer from -2^63 to 2^63 - 1
+- `u64`: an integer from 0 to 2^64 - 1
+- `bool`: `true` or `false`
+- a struct: `Point { x: 1, y: 2 }` gives every field; `Point { x, y }` takes variables of those names
+- `[T; 8]`: an array. Its length is a number written out. Values: `[1, 2, 3]`, `[0; 8]`
+- `&[T]`, `&mut [T]`: a slice. `&a` of an array can be passed as one
+- `&T`, `&mut T`: a reference, only as a parameter, a result or a variable: never in a struct, an array or another reference
+
+Inside a function a `let` can leave out the type. A plain number is then an `i64`, whatever later lines do with it: write `let mut i = 0u64;` to compare `i` with a `u64`.
+
+### Statements and values
+
+- `let` and expressions end with `;`. The last expression of a block, without `;`, is the block's value.
+- A variable that changes is `let mut x`, a parameter that changes `mut x: i64`. A second `let x` hides the first.
+- Conditions are `bool`s, without parentheses, and bodies always have braces.
+- `if` gives a value when it has an `else`. `loop` gives the value of its `break x;`. `while` gives none.
+- An index is an `i64` or a `u64`.
+- A value that nothing uses is an error: write `let _ = f();` to ignore one.
+- A variable or a parameter that nothing reads is always an error: remove it, or name it `_x`.
+- `.` and `[]` read through a reference. Operators don't: write `*x + 1`.
+- Strings are literals only, on one line, with the escapes `\n \r \t \0 \\ \" \x41 \u{1F600}`.
+- Division by zero and an index out of bounds stop the program in every build. Overflow and a shift by 64 or more stop it in a dev build and in `rok test`; in a release build overflow wraps around.
+- Everything runs from left to right as written.
+
+### Values and references
+
+- Numbers, `bool`s, and structs and arrays of up to 64 bytes (8 `i64`s) are copied by themselves. A larger one is moved when it is passed, returned or assigned, and its variable is then empty: pass `&x`, or `x.copy()`.
+- A large value can't be moved out of a field, an element or a reference: use `&rows[i]` or `rows[i].copy()`.
+- A variable needs a value on every way that leads to its use.
+- `&mut x` needs `let mut x`. It is written in the call, `add_one(&mut n)`; a variable that is a `&mut` already is passed as it is, `fill(xs)`.
+- Until the last use of a reference, what it refers to can't be changed, and behind a `&mut` it can't be read either. Two fields are apart, two elements of an array aren't: pass the array and the indexes.
+- `f(&mut x, x)` is wrong: read `x` into a variable first.
+- A function returns only references that come from its reference parameters, never one to its own variable or its `alloc_array`.
+
+### Operators, tightest first
+
+Calls, `[]` and `.` bind tighter than these.
+
+1. before a value: `!` `&` `*` `-` `&&`
+2. `%` `*` `/`
+3. `+` `-`
+4. `<<` `>>`
+5. `&`
+6. `^`
+7. `|`
+8. `!=` `<` `<=` `==` `>` `>=`
+9. `&&`
+10. `||`
+11. `%=` `&=` `*=` `+=` `-=` `/=` `<<=` `=` `>>=` `^=` `|=`, grouped from the right
+
+Both sides have the same type. Arithmetic, shifts and `<` take integers; `==`, `!=`, `&`, `|`, `^` and `!` integers or `bool`s; `&&` and `||` `bool`s; `-x` an `i64`.
+
+### Built-in functions
+
+- `x.len()`: the length of an array or a slice, an `i64`
+- `x.copy()`: a copy of a number, a `bool`, an array or a struct, not of a slice
+- `print("text")`: writes a string literal and a line break
+- `print_i64(x)`: writes an `i64` and a line break
+- `alloc_array(n)`: makes a `&mut [T]` of `n` elements, each 0 or `false`; `T` comes from the `let`'s type, else `i64`
+- `i64(x)`: converts a `u64`; the program stops if it doesn't fit
+- `u64(x)`: converts an `i64`; the program stops if it doesn't fit
+
+### Not in rok
+
+- `for`, ranges, `match`, `enum`, tuples, closures, methods of your own, `impl`, traits, generics, lifetimes, macros (`print`, not `println!`)
+- `use`, `mod`, `pub`, `const`, `static`, attributes, `unsafe`, `async`
+- `as` (write `i64(x)`), `++`, `usize`, `i32`, floating-point numbers, `char`, `String`, `Vec`, `Box`, `Option`
+- values in strings: print text and numbers with separate calls
+
+### Error codes
+
+- R0001: a file isn't UTF-8 text
+- R0003: a character that no token has
+- R0004: an invisible character changes the direction of text
+- R0005: a block comment isn't closed
+- R0010: a string isn't closed on its line
+- R0011: a string with something before its quote
+- R0012: a `\` with something after it that is no escape
+- R0013: an escape by number isn't written as rok reads it
+- R0014: an escape's number is no character it can stand for
+- R0020: something between items that isn't one
+- R0021: a name is missing
+- R0022: a type is missing
+- R0023: something in a block that starts no statement
+- R0024: an expression is missing
+- R0025: something in a list that can't be in it
+- R0030: a statement doesn't end with `;`
+- R0031: no `,` between two elements of a list
+- R0032: no `:` between a name and its type
+- R0033: a list or a block doesn't start with its bracket
+- R0034: a bracket isn't closed
+- R0040: a struct literal in a condition without parentheses
+- R0041: code is nested more than 256 levels deep
+- R0050: a `requires` or `ensures` that isn't between a function's signature and its body
+- R0051: the return type, `requires` and `ensures` are in another order
+- R0052: something in a contract that belongs to no clause
+- R0101: no variable or function has this name
+- R0102: no type has this name
+- R0103: two definitions have one name
+- R0104: a variable is used before its `let`
+- R0105: the type has no such field
+- R0106: a parameter or field is named twice
+- R0201: a value has another type than its place needs
+- R0202: a function's body ends without the value it returns
+- R0203: an operator doesn't take a value of this type
+- R0204: a call has too many or too few arguments
+- R0205: something that isn't a function is called
+- R0206: a function is used without calling it
+- R0207: only arrays and slices can be indexed
+- R0208: only a reference can be dereferenced
+- R0209: an integer literal doesn't fit its type
+- R0210: a number isn't written as rok reads it
+- R0211: nothing says what type this has
+- R0212: a struct contains itself
+- R0213: a type can't be used in this place
+- R0214: an array's length isn't an integer literal
+- R0215: a struct literal leaves out a field
+- R0216: only a variable, or a part of one, can be assigned to
+- R0217: `break` or `continue` outside a loop's body
+- R0218: only `loop` gives the value of a `break`
+- R0219: `main` takes no parameters, and returns nothing or an `i64`
+- R0220: a value is computed and nothing uses it
+- R0221: `_` is used as a name
+- R0222: the type has no such method
+- R0223: nothing reads a variable or a parameter
+- R0224: `.copy()` of something that can't be copied
+- R0301: a variable that isn't `mut` is changed
+- R0302: something is changed through a `&` reference
+- R0303: a variable is used before it has a value
+- R0304: a value is used after it was moved
+- R0305: a value is moved out of a place that must keep one
+- R0306: something is used while a reference to it is still needed
+- R0307: a reference is used after what it refers to is gone
+- R0308: a function returns a reference to something of its own
+- R0309: a function uses too many references at once to be checked
+- R0901: a mistake in the compiler, not in the program
+
+## Documentation
+
+- [Language reference](docs/reference/language.md): the tokens and the whole grammar
+- [Error codes](docs/reference/errors.md): a page for each, with a wrong and a right example
+- [Formatting](docs/fmt.md): the one layout of `rok fmt`

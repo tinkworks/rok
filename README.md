@@ -27,5 +27,6 @@ target/release/rok run tests/fixtures/hello.rok    # builds it and runs it, on m
 - [Monitoring](docs/monitor.md)
 - [The Lean export, the first part of `rok verify`](docs/verify.md)
 - [The GPU: a design](docs/gpu.md)
+- [Language reference](docs/reference/language.md) and [error codes](docs/reference/errors.md), and [llms.txt](llms.txt) to paste into a prompt
 - [How the standard library gets into a program: a design](docs/library.md)
 - [Benchmarks and the rustc baseline](bench/README.md)
