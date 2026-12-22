@@ -48,7 +48,7 @@ format is #13's work.
 1. Each thread makes one `Artifacts::new(target)`. For each function, `intern` its own name and those it uses, then
    `push`. Buffers are copied, so reuse them.
 2. **Names.** A name is one definition and instance, and the same in every build, because a patch finds the old
-   code by it. Make it from the definition's stable key (path, namespace, name, `nth`; docs/query.md) and, once
+   code by it. Make it from the definition's stable key (folder, namespace, name, `nth`; docs/query.md) and, once
    there are generics, a hash of the instance's arguments. A C function has its own name, with `_` in front.
 3. **Constants.** `constant(bytes, align)` names them by content and alignment, so equal strings are in the file
    once, whichever threads made them. Use `align` 1 for a string, and at least the load's size for what is loaded.

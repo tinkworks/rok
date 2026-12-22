@@ -29,7 +29,11 @@ fn main() {
     {
         nothing()
     }
-    if _x == 4 { nothing() } else { print("no") }
+    if _x == 4 {
+        nothing()
+    } else {
+        print("no")
+    }
     if _x == 5 {
         compute(return);
         return;

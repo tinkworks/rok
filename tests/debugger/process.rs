@@ -9,6 +9,14 @@ use rok::debug::{Exit, Pause, Process, ProcessError, Registers, Space, Stop, Thr
 
 pub(crate) use crate::emulator::BASE;
 use crate::emulator::{Machine, STACK, STACK_SIZE, SYSTEM, load};
+use crate::program::Rng;
+
+/// Fewer than this many instructions run between a late pause and its stop.
+const LATEST: usize = 40;
+
+/// The most turns of one `wait`: some seconds of them, far more than any test needs. So a pause that got lost fails the test,
+/// where it would go on for ever.
+const MOST: u64 = 1 << 26;
 
 struct Thread {
     pc: u64,
@@ -51,6 +59,8 @@ pub(crate) struct Fake {
     output: Sink,
     /// Pauses once the first thread has done so many instructions.
     pub(crate) pause_at: Option<u64>,
+    /// Makes each `Pause` wait for some more instructions of the first thread, as many as this says.
+    pub(crate) late: Option<Rng>,
     /// How often it was let go.
     pub(crate) resumed: usize,
     /// How many breakpoints there is room for.
@@ -88,6 +98,7 @@ impl Fake {
             paused: Arc::default(),
             output: Box::new(output),
             pause_at: None,
+            late: None,
             resumed: 0,
             room: usize::MAX,
             stuck: 0,
@@ -227,7 +238,7 @@ impl Fake {
                 }
             }
         }
-        loop {
+        for _ in 0..MOST {
             if let Some(stop) = self.stops.pop_front() {
                 return stop;
             }
@@ -236,7 +247,9 @@ impl Fake {
                 return Stop::Paused;
             }
             if self.paused.0.swap(false, Ordering::SeqCst) {
-                return Stop::Paused;
+                let Some(late) = &mut self.late else { return Stop::Paused };
+                self.pause_at = Some(self.threads[0].executed + late.below(LATEST) as u64);
+                continue;
             }
             // Turns end where the program's values say, so the threads get out of step.
             let i = self.turn;
@@ -255,6 +268,7 @@ impl Fake {
                 return stop;
             }
         }
+        panic!("nothing stopped the program in {MOST} turns");
     }
 }
 

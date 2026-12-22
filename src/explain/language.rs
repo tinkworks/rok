@@ -52,7 +52,11 @@ fn expression(text: &str) -> Option<(Tree, NodeId)> {
 
 /// The operators that go before a value.
 pub(super) fn prefixes() -> Vec<String> {
-    let is = |t: &String| expression(&format!("{t}x")).is_some_and(|(tree, e)| matches!(tree.kind(e), Kind::PrefixExpr | Kind::RefExpr));
+    // `&&x` parses, as a reference to a reference, and the type checker refuses every one.
+    let is = |t: &String| {
+        let parsed = expression(&format!("{t}x"));
+        t != "&&" && parsed.is_some_and(|(tree, e)| matches!(tree.kind(e), Kind::PrefixExpr | Kind::RefExpr))
+    };
     punctuation().into_iter().filter(is).collect()
 }
 
@@ -137,6 +141,6 @@ mod tests {
         assert_eq!(levels.len(), 10);
         assert_eq!(levels.iter().filter(|l| l.from_right).count(), 1);
         assert!(levels[place("+=")].from_right && place("<") == place("==") && place("%") == place("*"));
-        assert_eq!(prefixes(), ["!", "&", "*", "-", "&&"]);
+        assert_eq!(prefixes(), ["!", "&", "*", "-"]);
     }
 }

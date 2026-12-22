@@ -17,6 +17,7 @@ pub mod lsp;
 pub mod mir;
 pub mod monitor;
 pub mod num;
+pub mod project;
 pub mod query;
 pub mod syntax;
 pub mod target;

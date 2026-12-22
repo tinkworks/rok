@@ -1,6 +1,7 @@
 # rok: modules, projects and calls by name
 
-A design; nothing of it is built. It covers folders as modules, `pub` and `rok.toml` (#108), named arguments and default values (#118), and the parts of a
+A design. Built so far: step C1 of [the order](#the-order-to-build-it-in), `src/project/`, which reads `rok.toml` and finds a project's files. No command
+uses it yet. It covers folders as modules, `pub` and `rok.toml` (#108), named arguments and default values (#118), and the parts of a
 dev build that are optimized (#122).
 
 Each rule is marked: **owner** (decided 2026-12-21 and 22), or **ours** (we chose; easy to change, or it only refuses something that can be allowed later).
@@ -105,6 +106,35 @@ native = ["json"]                 # a library that may call code that isn't rok
 - **No code, no commands and no conditions** in it, ever. It is TOML with strings, lists of strings and one level of tables; the rest is refused. *Ours.*
 - With it, `build/` is in the project folder, wherever `rok build` runs. *The owner left the place open until there is a project file.*
 
+What the reader of the file adds to this. *All of it ours:*
+
+- **Values:** `name` is a rok name of at most 100 characters and not `std`, since `use` has to be able to write it: `my-tool` is refused, and so far only a
+  file in `src/bin/` can give a program such a name. `version` is three numbers, `0.1.0`, with nothing after them. A folder in `optimize` has to have code, in
+  it or below it. The files directly in `src/` can't be named there, and neither can `bin` or `std`. `native` may not name the project itself. That a library
+  in it exists can't be checked before there are dependencies.
+- **A key given twice, or an entry twice in one list,** is an error.
+- **Writing:** a text is in `"`, on one line and without escapes. Quoted and dotted keys, texts in `'` or `"""`, control characters, and
+  those that change the direction of text are refused. Others that nobody can see, such as U+200B, can stand only in a comment.
+  There are no tables until `[dependencies]` comes.
+- **The file itself** has to be a file, not a symbolic link, of at most 64 KiB. If anything called `rok.toml` is wrong, that is an error: rok doesn't go on
+  to a folder above.
+
+**Which files belong to a project.** *Ours, but for the rules above:*
+
+- **Where a path really is** decides its project: a link to a file or a folder is followed first, and then rok goes up. Below `src/` no link is followed, so
+  there are no circles, and `src` itself may not be one.
+- **A folder below `src/` with its own `.git`** is left out, as one with a `rok.toml` is: going up from there wouldn't reach this project. Projects elsewhere
+  below the folder, outside `src/`, aren't looked for, since they can't have files of this one.
+- **Hidden files** are left out like hidden folders: `._get.rok` is what macOS writes beside `get.rok` on some disks. `rok fmt` and `rok check` do take them
+  when they search a folder.
+- **A folder whose name isn't a rok name** is an error if there is a rok file in it or below it, and may be there otherwise. So is `src/std`, a folder in
+  `src/bin/`, and a project without `src/`.
+- **Two rok files or two folders in one place whose names differ only in letter case** are an error, since macOS and Windows take them for one. So are
+  `Rok.toml` and `Src` where the disk finds them under the right names. `src/Main.rok` isn't `src/main.rok`, on any disk.
+- **The project has a program of its own only if there is a `src/main.rok`.** With `src/bin/main.rok` beside it there are two, `notes` and `main`. They
+  clash only if the names are equal, letter case aside.
+- **A folder that can't be read,** or a rok file whose name isn't UTF-8, is an error, and the rest is still listed.
+
 ### Other projects
 
 A package registry is not planned ([design.md](design.md)). What has to be right **now**, because names, keys and symbols depend on it:
@@ -204,7 +234,8 @@ literal    = ident ('.' ident)* '{' … '}'          still not in a condition: `
 
 ### The keys of definitions
 
-Today a definition is named by its file, so moving it makes everything again. The key becomes
+A definition is named by its folder and not by its file (built in #161, with all files as one folder), so moving it makes nothing again. With folders and
+methods the key becomes
 
 ```text
 project, folder, type, trait, namespace, name, nth, part
@@ -360,7 +391,7 @@ document and what they wait for. Inside a lane, steps go one after the other.
 | A3 | `use`, `pub`, and the items of the other designs; cuts | `syntax/parser/items.rs`, `syntax/pieces.rs`, `fmt/items.rs` | A2 |
 | A4, A5, A6 | Defaults on the first line; dotted types; named arguments | `syntax/parser/{first_line,types,exprs}.rs`, `fmt/` | A2 |
 | C1 | A reader for `rok.toml`; finding the project, `src/` and `src/bin/` | `project.rs` (new) | |
-| C2 | Keys without files and with the trait, all in one folder for now: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
+| C2 | Keys with the trait. Without files, and all in one folder for now, they are built: moving a definition runs nothing | `query/{db,names,store,mir,codegen}.rs`, `check/persist.rs` | |
 | B3 | Folders: `alias`, `public`, `module`, `file_check`, private names and fields | `check/{resolve,signature,uses}.rs`, `query/{db,names,queries}.rs` | A3, A5, C2, B2 (the checker split) |
 | C4 | The commands: programs, reading by `use`, `build/` in the project | `cli/{program,input,output}.rs` | B3, C1 |
 | C5 | Symbols with folders, and code that doesn't hold its own name | `query/codegen.rs`, `codegen/quick/object.rs` | C3 (methods as definitions) |
@@ -384,6 +415,13 @@ renamed folder's functions are found.
 - **Error codes:** names in `R01`, calls in `R02`. The other designs have ranges of their own.
 - **#30, macros:** a name in a macro means what it means in the macro's folder, private ones too. The list of modules trusted with assembly is a key like
   `optimize`.
+
+**Error codes** of `rok.toml` and a project's folders are `R11`, listed in [reference/errors.md](reference/errors.md).
+
+**Why rok reads `rok.toml` itself.** The file allows so little of TOML that a library would mostly read what has to be refused. The crate `toml` 1.2 (features
+`parse` and `std`) brings five crates more, adds 102 KB to a small program of 340 KB, and 0.55 s to its build from nothing in the dev profile (0.21 to 0.76 s).
+`toml_edit` 0.25 brings seven, 137 KB and 1.07 s (Apple M3 Max, 2026-12-22 11:31 UTC, load 13, two jobs, one build each). For a list without its `]`,
+`toml` reports one error in the line below, a missing comma. rok points at the `[` and goes on with the next key.
 
 ## What the owner answered
 

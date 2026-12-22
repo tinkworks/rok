@@ -100,9 +100,10 @@ jobs:
         env:
           TEST: ${{ inputs.test }}
           ROK_ELF_RUNS: all
-      # The repository's rok files are formatted (docs/fmt.md): today the fixtures. The tests built the binary.
+      # The repository's rok files are formatted (docs/fmt.md), but for those in tests/check/err: their comments point at
+      # columns, and some have syntax errors on purpose. The tests built the binary.
       - if: ${{ !inputs.test }}
-        run: cargo run --locked --profile ci --quiet -- fmt --check tests/fixtures
+        run: cargo run --locked --profile ci --quiet -- fmt --check tests/check/ok tests/fixtures
       # Main saves for everyone, after the tests passed.
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -154,7 +155,7 @@ jobs:
             echo "macos=true" >>"$GITHUB_OUTPUT"
           fi
 
-  # The tests that run a linked file and ask `codesign` (docs/link.md), on Apple silicon. Only a clear "not
+  # Clippy, and the tests that run a linked file and ask `codesign` (docs/link.md), on Apple silicon. Only a clear "not
   # needed" from `changes` skips it: without an answer, as in a dispatch or when `changes` failed, it runs.
   macos:
     needs: [scope, changes]
@@ -169,6 +170,9 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
+      # What Linux leaves out is only compiled here, and what only Linux uses is unused here.
+      - if: ${{ !inputs.test }}
+        run: cargo clippy --locked --all-targets --profile ci -- -D warnings
       - run: cargo nextest run --locked --cargo-profile ci --profile macos -E "${TEST:-test(/_on_macos$/)}"
         env:
           TEST: ${{ inputs.test }}
