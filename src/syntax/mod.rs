@@ -467,6 +467,9 @@ mod contracts {
             ("requires a b", other),
             ("requires", "expected a condition"),
             ("requires ) a", "expected a condition"),
+            ("requires a == S { x: 1, y } ensures b", "a struct literal in a condition needs parentheses"),
+            ("-> requires a > 0", "expected a type between `->` and the contract"),
+            ("-> ensures (a) ensures b", "expected a type between `->` and the contract"),
         ] {
             let text = format!("fn f() {contract} {{ x }}\nfn g() {{}}");
             let (messages, kinds) = parsed(&text);
@@ -494,6 +497,7 @@ mod contracts {
         // Without a clause's word it is what it was.
         assert_eq!(parsed("fn f() { require a > 0; }").0, ["expected `;`"]);
         assert_eq!(parsed("fn f() { a + requires b; }").0, ["expected `;`"]);
+        assert_eq!(parsed("fn f() { requires\n g(); }").0, ["expected `;`"]);
     }
 
     #[test]
@@ -502,15 +506,30 @@ mod contracts {
         assert_eq!(parsed("fn f() requires a == \"b {\nfn g() {}").0, ["unterminated string"]);
     }
 
+    fn cuts_change_nothing(text: &str) {
+        let one = parse(text).unwrap();
+        for (cut, _) in text.match_indices('\n') {
+            assert!(pieces::parse_cut(text, &[cut.saturating_add(1)], &mut 0).unwrap() == one, "{text}");
+        }
+    }
+
     /// The deepest condition takes the next item's keyword as an error, and long ones are loops.
     #[test]
     fn conditions_cut_and_nest_as_other_expressions_do() {
         for depth in 250..260 {
             let text = format!("fn a() requires {}\nfn b() ensures x {{}}\nstruct S {{}}", "(".repeat(depth));
-            let one = parse(&text).unwrap();
-            for (cut, _) in text.match_indices('\n') {
-                assert!(pieces::parse_cut(&text, &[cut.saturating_add(1)], &mut 0).unwrap() == one, "{depth}");
-            }
+            cuts_change_nothing(&text);
+        }
+        for end in [
+            "requires a == S {",
+            "requires a == S { x",
+            "requires a == S { x:",
+            "requires a == S { x: 1",
+            "-> requires",
+            "-> requires a",
+            "-> requires {",
+        ] {
+            cuts_change_nothing(&format!("fn a() {end}\nfn b() {end}\nstruct S {{}}"));
         }
         let long = format!("fn f() {}{{}}", "requires a ".repeat(100_000));
         assert_eq!(parse(&long).unwrap().diagnostics(), []);
@@ -535,7 +554,7 @@ mod contracts {
     fn the_examples_in_the_document_parse() {
         let doc = include_str!("../../docs/contracts.md");
         let examples: Vec<&str> = doc.split("```rok\n").skip(1).filter_map(|rest| rest.split("```").next()).collect();
-        assert_eq!(examples.len(), 1);
+        assert_eq!(examples.len(), 2);
         for text in examples {
             assert_eq!(parse(text).unwrap().diagnostics(), [], "{text}");
         }

@@ -375,6 +375,13 @@ impl<'t> Parser<'t> {
             } else {
                 self.missing("expected a function body");
             }
+        } else if self.kinds.get(self.pos.wrapping_sub(2)) == Some(&Kind::Arrow) && self.clause_word_at(self.pos.wrapping_sub(1)).is_some()
+        {
+            // `-> requires a > 0 {`: the clause's word was read as the type.
+            self.skip_in_contract("expected a type between `->` and the contract");
+            if self.at(Kind::LBrace) {
+                self.block();
+            }
         } else {
             self.error("expected a function body");
         }
@@ -431,6 +438,11 @@ impl<'t> Parser<'t> {
             } else if self.at(Kind::Arrow) {
                 self.error("the return type goes before `requires` and `ensures`");
                 self.ret_type();
+            } else if self.at_struct_fields() {
+                self.error("a struct literal in a condition needs parentheses");
+                let m = self.start();
+                self.list(Kind::RBrace, |k| k == Kind::Ident, starts_item, Self::field_init, "expected a field");
+                self.finish(m, Kind::Error);
             } else if ends_clause(self.current()) || self.unfinished_string().is_some() {
                 return;
             } else if self.at(Kind::Comma) {
@@ -439,6 +451,15 @@ impl<'t> Parser<'t> {
                 self.skip_in_contract("expected `requires`, `ensures` or the function's body");
             }
         }
+    }
+
+    /// `{ x:` after a name, which no body starts with: the fields of a struct literal. A token that isn't a
+    /// piece's last has one after it, so this doesn't look past the end.
+    fn at_struct_fields(&self) -> bool {
+        self.at(Kind::LBrace)
+            && self.kinds.get(self.pos.wrapping_sub(1)) == Some(&Kind::Ident)
+            && self.nth(1) == Kind::Ident
+            && self.nth(2) == Kind::Colon
     }
 
     /// Records an error and skips to what may follow a contract.
@@ -581,8 +602,11 @@ impl<'t> Parser<'t> {
         if self.eat(Kind::Semi) {
             self.finish(m, Kind::ExprStmt);
         } else if !self.at(Kind::RBrace) {
-            // `requires a > 0;` in a body: the word was read as a name.
-            let clause = self.pos == m.token.saturating_add(1) && self.clause_word_at(m.token).is_some();
+            // `requires a > 0;` in a body: the word was read as a name. With a line break after it, it is one.
+            let gap = self.tokens.trivia_before(self.pos);
+            let clause = self.pos == m.token.saturating_add(1)
+                && self.clause_word_at(m.token).is_some()
+                && self.text.get(gap.start as usize..gap.end as usize).is_some_and(|gap| !gap.contains(&b'\n'));
             self.missing(if clause { MISPLACED_CLAUSE } else { "expected `;`" });
             self.finish(m, Kind::ExprStmt);
         }
