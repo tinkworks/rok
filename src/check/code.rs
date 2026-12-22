@@ -179,8 +179,10 @@ pub enum Suggestion {
     Ignore,
     /// Take out the `;` that keeps a block from giving a value.
     GiveValue,
-    /// Remove an unused variable and what is only for it, or name it `_x`.
+    /// Remove an unused variable and what is only for it, but not what does something, or may stop the program.
     Unused,
+    /// Name an unused variable or parameter `_x`, where it can't be removed.
+    NameUnused,
     /// Copy a value instead of moving it.
     Copy,
     /// Work an argument out on a line before the call.
@@ -196,16 +198,17 @@ impl Suggestion {
             //   and whether it counts below zero.
             // - `CallIt`: arrays and slices have no fields, so it can mean nothing else.
             // - `Mut`: the change is written out, and `mut` alters nothing that the program does.
-            Suggestion::SayU64 | Suggestion::CallIt | Suggestion::Mut => true,
+            // - `Unused`: the owner's decision of 2026-12-22, "Remove it at once". The program does what it did.
+            Suggestion::SayU64 | Suggestion::CallIt | Suggestion::Mut | Suggestion::Unused => true,
             // - `Ignore`: the value may have been meant for something, as in `x == 1;` for `x = 1;`.
             // - `GiveValue`: the last call may return what nobody wanted, and the value to return may be what is missing.
-            // - `Unused`: what reads the variable may not be written yet, or read another one by mistake.
+            // - `NameUnused`: it removes nothing, and the error that is gone was all that told of the variable.
             // - `Copy`: it takes time and memory, and a change to it doesn't reach the original. `&x` is often better.
             // - `UnsureMut`: the change may be lost. `&mut` in the parameter's type, or `*x = …`, may be what was meant.
             // - `WorkOutFirst`: it makes up a name, and two of them in one function would make up the same one.
             Suggestion::Ignore
             | Suggestion::GiveValue
-            | Suggestion::Unused
+            | Suggestion::NameUnused
             | Suggestion::Copy
             | Suggestion::UnsureMut
             | Suggestion::WorkOutFirst => false,
@@ -241,6 +244,7 @@ impl Diagnostic {
             (Code::NotMut, Part::Whole | Part::Name) => Suggestion::Mut,
             (Code::NotMut, Part::Before) => Suggestion::UnsureMut,
             (Code::UnusedValue, Part::Before) => Suggestion::Ignore,
+            (Code::UnusedVariable, Part::Name) => Suggestion::NameUnused,
             (Code::UnusedVariable, _) => Suggestion::Unused,
             (Code::UsedAfterMove | Code::CantMove, Part::Whole) => Suggestion::Copy,
             (Code::StillBorrowed, Part::Before) => Suggestion::WorkOutFirst,

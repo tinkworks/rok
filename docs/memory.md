@@ -343,9 +343,9 @@ memory's steps. All of lane E edits the same files of `mir/`, so one at a time.
 | F3 | `quick`: `drop` and the heap operations | `codegen/quick/heap.rs`, new | E4, G1 |
 | D4 | `owns` in signatures; the borrow checker's list of drops, early ends; lowering writes drops. With `Box` alone, by a built-in | `check/{signature,structs}.rs`, `borrow/`, `lower/drops.rs`, new | D3 (`when`), F3 |
 | C7 | `drop_of`, and drops of deep structures by a list of work | `query/drops.rs`, new | C6 (instances), D4 |
-| I1 | `Vec`, and lending it as a slice | `std/raw/`, `check/checker/` | C7, F3, the library's place (library.md, #108) |
-| I2 | `&str` and `char` as types, `bytes()`, `find`, cutting, comparing; then `String`, literals that become one, `from_utf8` | `std/text.rok`, `check/{types,literal}.rs` | I1, A6 |
-| I3 | `Show`, `f"…"` | `std/show.rok`, `check/text.rs`, `lower/text.rs`, new | I2, B9 (traits) |
+| I1 | `Vec`, and lending it as a slice | `std/raw/`, `check/checker/{methods,settle}.rs` | C7, F3, the library's place (library.md, #108) |
+| I2 | `&str` and `char` as types, `bytes()`, `find`, cutting, comparing; then `String`, literals that become one, `from_utf8` | `std/text.rok`, `check/{types,literal}.rs`, `check/checker/literals.rs` | I1, A6 |
+| I3 | `Show`, `f"…"` | `std/show.rok`, `check/checker/text.rs`, `lower/text.rs`, new | I2, B9 (traits) |
 | J2 | `Table<T>`, against hashbrown; then `Map` and `Set`, with the hash and the guard | `std/raw/`, `std/map.rok` | I1, B9 |
 | J4 | `split`, `lines`, `fields`, `join`, `parse`, `letters` | `std/split.rok` | I2, J3 (`Seq`) |
 | G4 | Our allocator, in place of `malloc` | the runtime's `unsafe` module | I1; optimized by #115 |

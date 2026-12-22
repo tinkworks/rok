@@ -22,7 +22,8 @@ What the owner decided is marked so; everything else here is a proposal.
 
 The owner decided, 2026-12-21: small stacks where the size is proven, large ones elsewhere,
 and rok can say which tasks need a large one and why. So memory depends on how many tasks the compiler can size below a page.
-**Nobody has measured that share:** it needs programs in rok that use tasks.
+In Go programs that share is 6 to 14% today and in two Rust services none, and 32 to 49% in both with a library written for it
+([task-sizes.md](task-sizes.md)). In rok nobody can measure it yet.
 
 ## Results
 
@@ -197,8 +198,14 @@ returns an error, now and every time after, and the task leaves by ordinary retu
 Starting a task and waiting for a channel, a lock or a scope need the capability `Tasks`; a wait for a connection needs
 `Net` ([capabilities.md](capabilities.md)).
 
-**6. Thread-local addresses.** The compiler may keep one in a register across a wait only because a task never changes
-threads. If tasks are ever moved, that ends.
+**6. A task may change threads.** The owner, 2026-12-22: a task that never waits is handled as in Go. After about 10 ms another
+thread takes over the waiting tasks, and the long task runs on. This isn't built or measured. So:
+
+- **no thread-local address may stay in a register, or in the task's stack, across a wait.** Every call that may wait counts as one. The code reads
+  the address again afterwards. The prototype still counts on the opposite;
+- the waiting tasks of a scheduler are taken by another thread while their own is busy, so its lists need a lock or atomics;
+- **a task can't wait while it has frames on its thread's own stack:** another thread could go on with it, and that stack has been used by others since. Only calls that never
+  wait may borrow it.
 
 ## Data races
 
@@ -242,17 +249,18 @@ refused, another that a `Mutex` is accepted. That mutex blocks the whole thread:
    stacks and no `async`, and #57 stays open for the share of tasks that can be sized; (b) wait for that share, which
    takes rok programs with tasks; (c) stackless tasks, which is `async` inside the compiler: close to tokio's memory without proofs,
    and a second way to compile every function that can wait.
-2. **Calls into C** (`extern` blocks). One that blocks stops every task of its scheduler. (a) *Recommended:* C functions are taken to block
+2. **Calls into C** (`extern` blocks). *Decided 2026-12-22:* (a). One that blocks stops every task of its scheduler. (a) *Recommended:* C functions are taken to block
    and run on a pool of threads, unless their declaration says that they are quick; (b) the reverse. (a) is safe by
    default and costs a hand-over; (b) is fast by default and stalls when someone forgets.
-3. **A task that never waits.** (a) *Recommended:* tasks give way at waits only, after 128 operations that didn't have
+3. **A task that never waits.** *Decided 2026-12-22:* another thread takes over the waiting tasks after about 10 ms (point 6). The choices
+   were: (a) tasks give way at waits only, after 128 operations that didn't have
    to wait as in tokio, plus a call for long loops, and the monitoring names a task that holds its core for long;
    (b) a check in every loop, which costs run time everywhere; (c) a timer signal, which can stop a task at any
    instruction and so needs far more from the compiler.
 4. **Tasks that stay on their core.** (a) *Recommended:* as in the prototype, for now, and measure an uneven load before this
    part is final; (b) move them to free cores, as tokio does. Moving takes locks or atomics in the scheduler, and what
-   depends on a task keeping its thread must go (point 6 above).
-5. **May one task change data that it borrows?** (a) *Recommended:* yes, a `&mut` may go to one task, and nobody else can use that data
+   depends on a task keeping its thread must go. Since the decision in question 3 it has to go in any case (point 6 above).
+5. **May one task change data that it borrows?** *Decided 2026-12-22:* (a). (a) *Recommended:* yes, a `&mut` may go to one task, and nobody else can use that data
    until the scope ends; (b) no: only owned data, or a lock. Both are free of races.
 
 One scheduler per core is the owner's choice of 2026-12-21. Whether Apple's efficiency cores should count wasn't measured.
