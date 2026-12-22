@@ -48,3 +48,21 @@ fn f(n: u64, xs: &[i64]) {
 //  - both sides must have one type
 //         ^ R0201 expected `u64`, found `i64`: `u64(…)` converts it
 }
+
+fn suffixes(n: u64) -> u64 {
+    let s = 0;
+//      - `s` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
+//          + 0u64
+    let t = 0;
+//      - `t` is an `i64` because nothing here says otherwise: write `0u64` to make it a `u64`
+//          + 0u64
+    let u = 64;
+//      - `u` is an `i64` because nothing here says otherwise: write `64u64` to make it a `u64`
+//          ++ 64u64
+    n == t + 0x64;
+//  ^^^^^^^^^^^^^ R0201 both sides of `==` must have one type, found `u64` and `i64`
+    n == u;
+//  ^^^^^^ R0201 both sides of `==` must have one type, found `u64` and `i64`
+    s + 64
+//  ^^^^^^ R0201 expected `u64`, found `i64`
+}

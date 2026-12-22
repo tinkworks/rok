@@ -90,20 +90,18 @@ impl Table {
     }
 
     /// What the unknown in `ty` must be to make it `want`; `ty` itself if it is `want` already. `None` if
-    /// nothing does, or `want` isn't settled itself.
+    /// nothing does. `want` may be open too: the elements of `[]` can be integers, whichever these turn out to be.
     pub(super) fn fit(&self, ty: Ty, want: Ty) -> Option<Ty> {
-        if open(want) {
-            return None;
-        }
         if ty == want {
-            return Some(ty);
+            return (!open(ty)).then_some(ty);
         }
         if !open(ty) {
             return None;
         }
         match ty {
             INT => return want.is_int().then_some(want),
-            ALLOC | EMPTY => return self.settled.storable(want).then_some(want),
+            // What says nothing is no answer.
+            ALLOC | EMPTY => return (want != EMPTY && self.kind(want).storable()).then_some(want),
             _ => {}
         }
         match (self.kind(ty), self.kind(want)) {

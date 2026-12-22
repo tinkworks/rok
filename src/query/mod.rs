@@ -97,7 +97,7 @@ fn f{i}(a: i64, b: &mut [i64]) -> i64 {{
                 let n = rng.below(100);
                 let [callee, then] = [(); 2].map(|()| rng.pick(&["a", "b", "f1", "f2", "f7"]));
                 out.push_str(&format!(
-                    "fn {name}(n: i64) -> i64 {{\n    let x = n + {n};\n    if x > 9 {{ {callee}(x) }} else {{ {then}({n}) }}\n}}\n"
+                    "fn {name}(n: i64) -> i64 {{\n    let x = n + {n};\n    print(\"{n}\");\n    if x > 9 {{ {callee}(x) }} else {{ {then}({n}) }}\n}}\n"
                 ));
             }
             if rng.below(3) == 0 {
@@ -887,6 +887,16 @@ fn {b}() -> i64 {{ 1 }}
             })
             .collect();
         assert_eq!(names.len(), strings.len() + 2);
+    }
+
+    /// A string's text is in the body, so an edit of nothing else makes a new one.
+    #[test]
+    fn an_edit_of_a_string_is_in_the_checked_body() {
+        let (mut db, defs) = one_file("fn f() { print(\"u\"); }\n");
+        for text in ["u", "v", "vv", ""] {
+            check(&mut db, &format!("fn f() {{ print(\"{text}\"); }}\n"));
+            assert_eq!(db.sync().type_check(defs[0]).unwrap().body().unwrap().string(0), text);
+        }
     }
 
     /// Asks for `uses` of each definition on a thread of its own, all claimed before any reads another.
