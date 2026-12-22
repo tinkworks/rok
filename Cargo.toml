@@ -29,6 +29,11 @@ path = "bench/codegen.rs"
 harness = false
 
 [[bench]]
+name = "debug"
+path = "bench/debug.rs"
+harness = false
+
+[[bench]]
 name = "link"
 path = "bench/link.rs"
 harness = false
@@ -36,6 +41,11 @@ harness = false
 [[bench]]
 name = "lower"
 path = "bench/lower.rs"
+harness = false
+
+[[bench]]
+name = "lsp"
+path = "bench/lsp.rs"
 harness = false
 
 [[bench]]

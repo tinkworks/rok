@@ -3,11 +3,11 @@
 //! Mac, checks what a linked or patched program does, not only its bytes. The decoder shares nothing with the encoder.
 #![expect(clippy::many_single_char_names, clippy::similar_names, reason = "the names in the architecture's manual")]
 
-const BASE: u64 = 1 << 32;
-const STACK: u64 = 0x10_0000;
-const STACK_SIZE: usize = 1 << 20;
+pub(crate) const BASE: u64 = 1 << 32;
+pub(crate) const STACK: u64 = 0x10_0000;
+pub(crate) const STACK_SIZE: usize = 1 << 20;
 /// Where the system's functions are: the first import bound is here, the next one instruction on.
-const SYSTEM: u64 = 0x10;
+pub(crate) const SYSTEM: u64 = 0x10;
 /// What `_mmap` hands out, up to `HEAP_SIZE` in all.
 const HEAP: u64 = 0x70_0000_0000;
 const HEAP_SIZE: u64 = 16 << 20;
@@ -86,15 +86,17 @@ pub(crate) fn symbols(b: &[u8]) -> Vec<Listed> {
 }
 
 /// The file with its pointers bound, its segments, its entry and the functions bound, in order.
-struct Loaded {
-    file: Vec<u8>,
+#[derive(Clone)]
+pub(crate) struct Loaded {
+    pub(crate) file: Vec<u8>,
     /// Start, end, file offset, protection.
     segments: Vec<(u64, u64, u64, u32)>,
-    entry: u64,
-    bound: Vec<String>,
+    pub(crate) entry: u64,
+    pub(crate) bound: Vec<String>,
 }
 
-fn load(b: &[u8]) -> Loaded {
+/// Loads a file `slide` bytes from where it asks to be.
+pub(crate) fn load(b: &[u8], slide: u64) -> Loaded {
     let (mut segments, mut libraries, mut entry, mut fixups) = (Vec::new(), Vec::new(), None, None);
     let mut at = 32;
     for _ in 0..u32_at(b, 16) {
@@ -149,12 +151,15 @@ fn load(b: &[u8]) -> Loaded {
             }
         }
     }
-    Loaded { file, segments, entry: entry.expect("the file has an entry"), bound }
+    let segments = segments.into_iter().map(|(start, end, file, protection)| (start + slide, end + slide, file, protection)).collect();
+    Loaded { file, segments, entry: entry.expect("the file has an entry") + slide, bound }
 }
 
 pub(crate) struct Machine {
-    image: Loaded,
+    pub(crate) image: Loaded,
     stack: Vec<u8>,
+    /// Where the stack is.
+    stack_at: u64,
     /// The lowest address of the stack written to so far.
     lowest: u64,
     heap: Vec<u8>,
@@ -220,19 +225,45 @@ fn sum(bits: u32, a: u64, b: u64, subtract: bool) -> (u64, [bool; 4]) {
 }
 
 impl Machine {
-    /// The bytes at an address in a segment with this protection, on the stack or in the heap.
-    fn memory(&self, at: u64, need: u32) -> &[u8] {
-        if at == VARIABLE && need == 1 {
-            return const { &TRUE.to_le_bytes() };
+    /// At the start of a program or a thread, with an empty stack at `stack_at`.
+    pub(crate) fn new(image: Loaded, stack_at: u64) -> Self {
+        let top = stack_at + STACK_SIZE as u64;
+        let mut x = [0; 32];
+        x[31] = top;
+        Self { image, stack: vec![0; STACK_SIZE], stack_at, lowest: top, heap: Vec::new(), x, flags: [false; 4] }
+    }
+
+    /// Runs the instruction `w`, which is at `pc` and is no `brk`, and gives where to go on.
+    pub(crate) fn instruction(&mut self, pc: u64, w: u32) -> u64 {
+        match w >> 25 & 0xf {
+            _ if w == 0xd503_201f => {}
+            0b1000 | 0b1001 => self.immediate(pc, w),
+            0b1010 | 0b1011 => return self.branch(pc, w),
+            0b0101 | 0b1101 => self.registers(pc, w),
+            _ if w >> 27 & 1 == 1 && w >> 25 & 1 == 0 && w >> 26 & 1 == 0 => self.access(pc, w),
+            _ => panic!("{w:#010x} at {pc:#x} is not known here"),
         }
-        for (start, bytes) in [(STACK, &self.stack), (HEAP, &self.heap)] {
+        pc + 4
+    }
+
+    /// The bytes at an address in a segment with this protection, on the stack or in the heap.
+    pub(crate) fn memory(&self, at: u64, need: u32) -> &[u8] {
+        self.find(at, need).unwrap_or_else(|| panic!("{at:#x} is not mapped for {need}"))
+    }
+
+    /// `memory`, if there is any.
+    pub(crate) fn find(&self, at: u64, need: u32) -> Option<&[u8]> {
+        if at == VARIABLE && need == 1 {
+            return Some(const { &TRUE.to_le_bytes() });
+        }
+        for (start, bytes) in [(self.stack_at, &self.stack), (HEAP, &self.heap)] {
             if (start..start + bytes.len() as u64).contains(&at) {
-                return &bytes[usize::try_from(at - start).unwrap()..];
+                return Some(&bytes[usize::try_from(at - start).unwrap()..]);
             }
         }
         let segment = self.image.segments.iter().find(|(start, end, _, protection)| (*start..*end).contains(&at) && protection & need != 0);
-        let (start, _, file, _) = segment.unwrap_or_else(|| panic!("{at:#x} is not mapped for {need}"));
-        &self.image.file[usize::try_from(at - start + file).unwrap()..]
+        let (start, _, file, _) = segment?;
+        self.image.file.get(usize::try_from(at - start + file).unwrap()..)
     }
 
     pub(crate) fn load(&self, at: u64) -> u64 {
@@ -244,8 +275,8 @@ impl Machine {
     }
 
     fn write(&mut self, at: u64, value: u64, size: usize) {
-        let (start, bytes) = if at >= HEAP { (HEAP, &mut self.heap) } else { (STACK, &mut self.stack) };
-        if start == STACK {
+        let (start, bytes) = if at >= HEAP { (HEAP, &mut self.heap) } else { (self.stack_at, &mut self.stack) };
+        if start == self.stack_at {
             // Else a full stack could grow past its guard page unseen.
             assert!(at + GUARD >= self.lowest, "a write at {at:#x} is more than a page below the last, {:#x}", self.lowest);
             self.lowest = self.lowest.min(at);
@@ -556,11 +587,8 @@ pub(crate) fn watch(file: &[u8], see: impl FnMut(u64, &Machine)) -> (Vec<u8>, i3
 
 /// Runs the program to its end, whatever that is.
 pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Machine)) -> Ended {
-    let image = load(file);
-    let mut pc = image.entry;
-    let top = STACK + STACK_SIZE as u64;
-    let mut cpu = Machine { image, stack: vec![0; STACK_SIZE], lowest: top, heap: Vec::new(), x: [0; 32], flags: [false; 4] };
-    cpu.x[31] = top;
+    let mut cpu = Machine::new(load(file, 0), STACK);
+    let mut pc = cpu.image.entry;
     let (mut output, mut errors, mut calls) = (Vec::new(), Vec::new(), 0);
     let exit = |x: u64| How::Exit(i32::try_from(x & 0xff).unwrap());
     for _ in 0..50_000_000 {
@@ -614,24 +642,10 @@ pub(crate) fn execute(file: &[u8], writes: Writes, mut see: impl FnMut(u64, &Mac
         }
         see(pc, &cpu);
         let w = u32_at(cpu.memory(pc, 4), 0);
-        match w >> 25 & 0xf {
-            _ if w == 0xd503_201f => pc += 4,
-            _ if w & 0xffe0_001f == 0xd420_0000 => return Ended { output, errors, how: How::Trap(w >> 5 & 0xffff) },
-            0b1000 | 0b1001 => {
-                cpu.immediate(pc, w);
-                pc += 4;
-            }
-            0b1010 | 0b1011 => pc = cpu.branch(pc, w),
-            0b0101 | 0b1101 => {
-                cpu.registers(pc, w);
-                pc += 4;
-            }
-            _ if w >> 27 & 1 == 1 && w >> 25 & 1 == 0 && w >> 26 & 1 == 0 => {
-                cpu.access(pc, w);
-                pc += 4;
-            }
-            _ => panic!("{w:#010x} at {pc:#x} is not known here"),
+        if w & 0xffe0_001f == 0xd420_0000 {
+            return Ended { output, errors, how: How::Trap(w >> 5 & 0xffff) };
         }
+        pc = cpu.instruction(pc, w);
     }
     panic!("the program doesn't end");
 }

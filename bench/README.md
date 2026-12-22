@@ -147,6 +147,46 @@ under 1% at the median.
 Tried and dropped: joining on every thread instead of the caller's, which took 0.24 to 0.29 ms instead of 0.43 to
 0.50 for arrays of this size, but needs memory filled with zeros first, and so nodes and spans stored as bare numbers.
 
+## Debug
+
+`debug.rs` measures what the debugger's controller (#14, [../docs/debug.md](../docs/debug.md)) adds to a step, without the
+system calls under it. It steps through the linked program of `link.rs`, 9,213 functions with 304,787 lines in one file, in
+the tests' fake process. The time spent in that process is taken away, and what a real one would be asked is counted.
+
+2026-12-22, 04:41 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS 26.6.2, 1-minute load 17 to 20 (other builds
+running), rustc 1.100.1, `cargo bench --bench debug`, three runs:
+
+| | Median | 99th percentile | Stops | Breakpoints set | Memory reads |
+|---|---|---|---|---|---|
+| Step over (20,015) | 0.75 to 0.79 µs | 6.0 to 7.8 µs | 1.00, most 4 | 0.95 | 1.00 |
+| Step in (20,000) | 0.75 µs | 1.4 to 1.8 µs | 1.00 | 1.03 | 1.03 |
+| Step out (2,046) | 0.71 to 0.75 µs | 2.8 to 3.5 µs | 1.00 | 0.98 | 1.00 |
+| 20 frames of the stack | 4.4 to 4.5 µs | 4.5 to 5.7 µs | | | 2.00 |
+| A breakpoint, after the first | 8.8 to 9.0 µs | 10.6 to 11.7 µs | | 1.00 | |
+| The first breakpoint, once | 2.7 to 2.9 ms | | | | |
+
+**The controller takes about a thousandth of the 1 ms goal,** so the system's part decides. The slowest step over
+of two runs took 1.7 and 1.8 ms, and of the busiest run 19 ms. The likely reason for the 1.7 ms is that the first step in a
+file finds where its 304,787 lines start. That isn't confirmed.
+
+**The system's part, estimated.** Apple's `debugserver` (Command Line Tools), asked over a local socket about a C program that
+calls one small function for ever, 2,000 times each, three rounds, 2026-12-21, 23:59 UTC, same machine, load 9.6 to 12.1, with
+a script that isn't in the tree. Medians:
+
+| | |
+|---|---|
+| An empty question: the socket and `debugserver` alone | 25 to 32 µs |
+| Read 16 bytes | 28 to 34 µs |
+| Set and clear a breakpoint, two questions | 83 to 92 µs |
+| A single step, or a run from a breakpoint to it again | 1.45 to 1.48 ms |
+| **What a step over with two ways out asks:** read, set two, run, clear two | 1.90 to 1.94 ms |
+
+So a step through `debugserver` misses the goal. But after each stop it waits up to 1 ms for further exceptions
+(`MACH_RCV_TIMEOUT, 1` in LLVM's `MachTask.mm`, at 7e104f1). Without that wait, about 0.9 ms would be left for the step, its six
+socket round trips and `debugserver`'s own work included. That is an upper estimate for `debug/os`, which needs neither the
+socket nor the wait: **1 ms looks possible, and is not shown.** It also shows why stops matter most: at this price a line that
+takes 20 single steps would miss the goal 9 times over even without the wait.
+
 ## Format
 
 The same run of `parse.rs` then times `rok fmt` (#26, [docs/fmt.md](../docs/fmt.md)) on the tree of that
@@ -287,6 +327,29 @@ Without borrow checking:
 - **Names nobody defines.** Only looking for such a name takes a lock. The worst case is a program that uses nothing
   else: 5,000 functions that each call ten of 20,000 names. Undefined, that takes 20.5 to 20.8 ms on one thread and
   6.8 to 6.9 ms on 8; defined, 12.9 to 13.0 ms and 2.7 to 2.9 ms. The first includes making 50,000 diagnostics.
+
+## Language server
+
+`lsp.rs` times the language server (#27, [../docs/lsp.md](../docs/lsp.md)) on the same 100k-line program, as a client
+sees it over pipes: from before it writes `didChange` until it has read the diagnostics for that version. An edit puts
+one character into `f5000`'s body or takes it out, 500 of each kind after 10 to warm up. The diagnostics are syntax
+errors, all there are until types exist (#5).
+
+2026-12-22, 00:53 to 00:55 UTC, on an Apple M3 Max (16 cores, 128 GiB), macOS, 1-minute load 5.3 to 6.4 (other builds
+running), rustc 1.100.1, `cargo bench --bench lsp` (the release profile), three runs:
+
+| | Min | Median | 99% |
+|---|---|---|---|
+| Edit to diagnostics: a digit | 4.56 to 4.59 ms | 5.13 to 5.23 ms | 5.62 to 5.85 ms |
+| Edit to diagnostics: a `{`, which breaks the syntax | 4.55 to 4.58 ms | 5.10 to 5.17 ms | 5.60 to 5.90 ms |
+| Format the file: 36,845 edits, read and parsed by the client | 57 to 60 ms | 60 to 61 ms | 65 to 67 ms |
+
+**The 50 ms goal is met** for syntax errors. Most of an edit is parsing the file on one thread ([Query](#query)).
+Opening the program takes 14 to 15 ms, once a run.
+
+Memory of the whole process, the client and its copy of the text included, as `ps` reports it: 45 MiB with the
+program open, 62 MiB after 1,000 edits, 137 to 139 MiB after formatting it 50 times, and 162 to 166 MiB after giving
+a function 10,000 names in turn, which the query core remembers.
 
 ## Monitoring
 
