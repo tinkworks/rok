@@ -22,7 +22,7 @@ mod threads;
 
 pub use build_id::NoBuildId;
 pub use codegen::{CODE_TARGET, Generated, NoCode, symbol_name};
-pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, View};
+pub use db::{BadPath, Db, DefId, DefKey, FileId, Items, KeyName, Namespace, Note, QueryKind, ResultKey, Revision, Shown, ShownFix, View};
 pub use engine::Cycle;
 pub use hash::{ContentHash, StableHasher, hash_str};
 #[cfg(test)]
@@ -966,7 +966,7 @@ fn {b}() -> i64 {{ 1 }}
         for text in [
             "fn f() { /* @ */ }\nfn g() { f(); }\n",
             "fn f(/* @ */) { }\nfn g() { f(); }\n",
-            "fn f(a: i64, /* @ */) { }\nfn g() { f(1); }\n",
+            "fn f(_a: i64, /* @ */) { }\nfn g() { f(1); }\n",
             "struct S { x: i64 // @\n}\nfn g(s: S) -> i64 { s.x }\n",
             // With an error that is the definition's too.
             "fn f() { /* @ */ let x = ; }\nfn g() { f(); }\n",

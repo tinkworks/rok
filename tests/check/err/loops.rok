@@ -11,7 +11,7 @@ fn f(n: i64) {
         break 2;
 //            ^ R0218 a `while` gives no value, so its `break` can't have one: use `loop`
         loop {
-//      ^^^^^^ R0201 expected `()`, found an integer
+//      ^^^^^^ R0201 expected `()`, found an integer: to ignore it, write `let _ = …;`
             break 3;
         }
     }
