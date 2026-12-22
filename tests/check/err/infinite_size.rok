@@ -1,0 +1,29 @@
+struct List {
+    value: i64,
+    next: List,
+//  ^^^^ R0212 `List` contains itself, so it would have no end: a struct holds its fields' values
+}
+
+struct A {
+    b: [B; 2],
+//  ^ R0212 `A` contains itself, through its other fields' types, so it would have no end: a struct holds its fields' values
+}
+
+struct B {
+    ok: bool,
+    c: C,
+//  - `B` holds the next one here
+}
+
+struct C {
+    a: A,
+//  - `C` holds the next one here
+}
+
+struct Outside {
+    list: List,
+}
+
+fn f(l: List) -> i64 {
+    l.next.next.value
+}

@@ -1,0 +1,47 @@
+struct P {
+    x: i64,
+}
+
+fn f(n: i64, u: u64, b: bool, p: P, r: &i64, s: &[i64]) {
+    b + 1;
+//  ^ R0203 `+` takes integers, found `bool`
+    p == p;
+//  ^ R0203 `==` takes integers or `bool`s, found `P`
+//       ^ R0203 `==` takes integers or `bool`s, found `P`
+    s != s;
+//  ^ R0203 `!=` takes integers or `bool`s, found `&[i64]`
+//       ^ R0203 `!=` takes integers or `bool`s, found `&[i64]`
+    "a" == "b";
+//  ^^^ R0203 `==` takes integers or `bool`s, found a string literal
+//         ^^^ R0203 `==` takes integers or `bool`s, found a string literal
+    b < b;
+//  ^ R0203 `<` takes integers, found `bool`
+//      ^ R0203 `<` takes integers, found `bool`
+    r + 1;
+//  ^ R0203 `+` takes integers, found `&i64`: put `*` before it to read the value
+    -u;
+//  ^^ R0203 `-` takes an `i64`, found `u64`
+    -b;
+//   ^ R0203 `-` takes integers, found `bool`
+    !p;
+//   ^ R0203 `!` takes integers or `bool`s, found `P`
+    n && b;
+//  ^ R0201 expected `bool`, found `i64`
+    b || r;
+//       ^ R0201 expected `bool`, found `&i64`
+    n & b;
+//  - both sides must have one type
+//      ^ R0201 expected `i64`, found `bool`
+    n << b;
+//       ^ R0203 `<<` takes integers, found `bool`
+    1 << u << 2;
+    n += b;
+//       ^ R0203 `+=` takes integers, found `bool`
+    let x: u64 = -(1 + 2);
+//               ^^^^^^^^ R0203 `-` takes an `i64`, found `u64`
+    p * b;
+//  ^ R0203 `*` takes integers, found `P`
+//      ^ R0203 `*` takes integers, found `bool`
+    print("a") + 1;
+//  ^^^^^^^^^^ R0203 `+` takes integers, found `()`
+}
