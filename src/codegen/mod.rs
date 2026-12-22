@@ -3,4 +3,5 @@
 //! from its MIR with it. See docs/codegen.md.
 
 pub mod arm64;
+pub mod cranelift;
 pub mod quick;
