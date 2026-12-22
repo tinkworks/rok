@@ -170,7 +170,8 @@ pub enum ExprKind {
         index: ExprId,
     },
     Deref(ExprId),
-    /// A reference to a place, or to a value kept for as long as the statement runs.
+    /// A reference to a place, or to a value that is kept as long as the statement runs, or as the variable if a `let`
+    /// borrows it (docs/mir.md).
     Ref {
         mutable: bool,
         to: ExprId,
@@ -290,7 +291,7 @@ impl Body {
     }
 
     /// What an expression is made of, in the order it runs. A loop's `breaks` are parts of its body.
-    pub(super) fn parts(&self, kind: ExprKind, mut part: impl FnMut(ExprId)) {
+    pub(crate) fn parts(&self, kind: ExprKind, mut part: impl FnMut(ExprId)) {
         match kind {
             ExprKind::Error
             | ExprKind::Int { .. }

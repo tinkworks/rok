@@ -248,28 +248,43 @@ an edit in a callee's body doesn't make its callers' MIR again, and a new field 
 - What fits in no register, an `if`, a `loop` with a value, `&&` and `||` are made in the local they go to. When that is
   a variable that is assigned to, `&&` and `||` get a local of their own, since the variable may be read in them.
 - What a function returns isn't kept in a local: each branch returns, and so does each `break` of a `loop` that is returned.
-- **Copy or move** is decided in one place, `Lower::whole`. A struct made only of simple data is copied (the owner,
+- **Copy or move** is decided in one place, `Lower::is_copied`. A struct made only of simple data is copied (the owner,
   2026-12-21), and in milestone 1 every struct is. What lowering made for one use is moved.
 - A value never owns what has to be dropped; only locals may.
 - `a[2]` of an array of three has no `bounds`.
 
 **When storage ends:** a variable with its block, and a temporary, which is a value that `&` or `[]` needed a place for,
-with its statement. So after `let r = &5;` `r` refers to nothing: borrow checking has to refuse a use of it, or `let`
-has to keep such a value as long as its variable, as Rust does. *Open.* Until then the interpreter stops, with
-`Stop::Wrong`.
+with its statement or, at a block's end, with the block. What a `let` borrows lives as long as its variable, as in Rust (the
+owner, 2026-12-21): the value of an `&` that is the `let`'s own value, or that ends a block or each side of an `if` that is, and
+what such a place is a part of. `storage.rs` has the rule:
+
+| Lives as long as `r` | Ends with the statement |
+|---|---|
+| `let r = &5;` | `r = &5;` |
+| `let r: &mut [i64] = &mut [1, 2, 3];` | `let r = first(&mut [1, 2, 3]);` |
+| `let r = &S { x: 1 }.x;`, `let r = &*&5;` | `let r = &*first(&mut [1, 2, 3]);` |
+| `let r = if c { &1 } else { &2 };`, `let r = { f(); &3 };` | `let r = loop { break &4; };` |
+
+Its local begins before the variable and outside the branch that gives it its value.
 
 **What is refused.** `Lowered` holds MIR or why there is none (`Refused`). A definition with an error has none; nor has one
-that uses a function whose signature is wrong, or a struct that contains itself: `uses.rs` finds that without
-recursion, before any type is made. Structs may hold each other 256 deep, as deep as the parser lets types nest. Until
-borrow checking does, lowering also refuses to read a variable that may have no value and to write behind a `&`, because no
-valid MIR says that.
+that uses something with an error, such as a struct that contains itself: type checking gives no body for it. A type may be 256
+deep, counting the arrays, references and structs in it (`uses.rs`): as deep as the parser lets a written type nest, so that a
+later stage may recurse over one. Until borrow checking does, lowering also refuses three things that no right MIR says:
 
-**Depth.** Lowering recurses as deep as expressions nest, which the parser limits. Chains of operators and of
-`else if` can be any length and are loops.
+- to read a variable that may have no value;
+- to write behind a `&`;
+- to keep a reference where it may outlive what it refers to: in a variable whose block goes on longer, or as the value of a
+  block, a loop or the function. That looks at where things are written and not at when they run, so it also
+  refuses `{ let b = 2; r = &b; print_i64(*r); }`, which borrow checking accepts if `r` isn't used after. It goes away once
+  only bodies that borrow checking accepts are lowered.
 
-**Tests.** `src/lower/eval.rs` walks the typed body with values that are trees. Generated functions print, return and
-stop in the interpreter as they do there, at the same node; so do programs in which any operand may write to what another
-reads.
+**Depth.** Lowering recurses as deep as expressions nest, which the parser limits. Chains of operators, of `else if`
+and of `.x` and `[i]` can be longer and are loops.
+
+**Tests.** `src/lower/eval.rs` walks the typed body with values that are trees and never end. Generated functions print,
+return and stop in the interpreter as they do there, at the same node; so do programs in which any operand may write to
+what another reads, or keep a reference to it. The interpreter stops at a use of storage that has ended.
 
 ### What a back end should know
 

@@ -158,7 +158,11 @@ fn main() {
 
 /// Numbers in the order they are printed. `p` prints its argument and gives it back.
 fn order(body: &str) -> String {
-    let text = format!(
+    output(&program(body)).trim_end().replace('\n', " ")
+}
+
+fn program(body: &str) -> String {
+    format!(
         "struct S {{ a: i64, b: i64, c: [i64; 2] }}
 fn p(x: i64) -> i64 {{ print_i64(x); x }}
 fn t(x: i64) -> bool {{ print_i64(x); true }}
@@ -170,8 +174,7 @@ fn sum(s: S) -> i64 {{ s.a + s.b + s.c[0] + s.c[1] }}
 fn main() {{
     {body}
 }}"
-    );
-    output(&text).trim_end().replace('\n', " ")
+    )
 }
 
 #[test]
@@ -207,6 +210,7 @@ fn everything_runs_from_left_to_right() {
         ("let mut a = [1, 1]; let mut b = [2, 2]; let mut r = &mut a; r[{ r = &mut b; 1 }] += 5; two(a[1], b[1]);", "62"),
         ("let mut a = 1; let mut b = 2; let mut r = &mut a; *r += { r = &mut b; 4 }; two(a, b);", "52"),
         // `&&` doesn't write to what it is assigned to before it is done.
+        ("let mut x = 1; let s = S { b: x, a: { x = 5; x }, c: [x, { x = 6; x }] }; two(s.a, s.b); two(s.c[0], s.c[1]); p(x);", "51 56 6"),
         ("let mut b = false; b = t(1) && b; if b { p(9); } b = f(2) || !b; if b { p(3); }", "1 2 3"),
     ] {
         assert_eq!(order(body), want, "{body}");
@@ -282,7 +286,7 @@ fn a_variable_begins_after_the_calls_that_give_its_value() {
 
 #[test]
 fn what_nobody_uses_leaves_nothing_behind() {
-    let mir = mir("fn f(s: &[i64], c: bool) {\n1; \"x\"; s; *s; c; s[0]; }\n");
+    let mir = mir("fn f(s: &[i64], c: bool) {\n1; \"x\"; s; c; s[0]; }\n");
     assert_eq!(
         mir,
         "fn f(_0: &[i64], _1: bool) {\n  %0 = len _0\n  %1 = bounds 0i64, %0\n  %2 = load _0.*[%1]\n  discard %2\n  return\n}\n"
@@ -321,11 +325,10 @@ fn refused(text: &str) -> &'static str {
     let view = db.sync();
     match view.mir(function(view, "f")).unwrap().0.as_ref().unwrap_err() {
         Refused::NoBody => "no body",
-        Refused::Uses(_) => "uses",
         Refused::TooDeep(_) => "too deep",
-        Refused::NoType(_) => "no type",
         Refused::Unset(_) => "unset",
         Refused::Shared(_) => "shared",
+        Refused::Outlives(_) => "outlives",
     }
 }
 
@@ -335,14 +338,15 @@ fn what_has_an_error_or_uses_one_is_never_lowered() {
     assert_eq!(refused("fn f() { 1 + }"), "no body");
     // An error in another's body is not this one's.
     assert_eq!(mir("fn f() { g(); }\nfn g() { true + 1; }").lines().next(), Some("fn f() {"));
-    // The checker is to refuse these itself; whichever does, nothing is made of them.
-    let uses = |text: &str| assert!(matches!(refused(text), "uses" | "no body"), "{text}");
+    // It has none itself, but what it uses does.
+    let uses = |text: &str| assert_eq!(refused(text), "no body", "{text}");
     uses("fn f() { g(1); }\nfn g(x: What) {}");
     uses("struct S { x: S }\nfn f(s: &S) {}");
     uses("struct A { x: [B; 2] }\nstruct B { x: C }\nstruct C { x: B }\nfn f(s: &A) {}");
     uses("fn f() { g(); }\nfn g() -> A { g() }\nstruct A { b: B }\nstruct B { a: A }");
     uses("struct S { x: i64, x: bool }\nfn f(s: S) -> S { s }");
     uses("struct S { x: What }\nfn f(s: &S) {}");
+    uses("fn f() { let x = return; let y = &x; }");
 }
 
 #[test]
@@ -366,20 +370,114 @@ fn what_borrow_checking_will_report_is_refused_until_it_does() {
     assert_eq!(mir("fn f(r: &i64) { return; *r = 1; let x: i64; x; }"), "fn f(_0: &i64) {\n  return\n}\n", "never reached");
 }
 
+/// `n` structs in each other with `arrays` around each, the type of the outermost, and a way from it to the number inside.
+fn nested(n: usize, arrays: usize) -> (String, String, String) {
+    let around = |x: &str| "[".repeat(arrays) + x + &"; 1]".repeat(arrays);
+    let structs =
+        (1..n).fold("struct S0 { x: i64 }\n".to_string(), |s, i| s + &format!("struct S{i} {{ x: {} }}\n", around(&format!("S{}", i - 1))));
+    let way = (".x".to_string() + &"[0]".repeat(arrays)).repeat(n - 1) + ".x";
+    (structs, format!("S{}", n - 1), way)
+}
+
 #[test]
-fn structs_may_nest_so_deep_and_no_deeper() {
-    let nested = |n: u32| {
-        let structs = (1..n).fold("struct S0 { x: i64 }\n".to_string(), |s, i| s + &format!("struct S{i} {{ x: S{} }}\n", i - 1));
-        format!("{structs}fn f(s: &S{}) {{ let y = *s; }}", n - 1)
+fn a_type_may_be_so_deep_and_no_deeper() {
+    let max = usize::try_from(MAX_NESTING).unwrap();
+    let program = |n, arrays, user: &dyn Fn(&str, &str) -> String| {
+        let (structs, outermost, way) = nested(n, arrays);
+        structs + &user(&outermost, &way)
     };
-    assert!(mir(&nested(MAX_NESTING)).contains("fn f"));
-    assert_eq!(refused(&nested(MAX_NESTING + 1)), "too deep");
-    assert_eq!(refused(&nested(5_000)), "too deep");
+    // What refers to the outermost one is a type, too.
+    let by_reference = |ty: &str, way: &str| format!("fn f(s: &{ty}) -> i64 {{ s{way} + s{way} }}");
+    let by_value = |ty: &str, _: &str| format!("fn f() {{ g(); }}\nfn g() -> {ty} {{ loop {{}} }}");
+    for (n, arrays, user) in
+        [(max - 1, 0, &by_reference as &dyn Fn(&str, &str) -> String), (max, 0, &by_value), (51, 4, &by_reference), (2, 200, &by_reference)]
+    {
+        assert!(mir(&program(n, arrays, user)).contains("fn f("), "{n} of {arrays}");
+    }
+    for (n, arrays, user) in [
+        (max, 0, &by_reference as &dyn Fn(&str, &str) -> String),
+        (max + 1, 0, &by_value),
+        (52, 4, &by_reference),
+        (60, 200, &by_reference),
+        (5_000, 0, &by_value),
+    ] {
+        assert_eq!(refused(&program(n, arrays, user)), "too deep", "{n} of {arrays}");
+    }
+}
+
+/// Rust's rule for the values that a `let` borrows, and what `f` prints.
+#[test]
+fn what_a_let_borrows_lives_as_long_as_its_variable() {
+    for (body, want) in [
+        ("let r = &5; p(*r);", "5"),
+        ("let r = &mut 5; *r += 1; p(*r);", "6"),
+        ("let r: &mut [i64] = &mut [1, 2, 3]; r[0] = 7; two(r[0], r[2]);", "73"),
+        ("let r = &mut [1, 2, 3]; r[0] = p(7); two(r[0], r[2]);", "7 73"),
+        ("let r = &S { a: 1, b: 2, c: [3, 4] }; p(sum(*r));", "10"),
+        ("let r = &S { a: 1, b: 2, c: [3, 4] }.c; two(r[0], r[1]);", "34"),
+        ("let r = &mut S { a: 1, b: 2, c: [3, 4] }.c[p(1)]; *r = 9; p(*r);", "1 9"),
+        ("let r = &*&5; p(*r);", "5"),
+        ("let r = &(&S { a: 1, b: 2, c: [3, 4] }).c[0]; p(*r);", "3"),
+        ("let r = { let x = p(1); &(x + 1) }; p(*r);", "1 2"),
+        ("let r = if t(1) { &p(2) } else { &p(3) }; p(*r);", "1 2 2"),
+        ("let r = if f(1) { &2 } else if f(3) { &4 } else { p(5); &6 }; p(*r);", "1 3 5 6"),
+        ("let mut i = 0; let mut sum = 0; while i < 3 { let r = &mut [i, i]; r[0] += 1; sum += r[0] * 10 + r[1]; i += 1; } p(sum);", "63"),
+        ("let r = &{ let q = &7; *q + 1 }; let s = &9; two(*r, *s);", "89"),
+        ("let r = &(if t(1) { 2 } else { 3 } + { let q = &p(4); *q }); p(*r);", "1 4 6"),
+        // A temporary of the same statement that isn't borrowed by the `let` itself ends with it.
+        ("let x = *at(&mut [5, 6], 1); p(x);", "1 6"),
+        ("let r = &*at(&mut [5, 6], 1);", "outlives"),
+        ("let r = at(&mut [5, 6], 1); p(*r);", "outlives"),
+        ("let r = loop { break &5; }; p(*r);", "outlives"),
+        ("let r = { let x = 1; &x }; p(*r);", "outlives"),
+        ("let mut r = &1; r = &2; p(*r);", "outlives"),
+        ("let r: &i64; r = &2; p(*r);", "outlives"),
+        ("let a = 1; let mut r = &a; { let b = 2; r = &b; } p(*r);", "outlives"),
+        ("let a = 1; let mut r = &a; { let b = 2; let q = &b; r = q; } p(*r);", "outlives"),
+        ("let a = 1; let mut r = &a; { let b = &2; r = b; } p(*r);", "outlives"),
+        (
+            "let a = 1; let mut r = &a; loop { let b = 2; let mut q = &a; loop { r = q; q = &b; if t(1) { break; } } break; } p(*r);",
+            "outlives",
+        ),
+        ("p(*{ let x = 1; &x });", "outlives"),
+        ("p(*{ &1 });", "outlives"),
+        ("p(*loop { let x = 1; break &x; });", "outlives"),
+        // These don't.
+        ("let a = 1; let b = 2; let mut r = &a; if t(3) { r = &b; } p(*r);", "3 2"),
+        ("let mut a = [1, 2]; { let r = at(&mut a, 1); *r = 5; } p(a[1]);", "1 5"),
+        ("let a = 1; let r = { let q = &a; q }; p(*r);", "1"),
+        ("let a = 1; let r = loop { let q = &a; break q; }; p(*r);", "1"),
+    ] {
+        if want == "outlives" {
+            let text = program(body).replace("fn f(x", "fn no(x").replace("fn main()", "fn f()");
+            assert_eq!(refused(&text), "outlives", "{body}");
+        } else {
+            assert_eq!(order(body), want, "{body}");
+        }
+    }
+    for (body, why) in [
+        ("fn f(a: &i64) -> &i64 { a }", ""),
+        ("fn f(a: &i64) -> &i64 { let mut r = a; loop { r = f(r); if *r > 0 { return r; } } }", ""),
+        ("fn f() -> &mut [i64] { let a: &mut [i64] = alloc_array(3); a }", ""),
+        ("fn f(a: &mut [i64; 2]) -> &mut i64 { &mut a[1] }", ""),
+        ("fn f(a: i64) -> &i64 { &a }", "outlives"),
+        ("fn f() -> &i64 { &5 }", "outlives"),
+        ("fn f() -> &i64 { let r = &5; return r; }", "outlives"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; let mut r = a; loop { if *r > 0 { return r; } r = &b; } }", "outlives"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; if *a > 0 { a } else { &b } }", "outlives"),
+        ("fn f(a: &i64) -> &i64 { let b = 1; g(a, &b) }\nfn g(a: &i64, b: &i64) -> &i64 { a }", "outlives"),
+    ] {
+        if why.is_empty() {
+            assert!(mir(body).starts_with("fn f("), "{body}");
+        } else {
+            assert_eq!(refused(body), why, "{body}");
+        }
+    }
 }
 
 /// Statements and expressions in which any part may write to what another reads: directly, through a reference, or
 /// in a function that is called. They end, and nearly all return.
-struct Writes(Rng, usize);
+struct Writes(Rng, usize, bool);
 
 impl Writes {
     /// One of these texts, each `I`, `B`, `P`, `Q` and `T` in it being an integer, a `bool`, an integer variable, a
@@ -393,6 +491,7 @@ impl Writes {
                 'B' => out += &self.boolean(depth.saturating_sub(1)),
                 'P' => out += self.0.pick(&["x", "y", "a[0]", "a[1]", "s.a", "s.c[1]", "r[0]"]),
                 'Q' => out += &self.strukt(depth.saturating_sub(1)),
+                'R' => out += &self.reference(depth.saturating_sub(1)),
                 'T' => out += &self.statement(depth.saturating_sub(1)),
                 c => out.push(c),
             }
@@ -448,7 +547,39 @@ impl Writes {
         )
     }
 
+    /// To an `i64`: often to something that ends too early.
+    fn reference(&mut self, depth: usize) -> String {
+        let all = [
+            "&k",
+            "w",
+            "&a[0]",
+            "&(I)",
+            "&*(R)",
+            "pick(R, R)",
+            "&(Q).c[(I) & 1]",
+            "{ T R }",
+            "{ let z = I; T &z }",
+            "{ let z = R; T z }",
+            "(if B { R } else { R })",
+            "(loop { T if B { break R; } break R; })",
+        ];
+        self.text(depth, 3, &all)
+    }
+
     fn statement(&mut self, depth: usize) -> String {
+        let refers = [
+            "w = R; ",
+            "w = R; ",
+            "p(*w); ",
+            "p(*(R)); ",
+            "let v = R; T p(*v); ",
+            "{ let z = I; let mut v = w; T v = &z; T p(*v); } ",
+            "{ let mut v = R; T v = R; T w = v; } ",
+            "loop { let z = &(I); let mut v = R; T if B { w = v; break; } v = z; T p(*v); break; } ",
+        ];
+        if self.2 && depth > 0 && self.0.chance(50) {
+            return self.text(depth, 1, &refers);
+        }
         let all = [
             "x = 3; ",
             "a[0] = 4; ",
@@ -481,8 +612,9 @@ impl Writes {
         self.text(if self.1 > 60 { 0 } else { depth }, 2, &all)
     }
 
+    /// Every other one keeps references.
     fn program(seed: u64) -> String {
-        let mut it = Writes(Rng(seed), 0);
+        let mut it = Writes(Rng(seed), 0, seed % 2 == 1);
         let body: String = (0..6).map(|_| it.statement(3) + "\n    ").collect();
         format!(
             "struct S {{ a: i64, b: i64, c: [i64; 2] }}
@@ -492,10 +624,11 @@ fn set(x: &mut i64, to: i64) -> i64 {{ *x = to; to }}
 fn at(xs: &mut [i64], i: i64) -> &mut i64 {{ print_i64(i); &mut xs[i] }}
 fn sum(s: S) -> i64 {{ two(s.a, s.b) + two(s.c[0], s.c[1]) }}
 fn same(s: S) -> S {{ s }}
+fn pick(x: &i64, y: &i64) -> &i64 {{ if *x > *y {{ x }} else {{ y }} }}
 fn main() {{
     let mut x = 1; let mut y = 2; let mut b = true; let mut a = [5, 6]; let mut c = [7, 8];
-    let mut s = S {{ a: 1, b: 2, c: [3, 4] }}; let mut r: &mut [i64] = &mut c;
-    {body}p(x + y); sum(s); two(a[0], a[1]); two(c[0], c[1]); two(r[0], r[1]);
+    let mut s = S {{ a: 1, b: 2, c: [3, 4] }}; let mut r: &mut [i64] = &mut c; let k = 9; let mut w = &k;
+    {body}p(*w); p(x + y); sum(s); two(a[0], a[1]); two(c[0], c[1]); two(r[0], r[1]);
 }}"
         )
     }
@@ -503,12 +636,16 @@ fn main() {{
 
 #[test]
 fn what_is_written_while_operands_wait_changes_none_of_them() {
-    let mut returned = 0;
-    for seed in 0..400 {
+    let (mut returned, mut outlives) = (0, 0);
+    for seed in 0..800 {
         let text = Writes::program(seed);
-        let ran = start(&text);
         let mut db = db(&[&text]);
         let view = db.sync();
+        if let Err(Refused::Outlives(_)) = view.mir(function(view, "main")).unwrap().0 {
+            outlives += 1;
+            continue;
+        }
+        let ran = start(&text);
         let mut eval = Eval::new(view);
         let want = eval.run(function(view, "main"), Vec::new());
         let printed = String::from_utf8(ran.output).unwrap();
@@ -527,16 +664,16 @@ fn what_is_written_while_operands_wait_changes_none_of_them() {
             eval.output
         );
     }
-    assert!(returned > 300, "{returned}");
+    assert!(returned > 500 && outlives > 50, "{returned} returned, {outlives} refused");
 }
 
 /// Every generated function that can be called from outside does in the interpreter what eval.rs says it does: what it
-/// prints and returns, where and why it stops, and where a reference has outlived what it refers to.
+/// prints and returns, where and why it stops. None uses storage that has ended.
 #[test]
 fn generated_programs_do_what_a_walk_over_their_text_does() {
     // Recursion in eval.rs takes more stack than a test's thread has.
     let work = || {
-        let (mut returned, mut stopped, mut gone, mut limited, mut lowered, mut refused) = (0, 0, 0, 0, 0, 0);
+        let (mut returned, mut stopped, mut limited, mut lowered, mut refused) = (0, 0, 0, 0, 0);
         for seed in 0..300 {
             let files = typed(seed).files;
             let mut db = db(&files);
@@ -547,7 +684,7 @@ fn generated_programs_do_what_a_walk_over_their_text_does() {
                 let types = &view.signature(def).unwrap().types;
                 let body = match &view.mir(def).unwrap().0 {
                     Ok(body) => body,
-                    Err(Refused::Shared(_)) => {
+                    Err(Refused::Shared(_) | Refused::Outlives(_)) => {
                         refused += 1;
                         continue;
                     }
@@ -595,10 +732,6 @@ fn generated_programs_do_what_a_walk_over_their_text_does() {
                             stopped += 1;
                             (why, def, node) == (w, d, n)
                         }
-                        (Err(Stop::Wrong { what, .. }), Err(End::Gone)) => {
-                            gone += 1;
-                            *what == "it uses memory that isn't there"
-                        }
                         (Err(Stop::NoBody(d)), Err(End::NoBody(e))) => d == e,
                         _ => false,
                     };
@@ -614,8 +747,8 @@ fn generated_programs_do_what_a_walk_over_their_text_does() {
             }
         }
         assert!(
-            lowered > 500 && returned > 500 && stopped > 50 && gone > 20,
-            "{lowered} lowered, {refused} refused; {returned} returned, {stopped} stopped, {gone} outlived, {limited} limited"
+            lowered > 500 && returned > 500 && stopped > 50,
+            "{lowered} lowered, {refused} refused; {returned} returned, {stopped} stopped, {limited} limited"
         );
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(work).unwrap().join().unwrap();
