@@ -1,0 +1,40 @@
+struct Point {
+    x: i64,
+    tags: [bool; 2],
+}
+
+fn read(p: &Point) -> i64 {
+    p.x
+}
+
+fn change(p: &mut Point, by: &i64) {
+    p.x += *by;
+    p.tags[0] = !p.tags[1];
+    *p = Point { tags: p.tags, x: read(p) };
+}
+
+fn sum(xs: &[i64], n: u64) -> i64 {
+    let mut total = 0;
+    let mut i = 0u64;
+    while i < n {
+        total += xs[i];
+        i += 1;
+    }
+    total
+}
+
+fn first(xs: &mut [i64]) -> &mut i64 {
+    &mut xs[0]
+}
+
+fn main() {
+    let mut p = Point { x: 1, tags: [true; 2] };
+    change(&mut p, &2);
+    let r = &mut p;
+    change(r, &r.x);
+    print_i64(read(r) + read(&Point { x: 3, tags: [false, true] }));
+    let mut xs = [1, 2, 3];
+    let s = &mut xs;
+    *first(s) = 5;
+    print_i64(sum(s, 3) + sum(&xs, 3) + sum(&[4; 2], 2));
+}
