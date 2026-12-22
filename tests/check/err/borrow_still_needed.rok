@@ -1,0 +1,111 @@
+struct P {
+    x: i64,
+    y: i64,
+}
+
+fn both(x: &mut i64, y: &i64) {
+    *x = *y;
+}
+
+fn two(x: &mut i64, y: &mut i64) {
+    *x = *y;
+}
+
+fn pick(x: &mut P) -> &mut i64 {
+    &mut x.y
+}
+
+fn one_call(p: &mut P) {
+    let mut a = 1;
+    both(&mut a, &a);
+//               ^^ R0306 `a` is borrowed while a `&mut` reference to it is still needed: one call can't be given both: copy what it reads into a variable before the call, and lend that
+//       ------ the reference is made here
+//  ---------------- it is still needed here
+    both(&mut p.x, &p.y);
+    two(&mut p.x, pick(p));
+//                     ^ R0306 `p` is borrowed as `&mut` while a `&mut` reference to it is still needed: one call can't be given both: pass it one reference to the whole
+//      -------- the reference is made here
+//  ---------------------- it is still needed here
+}
+
+fn changed() {
+    let mut a = 1;
+    let r = &a;
+//          -- the reference is made here
+    a = 2;
+//  ^ R0306 `a` is changed while a reference to it is still needed: change it after the last use of the reference
+    print_i64(*r);
+//            -- it is still needed here
+    let m = &mut a;
+//          ------ the reference is made here
+    print_i64(a);
+//            ^ R0306 `a` is read while a `&mut` reference to it is still needed: read it into a variable before the reference is made
+    *m = 3;
+//  -- it is still needed here
+}
+
+fn elements(i: i64, j: i64) {
+    let mut xs = [1, 2, 3];
+    two(&mut xs[i], &mut xs[j]);
+//                  ^^^^^^^^^^ R0306 `xs[j]` is borrowed while a `&mut` reference to it is still needed: two indexes may be equal, so one call can't be given both: pass it the array and the indexes
+//      ---------- the reference is made here
+//  --------------------------- it is still needed here
+}
+
+// What a call returns may come from any reference that it was given.
+fn returned(p: &mut P) {
+    let y = pick(p);
+//               - the reference is made here
+    p.x += 1;
+//  ^^^ R0306 `p.x` is changed while a `&mut` reference to it is still needed: change it through the reference, or after its last use
+    *y = 1;
+//  -- it is still needed here
+}
+
+fn next_time() {
+    let mut a = 1;
+    let mut b = 2;
+    let mut r = &mut b;
+    loop {
+        *r += 1;
+//      -- it is still needed here, the next time round the loop
+        r = &mut a;
+//          ------ the reference is made here
+        a = 3;
+//      ^ R0306 `a` is changed while a `&mut` reference to it is still needed: change it through the reference, or after its last use
+    }
+}
+
+fn add(p: &mut P, y: i64) -> i64 {
+    p.x += y;
+    p.x
+}
+
+fn nested_calls(p: &mut P) {
+    p.y = add(p, add(p, 1) * 2);
+//                   ^ R0306 `p` is borrowed as `&mut` while a `&mut` reference to it is still needed: work `add(p, 1) * 2` out before the call, into a variable
+//            - the reference is made here
+//        --------------------- it is still needed here
+}
+
+// No loop: the place is found first, and used last.
+fn once_the_value_is_there(p: &mut P, xs: &mut [i64]) {
+    let x = &mut p.x;
+//          -------- the reference is made here
+    *x = *x * p.x;
+//            ^^^ R0306 `p.x` is read while a `&mut` reference to it is still needed: read it into a variable before the reference is made
+//  -- it is still needed here, once the new value is worked out
+    let r = &mut xs[0];
+//          ---------- the reference is made here
+    while xs.len() > p.y {
+//        ^^ R0306 `xs` is borrowed while a `&mut` reference to it is still needed: make this borrow after the last use of the other, or keep the element's index and not a reference to it
+        *r += 1;
+//      -- it is still needed here
+    }
+}
+
+fn given_another(a: &mut [i64], b: &mut [i64]) {
+    let mut r = a;
+    r[{ r = b; 0 }] = 1;
+//  ^^^^^^^^^^^^^^^ R0306 `r` is given another reference while this is using the one it had: do that before
+}

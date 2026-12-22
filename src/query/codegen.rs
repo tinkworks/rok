@@ -1,24 +1,96 @@
-//! A function's machine code as a query's result (docs/codegen.md): compared as a value, named by its bytes and kept in a
-//! store as them, with definitions by the names of their keys. The query itself takes [`super::queries::Codegen`]'s place
-//! when there is one for MIR (#5). It will read the MIR and nothing else, since that has the signatures of what is called;
-//! the target is a part of its key (docs/query.md).
+//! The query for a function's machine code, and that code as a query's result (docs/codegen.md): compared as a value, named
+//! by its bytes and kept in a store as them, with definitions by the names of their keys.
 
-use super::db::{Db, DefId, KeyName};
-use super::engine::Value;
+use std::borrow::Cow;
+
+use super::db::{Db, DefId, QueryKind};
+use super::engine::{Cx, Cycle, Query, Value};
 use super::hash::{ContentHash, StableHasher};
-use super::store::{Bytes, Persist, put_key};
-use crate::codegen::quick::Object;
+use super::mir::Mir;
+use super::store::{Codec, Persist, put_def, take_def};
+use crate::artifact::{ArtifactError, Artifacts, Origin, SymbolId};
+use crate::codegen::quick::{Error, Object, Quick};
+use crate::target::Target;
 
-fn put_def(db: &Db, def: DefId, out: &mut Vec<u8>) {
-    put_key(out, KeyName::Def(db.def_key(def)));
+/// The one target there is code for. When there is a second, the target has to become a part of the query's key
+/// (docs/query.md): until then it is a part of the compiler, whose build is in every stored result's name.
+pub const CODE_TARGET: Target = Target::AARCH64_MACOS;
+
+/// Makes a function's code. Reads its MIR and nothing else, since that has the signatures of what it calls.
+pub(super) struct Codegen;
+
+impl Query for Codegen {
+    type Key = DefId;
+    const KIND: QueryKind = QueryKind::Codegen;
+    const STORED: Option<Codec<Generated>> = Some(Codec::new());
+
+    fn execute(cx: &mut Cx<'_>, def: DefId) -> Result<Generated, Cycle> {
+        let Some(body) = cx.get::<Mir>(def)?.body() else { return Ok(Generated(Err(NoCode::NoMir))) };
+        let db = cx.db();
+        let made = cx.back_end().and_then(|BackEnd { quick, work }| Object::new(quick, work, &mut |s, d| symbol(db, s, d), def, body));
+        Ok(Generated(made.map_err(NoCode::BackEnd)))
+    }
 }
 
-/// Reads what [`put_def`] wrote, for a definition this database knows.
-fn take_def(db: &Db, from: &mut &[u8]) -> Option<DefId> {
-    let mut rest = Bytes(from);
-    let key = rest.key().filter(|k| matches!(k, KeyName::Def(_)))?;
-    *from = rest.0;
-    db.find_key(key).map(DefId)
+/// Why a definition has no code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoCode {
+    /// It has no MIR, and [`View::mir`](super::View::mir) says why.
+    NoMir,
+    BackEnd(Error),
+}
+
+/// A function's code, or why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Generated(pub Result<Object, NoCode>);
+
+/// One thread's back end, with a store to work in.
+pub(super) struct BackEnd {
+    quick: Quick,
+    work: Artifacts,
+}
+
+impl BackEnd {
+    pub(super) fn new() -> Result<Self, Error> {
+        let mut work = Artifacts::new(CODE_TARGET);
+        Ok(BackEnd { quick: Quick::new(&mut work)?, work })
+    }
+}
+
+/// The symbol of the function with this name: the name itself, so that a debugger shows it. A name that starts with `_`
+/// may be a function's of the system, such as `_write`, so it gets a `rok.` in front, which no name in rok can have.
+pub fn symbol_name(name: &str) -> Cow<'_, str> {
+    if name.starts_with('_') { format!("rok.{name}").into() } else { name.into() }
+}
+
+pub(super) fn symbol(db: &Db, store: &mut Artifacts, def: DefId) -> Result<SymbolId, ArtifactError> {
+    store.intern(&symbol_name(db.def_name(def)), Origin::Rok)
+}
+
+impl Value for Generated {
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+
+    fn fingerprint(&self, db: &Db) -> ContentHash {
+        match &self.0 {
+            Ok(object) => object.fingerprint(db),
+            Err(why) => StableHasher::new("no code").write_str(&format!("{why:?}")).finish(),
+        }
+    }
+}
+
+/// Only code is worth keeping: the reason why there is none is no entry, and is found again.
+impl Persist for Generated {
+    fn write(&self, db: &Db, out: &mut Vec<u8>) {
+        if let Ok(object) = &self.0 {
+            object.write(db, out);
+        }
+    }
+
+    fn read(db: &Db, bytes: &[u8]) -> Option<Self> {
+        Some(Generated(Ok(Object::read(db, bytes)?)))
+    }
 }
 
 impl Value for Object {
@@ -46,11 +118,9 @@ impl Persist for Object {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifact::{ArtifactError, Artifacts, Origin, SymbolId};
     use crate::codegen::arm64::runtime::Rt;
-    use crate::codegen::quick::{Quick, Refers};
+    use crate::codegen::quick::Refers;
     use crate::mir::parse;
-    use crate::target::Target;
 
     const TEXT: &str = "fn main() {
   print \"one\"

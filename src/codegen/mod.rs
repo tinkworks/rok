@@ -4,5 +4,6 @@
 //! `spirv` (#47) is the writer for GPU kernels: docs/spirv.md.
 
 pub mod arm64;
+pub mod cranelift;
 pub mod quick;
 pub mod spirv;

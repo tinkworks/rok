@@ -1,5 +1,6 @@
 //! The names of definitions, over every file: which definitions have one, and since when. One row a name, so
-//! that a query depends on the names it looked for and on no others, found or not.
+//! that a query depends on the names it looked for and on no others, found or not. A row says how many there are and
+//! not where, so it stays as it is when one moves to another file.
 //!
 //! A name gets its row, for ever, when something is first defined with it or, while queries run, when one
 //! first looks for it. The number of a row follows from which thread was first, so nobody outside this
@@ -17,17 +18,21 @@ const PARTS: usize = 32;
 
 type Ids = HashMap<Arc<str>, u32, BuildHasherDefault<NameHasher>>;
 
+/// In each array, functions come first and then types ([`Namespace`]).
 struct Row {
     name: Arc<str>,
-    /// The definitions there are of this name, in any file and namespace. Nearly always one.
-    first: Option<(DefId, Namespace)>,
-    more: Vec<(DefId, Namespace)>,
+    /// How many definitions of this name there are now: those whose `nth` is less.
+    there: [u32; 2],
+    /// The definition whose `nth` is 0, once there has been one.
+    first: [Option<DefId>; 2],
+    /// Those after it, by `nth`. Only a program with an error has any.
+    more: Option<Box<[Vec<DefId>; 2]>>,
     changed_at: Revision,
 }
 
 impl Row {
     fn new(name: Arc<str>) -> Row {
-        Row { name, first: None, more: Vec::new(), changed_at: Revision(0) }
+        Row { name, there: [0; 2], first: [None; 2], more: None, changed_at: Revision(0) }
     }
 }
 
@@ -67,8 +72,23 @@ impl Names {
         self.rows.get(id).map_or_else(|| self.asked_for.get(id - self.rows.len()), |r| &r.name)
     }
 
-    pub(super) fn defs(&self, id: u32) -> impl Iterator<Item = (DefId, Namespace)> {
-        self.rows.get(id as usize).into_iter().flat_map(|r| r.first.into_iter().chain(r.more.iter().copied()))
+    /// The row of a name that something was once defined with or looked for by, as of the last sync.
+    pub(super) fn find(&self, name: &str) -> Option<u32> {
+        self.ids.get(name).copied()
+    }
+
+    /// How many definitions of a name there are.
+    pub(super) fn there(&self, id: u32, ns: Namespace) -> u32 {
+        self.rows.get(id as usize).map_or(0, |r| r.there[ns as usize])
+    }
+
+    /// The definition of a name with this `nth`, whether it is there now or was once.
+    pub(super) fn def(&self, id: u32, ns: Namespace, nth: u32) -> Option<DefId> {
+        let row = self.rows.get(id as usize)?;
+        match nth.checked_sub(1) {
+            None => row.first[ns as usize],
+            Some(i) => row.more.as_ref()?[ns as usize].get(i as usize).copied(),
+        }
     }
 
     /// When a definition of this name last came or went.
@@ -104,28 +124,23 @@ impl Names {
         id
     }
 
-    pub(super) fn define(&mut self, id: u32, def: DefId, ns: Namespace, now: Revision) {
+    /// Keeps a new definition, the next `nth` of its name, and gives the name back for its row.
+    pub(super) fn made(&mut self, id: u32, ns: Namespace, def: DefId) -> Arc<str> {
         let row = &mut self.rows[id as usize];
-        // An item without a name can't be meant by one.
-        if row.name.is_empty() {
-            return;
+        match &mut row.first[ns as usize] {
+            first @ None => *first = Some(def),
+            Some(_) => row.more.get_or_insert_default()[ns as usize].push(def),
         }
-        if row.first.is_none() {
-            row.first = Some((def, ns));
-        } else {
-            row.more.push((def, ns));
-        }
-        row.changed_at = now;
+        row.name.clone()
     }
 
-    pub(super) fn remove(&mut self, id: u32, def: DefId, now: Revision) {
+    /// Says how many definitions of a name there are now.
+    pub(super) fn set_there(&mut self, id: u32, ns: Namespace, n: u32, now: Revision) {
         let row = &mut self.rows[id as usize];
-        if row.first.is_some_and(|d| d.0 == def) {
-            row.first = row.more.pop();
-        } else {
-            row.more.retain(|d| d.0 != def);
+        if row.there[ns as usize] != n {
+            row.there[ns as usize] = n;
+            row.changed_at = now;
         }
-        row.changed_at = now;
     }
 }
 
@@ -168,18 +183,29 @@ mod tests {
         let a = names.add("a");
         let asked: Vec<u32> = (0..100).map(|i| names.id(&format!("x{i}"))).collect();
         assert_eq!((names.id("a"), names.id("x7"), names.name(asked[99])), (a, asked[7], "x99"));
-        assert_eq!((names.defs(asked[7]).count(), names.changed_at(asked[7])), (0, Revision(0)));
+        let value = Namespace::Value;
+        assert_eq!((names.there(asked[7], value), names.def(asked[7], value, 0), names.find("x7")), (0, None, None));
         names.settle();
+        assert_eq!((names.find("x7"), names.changed_at(asked[7])), (Some(asked[7]), Revision(0)));
         assert_eq!((names.id("x7"), names.name(asked[99])), (asked[7], "x99"));
         assert_eq!(names.add("x7"), asked[7]);
-        let [one, two, three] = [1, 2, 3].map(DefId);
-        for d in [one, two, three] {
-            names.define(asked[7], d, Namespace::Value, Revision(2));
+    }
+
+    #[test]
+    fn a_row_keeps_its_definitions_by_nth_and_changes_only_with_how_many_there_are() {
+        let mut names = Names::default();
+        let (value, ty) = (Namespace::Value, Namespace::Type);
+        let a = names.add("a");
+        for (ns, d) in [(value, 1), (ty, 2), (value, 3), (value, 4), (ty, 5)] {
+            assert_eq!(&*names.made(a, ns, DefId(d)), "a");
         }
-        names.remove(asked[7], one, Revision(3));
-        assert_eq!((names.defs(asked[7]).map(|d| d.0).collect::<Vec<_>>(), names.changed_at(asked[7])), (vec![three, two], Revision(3)));
-        names.remove(asked[7], two, Revision(4));
-        assert_eq!(names.defs(asked[7]).map(|d| d.0).collect::<Vec<_>>(), [three]);
+        let all = |ns| (0..4).map_while(|nth| names.def(a, ns, nth)).map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!((all(value), all(ty), names.there(a, value)), (vec![1, 3, 4], vec![2, 5], 0));
+        names.set_there(a, value, 3, Revision(2));
+        names.set_there(a, value, 3, Revision(3));
+        assert_eq!((names.there(a, value), names.there(a, ty), names.changed_at(a)), (3, 0, Revision(2)));
+        names.set_there(a, value, 1, Revision(4));
+        assert_eq!((names.def(a, value, 2), names.changed_at(a)), (Some(DefId(4)), Revision(4)), "it was there once");
     }
 
     #[test]
