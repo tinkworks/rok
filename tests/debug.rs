@@ -713,6 +713,29 @@ impl Connect for Fakes {
     }
 }
 
+/// The server's output. The thread that reads has a copy, and waits for the editor: without `CloseAtEnd` a panic of the
+/// server would leave the pipe open, and the editor waiting for ever.
+#[derive(Clone)]
+struct Closing(Arc<Mutex<Option<PipeWriter>>>);
+
+impl std::io::Write for Closing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CloseAtEnd(Closing);
+
+impl Drop for CloseAtEnd {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().take();
+    }
+}
+
 /// An editor on the other end. It checks every message, its own too, against the schema.
 struct Editor {
     to: PipeWriter,
@@ -733,7 +756,11 @@ impl Editor {
         let mut fakes = fakes.into();
         let (theirs, to) = std::io::pipe().unwrap();
         let (from, out) = std::io::pipe().unwrap();
-        let server = std::thread::spawn(move || run(BufReader::new(theirs), out, &mut fakes));
+        let out = Closing(Arc::new(Mutex::new(Some(out))));
+        let server = std::thread::spawn(move || {
+            let _closes = CloseAtEnd(out.clone());
+            run(BufReader::new(theirs), out, &mut fakes)
+        });
         Self { to, from: BufReader::new(from), schema: Schema::new(), sent: 0, received: 0, events: Vec::new(), server }
     }
 
