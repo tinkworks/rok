@@ -113,6 +113,8 @@ pub(super) struct Workspace {
     told: BTreeMap<String, ContentHash>,
     /// Some of those may be in no program any more.
     review: bool,
+    /// Files changed on disk, so an open document may belong to another program than it did.
+    moved: bool,
     /// How many rows for names that are gone a database may keep ([`Program::renew`]).
     pub(super) spare_rows: usize,
 }
@@ -359,6 +361,7 @@ impl Workspace {
             documents: BTreeMap::new(),
             told: BTreeMap::new(),
             review: false,
+            moved: false,
             spare_rows: 10_000,
         }
     }
@@ -396,7 +399,8 @@ impl Workspace {
                 let name = uri::below(folder, path)?;
                 // The same file under two URIs: the second is on its own.
                 let other = program.open.get(&name).is_some_and(|open| open != uri);
-                (belongs(folder, &name) && !other).then(|| (home.clone(), name))
+                // A name the database refuses, such as one with a `\`, is no file of a program.
+                (Db::takes(&name) && belongs(folder, &name) && !other).then(|| (home.clone(), name))
             })
         });
         in_folder.unwrap_or_else(|| {
@@ -421,7 +425,7 @@ impl Workspace {
 
     pub(super) fn open(&mut self, uri: String, version: Json, text: String) {
         let (mut home, mut name) = self.place(&uri);
-        // A name the database refuses, such as one with a `\`, is no file of a program.
+        // Refused as a name on its own too.
         if self.programs.entry(home.clone()).or_default().db.set_source(&name, String::new()).is_err() {
             (home, name) = (Home::Alone(uri.clone()), "untitled.rok".into());
         }
@@ -453,7 +457,11 @@ impl Workspace {
         let Some(open) = self.documents.remove(uri) else { return false };
         self.review = true;
         match &open.home {
-            Home::Alone(_) => _ = self.programs.remove(&open.home),
+            Home::Alone(_) => {
+                self.programs.remove(&open.home);
+                // A folder may have it by now, as when a file took a symlink's place. Nothing was told of it while this was open.
+                self.changed_on_disk(uri);
+            }
             Home::Folder(folder) => {
                 let Some(program) = self.programs.get_mut(&open.home) else { return true };
                 program.open.remove(&open.name);
@@ -474,6 +482,7 @@ impl Workspace {
     /// The client says that the file at `uri` was made, changed or deleted.
     pub(super) fn changed_on_disk(&mut self, uri: &str) {
         let Some(path) = uri::to_path(uri) else { return };
+        self.moved = true;
         for (home, program) in &mut self.programs {
             if let Home::Folder(folder) = home
                 && let Some(name) = uri::below(folder, &path)
@@ -483,15 +492,31 @@ impl Workspace {
         }
     }
 
+    /// Opens the documents again that belong to another program now: those behind a symlink that a file took the place of, or the
+    /// other way round. The link may be a folder above them.
+    fn place_again(&mut self) {
+        for uri in self.documents.keys().cloned().collect::<Vec<_>>() {
+            let home = self.place(&uri).0;
+            if let Some(open) = self.documents.get(&uri).filter(|open| open.home != home) {
+                let (version, text) = (open.version.clone(), open.buffer.text.clone());
+                self.close(&uri);
+                self.open(uri, version, text);
+            }
+        }
+    }
+
     /// Whether [`Workspace::work`] has something to do.
     pub(super) fn is_busy(&self) -> bool {
         let is_busy = |p: &Program| p.changed || !p.queue.is_empty() || !p.unsearched.is_empty() || p.is_worn(self.spare_rows);
-        self.review || self.programs.values().any(is_busy)
+        self.moved || self.review || self.programs.values().any(is_busy)
     }
 
     /// Does the next piece of what there is to do, so that messages can be handled between two: what a person waits for
     /// first. Returns false if a check was stopped, and lines for the client's log.
     pub(super) fn work(&mut self, go_on: &(dyn Fn() -> bool + Sync), out: &mut Vec<Json>) -> (bool, Vec<String>) {
+        if std::mem::take(&mut self.moved) {
+            self.place_again();
+        }
         if std::mem::take(&mut self.review) {
             // Files that no program has any more, as after a document on its own is closed.
             let gone: Vec<String> = self.told.keys().filter(|uri| !self.has(uri)).cloned().collect();
@@ -612,7 +637,6 @@ impl Workspace {
         let open = self.documents.get(uri).ok_or_else(not_open)?;
         let program = self.programs.get_mut(&home).ok_or_else(not_open)?;
         let file = program.db.sync().file(&open.name).ok_or_else(not_open)?;
-        let revision = program.db.revision();
         let mut document = Document {
             file,
             uri,
@@ -626,10 +650,8 @@ impl Workspace {
             client: self.client,
             cancel,
         };
-        let answer = (feature.run)(&mut document, params);
-        // It tried something and took it back. That is checked again, which finds what it did before.
-        program.changed |= program.db.revision() != revision;
-        answer
+        // It may try something, but takes it back, so what was found is still right.
+        (feature.run)(&mut document, params)
     }
 
     /// Gives the database the open documents' texts. Edits since the last time are one.
@@ -656,5 +678,64 @@ impl Workspace {
                 && (!program.unsearched.is_empty() || program.on_disk.contains(&name))
         };
         self.documents.contains_key(uri) || self.programs.iter().any(|(home, program)| is_file(home, program))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder's program of files that aren't open, each with an error, as if they were read from disk.
+    fn twenty_wrong_files() -> (Workspace, Home) {
+        let mut workspace = Workspace::new(Encoding::Utf8, Client { actions: true, ..Client::default() });
+        let mut program = Program { changed: true, ..Program::default() };
+        for i in 10..30 {
+            let name = format!("f{i}.rok");
+            program.db.set_source(&name, format!("fn g{i}(_: u64) {{ x{i}; }}\nfn f{i}() {{ let a = 0; g{i}(a); }}\n")).unwrap();
+            program.on_disk.insert(name);
+        }
+        let home = Home::Folder("/nowhere".into());
+        workspace.programs.insert(home.clone(), program);
+        (workspace, home)
+    }
+
+    /// Checks come faster than all files can be told of. Those that weren't have the next turn.
+    #[test]
+    fn every_file_has_its_turn_when_checks_start_over() {
+        let (mut workspace, home) = twenty_wrong_files();
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            workspace.programs.get_mut(&home).unwrap().changed = true;
+            // The check, and one look at some of the files.
+            workspace.work(&|| true, &mut out);
+            workspace.work(&|| true, &mut out);
+        }
+        assert_eq!((workspace.told.len(), out.len()), (20, 20));
+    }
+
+    /// A request that tries fixes, while files are still to be told of, changes nothing of what they are told.
+    #[test]
+    fn fixes_tried_between_two_files_change_no_diagnostic() {
+        let told = |ask: bool| {
+            let (mut workspace, _) = twenty_wrong_files();
+            let uri = "file:///nowhere/f29.rok";
+            let text = "fn g29(_: u64) { x29; }\nfn f29() { let a = 0; g29(a); }\n";
+            workspace.open(uri.into(), Json::Null, text.into());
+            let (mut out, mut preferred) = (Vec::new(), 0);
+            while workspace.is_busy() {
+                workspace.work(&|| true, &mut out);
+                if ask {
+                    let params =
+                        crate::cli::json::parse(r#"{"range":{"start":{"line":1,"character":26},"end":{"line":1,"character":26}}}"#);
+                    let feature = super::super::features::FEATURES.iter().find(|f| f.method == "textDocument/codeAction").unwrap();
+                    let answer = workspace.ask(feature, uri, &params.unwrap(), &Cancel::default()).unwrap();
+                    preferred += usize::from(answer.to_string().contains("isPreferred"));
+                }
+            }
+            (out.iter().map(Json::to_string).collect::<Vec<_>>(), preferred)
+        };
+        let ((asked, preferred), (plain, _)) = (told(true), told(false));
+        assert_eq!((asked.len(), preferred), (20, 4), "a check and three looks at some files");
+        assert_eq!(asked, plain);
     }
 }

@@ -619,6 +619,37 @@ fn twenty_unknown_names_of_a_file_get_a_hint() {
     assert!(told.contains("`cuont_29`: did you mean `count_29`?") && !told.contains("did you mean `count_30`?"), "{told}");
 }
 
+/// The closest variable is another at each use of `abcdz`. It is one name all the same.
+#[test]
+fn a_name_counts_once_for_hints_whatever_variables_are_near() {
+    let uses = ('a'..='x').map(|v| format!("fn v{v}() {{ let abcd{v} = 1; print_i64(abcd{v}); abcdz; }}\n")).collect::<Vec<_>>().concat();
+    let mut c = Client::new(Encoding::Utf8);
+    c.open(URI, &format!("fn count_a() {{}}\n{uses}fn last() {{ cuont_a(); }}\n"));
+    let told = c.told(URI);
+    for v in 'a'..='x' {
+        assert!(told.contains(&format!("`abcdz`: did you mean `abcd{v}`?")), "{v}: {told}");
+    }
+    assert!(told.contains("`cuont_a`: did you mean `count_a`?"), "{told}");
+}
+
+/// Trying fixes takes them back, so the next request, with no check between, gets the same answer.
+#[test]
+fn quick_fixes_asked_for_twice_are_the_same() {
+    let mut c = Client::able(Encoding::Utf8);
+    c.open(URI, "fn g(_: u64) {}\nfn f() { let a = 0; g(a); }\nfn h() { x; }\n");
+    let told = c.told(URI);
+    let at = range((1, 23), (1, 23));
+    let first = c.actions(URI, &at);
+    assert!(first.to_string().contains(r#""isPreferred":true"#), "{first}");
+    for _ in 0..4 {
+        assert_eq!(c.actions(URI, &at), first);
+    }
+    assert!(!c.server.is_busy(), "there is nothing to check again");
+    // What is found from here on is of the text as it is.
+    c.change(URI, 1, &[change((3, 0), (3, 0), "\n")]);
+    assert_eq!(c.told(URI), told);
+}
+
 /// Names that were typed and are gone: the database starts anew before it holds many more than the program has.
 #[test]
 fn memory_does_not_grow_with_every_name_ever_typed() {

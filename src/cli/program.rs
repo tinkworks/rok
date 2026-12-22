@@ -11,7 +11,7 @@ use crate::codegen::arm64::runtime::{self, Rt, Used};
 use crate::fixes::{self, Fixed, Why};
 use crate::link::{Image, Options};
 use crate::lower::Refused;
-use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, ShownFix, View, symbol_name};
+use crate::query::{CODE_TARGET, Db, DefId, FileId, Form, Namespace, NoCode, Note, Shown, ShownFix, View, nearer, symbol_name};
 use crate::syntax::{self, NodeId, Span, TooLarge};
 
 /// Room for a patch to put larger functions in. `rok build` always links everything, so it would only make each program
@@ -73,11 +73,11 @@ pub(crate) struct Words {
 /// How many unknown names of a file get a "did you mean": each is compared with every name there is.
 const HINTS: usize = 20;
 
-/// The names that unknown ones are close to, once looked for. Right for one [`View`], and for a file's faults in their order.
+/// The defined names that unknown ones are close to, once looked for. Right for one [`View`], and for a file's faults in their order.
 #[derive(Default)]
 pub(crate) struct Near {
     found: HashMap<UnknownName, Option<String>>,
-    /// The file that was asked about last, and those of its names that get one.
+    /// The file that was asked about last, and those of its unknown names that get a "did you mean".
     file: Option<FileId>,
     hinted: HashSet<UnknownName>,
 }
@@ -87,19 +87,20 @@ impl Near {
         if self.file.replace(file) != Some(file) {
             self.hinted.clear();
         }
-        let name = (u.ns, u.name.clone(), u.near.clone());
+        let name = (u.ns, u.name.clone());
         if !self.hinted.contains(&name) {
             if self.hinted.len() == HINTS {
                 return None;
             }
             self.hinted.insert(name.clone());
         }
-        self.found.entry(name).or_insert_with(|| view.near(u)).clone()
+        // The closest variable may be another at each use, so it is no part of what is remembered, nor counted.
+        let defined = self.found.entry(name).or_insert_with(|| view.near_defined(u.ns, &u.name));
+        nearer(u, defined.as_deref())
     }
 }
 
-/// The name, and the closest variable.
-type UnknownName = (Namespace, Box<str>, Option<Box<str>>);
+type UnknownName = (Namespace, Box<str>);
 
 impl Fault {
     pub(crate) fn words(&self, view: View<'_>, near: &mut Near) -> Words {

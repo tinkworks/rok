@@ -296,6 +296,11 @@ impl fmt::Display for BadPath {
 
 impl std::error::Error for BadPath {}
 
+/// What an unknown name is close to, given what [`View::near_defined`] says of it.
+pub(crate) fn nearer(u: &Unknown, defined: Option<&str>) -> Option<String> {
+    closest(&u.name, defined.into_iter().chain(u.near.as_deref())).map(Into::into)
+}
+
 /// One spelling for each file, since definitions of one name are numbered by path: `./src//a.rok` is `src/a.rok`.
 fn normal_path(path: &str) -> Result<String, BadPath> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
@@ -435,6 +440,11 @@ impl Db {
             self.dirty.push(id);
         }
         Ok(id)
+    }
+
+    /// Whether [`Db::set_source`] takes `path`.
+    pub(crate) fn takes(path: &str) -> bool {
+        normal_path(path).is_ok()
     }
 
     /// Removes a file and with it its definitions, from the next [`Db::sync`] on. Whether it was there.
@@ -998,14 +1008,19 @@ impl<'db> View<'db> {
         self.show_with(def, d, |u| self.near(u))
     }
 
-    /// The name that an unknown one is close to, among all there are now: a search of every one of them.
-    pub(crate) fn near(self, u: &Unknown) -> Option<String> {
-        let defs = self.files().iter().flat_map(|&f| self.items(f).defs.iter()).map(|&d| self.def_key(d));
-        let globals = defs.filter(|k| k.ns == u.ns).map(|k| k.name).chain(builtin_names(u.ns));
-        closest(&u.name, globals.chain(u.near.as_deref())).map(Into::into)
+    /// The name that an unknown one is close to: a defined one, or the closest variable.
+    fn near(self, u: &Unknown) -> Option<String> {
+        nearer(u, self.near_defined(u.ns, &u.name).as_deref())
     }
 
-    /// [`View::show`] with what [`View::near`] says from `near`, for a caller that remembers it.
+    /// Of the names that are defined now, the one that `name` is close to: a search of every one of them.
+    pub(crate) fn near_defined(self, ns: Namespace, name: &str) -> Option<String> {
+        let defs = self.files().iter().flat_map(|&f| self.items(f).defs.iter()).map(|&d| self.def_key(d));
+        let globals = defs.filter(|k| k.ns == ns).map(|k| k.name).chain(builtin_names(ns));
+        closest(name, globals).map(Into::into)
+    }
+
+    /// [`View::show`] with the name that an unknown one is close to from `near`, for a caller that remembers it.
     pub(crate) fn show_with(self, def: DefId, d: &Diagnostic, near: impl FnOnce(&Unknown) -> Option<String>) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
         let mut message = d.message.clone();

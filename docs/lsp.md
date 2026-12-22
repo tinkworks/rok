@@ -69,6 +69,8 @@ What a program is, is *ours, not the owner's*, until `rok check` knows projects 
   that can't, the server sees no change outside the editor.
 - **A document outside every folder**, or not saved yet, is a program of its own while it is open, as in `rok check <file>`. So names
   from the files beside it are missing there: open the folder.
+- **An open file that becomes a symlink,** or a symlink that becomes a file, also by a folder above it, changes its program when the client reports
+  it. If it doesn't, the file is as it is on disk once the document is closed.
 - **A file that can't be read** has that as its one problem, at its start; one that isn't UTF-8, at the first bytes that
   are no character, as `rok check` says it.
 
@@ -81,7 +83,7 @@ that doesn't take it, as lines at the end of the message.
 - **An edit can cause and end errors in any file.** So after each check every file that has errors, or had some the client knows of, is
   looked at, and sent if they differ from what the client was told. An open document gets a message after every change, also when
   nothing is wrong, with its version if the client takes one.
-- **Of a file with more than 1,000 errors** the first 1,000 are sent, and a last diagnostic says how many more there are.
+- **Of a file with more than 1,000 errors** the first 1,000 are sent, and a last diagnostic says how many more there are. (*Ours.*)
 
 ## Quick fixes
 

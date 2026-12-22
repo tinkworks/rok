@@ -371,6 +371,82 @@ fn regression_a_file_open_under_two_uris_stays_open_when_one_is_closed() {
     assert_eq!(c.leave().unwrap(), End::Gone);
 }
 
+#[cfg(unix)]
+fn link(to: &Path, at: &Path) {
+    let _ = fs::remove_file(at);
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+/// Two texts, of which one is wrong: the document's, as it was behind the link, and that of the file that takes the link's place.
+#[cfg(unix)]
+#[test]
+fn a_symlink_that_becomes_a_file_while_it_is_open_is_a_file_of_the_folder() {
+    const BAD: &str = "fn f() { x; }\n";
+    const GOOD: &str = "fn f() {}\n";
+    let outside = dir("lsp-link-outside", &[]);
+    // Whether the client reports the change, whether the link is the folder above, and the texts.
+    for (reported, above, [before, after]) in [
+        (true, false, [BAD, GOOD]),
+        (true, false, [GOOD, BAD]),
+        (true, true, [BAD, GOOD]),
+        (true, true, [GOOD, BAD]),
+        (false, false, [BAD, GOOD]),
+        (false, false, [GOOD, BAD]),
+    ] {
+        // Another file uses the name, so it has an error while `l.rok` isn't in the program.
+        let d = dir("lsp-link", &[("user.rok", b"fn user() { f(); }\n")]);
+        let (path, user) = (d.join("sub/l.rok"), uri(&d.join("user.rok")));
+        write(&outside.join("l.rok"), before.as_bytes());
+        if above {
+            link(&outside, &d.join("sub"));
+        } else {
+            fs::create_dir(d.join("sub")).unwrap();
+            link(&outside.join("l.rok"), &path);
+        }
+        let mut c = Client::new(&[&d], true);
+        c.open(&uri(&path), before);
+        c.settle();
+        assert_eq!((c.wrong().contains_key(&uri(&path)), c.wrong().contains_key(&user)), (before == BAD, true));
+
+        fs::remove_file(if above { d.join("sub") } else { path.clone() }).unwrap();
+        write(&path, after.as_bytes());
+        if reported {
+            c.tell("workspace/didChangeWatchedFiles", &format!(r#"{{"changes":[{{"uri":"{}","type":2}}]}}"#, uri(&path)));
+            c.settle();
+            // As the editor has it, and in the program now.
+            assert_eq!((c.wrong().contains_key(&uri(&path)), c.wrong().contains_key(&user)), (before == BAD, false));
+        }
+        c.tell("textDocument/didClose", &format!(r#"{{"textDocument":{{"uri":"{}"}}}}"#, uri(&path)));
+        c.settle();
+        assert_eq!(told(&c, &|p| fs::read_to_string(p).unwrap(), true, 0), checked(&d), "{reported} {above} {before}");
+        assert_eq!(c.leave().unwrap(), End::Gone);
+    }
+}
+
+/// The other way round: what it defines isn't there for the other files, as `rok check` says.
+#[cfg(unix)]
+#[test]
+fn a_file_that_becomes_a_symlink_while_it_is_open_leaves_the_folder() {
+    let d = dir("lsp-unlink", &[("a.rok", b"fn f() {}\n"), ("user.rok", b"fn user() { f(); }\n"), ("elsewhere.txt", b"fn f() {}\n")]);
+    let a = uri(&d.join("a.rok"));
+    let mut c = Client::new(&[&d], true);
+    c.open(&a, "fn f() {}\n");
+    c.settle();
+    assert_eq!(c.wrong(), BTreeMap::new());
+    link(&d.join("elsewhere.txt"), &d.join("a.rok"));
+    c.tell("workspace/didChangeWatchedFiles", &format!(r#"{{"changes":[{{"uri":"{a}","type":2}}]}}"#));
+    c.settle();
+    let expected = checked(&d);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(told(&c, &|p| fs::read_to_string(p).unwrap(), true, 0), expected);
+    // The link goes, so the document is one that may be saved there.
+    fs::remove_file(d.join("a.rok")).unwrap();
+    c.tell("workspace/didChangeWatchedFiles", &format!(r#"{{"changes":[{{"uri":"{a}","type":3}}]}}"#));
+    c.settle();
+    assert_eq!(c.wrong(), BTreeMap::new());
+    assert_eq!(c.leave().unwrap(), End::Gone);
+}
+
 /// `SplitMix64`, as in src/testgen.rs.
 struct Rng(u64);
 
@@ -384,7 +460,8 @@ impl Rng {
     }
 }
 
-/// Opens, edits, closes, writes and deletes files at random, some under two names. In the end every file's
+/// Opens, edits, closes, writes and deletes files at random, some under two names, and puts symlinks in their place and in that of
+/// a folder. In the end every file's
 /// problems are those a new server finds with the same documents open.
 #[test]
 fn model_a_workspace_is_as_a_server_that_starts_fresh_sees_it() {
@@ -393,6 +470,8 @@ fn model_a_workspace_is_as_a_server_that_starts_fresh_sees_it() {
     for seed in 0..std::env::var("ROK_LSP_CASES").map_or(40, |n| n.parse().unwrap()) {
         let mut rng = Rng(seed);
         let d = dir(&format!("lsp-model-{seed}"), &[("a.rok", TEXTS[1].as_bytes()), ("sub/a.rok", TEXTS[2].as_bytes())]);
+        #[cfg(unix)]
+        let outside = dir(&format!("lsp-model-{seed}-outside"), &[("a.rok", TEXTS[2].as_bytes())]);
         let mut client = Client::new(&[&d], seed % 2 == 0);
         let mut open: BTreeMap<&str, &str> = BTreeMap::new();
         for _ in 0..60 {
@@ -417,10 +496,23 @@ fn model_a_workspace_is_as_a_server_that_starts_fresh_sees_it() {
                     client.tell("textDocument/didClose", &format!(r#"{{"textDocument":{{"uri":"{uri}"}}}}"#));
                 }
                 (which, _) => {
-                    if which == 1 {
-                        let _ = fs::remove_file(&path);
-                    } else {
-                        write(&path, text.as_bytes());
+                    let _ = fs::remove_file(&path);
+                    match rng.below(4) {
+                        _ if which == 1 => {}
+                        #[cfg(unix)]
+                        0 if path.parent().unwrap().is_dir() => link(&outside.join("a.rok"), &path),
+                        #[cfg(unix)]
+                        1 if name.starts_with("sub/") => {
+                            let (sub, real) = (d.join("sub"), outside.join("sub"));
+                            if sub.is_symlink() {
+                                fs::remove_file(&sub).unwrap();
+                                fs::rename(real, sub).unwrap();
+                            } else if sub.is_dir() {
+                                fs::rename(&sub, &real).unwrap();
+                                link(&real, &sub);
+                            }
+                        }
+                        _ => write(&path, text.as_bytes()),
                     }
                     client.tell("workspace/didChangeWatchedFiles", &format!(r#"{{"changes":[{{"uri":"{uri}","type":2}}]}}"#));
                 }
