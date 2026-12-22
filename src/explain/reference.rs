@@ -81,6 +81,8 @@ fn language_page() -> String {
     format!(
         "# rok: language reference\n\n{NOTE}
 The first subset of rok. [llms.txt](../../llms.txt) has the rules in prose, and [errors.md](errors.md) the errors.
+A word, a token or a string that the grammar below doesn't use is there for a later version: it is an error now, mostly
+[R0026](../errors/R0026.md) or [R0060](../errors/R0060.md).
 
 ## Keywords
 
@@ -127,7 +129,8 @@ Those that bind tightest first. Calls, `[]` and `.` bind tighter than all of the
 
 /// llms.md with its lists filled in, in the format of <https://llmstxt.org>.
 fn llms() -> String {
-    let errors = all().fold(String::new(), |out, e| out + "- " + e.code + ": " + e.title + "\n");
+    // Those of `rok.toml`, R11, are left out: this page is about programs, and doesn't say what the file holds.
+    let errors = all().filter(|e| !e.code.starts_with("R11")).fold(String::new(), |out, e| out + e.code + ": " + e.title + "\n");
     let lists = [
         ("{{keywords}}\n", code(&language::keywords()) + "\n"),
         ("{{operators}}\n", operators()),
@@ -146,7 +149,9 @@ mod tests {
     #[test]
     fn nothing_is_left_out() {
         for file in generate() {
-            assert!(!file.text.contains("{{"), "{}: a list wasn't filled in", file.path);
+            // `{{` alone is a token of an f-string.
+            let list = file.text.split("{{").skip(1).any(|rest| rest.starts_with(|c: char| c.is_ascii_lowercase()));
+            assert!(!list, "{}: a list wasn't filled in", file.path);
             assert!(!file.text.contains("```text\n```"), "{}: docs/syntax.md has no such block", file.path);
             assert!(!file.text.contains("## Other"), "{}: a code of no stage", file.path);
             assert!(file.text.ends_with('\n') && !file.text.ends_with("\n\n"), "{}", file.path);
