@@ -1,8 +1,8 @@
 //! What borrow checking says to the user: where the reference was made, where it is still needed, and what to
 //! write instead.
 
-use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 
 use super::state::{How, Lost, Root};
 use super::{COPIED_BYTES, Env, Found, Moves, moves};
@@ -18,6 +18,8 @@ struct Words<'r, 'a> {
     // A function can have thousands of errors, so what is looked up in all of it is made once, for the first that asks.
     tree: OnceCell<Tree>,
     text: OnceCell<Option<Text<'a>>>,
+    /// Of each call that had an error.
+    calls: RefCell<HashMap<ExprId, Order>>,
     /// How many expressions, tokens and bytes were looked at or copied.
     steps: Cell<usize>,
 }
@@ -73,6 +75,16 @@ impl Tree {
     }
 }
 
+/// What working out an argument of a call before the others may change.
+#[derive(Clone, Copy)]
+struct Order {
+    /// The first argument that can't wait for a later one, and the first that does more than read.
+    must: usize,
+    acts: usize,
+    /// The statement before which an argument could be worked out as well: see [`Words::statement`].
+    statement: Option<ExprId>,
+}
+
 /// The function's block as it is written.
 struct Text<'a> {
     tokens: Tokens,
@@ -92,7 +104,7 @@ pub(super) fn diagnostics<'a>(body: &Body, env: &mut impl Env<'a>, found: &[Foun
         return Ok(Vec::new());
     }
     let Some(ast) = env.ast()? else { return Ok(Vec::new()) };
-    let words = Words { body, ast, tree: OnceCell::new(), text: OnceCell::new(), steps: Cell::new(0) };
+    let words = Words { body, ast, tree: OnceCell::new(), text: OnceCell::new(), calls: RefCell::default(), steps: Cell::new(0) };
     let mut out = Vec::with_capacity(found.len());
     for f in found {
         out.push(match *f {
@@ -207,11 +219,19 @@ impl<'a> Words<'_, 'a> {
         args.get(i).filter(|&&a| self.within(e, a)).map(|_| i)
     }
 
-    /// Whether the call still does the same if this argument is worked out before all others.
-    fn may_go_first(&self, args: &[ExprId], i: usize) -> bool {
-        let acts = |a: &ExprId| self.tree().acts[a.index()];
-        self.step(i);
-        args[..i].iter().all(|&a| self.can_wait(a)) || !args[..=i].iter().any(acts)
+    /// Looked up once for each call, however many of its arguments have errors.
+    fn order(&self, call: ExprId, args: &[ExprId]) -> Order {
+        if let Some(&order) = self.calls.borrow().get(&call) {
+            return order;
+        }
+        self.step(args.len());
+        let first = |is: &dyn Fn(ExprId) -> bool| args.iter().position(|&a| is(a)).unwrap_or(args.len());
+        let (must, acts) = (first(&|a| !self.can_wait(a)), first(&|a| self.tree().acts[a.index()]));
+        // Calls in calls each look at those around them.
+        let statement = if self.steps.get() > MOST_STEPS { None } else { self.statement(call) };
+        let order = Order { must, acts, statement };
+        self.calls.borrow_mut().insert(call, order);
+        order
     }
 
     /// The fix for a call one of whose arguments changes, at `change`, what an earlier one lends to be changed: that argument is worked
@@ -224,13 +244,13 @@ impl<'a> Words<'_, 'a> {
         }
         let args = self.body.list(args);
         let i = self.argument(args, change)?;
-        let (before, arg) = (args.get(..i)?, *args.get(i)?);
-        self.step(i);
+        let arg = *args.get(i)?;
+        let Order { must, statement, .. } = self.order(call, args);
         let ty = self.body.expr(arg).ty;
-        if ty == Ty::NEVER || matches!(self.body.types.kind(ty), TypeKind::Ref { .. }) || !before.iter().all(|&a| self.can_wait(a)) {
+        if ty == Ty::NEVER || matches!(self.body.types.kind(ty), TypeKind::Ref { .. }) || i > must {
             return None;
         }
-        let statement = self.statement(call)?;
+        let statement = statement?;
         // It may be in parentheses, which the body doesn't say.
         let all = self.at(self.body.root);
         let start = (self.ast.span(self.at(statement)).start - self.ast.span(all).start) as usize;
@@ -351,18 +371,33 @@ impl<'a> Words<'_, 'a> {
         let i = self.argument(args, lost.at)?;
         self.argument(args, made)?;
         let arg = args[i];
+        let Order { must, acts, statement } = self.order(call, args);
+        // Before the others it may be another value, or change what they are.
+        let may_go_first = i <= must || i < acts;
+        // A statement before may run before something else that this one does.
+        let (before, around) =
+            if statement.is_some() { ("before the call", "") } else { ("right before the call", ", in a block around both") };
         Some(if !matches!(self.body.types.kind(self.body.expr(arg).ty), TypeKind::Ref { .. }) {
-            // Before the others it may be another value, or change what they are.
-            if !self.may_go_first(args, i) {
-                return None;
+            if may_go_first {
+                format!("work {} out {before}, into a variable{around}", self.text(arg))
+            } else if matches!(self.body.expr(made).kind, ExprKind::Local(l) if self.body.locals[l.0 as usize].mutable) {
+                // The variable may be given another reference before this.
+                "one call can't do both: do this in a statement of its own".into()
+            } else {
+                "one call can't do both in this order: right before it, work its values and indexes out into variables, in the order that \
+                 they have here, and only then make the reference"
+                    .into()
             }
-            format!("work {} out before the call, into a variable", self.text(arg))
         } else if self.is_element(lost.at) && self.is_element(made) {
             "two indexes may be equal, so one call can't be given both: pass it the array and the indexes".into()
         } else if mutable {
             "one call can't be given both: pass it one reference to the whole".into()
+        } else if may_go_first {
+            format!("one call can't be given both: copy what it reads into a variable {before}{around}, and lend that")
         } else {
-            "one call can't be given both: copy what it reads into a variable before the call, and lend that".into()
+            "one call can't be given both: work the values before this out into variables, in the same order, then copy what this reads \
+             into another, and lend that"
+                .into()
         })
     }
 

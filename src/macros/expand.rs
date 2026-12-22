@@ -132,13 +132,13 @@ impl Macros {
     /// the calls after one that went over a limit, up to the end of its item, without an error of their own.
     ///
     /// If all calls of an item can be expanded, but what it becomes can't be written (a parameter hides what a template
-    /// needs, for example), then of several items that one stays as it is, and its error is among the others. Of a
-    /// single item it is the result.
+    /// needs, for example), then that one stays as it is, and its error is among the others. It is an
+    /// `Err` if there are no items or one didn't parse.
     pub fn expand(&self, tree: &Tree, text: &str, items: &[NodeId], cache: Option<&mut Cache>) -> Result<Option<Expanded>, Error> {
         let mut run = Run::new(self, text, cache);
         let Some(mut replaced) = run.replaced(tree, items)? else { return Ok(None) };
         let mut finished = finish(&run, &replaced.all());
-        if finished.is_err() && items.len() > 1 {
+        if finished.is_err() {
             run.leave_out(tree, items, &mut replaced);
             finished = finish(&run, &replaced.all());
         }

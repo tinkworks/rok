@@ -217,7 +217,7 @@ Expanded                                a text, its Tree, the errors, and where 
   [bench](../bench/README.md): 0.15 to 0.22 µs for each token that comes out, for 82 thousand tokens and for 4.9 million.
 - **A call that fails stays in the tree** and the others are expanded, so an editor still sees the rest. Past a limit,
   the calls after it in that definition stay too, under the one error. Where the result has no right text, such as a
-  function hidden by a parameter, the whole definition isn't expanded.
+  function hidden by a parameter, the whole definition isn't expanded. The errors of the calls in it are still reported.
 - **A statement stays one.** An `if` with an `else` that ends the block it is given in is a statement to a `stmt` piece.
   Where it would become the value of the block it is put in, it gets a `;`. So do a block and a `loop`.
 - **Comments** aren't in the text the engine makes, those outside the calls neither.

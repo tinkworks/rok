@@ -181,10 +181,11 @@ fn f() -> P {
     assert_eq!(shown(&macros(vec![log_macro()]), text), expected);
 }
 
-/// The error for a whole text, and what it is at in the text of whoever wrote that.
+/// The one error for a text of one item that stays as it is.
 fn refused(m: &Macros, text: &str) -> Error {
-    let t = tree(text);
-    m.expand(&t, text, &t.items(), None).unwrap_err()
+    let mut e = expand(m, text);
+    assert_eq!((e.errors.len(), e.tree.tokens().len()), (1, tree(text).tokens().len()), "{:?}", e.errors);
+    e.errors.remove(0)
 }
 
 #[test]
@@ -332,10 +333,15 @@ fn an_item_that_can_not_be_written_leaves_the_others_alone() {
 fn b(print_i64: i64) { assert(); log(2); }
 fn c() { while x { stop(); } }
 fn d() { assert(y); }
-fn e(z: i64) { log(z); }";
+fn e(z: i64) { log(z); assert(); }";
     let e = expand(&m, text);
     let said: Vec<&str> = e.errors.iter().map(|e| e.message.split_inclusive(' ').next().unwrap()).collect();
-    assert_eq!(said, ["`assert` ", "`print_i64` ", "this "], "{:?}", e.errors);
+    // In the order of the text, whether a call or a whole item is refused.
+    assert_eq!(said, ["`assert` ", "`print_i64` ", "this ", "`assert` "], "{:?}", e.errors);
+    // An item says the same by itself.
+    let t = tree(text);
+    let alone = |i: usize| m.expand(&t, text, &t.items()[i..=i], None).unwrap().unwrap().errors;
+    assert_eq!((0..5).flat_map(alone).collect::<Vec<_>>(), e.errors);
     let expected = "\
 fn a() {
     print_i64(1);
@@ -360,6 +366,7 @@ fn d() {
 
 fn e(z: i64) {
     print_i64(z);
+    assert();
 }
 ";
     let shown = e.formatted().unwrap();
@@ -542,8 +549,7 @@ fn an_expansion_can_nest_too_deep_for_the_parser() {
     assert!(m.expand(&t, &text, &t.items(), None).is_ok());
     let deep = macros(vec![one("deep", Makes::Expr, &[expr("e")], "deep(e)", &format!("{}e", "-".repeat(100)))]);
     let text = format!("fn f() {{ deep({}0); }}", "-".repeat(200));
-    let e = deep.expand(&tree(&text), &text, &tree(&text).items(), None).unwrap_err();
-    assert_eq!(e.message, "this expands to something that isn't rok: nested too deeply");
+    assert_eq!(refused(&deep, &text).message, "this expands to something that isn't rok: nested too deeply");
 }
 
 #[test]
