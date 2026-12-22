@@ -1230,18 +1230,17 @@ fn main() {
             ignore = "needs macOS on Apple silicon: it runs the linked file"
         )]
         fn a_number_that_is_no_exit_code_stops_the_program_on_macos() {
-            let text = |n: &str| format!("fn main() -> i64 {{\n    print(\"a\");\n    {n}\n}}\n");
-            for n in ["256", "-1", "9223372036854775807"] {
-                let d = Folder::new("mac-number", &[("n.rok", &text(n))]);
-                let (code, stdout, stderr) = said(&d.rok(&["run", "n.rok"]));
-                assert_eq!((code, stdout.as_str()), (TRAPPED, "a\n"), "{n}");
-                let says = "n.rok:1:4: error: the program stopped in `main`: `main` returned a number that is no exit code (0 to 255)\n";
-                assert!(stderr.starts_with(says), "{stderr}");
-                let alone = d.command(d.built("n")).output().unwrap();
-                assert_eq!((alone.status.signal(), alone.stdout.as_slice()), (Some(5), &b"a\n"[..]));
-                let stderr = String::from_utf8(alone.stderr).unwrap();
-                assert!(stderr.starts_with("panic: `main` returned a number that is no exit code (0 to 255) at node "), "{stderr}");
-            }
+            // One number: each stop is a crash report, and the emulator runs the others.
+            let text = "fn main() -> i64 {\n    print(\"a\");\n    256\n}\n";
+            let d = Folder::new("mac-number", &[("n.rok", text)]);
+            let (code, stdout, stderr) = said(&d.rok(&["run", "n.rok"]));
+            assert_eq!((code, stdout.as_str()), (TRAPPED, "a\n"));
+            let says = "n.rok:1:4: error: the program stopped in `main`: `main` returned a number that is no exit code (0 to 255)\n";
+            assert!(stderr.starts_with(says), "{stderr}");
+            let alone = d.command(d.built("n")).output().unwrap();
+            assert_eq!((alone.status.signal(), alone.stdout.as_slice()), (Some(5), &b"a\n"[..]));
+            let stderr = String::from_utf8(alone.stderr).unwrap();
+            assert!(stderr.starts_with("panic: `main` returned a number that is no exit code (0 to 255) at node "), "{stderr}");
         }
 
         #[test]

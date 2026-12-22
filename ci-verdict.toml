@@ -39,6 +39,7 @@ paths = [
     "src/runtime/**",
     "src/target.rs",
     "tests/cli.rs",
+    "tests/crashes/**",
     "tests/emulator/**",
     "tests/entitlements/**",
     "tests/fixtures/**",
