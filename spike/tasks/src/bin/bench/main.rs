@@ -2,7 +2,8 @@
 //!
 //! - `bench echo SERVER+LOAD CONNECTIONS RATE ROUNDS SECONDS KIND...`: requests a second, latency and CPU time. Each
 //!   round runs every kind once, in turn. RATE is requests a second, or 0 for as fast as each
-//!   connection gets its answers. SERVER and LOAD are threads, such as 4+8.
+//!   connection gets its answers. SERVER and LOAD are threads, such as 4+8. The last two columns say how many cores
+//!   each side used: only a server whose threads are all busy can be what limits a run.
 //! - `bench idle CONNECTIONS ROUNDS KIND...`: memory per connection that waits.
 //! - `bench tasks`: a switch, and making and ending a task.
 //! - `bench depth`: how much stack an echo task and some calls into libc use.
@@ -16,7 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use rok_task_spike::stats::{Usage, load as load_average};
+use rok_task_spike::stats::{Usage, load as load_average, usage};
 
 struct Server {
     child: Child,
@@ -74,7 +75,7 @@ fn spread(mut values: Vec<f64>, digits: usize) -> String {
 }
 
 fn echo([threads, load_threads]: [usize; 2], connections: usize, rate: u64, rounds: usize, seconds: f64, kinds: &[String]) {
-    let mut results: Vec<Vec<[f64; 5]>> = vec![Vec::new(); kinds.len()];
+    let mut results: Vec<Vec<[f64; 7]>> = vec![Vec::new(); kinds.len()];
     println!("{connections} connections, rate {rate}, {rounds} rounds of {seconds} s, {threads} server and {load_threads} load threads");
     println!("load average before: {:.1}", load_average());
     for round in 0..rounds {
@@ -83,25 +84,46 @@ fn echo([threads, load_threads]: [usize; 2], connections: usize, rate: u64, roun
             let mut server = Server::start(&kinds[i], threads);
             let streams = load::connect(&server.ports, connections);
             let (mut before, mut after) = (Usage::default(), Usage::default());
+            let (mut own_before, mut own_after) = (Usage::default(), Usage::default());
             let warm_up = Duration::from_millis(1000);
             let time = Duration::from_secs_f64(seconds);
             let latencies = load::run(streams, load_threads, rate, warm_up, time, || {
                 pause(warm_up);
-                before = server.usage();
+                (before, own_before) = (server.usage(), usage());
                 pause(time);
-                after = server.usage();
+                (after, own_after) = (server.usage(), usage());
             });
             let n = latencies.len() as f64;
             let at = |part: f64| f64::from(latencies[((n * part) as usize).min(latencies.len() - 1)]) / 1000.0;
             let cpu = |f: fn(&Usage) -> u64| (f(&after) - f(&before)) as f64;
-            results[i].push([n / seconds / 1000.0, at(0.5), at(0.99), cpu(|u| u.user) / n, cpu(|u| u.system) / n]);
+            let cores = |from: Usage, to: Usage| (to.user + to.system - from.user - from.system) as f64 / 1e6 / seconds;
+            results[i].push([
+                n / seconds / 1000.0,
+                at(0.5),
+                at(0.99),
+                cpu(|u| u.user) / n,
+                cpu(|u| u.system) / n,
+                cores(before, after),
+                cores(own_before, own_after),
+            ]);
         }
     }
     println!("load average after: {:.1}", load_average());
-    println!("| Server | 1,000 requests/s | p50 µs | p99 µs | CPU µs a request, user | system |\n|---|---|---|---|---|---|");
+    println!(
+        "| Server | 1,000 requests/s | p50 µs | p99 µs | CPU µs a request, user | system | server cores | load cores |\n|---|---|---|---|---|---|---|---|"
+    );
     for (kind, runs) in kinds.iter().zip(&results) {
         let column = |i: usize, digits| spread(runs.iter().map(|r| r[i]).collect(), digits);
-        println!("| {kind} | {} | {} | {} | {} | {} |", column(0, 1), column(1, 0), column(2, 0), column(3, 2), column(4, 2));
+        println!(
+            "| {kind} | {} | {} | {} | {} | {} | {} | {} |",
+            column(0, 1),
+            column(1, 0),
+            column(2, 0),
+            column(3, 2),
+            column(4, 2),
+            column(5, 2),
+            column(6, 2)
+        );
     }
 }
 
