@@ -5,11 +5,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+mod crashes;
 #[expect(dead_code, reason = "the linker's tests use the rest")]
 mod emulator;
 #[expect(dead_code, reason = "written for the linker's tests, which use the rest")]
 mod program;
 
+use crashes::Crashes;
 use emulator::{Ended, How, Writes};
 use program::Rng;
 use rok::artifact::{ArtifactId, ArtifactKind, Artifacts, Origin, SymbolId};
@@ -151,7 +153,7 @@ fn factorials() -> (Built, Ended) {
     };
     (
         build(&[("main", &main), ("factorial", &factorial)]),
-        stopped("1\n1\n120\n2432902008176640000\n", "integer overflow at byte 57 of factorial"),
+        stopped("1\n1\n120\n2432902008176640000\n", "integer overflow at node 57 of factorial"),
     )
 }
 
@@ -308,6 +310,7 @@ enum Op {
 const OPS: [Op; 7] = [Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Rem, Op::Shl, Op::Shr];
 
 const OVERFLOW: &str = "integer overflow";
+const DIVIDE_OVERFLOW: &str = "smallest number divided by -1";
 
 impl Op {
     fn emit(self, a: &mut Asm, int: Int, d: Reg, n: Reg, m: Operand) {
@@ -333,9 +336,10 @@ impl Op {
             Self::Sub => n - m,
             Self::Mul => n.checked_mul(m).ok_or(OVERFLOW)?,
             Self::Div | Self::Rem if m == 0 => return Err("division by zero"),
+            // Not an overflow: it has no answer, and stops in every build. As in Rust, `rem` stops too, though the
+            // remainder itself, 0, would fit.
+            Self::Div | Self::Rem if n / m > most => return Err(DIVIDE_OVERFLOW),
             Self::Div => n / m,
-            // As in Rust, though the remainder itself, 0, would fit.
-            Self::Rem if n / m > most => return Err(OVERFLOW),
             Self::Rem => n % m,
             Self::Shl | Self::Shr if !(0..i128::from(bits)).contains(&m) => return Err("shift by too many bits"),
             Self::Shr => n >> m,
@@ -419,7 +423,7 @@ fn arithmetic() -> ((Built, Ended), Vec<(Built, Ended)>) {
             print(a);
             a.ret();
         };
-        (build(&[("main", &main)]), stopped("", &format!("{why} at byte 1234 of main")))
+        (build(&[("main", &main)]), stopped("", &format!("{why} at node 1234 of main")))
     });
     (all, stops.collect())
 }
@@ -702,15 +706,15 @@ fn failures() -> Vec<(Built, Ended)> {
         a.ret();
     };
     vec![
-        case(&index(5), "0\n4\n", "index out of bounds at byte 90000 of main"),
-        case(&index(u64::MAX), "0\n4\n", "index out of bounds at byte 90000 of main"),
-        case(&array(1 << 61, 8), "", "no memory for an array this large at byte 8 of main"),
-        case(&array(u64::MAX, u64::MAX), "", "no memory for an array this large at byte 8 of main"),
-        case(&array(1 << 59, 8), "", "no memory for an array this large at byte 8 of main"),
-        case(&convert, "0\n9223372036854775807\n", "number doesn't fit the type it is converted to at byte 3 of main"),
-        case(&negate, "-5\n9223372036854775807\n", "integer overflow at byte 4 of main"),
-        case(&message, "", "Grüße at byte 9 of main"),
-        case(&inlined, "", "division by zero at byte 6 of geometry.area"),
+        case(&index(5), "0\n4\n", "index out of bounds at node 90000 of main"),
+        case(&index(u64::MAX), "0\n4\n", "index out of bounds at node 90000 of main"),
+        case(&array(1 << 61, 8), "", "no memory for an array this large at node 8 of main"),
+        case(&array(u64::MAX, u64::MAX), "", "no memory for an array this large at node 8 of main"),
+        case(&array(1 << 59, 8), "", "no memory for an array this large at node 8 of main"),
+        case(&convert, "0\n9223372036854775807\n", "number doesn't fit the type it is converted to at node 3 of main"),
+        case(&negate, "-5\n9223372036854775807\n", "integer overflow at node 4 of main"),
+        case(&message, "", "Grüße at node 9 of main"),
+        case(&inlined, "", "division by zero at node 6 of geometry.area"),
     ]
 }
 
@@ -1041,13 +1045,19 @@ fn run_file(name: &str, built: &Built, output: Stdio) -> Ended {
 #[cfg(unix)]
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), ignore = "needs macOS on Apple silicon: it runs the linked file")]
 fn every_program_ends_the_same_on_macos() {
+    let mut crashes = Crashes::new();
     for (i, (built, expected)) in programs().iter().enumerate() {
-        assert_eq!(run_file(&format!("program{i}"), built, Stdio::piped()), *expected, "program {i}");
+        if crashes.allow(expected) {
+            assert_eq!(run_file(&format!("program{i}"), built, Stdio::piped()), *expected, "program {i}");
+        }
     }
-    // Of those that stop, a few of each.
+    // Of those that stop, some from all over: the emulator runs every one.
     let (_, stops) = arithmetic();
-    for (i, (built, expected)) in stops.iter().enumerate().step_by(23) {
-        assert_eq!(run_file(&format!("stop{i}"), built, Stdio::piped()), *expected, "stop {i}");
+    let step = stops.len().div_ceil(crashes.left().max(1));
+    for (i, (built, expected)) in stops.iter().enumerate().step_by(step) {
+        if crashes.allow(expected) {
+            assert_eq!(run_file(&format!("stop{i}"), built, Stdio::piped()), *expected, "stop {i}");
+        }
     }
 }
 

@@ -62,15 +62,17 @@ fn run(args: &Args, context: &mut Context) -> Answer {
 /// not formatted.
 fn one(path: &Path, check: bool, written: &mut BTreeSet<PathBuf>, listed: &mut Vec<String>, context: &mut Context) -> Exit {
     let Some(text) = input::read(path, context) else { return Exit::Input };
+    // Once rok#125 is merged: `fmt::format_on`, with the cores there are.
     let formatted = match fmt::format(&text) {
         Ok(f) => f,
-        Err(fmt::Error::Syntax(errors)) => {
+        Err(fmt::Error::Syntax { errors, omitted }) => {
+            context.unkept(omitted);
             let mut source = Source::new(path, &text);
             let mut message = String::new();
             for e in &errors[..context.room(errors.len())] {
-                let diagnostic = source.error(e.span, e.message);
+                let diagnostic = source.syntax(e);
                 if let Some(place) = &diagnostic.place {
-                    let _ = writeln!(message, "{place}: {}", e.message);
+                    let _ = writeln!(message, "{place}: error[{}]: {}", e.code.as_str(), e.message);
                 }
                 context.diagnostics.push(diagnostic);
             }

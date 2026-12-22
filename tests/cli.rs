@@ -2,6 +2,9 @@
 
 use std::process::Command;
 
+#[expect(dead_code, reason = "the linker's tests use the rest")]
+mod emulator;
+
 #[test]
 fn prints_its_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_rok")).arg("--version").output().expect("run rok");
@@ -13,6 +16,9 @@ fn rok(args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rok")).args(args).output().expect("run rok");
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
+
+/// Whether `rok build` can make programs here.
+const ON_A_MAC: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 /// A fresh directory under `CARGO_TARGET_TMPDIR` with these files.
 fn dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
@@ -71,7 +77,7 @@ fn fmt_leaves_a_file_with_a_reserved_string_prefix_alone() {
     let d = dir("fmt-prefix", &[("bad.rok", text)]);
     let (code, out, err) = rok(&["fmt", d.to_str().unwrap()]);
     assert_eq!((code, out.as_str()), (Some(3), ""));
-    assert!(err.contains("bad.rok:1:13: reserved string prefix\n"), "{err}");
+    assert!(err.contains("bad.rok:1:13: error[R0011]: reserved string prefix\n"), "{err}");
     assert_eq!(std::fs::read_to_string(d.join("bad.rok")).unwrap(), text);
 }
 
@@ -255,7 +261,7 @@ fn the_repository_rok_files_are_formatted() {
     assert_eq!(rok(&["fmt", "--check", fixtures]), (Some(0), String::new(), String::new()));
 }
 
-/// Where `rok build` will put the program.
+/// Where `rok build` puts the program.
 mod output {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -299,6 +305,19 @@ mod output {
         assert!(!d.join(BUILD_FOLDER).exists());
     }
 
+    /// Without its extension each is a name of a folder, or none.
+    #[test]
+    fn a_path_that_gives_no_name_needs_one() {
+        let d = dir("output-unnamed", &[]);
+        for path in ["..rok", "...rok", ".gitignore.rok", ".GitIgnore.rok", "/"] {
+            let e = default(&d, path).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{path}");
+            assert!(e.to_string().contains("--output"), "{path}: {e}");
+        }
+        assert!(!d.join(BUILD_FOLDER).exists());
+        assert_eq!(default(&d, "....rok").unwrap(), d.join(BUILD_FOLDER).join("..."));
+    }
+
     #[test]
     fn a_build_folder_that_is_a_file_is_an_error() {
         let d = dir("output-file", &[("a.rok", ""), (BUILD_FOLDER, "mine")]);
@@ -332,7 +351,7 @@ mod table {
     use rok::cli::json::{Json, parse};
     use rok::cli::schema::validate;
 
-    use super::{FORMATTED, UNFORMATTED, dir, rok};
+    use super::{FORMATTED, ON_A_MAC, UNFORMATTED, dir, rok};
 
     fn at<'a>(json: &'a Json, path: &str) -> &'a Json {
         path.split('.').fold(json, |json, name| match name.parse::<usize>() {
@@ -386,14 +405,32 @@ mod table {
     /// Each command with each of its exit codes, against the schema it declares.
     #[test]
     fn the_json_output_of_every_command_fits_its_schema() {
-        let d = dir("table-json", &[("ok.rok", FORMATTED), ("ugly.rok", UNFORMATTED), ("bad.rok", "fn f( {\n"), ("latin1.txt", "")]);
+        let files = [
+            ("ok.rok", FORMATTED),
+            ("ugly.rok", UNFORMATTED),
+            ("bad.rok", "fn f( {\n"),
+            ("latin1.txt", ""),
+            ("main.rok", "fn main() -> i64 { print(\"é\"); 7 }\n"),
+            // A code, a second place and a fix.
+            ("wrong.rok", "fn g(x: u64) {}\nfn h() { let a = 1; g(a); }\n"),
+        ];
+        let d = dir("table-json", &files);
         std::fs::write(d.join("latin1.txt"), b"\xe9").unwrap();
         let file = |name: &str| d.join(name).to_str().unwrap().to_string();
         let (ok, ugly, bad, latin1, missing) =
             (&file("ok.rok"), &file("ugly.rok"), &file("bad.rok"), &file("latin1.txt"), &file("missing"));
+        let (main, wrong, program) = (&file("main.rok"), &file("wrong.rok"), &file("program"));
         let cases: &[(&[&str], i32)] = &[
-            (&["build", ok, "--output", missing], 5),
-            (&["run", ok, "--", "x"], 5),
+            (&["build", main, "--output", program], if ON_A_MAC { 0 } else { 5 }),
+            (&["build", main, "--output", main], if ON_A_MAC { 2 } else { 5 }),
+            (&["build", ok, "--output", missing], if ON_A_MAC { 3 } else { 5 }),
+            (&["build", bad], 3),
+            (&["build", missing], 4),
+            (&["run", main, "--", "x"], if ON_A_MAC { 7 } else { 5 }),
+            (&["run", bad], 3),
+            (&["run", missing], 4),
+            (&["check", main], 0),
+            (&["check", main, wrong], 3),
             (&["check", ok], 0),
             (&["check", ok, bad], 3),
             (&["check", bad, latin1], 4),
@@ -418,7 +455,9 @@ mod table {
             let command = commands.iter().find(|c| at(c, "name").as_str() == Some(args[0])).unwrap();
             validate(at(command, "output"), &json).unwrap_or_else(|e| panic!("{args:?}: {e}\n{json}"));
             assert_eq!(at(&json, "exit").to_string(), exit.to_string());
-            assert_eq!(at(&json, "diagnostics").as_array().unwrap().is_empty(), *exit < 2, "{json}");
+            let ran = json.get("program_exit").is_some();
+            assert_eq!(at(&json, "diagnostics").as_array().unwrap().is_empty(), *exit < 2 || ran, "{json}");
+            assert_eq!(ran, *exit == 7, "{json}");
         }
         for command in commands.iter().filter(|c| c.get("output").is_some()) {
             let name = at(command, "name").as_str().unwrap();
@@ -432,7 +471,7 @@ mod table {
         let file = d.join("bad.rok");
         let (code, stdout, stderr) = rok(&["check", d.to_str().unwrap()]);
         assert_eq!((code, stdout.as_str()), (Some(3), ""));
-        assert!(stderr.starts_with(&format!("{}:2:10: error: ", file.display())), "{stderr}");
+        assert!(stderr.starts_with(&format!("{}:2:10: error[R0003]: ", file.display())), "{stderr}");
         assert!(stderr.contains("\n2 | fn f() { é; }\n  |          ^\n"), "{stderr}");
         let json = parse(rok(&["check", "--json", file.to_str().unwrap()]).1.trim_end()).unwrap();
         let place = at(&json, "diagnostics.0.place");
@@ -444,8 +483,8 @@ mod table {
 
     #[test]
     fn many_errors_are_cut_short_and_counted() {
-        let bad = "fn f() { let = 1; }\n".repeat(150);
-        let d = dir("table-many", &[("a.rok", &bad), ("b.rok", &bad)]);
+        let bad = |file: &str| (0..150).fold(String::new(), |all, i| all + &format!("fn {file}{i}() {{ let = 1; }}\n"));
+        let d = dir("table-many", &[("a.rok", &bad("a")), ("b.rok", &bad("b"))]);
         let folder = d.to_str().unwrap();
         let answer = |args: &[&str]| parse(rok(args).1.trim_end()).unwrap();
         let all = answer(&["check", "--json", "--all-errors", folder]);
@@ -459,6 +498,61 @@ mod table {
             let last = format!("rok {command}: {} more not shown: `--all-errors` shows every one", total - 200);
             assert_eq!(stderr.lines().last(), Some(last.as_str()));
             assert!(!rok(&[command, "--all-errors", folder]).2.contains("not shown"));
+        }
+    }
+
+    /// Past 10,000 in a file they are only counted, and every command that reads it says how many.
+    #[test]
+    fn errors_that_are_not_kept_are_counted() {
+        let text = (0..12_345).fold(String::new(), |all, i| all + &format!("fn f{i}() {{ let = 1; }}\n"));
+        let d = dir("table-unkept", &[("a.rok", &text)]);
+        let file = d.join("a.rok");
+        let file = file.to_str().unwrap();
+        for command in [&["check"][..], &["fmt", "--check"], &["fmt"], &["build"], &["run"]] {
+            for (flags, shown) in [(&["--all-errors"][..], 10_000), (&[], 100)] {
+                let args = |json: &[&'static str]| [command, flags, json].concat();
+                let run = |json| rok(&args(json).into_iter().chain([file]).collect::<Vec<_>>());
+                let json = parse(run(&["--json"]).1.trim_end()).unwrap();
+                assert_eq!(at(&json, "diagnostics").as_array().unwrap().len(), shown, "{command:?}");
+                assert_eq!(at(&json, "omitted").to_string(), (12_345 - shown).to_string(), "{command:?}");
+                let (code, _, stderr) = run(&[]);
+                let how = if shown == 100 {
+                    "`--all-errors` shows 9900 of them"
+                } else {
+                    "rok keeps only the first 10000 syntax errors of a file"
+                };
+                let last = format!("rok {}: {} more not shown: {how}", command[0], 12_345 - shown);
+                assert_eq!((code, stderr.lines().last()), (Some(3), Some(last.as_str())), "{command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf_8_has_one_error_with_its_place() {
+        let d = dir("table-utf-8", &[]);
+        let file = d.join("a.rok");
+        std::fs::write(&file, b"fn f() {}\n// \xc3\xa9\xe9 x\n").unwrap();
+        let name = file.to_str().unwrap();
+        for command in ["check", "fmt", "build", "run"] {
+            let line = format!("{name}:2:5: error[R0001]: not UTF-8 text\n");
+            assert_eq!(rok(&[command, name]), (Some(4), String::new(), line), "{command}");
+            let json = parse(rok(&[command, "--json", name]).1.trim_end()).unwrap();
+            assert_eq!(at(&json, "diagnostics").as_array().unwrap().len(), 1);
+            assert_eq!(at(&json, "diagnostics.0.code").as_str(), Some("R0001"));
+            assert_eq!(at(&json, "diagnostics.0.place.start").to_string(), r#"{"offset":15,"line":2,"column":5}"#);
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_shows_its_code() {
+        let d = dir("table-code", &[("a.rok", "fn f() { let = 1; }\n")]);
+        let file = d.join("a.rok");
+        let name = file.to_str().unwrap();
+        for command in ["check", "fmt", "build", "run"] {
+            let stderr = rok(&[command, name]).2;
+            assert!(stderr.starts_with(&format!("{name}:1:14: error[R0021]: expected a name\n")), "{stderr}");
+            let json = parse(rok(&[command, "--json", name]).1.trim_end()).unwrap();
+            assert_eq!(at(&json, "diagnostics.0.code").as_str(), Some("R0021"), "{command}");
         }
     }
 
@@ -530,14 +624,6 @@ mod table {
             }
         }
         assert_eq!(readers, ["check", "help", "version"]);
-    }
-
-    #[test]
-    fn what_is_not_built_yet_says_so() {
-        for (args, name) in [(["build", "a.rok"], "build"), (["run", "a.rok"], "run")] {
-            assert_eq!(rok(&args), (Some(5), String::new(), format!("rok {name}: not built yet\n")));
-        }
-        assert_eq!(rok(&["build"]).0, Some(2));
     }
 
     #[test]
@@ -660,13 +746,682 @@ mod table {
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), UNFORMATTED);
         }
         // What doesn't exist yet, in the folder, is fine.
-        for output in ["new", "new/deep/er", "./new/"] {
-            let answers = mcp(&d.join("in"), &[], &[call(1, "build", &format!(r#"{{"paths":["a.rok"],"output":"{output}"}}"#))]);
-            assert_eq!(at(&answers[0], "result.structuredContent.exit").to_string(), "5", "{output}");
+        std::fs::write(d.join("in/main.rok"), "fn main() {}\n").unwrap();
+        for (output, exit) in [("new", "0"), ("other/deep/er", "4"), ("./new", "0"), ("./new/", "4")] {
+            let answers = mcp(&d.join("in"), &[], &[call(1, "build", &format!(r#"{{"paths":["main.rok"],"output":"{output}"}}"#))]);
+            let exit = if ON_A_MAC { exit } else { "5" };
+            assert_eq!(at(&answers[0], "result.structuredContent.exit").to_string(), exit, "{output}");
         }
         // Told otherwise, it may.
         let answers = mcp(&d.join("in"), &["--root", ".."], &[call(1, "fmt", r#"{"paths":["out/b.rok"]}"#)]);
         assert_eq!(at(&answers[0], "result.structuredContent.changed").to_string(), r#"["out/b.rok"]"#);
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), FORMATTED);
+    }
+}
+
+/// Programs from their source to what they do.
+mod programs {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use rok::cli::program::{NoProgram, Program, faults, link};
+
+    use super::emulator::{Ended, How, Writes, execute};
+    use super::{ON_A_MAC, dir, rok};
+
+    const HELLO: &str = include_str!("fixtures/hello.rok");
+    const FIB: &str = include_str!("fixtures/fib.rok");
+    const SIEVE: &str = include_str!("fixtures/sieve.rok");
+    const STRUCTS: &str = "struct Point { x: i64, on: bool }
+struct Line { from: Point, to: Point, ends: [Point; 2] }
+
+fn moved(mut p: Point, by: i64) -> Point {
+    p.x += by;
+    p
+}
+
+fn length(l: &Line) -> i64 {
+    l.to.x - l.from.x + l.ends[1].x
+}
+
+fn main() {
+    let a = Point { x: 1, on: true };
+    let b = moved(a, 10);
+    let l = Line { from: a, to: b, ends: [a, b] };
+    print_i64(length(&l));
+    if l.ends[0].on { print(\"on\") }
+}
+";
+    /// Names the system has too.
+    const NAMES: &str = "fn _write(x: i64) -> i64 { x + 1 }
+fn _exit() -> i64 { _write(1) }
+fn start() {}
+fn write() -> i64 { start(); _exit() * 3 }
+fn main() -> i64 { write() }
+";
+    /// Stops on line 3 at column 5, with 10 lines printed.
+    const BOUNDS: &str = "fn at(items: &[i64], i: i64) -> i64 {
+    // The place is found by its node, so a comment moves it.
+    items[i]
+}
+
+fn main() {
+    let items = [7; 10];
+    let mut i = 0;
+    loop {
+        print_i64(at(&items, i));
+        i += 1;
+    }
+}
+";
+    const OVERFLOW: &str = "fn main() -> i64 { let big = 9223372036854775807; print(\"é\"); big + 1 }\n";
+
+    /// Its bytes, for the files in this order.
+    fn linked(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut program = Program::new();
+        for (path, text) in files {
+            program.add(Path::new(path), (*text).into());
+        }
+        let view = program.view();
+        assert_eq!(faults(view, true), []);
+        link(view, "test").unwrap().bytes().to_vec()
+    }
+
+    fn emulated(text: &str) -> Ended {
+        execute(&linked(&[("a.rok", text)]), Writes::ALL, |_, _| ())
+    }
+
+    fn ended(output: &str, errors: &str, how: How) -> Ended {
+        Ended { output: output.into(), errors: errors.into(), how }
+    }
+
+    /// Each program, what it prints and its exit code.
+    fn all() -> Vec<(&'static str, String, String, i32)> {
+        let small = |text: &str, large: &str, small: &str| {
+            assert!(text.contains(large));
+            text.replace(large, small)
+        };
+        vec![
+            ("hello", HELLO.into(), "Hello, world!\n".into(), 0),
+            ("fib", small(FIB, "fib(35)", "fib(15)"), "610\n".into(), 0),
+            ("sieve", small(SIEVE, "50_000_000", "1_000"), "168\n".into(), 0),
+            ("structs", STRUCTS.into(), "21\non\n".into(), 0),
+            ("names", NAMES.into(), String::new(), 6),
+            ("text", "fn main() { print(\"\"); print(\"é \\u{1F600}\\\"\\n\"); }".into(), "\né 😀\"\n\n".into(), 0),
+            ("number", "fn main() -> i64 { if 1 < 2 { return 255; } 3 }".into(), String::new(), 255),
+        ]
+    }
+
+    #[test]
+    fn programs_do_what_their_source_says_in_the_emulator() {
+        for (name, text, output, code) in all() {
+            assert_eq!(emulated(&text), ended(&output, "", How::Exit(code)), "{name}");
+        }
+        for n in ["256", "-1", "9223372036854775807"] {
+            let ended = emulated(&format!("fn main() -> i64 {{ {n} }}"));
+            assert!(ended.how == How::Trap(1) && ended.errors.starts_with(b"panic: `main` returned a number that is no"), "{ended:?}");
+        }
+        let numbers = "7\n".repeat(10);
+        assert_eq!(emulated(BOUNDS).output, numbers.as_bytes());
+        assert_eq!(emulated(BOUNDS).how, How::Trap(1));
+        let overflow = emulated(OVERFLOW);
+        assert_eq!((overflow.output.as_slice(), overflow.how), ("é\n".as_bytes(), How::Trap(1)));
+        assert!(overflow.errors.starts_with(b"panic: integer overflow at node "), "{overflow:?}");
+    }
+
+    #[test]
+    fn the_same_files_give_the_same_bytes_in_any_order_and_of_any_text() {
+        let (a, b) = (("a.rok", "fn main() { print(\"a\"); b(); }"), ("b.rok", "fn b() { print(\"b\"); print(\"a\"); }"));
+        let bytes = linked(&[a, b]);
+        assert_eq!(linked(&[b, a]), bytes);
+        assert_eq!(linked(&[a, ("b.rok", "// b\nfn b() {\n    print(\"b\");\n    print(\"a\");\n}\n")]), bytes);
+        assert_eq!(execute(&bytes, Writes::ALL, |_, _| ()), ended("a\nb\na\n", "", How::Exit(0)));
+        assert_ne!(linked(&[a, ("b.rok", "fn b() { print(\"c\"); }")]), bytes);
+    }
+
+    #[test]
+    fn what_cannot_be_built_is_said_at_its_place() {
+        let of = |text: &str| {
+            let d = dir("programs-wrong", &[("a.rok", text)]);
+            let out = Command::new(env!("CARGO_BIN_EXE_rok")).args(["check", "a.rok"]).current_dir(&d).output().unwrap();
+            (out.status.code(), String::from_utf8(out.stderr).unwrap())
+        };
+        for (text, says) in [
+            ("fn main() { f(1); }", "a.rok:1:13: error[R0101]: unknown function `f`"),
+            ("fn main() -> bool { true }", "error[R0219]: "),
+            ("fn main() { let x: i64; print_i64(x); }", "a.rok:1:35: error[R0303]: `x` has no value yet"),
+            ("fn f(x: &i64) { *x = 1; }", "error[R0302]: this is behind a `&`"),
+            ("fn f() {}\nfn f() {}", "a.rok:2:4: error[R0103]: "),
+            ("fn g(x: u64) {}\nfn f() { let a = 1; g(a); }", "\nfix: write `1u64`\n"),
+        ] {
+            let (code, stderr) = of(text);
+            assert!(code == Some(3) && stderr.contains(says), "{text}: {code:?} {stderr}");
+        }
+        assert_eq!(of("fn f() -> i64 { 1 }"), (Some(0), String::new()), "a check needs no `main`");
+        let mut program = Program::new();
+        program.add(Path::new("a.rok"), "fn f() {}".into());
+        assert!(matches!(link(program.view(), "a"), Err(NoProgram::NoMain)));
+    }
+
+    /// Wrong uses of values and references. Nothing is lowered, built or run.
+    #[test]
+    fn what_borrow_checking_refuses_stops_every_command() {
+        for (name, text, says) in [
+            (
+                "mut",
+                "fn main() { let x = 1; x = 2; print_i64(x); }",
+                &["a.rok:1:24: error[R0301]: `x` isn't `mut`", "\nfix: write `mut x`\n"][..],
+            ),
+            (
+                "moved",
+                "struct Big { a: [i64; 9] }\nfn eat(b: Big) { print_i64(b.a[0]); }\nfn main() { let b = Big { a: [1; 9] }; eat(b); eat(b); }",
+                &["a.rok:3:52: error[R0304]: `b` was moved", "it is moved here", "\nfix: write `b.copy()`\n"],
+            ),
+            (
+                "twice",
+                "fn f(a: &mut i64, b: &mut i64) { *a = *b; }\nfn main() { let mut x = 1; f(&mut x, &mut x); }",
+                &["a.rok:2:38: error[R0306]: `x` is borrowed as `&mut`", "the reference is made here"],
+            ),
+        ] {
+            let d = dir(&format!("programs-borrows-{name}"), &[("a.rok", text)]);
+            for command in ["check", "build", "run"] {
+                let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
+                assert_eq!(stderr.matches("error[").count(), 1, "{stderr}");
+                for part in says {
+                    assert!(stderr.contains(part), "{command} {name}, {part}: {stderr}");
+                }
+            }
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
+    }
+
+    /// A text-direction character makes code look other than it is. In a comment it is no part of any definition, so only the
+    /// file's own parse knows of it.
+    #[test]
+    fn a_syntax_error_in_a_comment_stops_every_command() {
+        let inside = "fn main() {\n    print(\"a\"); // \u{202e}\n}\n";
+        for (name, text) in [("inside", inside), ("between", "/* \u{2066} */\nfn main() {}\n")] {
+            let d = dir(&format!("programs-comment-{name}"), &[("a.rok", text)]);
+            for command in ["check", "build", "run"] {
+                let out = Command::new(env!("CARGO_BIN_EXE_rok")).args([command, "a.rok"]).current_dir(&d).output().unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), &b""[..]), "{command} {name}: {stderr}");
+                assert!(stderr.starts_with("a.rok:") && stderr.contains(": error[R0004]: "), "{stderr}");
+            }
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nothing is built");
+        }
+    }
+
+    /// The files are one program: a name of one is there in the other, but only if both could be read.
+    #[test]
+    fn a_name_in_a_file_that_cannot_be_read_is_not_called_unknown() {
+        let d = dir("programs-two", &[("a.rok", "fn main() { b(); }"), ("b.rok", "fn b() {}")]);
+        let path = |name: &str| d.join(name).to_str().unwrap().to_string();
+        assert_eq!(rok(&["check", &path("a.rok"), &path("b.rok")]), (Some(0), String::new(), String::new()));
+        assert!(rok(&["check", &path("a.rok")]).2.contains("unknown function `b`"));
+        let (code, _, stderr) = rok(&["check", &path("a.rok"), &path("c.rok")]);
+        assert!(code == Some(4) && !stderr.contains("unknown"), "{stderr}");
+    }
+
+    #[test]
+    fn errors_leave_nothing_behind() {
+        let d = dir("programs-errors", &[("bad.rok", "fn main() { x }"), ("none.rok", "fn f() {}"), ("ok.rok", "fn main() {}")]);
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_rok")).args(args).current_dir(&d).env("TMPDIR", &d).output().unwrap();
+            (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+        };
+        for command in ["build", "run"] {
+            let (code, stdout, stderr) = run(&[command, "bad.rok"]);
+            assert_eq!((code, stdout.as_str()), (Some(3), ""), "{stderr}");
+            assert!(stderr.starts_with("bad.rok:1:13: error[R0101]: "), "{stderr}");
+            assert_eq!(run(&[command, "missing.rok"]).0, Some(4));
+            if ON_A_MAC {
+                let says = format!("rok {command}: none.rok: there is no function `main` here to start in\n");
+                assert_eq!(run(&[command, "none.rok"]), (Some(3), String::new(), says));
+            } else {
+                let says = format!("rok {command}: rok can't build programs on this system yet, only on macOS on Apple silicon\n");
+                assert_eq!(run(&[command, "ok.rok"]), (Some(5), String::new(), says));
+            }
+        }
+        assert_eq!(run(&["build"]).0, Some(2));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3, "no build folder, and no file of `run`");
+    }
+
+    #[cfg(unix)]
+    mod mac {
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        use std::fs::{self, Permissions};
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+        use std::time::{Duration, Instant};
+
+        use super::{BOUNDS, OVERFLOW, all, dir};
+
+        const TRAPPED: Option<i32> = Some(128 + 5);
+
+        /// A folder with files, and an empty one for what `rok run` needs in passing.
+        /// And the programs that `running` saw.
+        struct Folder(PathBuf, RefCell<BTreeSet<u32>>);
+
+        impl Folder {
+            fn new(name: &str, files: &[(&str, &str)]) -> Folder {
+                let d = dir(name, files);
+                fs::create_dir(d.join("tmp")).unwrap();
+                Folder(d, RefCell::default())
+            }
+
+            fn command(&self, program: impl AsRef<Path>) -> Command {
+                let mut command = Command::new(program.as_ref());
+                command.current_dir(&self.0).env("TMPDIR", self.0.join("tmp"));
+                command
+            }
+
+            fn rok(&self, args: &[&str]) -> Output {
+                let out = self.command(env!("CARGO_BIN_EXE_rok")).args(args).output().unwrap();
+                assert_eq!(fs::read_dir(self.0.join("tmp")).unwrap().count(), 0, "{args:?} left something");
+                out
+            }
+
+            fn built(&self, name: &str) -> PathBuf {
+                let path = self.0.join("build").join(name);
+                assert_eq!(said(&self.rok(&["build", &format!("{name}.rok")])), (Some(0), format!("build/{name}\n"), String::new()));
+                path
+            }
+        }
+
+        fn said(out: &Output) -> (Option<i32>, String, String) {
+            let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+            (out.status.code(), text(&out.stdout), text(&out.stderr))
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn programs_build_and_run_on_macos() {
+            for (name, text, output, code) in all() {
+                let d = Folder::new(&format!("mac-{name}"), &[(&format!("{name}.rok"), &text)]);
+                let expected = (Some(code), output, String::new());
+                assert_eq!(said(&d.rok(&["run", &format!("{name}.rok"), "--", "an argument"])), expected, "{name}");
+                assert!(!d.0.join("build").exists(), "`run` leaves nothing there");
+                let path = d.built(name);
+                assert_eq!(said(&d.command(&path).output().unwrap()), expected, "{name}");
+                assert!(Command::new("codesign").args(["--verify", "--strict"]).arg(&path).status().unwrap().success());
+                assert_eq!(fs::read_to_string(d.0.join("build/.gitignore")).unwrap(), "*\n");
+
+                // The same again is the same file, so macOS doesn't look at it anew.
+                let before = fs::metadata(&path).unwrap();
+                d.built(name);
+                assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+                // Unless it can't be run any more, or isn't the same.
+                fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+                d.built(name);
+                fs::write(&path, "other").unwrap();
+                d.built(name);
+                assert_eq!(said(&d.command(&path).output().unwrap()), expected, "{name}");
+            }
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_stopped_program_says_where_on_macos() {
+            let d = Folder::new("mac-stopped", &[("bounds.rok", BOUNDS), ("overflow.rok", OVERFLOW)]);
+            let (code, stdout, stderr) = said(&d.rok(&["run", "bounds.rok"]));
+            assert_eq!((code, stdout), (TRAPPED, "7\n".repeat(10)));
+            assert_eq!(
+                stderr,
+                "bounds.rok:3:5: error: the program stopped in `at`: index out of bounds\n3 |     items[i]\n  |     ^^^^^^^^\n"
+            );
+            assert!(said(&d.rok(&["run", "overflow.rok"])).2.starts_with("overflow.rok:1:63: error: the program stopped in `main`"));
+            let json = said(&d.rok(&["run", "--json", "overflow.rok"])).1;
+            for part in
+                [r#""exit":133,"#, r#""line":1,"column":63}"#, r#""program_exit":133,"stdout":"é\n","stderr":"panic: integer overflow"#]
+            {
+                assert!(json.contains(part), "{part} is not in {json}");
+            }
+            // By itself it knows the function, and a number that only rok can look up.
+            let alone = d.command(d.built("bounds")).output().unwrap();
+            assert_eq!(alone.status.signal(), Some(5));
+            let stderr = String::from_utf8(alone.stderr).unwrap();
+            assert!(stderr.starts_with("panic: index out of bounds at node ") && stderr.ends_with(" of at\n"), "{stderr}");
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_program_that_a_signal_ends_counts_as_in_a_shell_on_macos() {
+            let forever = "fn main() { loop { print(\"y\"); } }";
+            let deep = "fn f(n: i64) -> i64 { f(n + 1) + 1 }\nfn main() -> i64 { f(1) }";
+            let d = Folder::new("mac-signals", &[("deep.rok", deep), ("forever.rok", forever)]);
+            let (code, _, stderr) = said(&d.rok(&["run", "deep.rok"]));
+            assert!(
+                matches!(code, Some(138 | 139)) && stderr.starts_with("rok run: the program was ended by signal 1"),
+                "{code:?} {stderr}"
+            );
+            // `rok run forever.rok | head -1`
+            let mut run = d.command(env!("CARGO_BIN_EXE_rok"));
+            let mut run = run.args(["run", "forever.rok"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(run.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!((line.as_str(), said(&run.wait_with_output().unwrap())), ("y\n", (Some(128 + 13), String::new(), String::new())));
+        }
+
+        /// Ends a process even if a test fails: a program that loops would go on for ever, and hold the test's own output open.
+        struct Guard(Child);
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        impl Guard {
+            /// How it ended. With a limit: a test that hangs is killed from outside, and then no guard ends anything.
+            fn ended(&mut self) -> ExitStatus {
+                let mut status = None;
+                until("the process ends", || {
+                    status = self.0.try_wait().unwrap();
+                    status.is_some()
+                });
+                status.unwrap()
+            }
+        }
+
+        /// If a test fails before rok has ended its program, nobody else would: it would go on for ever, and the next run of the
+        /// test would take it for its own. Only those are killed that the test saw and that are still its own.
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let seen = self.1.take();
+                if seen.is_empty() {
+                    return;
+                }
+                for (id, _) in self.programs().into_iter().filter(|p| seen.contains(&p.0)) {
+                    let _ = Command::new("/bin/kill").args(["-9", &id.to_string()]).status();
+                }
+            }
+        }
+
+        /// Waits for something that another process does.
+        fn until(what: &str, mut so: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !so() {
+                assert!(start.elapsed() < Duration::from_secs(20), "waited too long until {what}");
+            }
+        }
+
+        const LOOPS: &str = "fn main() { print(\"up\"); loop {} }";
+
+        impl Folder {
+            /// The process groups of the programs of this test that `rok run` started.
+            fn running(&self) -> Vec<u32> {
+                let programs = self.programs();
+                self.1.borrow_mut().extend(programs.iter().map(|p| p.0));
+                programs.iter().map(|p| p.1).collect()
+            }
+
+            /// Their process ids and groups.
+            fn programs(&self) -> Vec<(u32, u32)> {
+                let out = Command::new("ps").args(["-axww", "-o", "pid=,pgid=,command="]).output().unwrap();
+                let list = String::from_utf8_lossy(&out.stdout).into_owned();
+                // The rest of the path is the folder that rok makes.
+                let path = self.0.join("tmp/rok-run-").to_str().unwrap().to_owned();
+                let ours = list.lines().filter(|line| line.contains(&path)).map(|line| {
+                    let mut words = line.split_whitespace();
+                    [(); 2].map(|()| words.next().unwrap().parse().unwrap())
+                });
+                ours.map(|[id, group]| (id, group)).collect()
+            }
+
+            fn until_running(&self) {
+                until("the program runs", || !self.running().is_empty());
+            }
+
+            /// A server with a call of `run` on `loops.rok`, whose program runs.
+            fn server(&self) -> (Guard, ChildStdin, BufReader<ChildStdout>) {
+                let mut server = self.command(env!("CARGO_BIN_EXE_rok"));
+                let mut server = Guard(server.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+                let mut input = server.0.stdin.take().unwrap();
+                let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+                writeln!(input, "{hello}\n{}", run_call(1, "loops.rok")).unwrap();
+                let mut output = BufReader::new(server.0.stdout.take().unwrap());
+                output.read_line(&mut String::new()).unwrap();
+                self.until_running();
+                (server, input, output)
+            }
+        }
+
+        fn run_call(id: usize, file: &str) -> String {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"run","arguments":{{"paths":["{file}"],"timeout":600}}}}}}"#
+            )
+        }
+
+        /// The call never ends by itself, and its answer is never sent.
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_cancelled_call_ends_its_program_on_macos() {
+            let d = Folder::new("mac-cancel", &[("loops.rok", LOOPS), ("one.rok", "fn main() { print(\"1\"); }")]);
+            let (mut server, mut input, mut output) = d.server();
+            let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
+            writeln!(input, "{cancel}\n{}", run_call(2, "one.rok")).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            // What the program wrote is in the answer, and not among the server's own messages.
+            assert!(line.contains(r#""id":2,"#) && line.contains(r#""program_exit":0,"stdout":"1\n""#), "{line}");
+            assert_eq!(d.running(), []);
+            drop(input);
+            assert!(server.ended().success());
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn the_end_of_the_input_ends_a_program_on_macos() {
+            let d = Folder::new("mac-gone", &[("loops.rok", LOOPS)]);
+            let (mut server, mut input, mut output) = d.server();
+            // Read before the end, and never started.
+            writeln!(input, "{}", run_call(2, "loops.rok")).unwrap();
+            drop(input);
+            let mut rest = String::new();
+            output.read_to_string(&mut rest).unwrap();
+            assert!(server.ended().success());
+            assert_eq!(d.running(), []);
+            let lines: Vec<_> = rest.lines().collect();
+            assert_eq!(lines.len(), 2, "{rest}");
+            assert!(lines[0].contains("stopped, as the client has gone") && lines[0].contains(r#""timed_out":false"#), "{rest}");
+            assert!(lines[1].contains("the client has gone, so the program isn't started"), "{rest}");
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_program_ends_at_its_time_limit_on_macos() {
+            let d = Folder::new("mac-limit", &[("loops.rok", LOOPS)]);
+            let json = said(&d.rok(&["run", "--json", "--timeout", "1", "loops.rok"])).1;
+            for part in [r#""exit":137,"#, r#""program_exit":137,"stdout":"up\n""#, r#""timed_out":true"#, "still ran after 1 s"] {
+                assert!(json.contains(part), "{part} is not in {json}");
+            }
+            assert_eq!(d.running(), []);
+            let text = said(&d.rok(&["run", "--timeout", "1", "loops.rok"]));
+            let says = "rok run: the program was stopped, as it still ran after 1 s: `timeout` gives it longer\n";
+            assert_eq!(text, (Some(137), "up\n".into(), says.into()));
+            assert_eq!(d.running(), []);
+            // Without being asked for, there is one only where nobody can press Ctrl-C.
+            assert!(said(&d.rok(&["help", "run"])).1.contains("By default 30 with `--json`"));
+        }
+
+        /// To rok's own process, as a client or `kill` does. Rok ends as if it had never caught the signal.
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_signal_that_ends_rok_ends_the_program_on_macos() {
+            let d = Folder::new("mac-passed-on", &[("loops.rok", LOOPS)]);
+            let send = |signal: i32, to: &Guard| {
+                let sent = Command::new("/bin/kill").args([format!("-{signal}"), to.0.id().to_string()]).status().unwrap();
+                assert!(sent.success());
+            };
+            for signal in [1, 2, 3, 15] {
+                for json in [false, true] {
+                    let mut run = d.command(env!("CARGO_BIN_EXE_rok"));
+                    run.args(["run", "loops.rok"]).args(json.then_some("--json")).stdout(Stdio::null()).stderr(Stdio::null());
+                    // A group of its own, as a terminal gives a command.
+                    let mut run = Guard(run.process_group(0).spawn().unwrap());
+                    d.until_running();
+                    // Ctrl-C and the terminal's input are for one group: the program is in it if it has the terminal.
+                    assert_eq!(d.running() == [run.0.id()], !json);
+                    send(signal, &run);
+                    assert_eq!(run.ended().signal(), Some(signal), "json: {json}");
+                    assert_eq!(d.running(), [], "{signal}, json: {json}");
+                }
+                let (mut server, _input, _output) = d.server();
+                send(signal, &server);
+                assert_eq!(server.ended().signal(), Some(signal));
+                assert_eq!(d.running(), [], "{signal}, mcp");
+            }
+            // Between two calls, too.
+            fs::write(d.0.join("loops.rok"), "fn main() {}").unwrap();
+            let mut server = d.command(env!("CARGO_BIN_EXE_rok"));
+            let mut server = Guard(server.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+            let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+            writeln!(server.0.stdin.as_mut().unwrap(), "{hello}\n{}", run_call(1, "loops.rok")).unwrap();
+            let mut output = BufReader::new(server.0.stdout.take().unwrap());
+            (0..2).for_each(|_| _ = output.read_line(&mut String::new()).unwrap());
+            send(15, &server);
+            assert_eq!(server.ended().signal(), Some(15));
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_number_that_is_no_exit_code_stops_the_program_on_macos() {
+            // One number: each stop is a crash report, and the emulator runs the others.
+            let text = "fn main() -> i64 {\n    print(\"a\");\n    256\n}\n";
+            let d = Folder::new("mac-number", &[("n.rok", text)]);
+            let (code, stdout, stderr) = said(&d.rok(&["run", "n.rok"]));
+            assert_eq!((code, stdout.as_str()), (TRAPPED, "a\n"));
+            let says = "n.rok:1:4: error: the program stopped in `main`: `main` returned a number that is no exit code (0 to 255)\n";
+            assert!(stderr.starts_with(says), "{stderr}");
+            let alone = d.command(d.built("n")).output().unwrap();
+            assert_eq!((alone.status.signal(), alone.stdout.as_slice()), (Some(5), &b"a\n"[..]));
+            let stderr = String::from_utf8(alone.stderr).unwrap();
+            assert!(stderr.starts_with("panic: `main` returned a number that is no exit code (0 to 255) at node "), "{stderr}");
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_build_replaces_what_is_there_and_follows_nothing_on_macos() {
+            let old = "fn main() { print(\"old\"); loop {} }";
+            let d = Folder::new("mac-replace", &[("a.rok", old), ("precious", "precious"), ("..rok", "fn main() {}")]);
+            let path = d.built("a");
+            // It is replaced while it runs, and goes on.
+            let mut running = Guard(d.command(&path).stdout(Stdio::piped()).spawn().unwrap());
+            let mut line = String::new();
+            BufReader::new(running.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            fs::write(d.0.join("a.rok"), "fn main() { print(\"new\"); }").unwrap();
+            d.built("a");
+            let new = said(&d.command(&path).output().unwrap());
+            assert_eq!(running.0.try_wait().unwrap(), None, "the old program still runs");
+            drop(running);
+            assert_eq!((line.as_str(), new), ("old\n", (Some(0), "new\n".into(), String::new())));
+
+            // A symlink is replaced, whether it leads to a file, to nothing or to the same program.
+            fs::copy(&path, d.0.join("same")).unwrap();
+            for target in ["../precious", "../missing", "../same"] {
+                fs::remove_file(&path).unwrap();
+                symlink(target, &path).unwrap();
+                d.built("a");
+                assert!(!path.is_symlink(), "{target}");
+            }
+            assert_eq!(fs::read_to_string(d.0.join("precious")).unwrap(), "precious");
+            assert!(!d.0.join("missing").exists());
+
+            // After an error the old program is still there.
+            fs::write(d.0.join("a.rok"), "fn main() { x }").unwrap();
+            assert_eq!(d.rok(&["build", "a.rok"]).status.code(), Some(3));
+            assert_eq!(said(&d.command(&path).output().unwrap()).1, "new\n");
+            fs::write(d.0.join("a.rok"), "fn main() {}").unwrap();
+
+            // Never one of its own files.
+            for args in [["build", "a.rok", "-o", "a.rok"], ["build", "a.rok", "-o", "./build/../a.rok"]] {
+                let (code, _, stderr) = said(&d.rok(&args));
+                assert!(code == Some(2) && stderr.contains("is a file of the program"), "{stderr}");
+            }
+            assert_eq!(fs::read_to_string(d.0.join("a.rok")).unwrap(), "fn main() {}");
+
+            // Nor any other rok file, there or not.
+            for output in ["other.rok", "none.ROK"] {
+                fs::write(d.0.join("other.rok"), "mine").unwrap();
+                let (code, _, stderr) = said(&d.rok(&["build", "a.rok", "-o", output]));
+                assert!(code == Some(2) && stderr.contains("can't have the name of a rok file"), "{stderr}");
+            }
+            assert_eq!(fs::read_to_string(d.0.join("other.rok")).unwrap(), "mine");
+            assert!(!d.0.join("none.ROK").exists());
+
+            // A path that gives no name: `run` needs none.
+            let (code, _, stderr) = said(&d.rok(&["build", "..rok"]));
+            assert!(code == Some(2) && stderr.contains("give one with --output"), "{stderr}");
+            assert_eq!(d.rok(&["build", "..rok", "-o", "named"]).status.code(), Some(0));
+            assert_eq!(d.rok(&["run", "..rok"]).status.code(), Some(0));
+        }
+
+        #[test]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            ignore = "needs macOS on Apple silicon: it runs the linked file"
+        )]
+        fn a_program_that_cannot_be_written_is_an_error_on_macos() {
+            let d = Folder::new("mac-unwritable", &[("a.rok", "fn main() {}"), ("b.rok", "fn main() {}"), ("build/a/x", "")]);
+            let (code, stdout, stderr) = said(&d.rok(&["build", "a.rok"]));
+            assert_eq!((code, stdout.as_str()), (Some(4), ""));
+            assert!(stderr.starts_with("rok build: build/a: "), "{stderr}");
+            assert_eq!(fs::read_dir(d.0.join("build")).unwrap().count(), 1, "the draft is gone");
+            let (code, _, stderr) = said(&d.rok(&["build", "a.rok", "-o", "no/such/a"]));
+            assert!(code == Some(4) && stderr.contains("no/such/a: "), "{stderr}");
+
+            fs::set_permissions(d.0.join("build"), Permissions::from_mode(0o555)).unwrap();
+            // Root writes there all the same.
+            let root = fs::write(d.0.join("build/probe"), "").is_ok();
+            let (code, _, stderr) = said(&d.rok(&["build", "b.rok"]));
+            fs::set_permissions(d.0.join("build"), Permissions::from_mode(0o755)).unwrap();
+            assert!(root || code == Some(4) && stderr.starts_with("rok build: build/b: "), "{code:?} {stderr}");
+
+            fs::remove_dir_all(d.0.join("build")).unwrap();
+            fs::write(d.0.join("build"), "mine").unwrap();
+            let (code, _, stderr) = said(&d.rok(&["build", "b.rok"]));
+            assert!(code == Some(4) && stderr.contains("the build folder is a file"), "{stderr}");
+            assert_eq!(fs::read_to_string(d.0.join("build")).unwrap(), "mine");
+            // No folder for the program in passing.
+            let mut run = d.command(env!("CARGO_BIN_EXE_rok"));
+            let (code, _, stderr) = said(&run.args(["run", "b.rok"]).env("TMPDIR", d.0.join("nowhere")).output().unwrap());
+            assert!(code == Some(4) && stderr.starts_with("rok run: no folder for the program: "), "{stderr}");
+        }
     }
 }

@@ -60,6 +60,22 @@ codes! {
     OutsideLoop = "R0217", "`break` or `continue` outside a loop's body";
     BreakValue = "R0218", "only `loop` gives the value of a `break`";
     MainSignature = "R0219", "`main` takes no parameters, and returns nothing or an `i64`";
+    // Statements, `_` and methods.
+    UnusedValue = "R0220", "a value is computed and nothing uses it";
+    NoName = "R0221", "`_` is used as a name";
+    UnknownMethod = "R0222", "the type has no such method";
+    UnusedVariable = "R0223", "nothing reads a variable or a parameter";
+    NotCopyable = "R0224", "`.copy()` of something that can't be copied";
+    // Ownership and borrows (docs/borrow.md).
+    NotMut = "R0301", "a variable that isn't `mut` is changed";
+    BehindShared = "R0302", "something is changed through a `&` reference";
+    NotGiven = "R0303", "a variable is used before it has a value";
+    UsedAfterMove = "R0304", "a value is used after it was moved";
+    CantMove = "R0305", "a value is moved out of a place that must keep one";
+    StillBorrowed = "R0306", "something is used while a reference to it is still needed";
+    Outlived = "R0307", "a reference is used after what it refers to is gone";
+    ReturnsOwn = "R0308", "a function returns a reference to something of its own";
+    TooManyBorrows = "R0309", "a function uses too many references at once to be checked";
     // The compiler's own.
     Internal = "R0901", "a mistake in the compiler, not in the program";
 }
@@ -75,6 +91,10 @@ pub enum Part {
     End,
     /// The definition's own name, whatever the node, so that it stays when the body changes.
     Item,
+    /// The name that a `let` defines, and the `mut` before it.
+    Binding,
+    /// Nothing, right before its first token: where a fix puts something in.
+    Before,
 }
 
 /// A place in a definition: by node, never by offset, so that it outlives edits elsewhere and formatting.
@@ -88,11 +108,11 @@ pub struct Place {
 impl Place {
     pub const ITEM: Place = Place { node: NodeId(0), part: Part::Item };
 
-    pub(super) fn whole(node: NodeId) -> Place {
+    pub(crate) fn whole(node: NodeId) -> Place {
         Place { node, part: Part::Whole }
     }
 
-    pub(super) fn name(node: NodeId) -> Place {
+    pub(crate) fn name(node: NodeId) -> Place {
         Place { node, part: Part::Name }
     }
 }
@@ -119,9 +139,18 @@ pub struct Diagnostic {
     pub fix: Option<Fix>,
 }
 
-/// What to write in the definition in place of what is there, to make the error go away: for a tool to apply.
+/// What makes the error go away: for a tool to apply, all of its edits or none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fix {
+    /// What it does, such as "write `0u64`".
+    pub message: String,
+    /// In the order of the text. None is inside another.
+    pub edits: Vec<Edit>,
+}
+
+/// What to write in the definition in place of what is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
     pub at: Place,
     pub with: String,
 }
@@ -135,8 +164,14 @@ pub struct Unknown {
     pub near: Option<Box<str>>,
 }
 
+impl Fix {
+    pub(crate) fn one(message: impl Into<String>, at: Place, with: impl Into<String>) -> Fix {
+        Fix { message: message.into(), edits: vec![Edit { at, with: with.into() }] }
+    }
+}
+
 impl Diagnostic {
-    pub(super) fn new(code: Code, at: Place, message: String) -> Self {
+    pub(crate) fn new(code: Code, at: Place, message: String) -> Self {
         Diagnostic { code, at, message, related: Vec::new(), unknown: None, fix: None }
     }
 
@@ -145,7 +180,7 @@ impl Diagnostic {
         self
     }
 
-    pub(super) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, def: Option<DefId>, at: Place, message: impl Into<String>) -> Self {
         self.related.push(Related { def, at, message: message.into() });
         self
     }

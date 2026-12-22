@@ -3,6 +3,9 @@
 use super::code::{Part, Place};
 use crate::syntax::{self, Kind, NodeId, Span, Tree};
 
+/// What is written where a name would be, to give none. It can only follow `let`.
+pub(super) const NO_NAME: &str = "_";
+
 #[derive(Clone, Copy)]
 pub(crate) struct Ast<'a> {
     pub(super) tree: &'a Tree,
@@ -94,6 +97,25 @@ impl<'a> Ast<'a> {
         self.tree.children_rev(self.item()?).find(|&n| self.kind(n) == kind)
     }
 
+    /// A function's body, and the first node of it: what is between the header and that is a contract, or tokens
+    /// that the parser couldn't place, and nothing in the body depends on it (docs/contracts.md).
+    pub(super) fn body(self) -> Option<(u32, NodeId)> {
+        let mut parts = self.tree.children_rev(self.item()?);
+        let body = parts.find(|&n| self.kind(n) == Kind::Block)?;
+        Some((parts.next().map_or(0, |n| n.0 + 1), body))
+    }
+
+    /// Whether a condition of the contract has this name. A parameter that only a condition reads is used:
+    /// without it, or with another name, the condition would be wrong.
+    pub(super) fn in_contract(self, name: Option<&str>) -> bool {
+        let clauses = self.item().into_iter().flat_map(|i| self.tree.children_rev(i));
+        let mut clauses = clauses.filter(|&n| matches!(self.kind(n), Kind::Requires | Kind::Ensures));
+        clauses.any(|c| {
+            let (start, end) = self.tree.token_range(c);
+            (start + 1..end).any(|t| self.token(t) == Kind::Ident && Some(self.token_text(t)) == name)
+        })
+    }
+
     /// The parameters or fields in the item's list of them, in order: the only nodes of that kind before it.
     pub(super) fn members(self, list: Kind, member: Kind) -> impl Iterator<Item = NodeId> {
         let end = self.part(list).map_or(0, |n| n.0);
@@ -114,7 +136,7 @@ impl<'a> Ast<'a> {
         (t < end && matches!(self.token(t), Kind::Ident | Kind::Int)).then_some(t)
     }
 
-    pub(super) fn name(self, node: NodeId) -> Option<&'a str> {
+    pub(crate) fn name(self, node: NodeId) -> Option<&'a str> {
         self.name_token(node).map(|t| self.token_text(t))
     }
 
@@ -135,6 +157,10 @@ impl<'a> Ast<'a> {
         let one = match place.part {
             Part::Whole => None,
             Part::Name => self.name_token(place.node),
+            Part::Before => return (whole.0, whole.0),
+            Part::Binding => {
+                return self.name_token(place.node).map_or(whole, |t| (t - usize::from(self.is_mut(place.node)), t + 1));
+            }
             Part::End => whole.1.checked_sub(1).filter(|&t| t >= whole.0),
             Part::Item => {
                 let item = self.item().unwrap_or(self.tree.root());
@@ -142,6 +168,11 @@ impl<'a> Ast<'a> {
             }
         };
         one.map_or(whole, |t| (t, t + 1))
+    }
+
+    /// A place as it is written.
+    pub(crate) fn source(self, place: Place) -> &'a str {
+        self.text_at(self.span(place))
     }
 
     /// Where a place is in the definition's text.

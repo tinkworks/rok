@@ -12,17 +12,23 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::build_id::{BuildId, NoBuildId};
+use super::codegen::{self, Codegen, Generated};
 use super::engine::{Cx, Cycle, Key, Memos, Query, Waits, with_query};
 use super::hash::{ContentHash, StableHasher};
+use super::mir::Mir;
 use super::names::Names;
 #[cfg(test)]
 use super::probe::{FileNames, Uses};
-use super::queries::{Codegen, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, Stage, TypeCheck};
+#[cfg(test)]
+use super::queries::Stage;
+use super::queries::{BorrowCheck, DefForm, DefParse, DefSyntax, Form, Parsed, Resolve, Signature, TypeCheck};
 use super::stats::{DEFAULT_SAMPLE_EVERY, Stats};
 use super::store::{self, Store};
 use super::text::Text;
 use super::threads;
+use crate::artifact::{ArtifactError, Artifacts, SymbolId};
 use crate::check::{Ast, Checked, Code, Diagnostic, Place, Resolved, Sig, builtin_names, closest};
+use crate::lower::Lowered;
 use crate::syntax::{Kind, NodeId, Span, Tree, parse};
 
 /// Counts edits: a [`Db::sync`] that finds an input changed makes a new revision.
@@ -66,7 +72,11 @@ pub enum QueryKind {
     Resolve,
     /// Its typed body and everything that is wrong with it.
     TypeCheck,
-    /// Placeholder until code generation exists (#6).
+    /// What is wrong with how it uses values and references.
+    BorrowCheck,
+    /// Its MIR, if nothing is wrong with it.
+    Mir,
+    /// Its machine code, if it has MIR.
     Codegen,
     /// Test-only queries whose dependencies cross files, change between runs and form cycles (probe.rs).
     #[cfg(test)]
@@ -87,6 +97,8 @@ impl QueryKind {
         QueryKind::Signature,
         QueryKind::Resolve,
         QueryKind::TypeCheck,
+        QueryKind::BorrowCheck,
+        QueryKind::Mir,
         QueryKind::Codegen,
         #[cfg(test)]
         QueryKind::Names,
@@ -107,6 +119,8 @@ impl QueryKind {
             QueryKind::Signature => "signature",
             QueryKind::Resolve => "resolve",
             QueryKind::TypeCheck => "type_check",
+            QueryKind::BorrowCheck => "borrow_check",
+            QueryKind::Mir => "mir",
             QueryKind::Codegen => "codegen",
             #[cfg(test)]
             QueryKind::Names => "names",
@@ -225,7 +239,7 @@ fn text_hash(text: Option<&Text>) -> ContentHash {
 
 /// A result to name with [`View::content_key`]. These are the front end's: named by what they read and
 /// nothing else, so every target shares them. An artifact will be a variant of its own that can't be
-/// made without its back end, instance and target (docs/query.md); until then `codegen` has no name.
+/// made without its back end, instance and target (docs/query.md); until then only this crate names `codegen`'s.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultKey {
@@ -429,7 +443,15 @@ impl Db {
         }
     }
 
+    /// The files' trees for their texts of now. One that had a tree gets that one brought up to date, which reads
+    /// only the items that changed; a copy of it, if someone else still holds it.
     fn parse(&mut self, files: &[FileId]) -> Vec<Option<Parsed>> {
+        let before = files.iter().map(|f| {
+            let parsed = self.files[f.0 as usize].parsed.as_mut()?;
+            Some(Parsed { text: parsed.text.clone(), tree: Some(parsed.tree.take()?) })
+        });
+        // Each is taken once, by the thread that gets its index.
+        let before: Vec<Mutex<Option<Parsed>>> = before.map(Mutex::new).collect();
         let parsed: Vec<OnceLock<Parsed>> = files.iter().map(|_| OnceLock::new()).collect();
         let timed = AtomicU64::new(0);
         threads::each(
@@ -441,7 +463,10 @@ impl Db {
             |(), i| {
                 let Some(text) = &self.files[files[i].0 as usize].text else { return false };
                 let start = Instant::now();
-                let tree = parse(text).ok().map(Arc::new);
+                let tree = match lock(&before[i]).take() {
+                    Some(Parsed { text: old, tree: Some(mut tree) }) => Arc::make_mut(&mut tree).update(&old, text).ok().map(|()| tree),
+                    _ => parse(text).ok().map(Arc::new),
+                };
                 let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 timed.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
                 // Each index is given out once.
@@ -676,8 +701,17 @@ pub struct Shown {
     pub code: Code,
     pub main: Note,
     pub related: Vec<Note>,
-    /// The text to put in place of what is there, as its message, to make the error go away.
-    pub fix: Option<Note>,
+    pub fix: Option<ShownFix>,
+}
+
+/// What makes an error go away, all of its edits together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownFix {
+    /// What it does.
+    pub message: String,
+    /// Each with the text to put in place of what is there as its message, in the order of the file, and none in
+    /// another.
+    pub edits: Vec<Note>,
 }
 
 fn item_name<'a>(tree: &Tree, item: NodeId, text: &'a str) -> &'a str {
@@ -750,8 +784,25 @@ impl<'db> View<'db> {
         self.get::<TypeCheck>(def)
     }
 
-    pub fn codegen(self, def: DefId) -> Result<&'db Stage, Cycle> {
+    /// What borrow checking says is wrong with it, without a body; nothing if type checking found something. A
+    /// function is compiled only if this isn't `broken`.
+    pub fn borrow_check(self, def: DefId) -> Result<&'db Checked, Cycle> {
+        self.get::<BorrowCheck>(def)
+    }
+
+    /// Its MIR, or why it has none (docs/mir.md).
+    pub fn mir(self, def: DefId) -> Result<&'db Lowered, Cycle> {
+        self.get::<Mir>(def)
+    }
+
+    /// Its machine code for [`CODE_TARGET`](super::CODE_TARGET), or why it has none (docs/codegen.md).
+    pub fn codegen(self, def: DefId) -> Result<&'db Generated, Cycle> {
         self.get::<Codegen>(def)
+    }
+
+    /// Gives a definition's symbol in a store of artifacts, as its code names it.
+    pub fn symbol(self, store: &mut Artifacts, def: DefId) -> Result<SymbolId, ArtifactError> {
+        codegen::symbol(self.0, store, def)
     }
 
     /// Where a node of a definition's tree is in its file now. A result made from the definition's
@@ -774,7 +825,7 @@ impl<'db> View<'db> {
         (row.file, Span { start: at(span.start), end: at(span.end) })
     }
 
-    /// One of [`View::type_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
+    /// One of [`View::type_check`]'s or [`View::borrow_check`]'s diagnostics of `def` with its places found, as a user sees it. `None` when
     /// the definition is gone.
     pub fn show(self, def: DefId, d: &Diagnostic) -> Option<Shown> {
         let place = |at, message| self.place_span(def, at).map(|(file, span)| Note { file, span, message });
@@ -790,7 +841,10 @@ impl<'db> View<'db> {
             let (file, span) = self.place_span(r.def.unwrap_or(def), r.at)?;
             Some(Note { file, span, message: r.message.clone() })
         });
-        let fix = d.fix.as_ref().and_then(|f| place(f.at, f.with.clone()));
+        let fix = d.fix.as_ref().and_then(|f| {
+            let edits = f.edits.iter().map(|e| place(e.at, e.with.clone())).collect::<Option<_>>()?;
+            Some(ShownFix { message: f.message.clone(), edits })
+        });
         Some(Shown { code: d.code, main: place(d.at, message)?, related: related.collect(), fix })
     }
 
@@ -799,7 +853,27 @@ impl<'db> View<'db> {
         let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
         self.each(&defs, |cx, def| {
             // A cycle is each definition's own to report.
-            let _ = cx.get::<TypeCheck>(def);
+            let _ = cx.get::<BorrowCheck>(def);
+        });
+        defs.len()
+    }
+
+    /// Lowers every function of every file that has no error, on [`Db::set_threads`] threads. Returns how many
+    /// definitions there are.
+    pub fn lower(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            let _ = cx.get::<Mir>(def);
+        });
+        defs.len()
+    }
+
+    /// Makes the code of every function of every file that has no error, on [`Db::set_threads`] threads. Returns how
+    /// many definitions there are.
+    pub fn generate(self) -> usize {
+        let defs: Vec<DefId> = self.files().iter().flat_map(|&f| self.items(f).defs.iter().copied()).collect();
+        self.each(&defs, |cx, def| {
+            let _ = cx.get::<Codegen>(def);
         });
         defs.len()
     }

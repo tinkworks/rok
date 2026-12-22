@@ -6,11 +6,11 @@ use std::path::Path;
 
 use super::json::Json;
 use super::schema::{Field, Shape};
-use crate::syntax::Span;
+use crate::syntax::{self, BYTE_ORDER_MARK, NotUtf8, Span};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// Stable, and what `rok explain` will take. A syntax error, or a file that can't be read, has none yet.
+    /// Stable, and what `rok explain` will take. What is about no place in the code has none.
     pub code: Option<&'static str>,
     pub severity: Severity,
     /// `None` if it is about no file in particular.
@@ -121,6 +121,16 @@ impl Diagnostic {
 
     pub fn error(place: Option<Place>, message: impl Into<String>) -> Diagnostic {
         Diagnostic { code: None, severity: Severity::Error, place, source: None, message: message.into(), related: Vec::new(), fix: None }
+    }
+
+    /// A file that isn't UTF-8, at the first bytes that are no character. Shown as one column, since they are none.
+    pub fn not_utf8(path: &Path, e: &NotUtf8) -> Diagnostic {
+        let offset = |at: u32| usize::try_from(at).unwrap_or(usize::MAX);
+        let Span { start, end } = e.diagnostic.span;
+        let start = Position { offset: offset(start), line: e.line, column: e.column };
+        let end = Position { offset: offset(end), line: e.line, column: e.column.saturating_add(1) };
+        let place = Place { range: Some(Range { start, end }), ..Place::file(path) };
+        Diagnostic { code: Some(e.diagnostic.code.as_str()), ..Diagnostic::error(Some(place), e.diagnostic.message) }
     }
 
     pub fn to_json(&self) -> Json {
@@ -262,8 +272,12 @@ pub struct Source<'a> {
 impl<'a> Source<'a> {
     pub fn new(path: &Path, text: &'a str) -> Source<'a> {
         let lines = std::iter::once(0).chain(text.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1)).collect();
-        let first = Position { offset: 0, line: 1, column: 1 };
-        Source { path: path.display().to_string(), text, lines, last: [first; 2] }
+        // A byte-order mark is no part of the first line: an editor doesn't show it.
+        let start = if text.starts_with(BYTE_ORDER_MARK) { BYTE_ORDER_MARK.len() } else { 0 };
+        let first = Position { offset: start, line: 1, column: 1 };
+        let mut source = Source { path: path.display().to_string(), text, lines, last: [first; 2] };
+        source.lines[0] = start;
+        source
     }
 
     pub fn place(&mut self, span: Span) -> Place {
@@ -277,6 +291,10 @@ impl<'a> Source<'a> {
         let place = self.place(span);
         let source = place.range.as_ref().and_then(|range| self.line(range.start.line));
         Diagnostic { source, ..Diagnostic::error(Some(place), message) }
+    }
+
+    pub fn syntax(&mut self, e: &syntax::Diagnostic) -> Diagnostic {
+        Diagnostic { code: Some(e.code.as_str()), ..self.error(e.span, e.message) }
     }
 
     /// A line without its line break; `None` if it is longer than [`LONGEST_LINE`].
@@ -295,7 +313,7 @@ impl<'a> Source<'a> {
 
     fn position(&mut self, which: usize, offset: u32) -> Position {
         let offset = self.text.floor_char_boundary(usize::try_from(offset).unwrap_or(usize::MAX));
-        let line = self.lines.partition_point(|&start| start <= offset);
+        let line = self.lines.partition_point(|&start| start <= offset).max(1);
         let last = self.last[which];
         let (from, column) =
             if last.line == line && last.offset <= offset { (last.offset, last.column) } else { (self.line_start(line), 1) };
@@ -368,6 +386,16 @@ fix: write `y`";
             let error = Source::new(Path::new("a"), &text).error(Span { start: 2, end: 4 }, "no");
             assert_eq!(error.source.is_some(), shown, "{length}");
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_no_column() {
+        let error = Source::new(Path::new("a"), "\u{FEFF}ab c\nd").error(Span { start: 6, end: 7 }, "no");
+        assert_eq!(error.to_string(), "a:1:4: error: no\n1 | ab c\n  |    ^");
+        let place = Source::new(Path::new("a"), "\u{FEFF}").place(Span { start: 0, end: 3 }).range.unwrap();
+        assert_eq!((place.start.line, place.start.column, place.end.column), (1, 1, 1));
+        let mut source = Source::new(Path::new("a"), "\u{FEFF}\nd");
+        assert_eq!(source.place(Span { start: 4, end: 5 }).to_string(), "a:2:1");
     }
 
     /// In any order, in any text and even outside it: the same as counting from the start.

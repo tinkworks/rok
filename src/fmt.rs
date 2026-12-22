@@ -26,7 +26,12 @@ const SPACES: &str = "                                                          
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The text doesn't parse: a file with errors is never changed.
-    Syntax(Vec<Diagnostic>),
+    Syntax {
+        /// Those the tree keeps, at least one.
+        errors: Vec<Diagnostic>,
+        /// How many more there were.
+        omitted: usize,
+    },
     /// The text is 4 GiB or more.
     TooLarge,
 }
@@ -34,7 +39,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Syntax(d) => write!(f, "{} syntax error(s): not formatted", d.len()),
+            Error::Syntax { errors, omitted } => write!(f, "{} syntax error(s): not formatted", errors.len().saturating_add(*omitted)),
             Error::TooLarge => TooLarge.fmt(f),
         }
     }
@@ -51,7 +56,7 @@ pub fn format(text: &str) -> Result<String, Error> {
 /// Formats a file already parsed; `text` must be the text `tree` was parsed from.
 pub fn format_tree(tree: &Tree, text: &str) -> Result<String, Error> {
     if !tree.diagnostics().is_empty() {
-        return Err(Error::Syntax(tree.diagnostics().to_vec()));
+        return Err(Error::Syntax { errors: tree.diagnostics().to_vec(), omitted: tree.omitted() });
     }
     let layout = Layout::new(tree, text);
     Ok(layout.print())
@@ -1697,7 +1702,7 @@ mod tests {
     #[test]
     fn a_file_with_syntax_errors_is_not_formatted() {
         for text in ["fn f( {", "fn f() { let = 1; }", "struct", "fn f() { /* open", "fn f() { é }"] {
-            assert!(matches!(format(text), Err(Error::Syntax(d)) if !d.is_empty()), "{text:?}");
+            assert!(matches!(format(text), Err(Error::Syntax { errors, omitted: 0 }) if !errors.is_empty()), "{text:?}");
         }
     }
 
@@ -1924,7 +1929,7 @@ mod props {
     fn holds(text: &str) -> bool {
         let out = match format(text) {
             Ok(out) => out,
-            Err(Error::Syntax(d)) => {
+            Err(Error::Syntax { errors: d, .. }) => {
                 assert_ne!(d.len(), 0);
                 return false;
             }

@@ -2,7 +2,7 @@
 //! nothing to link but the functions that are used. They call the C library only through `_write`, `_exit` and
 //! `_mmap`. See docs/codegen.md.
 
-use super::asm::{Asm, AsmError, Int, Operand};
+use super::asm::{Asm, AsmError, Int, Operand, Trap};
 use super::encode::{Cond, Load, Store, W32, W64, add, add_imm, brk, csel, csinc, csneg, load, mov, msub, mul, store, sub, udiv, umulh};
 use super::encode::{Mem, subs_imm};
 use super::reg::{Reg, SP, X0, X1, X2, X3, X4, X5, X9, X10, X11, X12, X13, X19, X20, X21, X22, ZR};
@@ -15,7 +15,7 @@ pub const WRITE_FAILED: u16 = 74;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Rt {
-    /// The entry, with C's `main` arguments. Calls the program's `main` and returns 0.
+    /// The entry, with C's `main` arguments. Calls the program's `main` and returns 0, or the number that gives.
     Start,
     /// x0: a number, signed. Writes it in decimal, and a newline, to the output.
     PrintI64,
@@ -29,11 +29,12 @@ pub enum Rt {
     PanicBounds,
     PanicOverflow,
     PanicDivide,
+    PanicDivideOverflow,
     PanicShift,
     PanicConvert,
     PanicMemory,
     /// x0, x1: a message's address and length. x2: the name of the definition it happened in, a length in 4 bytes and
-    /// the text. x3: the place in its source, in bytes. Writes all that to the error output and stops by a signal.
+    /// the text. x3: the place in its source, as a node of its tree. Writes all that to the error output and stops by a signal.
     Panic,
     /// Says on the error output that the output can't be written, and exits with `WRITE_FAILED`.
     WriteFailed,
@@ -44,7 +45,7 @@ pub enum Rt {
 }
 
 impl Rt {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Start,
         Self::PrintI64,
         Self::Print,
@@ -52,6 +53,7 @@ impl Rt {
         Self::PanicBounds,
         Self::PanicOverflow,
         Self::PanicDivide,
+        Self::PanicDivideOverflow,
         Self::PanicShift,
         Self::PanicConvert,
         Self::PanicMemory,
@@ -71,6 +73,7 @@ impl Rt {
             Self::PanicBounds => "rok.rt.panic.bounds",
             Self::PanicOverflow => "rok.rt.panic.overflow",
             Self::PanicDivide => "rok.rt.panic.divide",
+            Self::PanicDivideOverflow => "rok.rt.panic.divide_overflow",
             Self::PanicShift => "rok.rt.panic.shift",
             Self::PanicConvert => "rok.rt.panic.convert",
             Self::PanicMemory => "rok.rt.panic.memory",
@@ -101,9 +104,28 @@ impl Used {
     }
 }
 
+/// What stored code refers to is known without an assembler.
+impl FromIterator<Rt> for Used {
+    fn from_iter<I: IntoIterator<Item = Rt>>(all: I) -> Self {
+        let mut used = Self::default();
+        all.into_iter().for_each(|rt| used.insert(rt));
+        used
+    }
+}
+
 /// Adds the entry of the program whose `main` this is, and those functions of the runtime that `used` names or that
 /// they call themselves. Link the ids after the program's. `main` takes nothing, and what it returns is dropped.
 pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<ArtifactId>, AsmError> {
+    make(store, main, None, used)
+}
+
+/// The same for a `main` that returns an i64, which the program exits with. If it isn't from 0 to 255, which is what an exit
+/// code can be, the program stops as at a failed check, at `node` of `main`: the owner's decision of 2026-12-21.
+pub fn add_to_with_number(store: &mut Artifacts, main: SymbolId, node: u32, used: Used) -> Result<Vec<ArtifactId>, AsmError> {
+    make(store, main, Some(node), used)
+}
+
+fn make(store: &mut Artifacts, main: SymbolId, number: Option<u32>, used: Used) -> Result<Vec<ArtifactId>, AsmError> {
     let mut a = Asm::new(store)?;
     let mut ids = Vec::new();
     for rt in Rt::ALL {
@@ -113,7 +135,7 @@ pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<A
             let write = store.intern("_write", Origin::System)?;
             let exit = store.intern("_exit", Origin::System)?;
             let id = match rt {
-                Rt::Start => a.function(store, symbol, |a, _| start(a, main)),
+                Rt::Start => a.function(store, symbol, |a, _| start(a, main, number)),
                 Rt::PrintI64 => a.function(store, symbol, |a, _| print_i64(a)),
                 Rt::Print => a.function(store, symbol, |a, _| print(a)),
                 Rt::AllocArray => {
@@ -123,6 +145,7 @@ pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<A
                 Rt::PanicBounds => a.function(store, symbol, |a, _| panic_with(a, "index out of bounds")),
                 Rt::PanicOverflow => a.function(store, symbol, |a, _| panic_with(a, "integer overflow")),
                 Rt::PanicDivide => a.function(store, symbol, |a, _| panic_with(a, "division by zero")),
+                Rt::PanicDivideOverflow => a.function(store, symbol, |a, _| panic_with(a, "smallest number divided by -1")),
                 Rt::PanicShift => a.function(store, symbol, |a, _| panic_with(a, "shift by too many bits")),
                 Rt::PanicConvert => a.function(store, symbol, |a, _| panic_with(a, "number doesn't fit the type it is converted to")),
                 Rt::PanicMemory => a.function(store, symbol, |a, _| panic_with(a, "no memory for an array this large")),
@@ -140,10 +163,22 @@ pub fn add_to(store: &mut Artifacts, main: SymbolId, used: Used) -> Result<Vec<A
 const OUTPUT: u64 = 1;
 const ERRORS: u64 = 2;
 
-fn start(a: &mut Asm, main: SymbolId) {
+fn start(a: &mut Asm, main: SymbolId, number: Option<u32>) {
     a.call(main);
-    a.constant(X0, 0);
+    let Some(node) = number else {
+        a.constant(X0, 0);
+        a.ret();
+        return;
+    };
+    let wrong = a.label();
+    // Less than 0 is a large number here.
+    a.cmp(Int::U64, X0, Operand::Imm(256));
+    a.b_if(Cond::Hs, wrong);
     a.ret();
+    a.bind(wrong);
+    a.mark(node, main);
+    string(a, X0, X1, "`main` returned a number that is no exit code (0 to 255)");
+    a.trap(Trap::Message);
 }
 
 /// Puts a string's address and length into two registers.
@@ -254,7 +289,7 @@ fn panic_with(a: &mut Asm, message: &str) {
     a.call_runtime(Rt::Panic);
 }
 
-/// `panic: MESSAGE at byte N of NAME`. A write that fails changes nothing: the program ends anyway.
+/// `panic: MESSAGE at node N of NAME`. A write that fails changes nothing: the program ends anyway.
 fn panic(a: &mut Asm) {
     let (message, len, name, place) = (X19, X20, X21, X22);
     for (to, from) in [(message, X0), (len, X1), (name, X2), (place, X3)] {
@@ -271,7 +306,7 @@ fn panic(a: &mut Asm) {
     a.put(mov(W64, X1, message));
     a.put(mov(W64, X2, len));
     a.call_runtime(Rt::Write);
-    say(a, " at byte ");
+    say(a, " at node ");
     a.constant(X0, ERRORS);
     a.put(mov(W64, X1, place));
     a.constant(X2, b' '.into());

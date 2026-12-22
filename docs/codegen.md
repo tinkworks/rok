@@ -1,6 +1,90 @@
-# rok: the arm64 machine layer
+# rok: machine code for arm64
 
-What the `quick` back end's emitter (#6) calls to make machine code: `src/codegen/arm64/`. It knows nothing of MIR.
+Two layers (#6): `quick`, the back end that makes a function from its [MIR](mir.md) in one pass, and under it the machine layer,
+which knows nothing of MIR.
+
+## The quick back end
+
+`src/codegen/quick/`. It walks the operations once, forward, looks at most one ahead, and has no pass before that.
+
+| File | Holds |
+|---|---|
+| `mod.rs` | `Quick`: a body in, an artifact in the store out; the walk |
+| `convention.rs` | where arguments, results and exits are. No other file knows |
+| `words.rs` | where values and locals are, and which registers are free |
+| `place.rs` | places as addresses, and whatever is no value: copies, `make`, `fill` |
+| `number.rs`, `call.rs`, `region.rs` | arithmetic, calls, and what branches |
+| `object.rs` | a function's code without a store, for the query and the shared cache |
+
+```rust
+let mut quick = Quick::new(&mut store)?;                  // one for each thread, with its own store
+let id = quick.function(&mut store, &mut symbols, def, &body)?;   // `symbols` gives a definition's symbol
+runtime::add_to(&mut store, main, used)?;                 // with `quick.used()` of all threads
+```
+
+It refuses vectors, and integers of other sizes than 8, 16, 32 and 64 bits, with `Error::Unsupported`. A body has to be valid.
+
+### Where things are
+
+- **A value** is one or two words, each on its own: in a register of x9 to x15, in the frame, or not made yet because it is
+  a constant, a string's address, or still in a local's register. So `load _1`, `len _1`, a `bounds` and a conversion that keeps the
+  bits are often no instruction. If the local changes first, the value gets a register of its own.
+- **When x9 to x15 run out,** the value that was made first goes to a slot, and is loaded where it is used. What the operation itself
+  holds can't go there, so that has a bound: six of the seven, however long a place is. A test takes the seventh away.
+- **A local** has one home from `live` to `dead`: x0 to x7 if nothing is called while it is live, a parameter in the register it came
+  in; else x19 to x28; else, or if its address is taken or it is no value, a slot. `Quick::homes` says which, for the debugger (#14).
+- **A number fills its register,** widened by its sign, whatever its type. So one of up to 32 bits is added in 64 without loss, and
+  fits if widening its lowest bits gives it back.
+- **Before a region opens, every value that waits goes to the frame.** So each way out of it finds them in the same place, and no
+  branch needs moves. It costs a store and a load for a value that waits across an `if`, a `loop` or an `on_exit`.
+- **Before a call,** the values in x9 to x15 go to the frame. They are loaded when they are used, not before.
+- **Nothing in a loop that this back end writes itself,** for a large copy or a `fill`, may make room for a register: `reserve` does it before.
+
+One operation ahead, it sees that a comparison is only branched on (`cmp`, `b.cond`), and that a result is only set to a local, returned, or
+passed to the call that comes next. Then it is made where it goes. And if the next operation is arithmetic on what a call returned, it reads that from x0.
+
+### What isn't done twice
+
+`Known` in `words.rs`. In `all[i].by.x = all[i].by.x + 1`, the second check and the second address cost nothing:
+
+- **A check that passed** (`checked`, up to eight): this local's register is below that length. **An element's address**
+  (`elements`, the last two), made from a base, an index and a size, stays in its register of x9 to x15.
+- Only what locals in registers hold counts, since nothing else changes them unseen: `detach`, which comes before each change, forgets what
+  is made from that register.
+- **At the start of a loop, at an `else` and at the end of a region all is forgotten,** because the code there is reached in more than one way.
+  Inside an `if`, what was known before it stays known.
+- A call loses the addresses, and an address makes room before any value does. So remembering one never sends a value to the frame.
+
+A division by a power of two, signed or not, takes one to four instructions instead of `sdiv`.
+
+### Calls
+
+Apple's C convention, between rok's functions too: a struct or an array of up to 16 bytes goes in one or two registers, a larger one is copied
+and its address passed, and a larger result is written where x8 points. What rok adds:
+
+- A number is widened to 64 bits by whoever makes it, not only to 32.
+- A function with exits leaves 0 in x8, or the exit's number. What an exit carries goes where a result would. If one of them is
+  larger than 16 bytes, the caller gives the address of a slot that has room for the largest.
+- A result is written straight to its local, but not if a reference to that exists: `p = f(&p)` gets a slot, and a copy.
+
+### What an artifact says
+
+- **Source marks hold nodes, not bytes.** The MIR names a node of the definition's tree, since an offset would change the code
+  with every space. So a failed check says `integer overflow at node 57 of f`, and whoever shows the message has to look the node up.
+- **Relocations and calls** are the machine layer's: `Artifact::calls`, `calls_itself`, and `calls_indirectly`, which is never set so far,
+  because MIR has no functions as values.
+- **Where a local lives** is known without a cost, but not between which two bytes of the code: `Asm` doesn't say where it is.
+- **A function's code** follows from its body, the target, and the names of the function and of what it calls. A definition's own name is in it, for
+  the messages. `Object` has the same with definitions and strings in place of symbols, and stores its bytes. The query
+  `codegen` makes one for each function ([query.md](query.md)), and `src/cli/program.rs` puts them into one store and links them.
+  `Object::used` says which of the runtime's functions a program made of stored code needs.
+- **The build kind, dev or release, will be a field of an artifact's key,** beside the back end and the `Target` ([query.md](query.md)): checks
+  for overflow are only in dev builds (the owner's decision), so the same definition has other code. `quick` makes dev builds and always checks,
+  so nothing has the field yet. If lowering makes other operations for a release, the MIR's key needs it too.
+
+## The machine layer
+
+What `quick` calls to make machine code: `src/codegen/arm64/`.
 
 | File | Holds |
 |---|---|
@@ -15,7 +99,7 @@ What the `quick` back end's emitter (#6) calls to make machine code: `src/codege
 ```rust
 let mut a = Asm::new(&mut store)?;                 // one for each thread, with its own store
 let id = a.function(&mut store, symbol, |a, store| {
-    a.mark(12, symbol);                            // what follows comes from byte 12 of this definition
+    a.mark(12, symbol);                            // what follows comes from node 12 of this definition
     let slot = a.slot(8, 8);
     a.store(Store::B64, X0, SP, slot.offset());
     a.add_checked(Int::I64, X0, X0, Operand::Imm(1));
@@ -74,7 +158,9 @@ caller's sp ->  +------------------------+
 
 ## Checks
 
-A check that fails stops the program, in every build: the owner's decision of 2026-12-21. `Asm` has one function for each:
+A check that fails stops the program ([design.md](design.md)). Overflow, in `add`, `sub`, `mul`, `neg` and shifts, is checked only
+in dev builds, which are all that `quick` makes; a division by zero or of the least number by -1, a conversion, an index and an
+array's memory in every build. `Asm` has one function for each:
 
 | Function | Stops at |
 |---|---|
@@ -91,10 +177,10 @@ and each place that checks has two instructions, its place in the source and a b
 mark in a row share theirs. Such a program ends with
 
 ```text
-panic: integer overflow at byte 57 of factorial
+panic: integer overflow at node 57 of factorial
 ```
 
-and `brk #1`, a signal, so a debugger or a crash report has the stack. The place counts from the definition's start, as in the
+and `brk #1`, a signal, so a debugger or a crash report has the stack. The place is a node of the definition's tree, as in the
 source map: moving the definition changes neither its code nor the message. When several places share a call, the
 stack only shows the function; the message has the place.
 
@@ -120,7 +206,7 @@ half a cycle, since a cycle has room for only so many branches.
 
 | Symbol | Given | Does |
 |---|---|---|
-| `rok.rt.start` | | the entry: calls the program's `main`, returns 0. Made for each program, since it names `main` |
+| `rok.rt.start` | | the entry: calls the program's `main`, returns 0, or the number that `main` returns, which stops the program if it isn't from 0 to 255. Made for each program, since it names `main` |
 | `rok.rt.print` | x0, x1: a string's address and length | writes it and a newline to the output |
 | `rok.rt.print_i64` | x0: a number | writes it in decimal and a newline |
 | `rok.rt.alloc_array` | x0, x1: a count and an element's size | gives the address of that many zeros, or 0 without memory. Call it through `Asm::alloc_array`, which checks |
@@ -139,14 +225,22 @@ half a cycle, since a cycle has room for only so many branches.
 
 ## Tests
 
+- `tests/quick.rs` runs MIR three ways that have to end the same, stops with their message and place included: in the interpreter, in the
+  emulator, and, linked, on a Mac's processor. The programs are those of `tests/mir` and generated ones, 1,500 in the emulator and of the first 400 most on the Mac.
+  `tests/trouble` makes them: more values and locals than registers, values that wait across calls and regions, up to 14
+  arguments, structs of 0 to 328 bytes, and exits. It makes a program that fails small. `src/codegen/quick/tests.rs` does it in the emulator with the 3,000
+  of the MIR's own generator.
 - `tests/encodings.txt` has 7,584 instructions as clang encodes them, or refuses to, with every register in every place and
   both sides of the ends of every immediate's range. `tests/encodings.rs` compares them on any host, and asks clang again on a Mac.
 - `src/codegen/arm64/constants.txt` says how many instructions clang needs for 1,568 constants. `constant` needs one more for 36 of them.
 - `tests/codegen.rs` runs programs made with the assembler in `tests/emulator`, checks the frame at every instruction, and
   that no write to the stack skips a page. On a Mac the same programs run on the processor and must end the same.
+- **On the processor, few programs stop:** macOS writes a crash report for each one that ends at a `brk`. So each of the two files runs at
+  most five such programs there, and leaves the others to the emulator. `ROK_CRASHES=500 cargo test --test quick --test codegen on_macos`
+  runs more.
 
 ## Not yet
 
 - Floating point and vectors, and so the pairs d8 to d15 in a frame.
-- 8- and 16-bit checked arithmetic, and conversions between widths.
+- In the machine layer, 8- and 16-bit checked arithmetic, and conversions between widths. `quick` has its own.
 - Tail calls, jump tables, and other targets.
