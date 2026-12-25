@@ -1,0 +1,658 @@
+//! The debugger through its public functions, on real machine code in a fake process (docs/debug.md).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead as _, BufReader, PipeReader, PipeWriter, Read as _, Write as _};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+mod debugger;
+#[expect(dead_code, reason = "written for the linker's tests, which run programs with it")]
+mod emulator;
+#[path = "../src/debug/json.rs"]
+mod json;
+#[expect(dead_code, reason = "written for the linker's tests, which use the rest")]
+mod program;
+
+use debugger::process::{FIRST, Fake};
+use debugger::reference::{Found, Reference, Shown};
+use debugger::schema::Schema;
+use debugger::source::{Function, Linked};
+use json::Json;
+use program::{Program, Rng, function_name};
+use rok::debug::{Action, Connect, Controller, Event, Exit, Launch, Output, Process as _, Reason, ServeError, Started, run};
+
+const SLIDE: u64 = 0x2_c000;
+
+/// Runs a program to its end: how, and in how many instructions. `None` if it takes longer than a test should.
+fn length(linked: &Linked) -> Option<(Exit, u64)> {
+    let mut r = Reference::new(linked, 0);
+    r.start(Action::Continue);
+    loop {
+        match r.finish(Some(20_000)) {
+            Found::Exited(exit) => return Some((exit, r.fake.executed)),
+            Found::Limit => return None,
+            _ => {}
+        }
+    }
+}
+
+/// A random program that ends soon, but not at once.
+fn random(rng: &mut Rng) -> (Linked, Exit, u64) {
+    loop {
+        let (count, rich) = (2 + rng.below(25), rng.below(11));
+        let linked = Linked::random(rng, count, rich);
+        if let Some((exit, length)) = length(&linked).filter(|(_, length)| *length > 150) {
+            return (linked, exit, length);
+        }
+    }
+}
+
+/// The controller's stack as the reference has it. What the controller can't know, it takes from `expected`.
+fn shown(c: &mut Controller<Fake>, linked: &Linked, expected: &[Shown]) -> Vec<Shown> {
+    let stack = c.stack(FIRST, 10_000).unwrap();
+    assert!(stack.complete);
+    let mut lost = false;
+    let frames = stack.frames.iter().zip(expected).map(|(f, e)| {
+        let name = f.function.as_deref();
+        // Below code nobody knows, what it saved isn't known either.
+        let known = |now: Option<u64>, e: u64| now.unwrap_or_else(|| if lost { e } else { panic!("a register is missing: {f:x?}") });
+        let mut kept = e.kept;
+        for (kept, now) in kept.iter_mut().zip(&f.registers.x[19..]) {
+            *kept = known(*now, *kept);
+        }
+        let sp = f.registers.sp.unwrap_or(e.sp);
+        lost |= name.is_none();
+        Shown {
+            function: name.map(|name| linked.functions.iter().position(|f| f.name == name).unwrap()),
+            line: f.place.map(|p| (p.line.file, p.line.line)),
+            kept,
+            sp,
+        }
+    });
+    let frames: Vec<Shown> = frames.collect();
+    assert_eq!(stack.frames.len(), expected.len());
+    frames
+}
+
+/// Random breakpoints on random lines, checked against every instruction's line.
+fn set_breakpoints(rng: &mut Rng, linked: &Linked, c: &mut Controller<Fake>, r: &mut Reference<'_>, all: &mut BTreeMap<usize, Vec<u64>>) {
+    let file = rng.below(2);
+    let count = u32::try_from(linked.files[file].text.matches('\n').count()).unwrap() + 3;
+    let lines: Vec<u32> = (0..rng.below(7)).map(|_| u32::try_from(rng.below(count as usize)).unwrap()).collect();
+    let resolved = c.set_breakpoints(file, &lines).unwrap();
+    let mut addresses = Vec::new();
+    for (line, resolved) in lines.iter().zip(&resolved) {
+        let expected = linked.addresses((file, *line));
+        let at = resolved.line.map(|l| (l.file, l.line));
+        assert_eq!(at, expected.as_ref().map(|(at, _)| *at), "line {line} of file {file}");
+        addresses.extend(expected.into_iter().flat_map(|(_, all)| all));
+    }
+    all.insert(file, addresses);
+    r.breakpoints = all.values().flatten().copied().collect();
+}
+
+fn found(event: &Event) -> Found {
+    match event {
+        Event::Stopped(_, Reason::Step) => Found::Step,
+        Event::Stopped(_, Reason::Breakpoint(_)) => Found::Breakpoint,
+        Event::Stopped(_, Reason::Trap) => Found::Trap,
+        Event::Stopped(_, Reason::Fault(why)) => panic!("{why}"),
+        Event::Paused => Found::Limit,
+        Event::Exited(exit) => Found::Exited(*exit),
+    }
+}
+
+#[test]
+fn model_every_action_stops_where_a_plain_single_step_run_says() {
+    let mut rng = Rng(14);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..1000 {
+        let (linked, _, length) = random(&mut rng);
+        let slide = if rng.below(2) == 0 { 0 } else { SLIDE };
+        let mut c = Controller::new(Fake::new(&linked.image, slide, 1, |_| {}), linked.map());
+        let mut r = Reference::new(&linked, slide);
+        let mut breakpoints = BTreeMap::new();
+        let breaks = rng.below(3) > 0;
+        'run: for _ in 0..60 {
+            if breaks && rng.below(6) == 0 {
+                set_breakpoints(&mut rng, &linked, &mut c, &mut r, &mut breakpoints);
+            }
+            let action = match rng.below(12) {
+                0 => Action::Continue,
+                1 => Action::Out,
+                2..=6 => Action::Over,
+                _ => Action::In,
+            };
+            let pauses = rng.below(3) == 0;
+            if pauses {
+                let after = if rng.below(2) == 0 { rng.below(20) } else { rng.below(usize::try_from(length).unwrap()) };
+                c.process().pause_at = Some(r.fake.executed + after as u64);
+            }
+            c.start(FIRST, action).unwrap();
+            r.start(action);
+            loop {
+                let event = c.wait().unwrap();
+                let limit = (event == Event::Paused).then_some(c.process().executed);
+                let expected = r.finish(limit);
+                assert_eq!(found(&event), expected, "{action:?}");
+                *seen.entry(format!("{action:?} {expected:?}").split('(').next().unwrap().to_string()).or_default() += 1;
+                match event {
+                    Event::Exited(_) => break 'run,
+                    // A message came, and the program goes on.
+                    Event::Paused if rng.below(2) == 0 => {
+                        assert_eq!(c.process().registers(FIRST).unwrap(), r.fake.registers(FIRST).unwrap());
+                        if breaks {
+                            set_breakpoints(&mut rng, &linked, &mut c, &mut r, &mut breakpoints);
+                        }
+                        c.go_on().unwrap();
+                    }
+                    Event::Paused => {
+                        assert_eq!(c.stay().unwrap(), Some(FIRST));
+                        break;
+                    }
+                    Event::Stopped(thread, _) => {
+                        assert_eq!(thread, FIRST);
+                        break;
+                    }
+                }
+            }
+            c.process().pause_at = None;
+            assert_eq!(c.process().registers(FIRST).unwrap(), r.fake.registers(FIRST).unwrap());
+            let expected = r.stack();
+            assert_eq!(shown(&mut c, &linked, &expected), expected);
+            let mut set = r.breakpoints.clone();
+            set.sort_unstable();
+            set.dedup();
+            assert_eq!(c.process().planted(), set.len(), "a step leaves nothing behind");
+        }
+    }
+    println!("{seen:?}");
+    for action in ["Over", "In", "Out", "Continue"] {
+        for end in ["Breakpoint", "Trap", "Exited", "Limit", "Step"] {
+            let name = format!("{action} {end}");
+            assert!(name == "Continue Step" || seen.get(&name).is_some_and(|n| *n > 0), "{name}: {seen:?}");
+        }
+    }
+}
+
+/// Every thread runs the same code, so all of them get to a step's breakpoints. Only one is stepped.
+#[test]
+fn model_other_threads_do_not_end_a_step() {
+    let mut rng = Rng(15);
+    let mut steps = 0;
+    for _ in 0..200 {
+        let (linked, exit, _) = random(&mut rng);
+        // A panic of another thread's would end the program.
+        if exit == Exit::Signal(5) {
+            continue;
+        }
+        let mut c = Controller::new(Fake::new(&linked.image, SLIDE, 3, |_| {}), linked.map());
+        let mut r = Reference::new(&linked, SLIDE);
+        for _ in 0..60 {
+            let action = if rng.below(30) == 0 { Action::Out } else { [Action::Over, Action::In][rng.below(2)] };
+            c.start(FIRST, action).unwrap();
+            r.start(action);
+            let event = c.wait().unwrap();
+            assert_eq!(found(&event), r.finish(None));
+            if let Event::Exited(_) = event {
+                break;
+            }
+            assert_eq!(c.process().registers(FIRST).unwrap().pc, r.pc());
+            steps += 1;
+        }
+    }
+    assert!(steps > 500, "{steps}");
+}
+
+/// `last` calls `f`, which has the lines given, and `main` calls `last`.
+fn with(change: impl FnOnce(&mut Function)) -> Linked {
+    let mut p = Program::random(&mut Rng(1), 2, 0);
+    p.message = "héllo\n".to_string();
+    Linked::plain(&p, |functions| {
+        let mut f = Function::begin(&functions[0].name);
+        change(&mut f);
+        functions[0] = f;
+        let mut last = Function::begin(&functions[1].name);
+        last.call_line("    v = f(v);", &[0xaa13_03e0], &function_name(0), &[0xaa00_03f3]);
+        last.end();
+        functions[1] = last;
+    })
+}
+
+fn line(linked: &Linked, text: &str) -> u32 {
+    let found = linked.files[0].text.lines().position(|l| l.contains(text)).unwrap();
+    u32::try_from(found + 1).unwrap()
+}
+
+fn at(c: &mut Controller<Fake>) -> u32 {
+    c.stack(FIRST, 1).unwrap().frames[0].place.unwrap().line.line
+}
+
+/// `movz x21, #1000`, then `sub x21, x21, #1; cbnz x21` back to it.
+const LONG_LOOP: [u32; 3] = [0xd280_7d15, 0xd100_06b5, 0xb5ff_fff5];
+
+#[test]
+fn a_step_over_takes_one_stop_however_long_the_line_runs() {
+    let linked = with(|f| {
+        f.line_of("    for _ in 0..1000 {}", &LONG_LOOP);
+        f.end();
+    });
+    let mut c = Controller::new(Fake::new(&linked.image, 0, 1, |_| {}), linked.map());
+    c.set_breakpoints(0, &[line(&linked, "0..1000")]).unwrap();
+    c.start(FIRST, Action::Continue).unwrap();
+    assert!(matches!(c.wait().unwrap(), Event::Stopped(_, Reason::Breakpoint(_))));
+    let (resumed, executed) = (c.process().resumed, c.process().executed);
+    c.start(FIRST, Action::Over).unwrap();
+    assert_eq!(c.wait().unwrap(), Event::Stopped(FIRST, Reason::Step));
+    assert_eq!(at(&mut c), line(&linked, "0..1000") + 1);
+    assert_eq!((c.process().resumed - resumed, c.process().executed - executed), (1, 2001));
+}
+
+#[test]
+fn a_broken_frame_pointer_cuts_the_stack_short_and_is_an_error_for_a_step_out() {
+    let linked = with(Function::end);
+    let mut c = Controller::new(Fake::new(&linked.image, 0, 1, |_| {}), linked.map());
+    c.start(FIRST, Action::In).unwrap();
+    c.wait().unwrap();
+    c.process().lose_frame();
+    let stack = c.stack(FIRST, 10).unwrap();
+    assert_eq!((stack.frames.len(), stack.complete), (1, false));
+    assert!(c.start(FIRST, Action::Out).is_err());
+}
+
+/// Makes fake processes of one program.
+struct Fakes(Linked);
+
+impl Connect for Fakes {
+    type Process = Fake;
+
+    fn launch(&mut self, request: &Launch, mut output: Output) -> Result<Started<Fake>, String> {
+        if request.program != "/w/build/one" {
+            return Err(format!("there is no {{program}} at {}", request.program));
+        }
+        let process = Fake::new(&self.0.image, SLIDE, 1, move |bytes| output.write(bytes).unwrap());
+        Ok(Started { process, program: self.0.map() })
+    }
+
+    fn attach(&mut self, process_id: u32) -> Result<Started<Fake>, String> {
+        if process_id != 7 {
+            return Err("there is no such process".into());
+        }
+        Ok(Started { process: Fake::new(&self.0.image, SLIDE, 1, |_| {}), program: self.0.map() })
+    }
+}
+
+/// An editor on the other end. It checks every message, its own too, against the schema.
+struct Editor {
+    to: PipeWriter,
+    from: BufReader<PipeReader>,
+    schema: Schema,
+    sent: usize,
+    received: usize,
+    events: Vec<Json>,
+    server: JoinHandle<Result<(), ServeError>>,
+}
+
+fn object(text: &str) -> Json {
+    json::parse(text).unwrap()
+}
+
+impl Editor {
+    fn new(linked: Linked) -> Self {
+        let (theirs, to) = std::io::pipe().unwrap();
+        let (from, out) = std::io::pipe().unwrap();
+        let server = std::thread::spawn(move || run(BufReader::new(theirs), out, &mut Fakes(linked)));
+        Self { to, from: BufReader::new(from), schema: Schema::new(), sent: 0, received: 0, events: Vec::new(), server }
+    }
+
+    fn raw(&mut self, body: &[u8]) {
+        write!(self.to, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        self.to.write_all(body).unwrap();
+    }
+
+    fn send(&mut self, command: &str, arguments: &str) {
+        self.sent += 1;
+        let message = object(&format!(r#"{{"seq":{},"type":"request","command":"{command}","arguments":{arguments}}}"#, self.sent));
+        self.schema.check(&message).unwrap();
+        self.raw(message.to_string().as_bytes());
+    }
+
+    fn receive(&mut self) -> Json {
+        let mut header = String::new();
+        self.from.read_line(&mut header).unwrap();
+        let length = header.strip_prefix("Content-Length: ").unwrap().trim().parse().unwrap();
+        self.from.read_line(&mut header).unwrap();
+        let mut body = vec![0; length];
+        self.from.read_exact(&mut body).unwrap();
+        let message = object(&String::from_utf8(body).unwrap());
+        self.schema.check(&message).unwrap();
+        self.received += 1;
+        assert_eq!(message.get("seq"), Some(&Json::from(self.received)));
+        message
+    }
+
+    /// The answer to a request. Events before it are kept.
+    fn answer(&mut self) -> Json {
+        loop {
+            let message = self.receive();
+            if message.get("type") == Some(&"response".into()) {
+                assert_eq!(message.get("request_seq"), Some(&Json::from(self.sent)));
+                return message;
+            }
+            self.events.push(message);
+        }
+    }
+
+    fn ask(&mut self, command: &str, arguments: &str) -> Json {
+        self.send(command, arguments);
+        let answer = self.answer();
+        assert_eq!(answer.get("success"), Some(&true.into()), "{answer}");
+        answer.get("body").unwrap().clone()
+    }
+
+    /// The message of the error that a request gets.
+    fn refused(&mut self, command: &str, arguments: &str) -> String {
+        self.send(command, arguments);
+        let answer = self.answer();
+        assert_eq!(answer.get("success"), Some(&false.into()), "{answer}");
+        answer.get("message").unwrap().as_str().unwrap().to_string()
+    }
+
+    /// The next event of this name. Others before it are dropped, except output, which is an error's sign or the
+    /// program's.
+    fn event(&mut self, name: &str) -> Json {
+        loop {
+            let message = if self.events.is_empty() { self.receive() } else { self.events.remove(0) };
+            if message.get("event") == Some(&name.into()) {
+                return message.get("body").unwrap().clone();
+            }
+            assert_eq!(message.get("event"), Some(&"output".into()), "{message} came before {name}");
+        }
+    }
+
+    fn stopped(&mut self, reason: &str) -> Json {
+        let body = self.event("stopped");
+        assert_eq!(body.get("reason"), Some(&reason.into()), "{body}");
+        body
+    }
+
+    /// The names and lines of the stack.
+    fn stack(&mut self) -> Vec<(String, String)> {
+        let body = self.ask("stackTrace", r#"{"threadId":1}"#);
+        let Some(Json::Array(frames)) = body.get("stackFrames") else { panic!("{body}") };
+        frames.iter().map(|f| (f.get("name").unwrap().as_str().unwrap().to_string(), f.get("line").unwrap().to_string())).collect()
+    }
+
+    fn end(mut self) -> Result<(), ServeError> {
+        self.ask("disconnect", "{}");
+        self.server.join().unwrap()
+    }
+}
+
+const LAUNCH: &str = r#"{"program":"/w/build/one","args":["a"],"cwd":"/w"}"#;
+
+fn names(frames: &[(String, String)]) -> Vec<&str> {
+    frames.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+#[test]
+fn an_editor_can_launch_break_step_look_and_disconnect() {
+    let linked = with(|f| {
+        f.line_of("    v *= 3;", &[0xd280_0069, 0x9b09_7e73]);
+        f.end();
+    });
+    let (in_f, in_last) = (line(&linked, "v *= 3"), line(&linked, "v = f(v)"));
+    let mut e = Editor::new(linked);
+    let can = e.ask("initialize", r#"{"adapterID":"rok","linesStartAt1":true,"columnsStartAt1":true,"pathFormat":"path"}"#);
+    assert_eq!(can.get("supportsConfigurationDoneRequest"), Some(&true.into()));
+    e.ask("launch", LAUNCH);
+    e.event("initialized");
+    let source = r#""source":{"path":"/w/one.rok"}"#;
+    let set = e.ask("setBreakpoints", &format!(r#"{{{source},"breakpoints":[{{"line":{in_f}}},{{"line":9999}}]}}"#));
+    assert_eq!(
+        set.to_string(),
+        format!(
+            r#"{{"breakpoints":[{{"verified":true,"line":{in_f},"id":1}},{{"verified":false,"message":"There is no code here.","id":2}}]}}"#
+        )
+    );
+    let other = e.ask("setBreakpoints", r#"{"source":{"path":"/w/other.rok"},"breakpoints":[{"line":1}]}"#);
+    assert!(other.to_string().contains("isn't part of the program"));
+    e.ask("setExceptionBreakpoints", r#"{"filters":[]}"#);
+    e.ask("configurationDone", "{}");
+    assert_eq!(e.stopped("breakpoint").get("hitBreakpointIds").unwrap().to_string(), "[1]");
+    assert_eq!(e.ask("threads", "{}").to_string(), r#"{"threads":[{"id":1,"name":"thread 1"}]}"#);
+
+    let stack = e.stack();
+    assert_eq!(names(&stack), [&function_name(0), &function_name(1), "rok.main"]);
+    assert_eq!((&stack[0].1, &stack[1].1), (&in_f.to_string(), &in_last.to_string()));
+    // As an editor asks when it takes a few frames at a time.
+    let top = e.ask("stackTrace", r#"{"threadId":1,"startFrame":0,"levels":1}"#);
+    assert_eq!(top.get("totalFrames"), None);
+    let scopes = e.ask("scopes", r#"{"frameId":1}"#).to_string();
+    assert!(scopes.contains(r#""name":"Locals (not recorded yet)","variablesReference":0"#), "{scopes}");
+    let registers = e.ask("variables", r#"{"variablesReference":1}"#).to_string();
+    assert!(registers.contains(r#"{"name":"x19","value":"0x1","variablesReference":0}"#), "{registers}");
+    // The caller's x19 is on the stack, and its x0 is gone.
+    let registers = e.ask("variables", r#"{"variablesReference":2}"#).to_string();
+    assert!(registers.contains(r#""x19""#) && !registers.contains(r#""x0""#), "{registers}");
+
+    e.ask("next", r#"{"threadId":1}"#);
+    e.stopped("step");
+    assert_eq!(e.stack()[0].1, (in_f + 1).to_string());
+    assert!(e.refused("scopes", r#"{"frameId":1}"#).contains("has run since"));
+    e.ask("stepOut", r#"{"threadId":1}"#);
+    e.stopped("step");
+    assert_eq!(e.stack()[0], (function_name(1), in_last.to_string()));
+    e.ask("setBreakpoints", &format!(r#"{{{source},"breakpoints":[]}}"#));
+    assert_eq!(e.ask("continue", r#"{"threadId":1}"#).get("allThreadsContinued"), Some(&true.into()));
+    let mut output = String::new();
+    loop {
+        let message = e.receive();
+        let body = message.get("body").unwrap();
+        if message.get("event") == Some(&"exited".into()) {
+            assert_eq!(body.to_string(), r#"{"exitCode":3}"#);
+            break;
+        }
+        assert_eq!(body.get("category"), Some(&"stdout".into()));
+        output.push_str(body.get("output").unwrap().as_str().unwrap());
+    }
+    assert_eq!(output, "\u{3}\0\0\0\0\0\0\0héllo\n");
+    e.event("terminated");
+    assert_eq!(e.refused("next", r#"{"threadId":1}"#), "the program has ended");
+    e.end().unwrap();
+}
+
+#[test]
+fn a_running_program_takes_breakpoints_and_can_be_paused() {
+    let linked = with(|f| {
+        f.line_of("    loop { v += 1; }", &[0xd280_0029, 0x8b09_0273, 0x17ff_fffe]);
+        f.end();
+    });
+    let looping = line(&linked, "loop");
+    let mut e = Editor::new(linked);
+    e.ask("initialize", r#"{"adapterID":"rok","linesStartAt1":false,"columnsStartAt1":false}"#);
+    e.ask("attach", r#"{"pid":7,"stopOnEntry":true}"#);
+    e.event("initialized");
+    e.ask("configurationDone", "{}");
+    e.stopped("entry");
+    e.ask("stepIn", r#"{"threadId":1}"#);
+    e.stopped("step");
+    e.ask("continue", r#"{"threadId":1}"#);
+    assert_eq!(e.refused("next", r#"{"threadId":1}"#), "the program is running");
+    e.ask("threads", "{}");
+    e.ask("pause", r#"{"threadId":1}"#);
+    e.stopped("pause");
+    // Lines count from 0 for this editor.
+    assert_eq!(e.stack()[0], (function_name(0), (looping - 1).to_string()));
+    // Nothing leaves the line, so this step runs until it is paused.
+    e.ask("next", r#"{"threadId":1}"#);
+    e.ask("setBreakpoints", &format!(r#"{{"source":{{"path":"/w/one.rok"}},"breakpoints":[{{"line":{}}}]}}"#, looping - 1));
+    // The loop goes back to the line's first instruction.
+    e.stopped("breakpoint");
+    e.ask("continue", r#"{"threadId":1}"#);
+    e.stopped("breakpoint");
+    e.ask("continue", r#"{"threadId":1}"#);
+    // Attached, so it is let go: the fake checks that no breakpoint is left.
+    e.end().unwrap();
+}
+
+#[test]
+fn a_panic_stops_where_it_happened() {
+    let linked = with(|f| {
+        f.call_line("    panic();", &[], "rok.panic", &[]);
+    });
+    let panics = line(&linked, "panic()");
+    let mut e = Editor::new(linked);
+    e.ask("initialize", r#"{"adapterID":"rok"}"#);
+    e.ask("launch", LAUNCH);
+    e.event("initialized");
+    e.ask("configurationDone", "{}");
+    assert_eq!(e.stopped("exception").get("text"), Some(&"panic".into()));
+    let stack = e.stack();
+    assert_eq!(names(&stack), ["rok.panic", &function_name(0), &function_name(1), "rok.main"]);
+    assert_eq!(stack[1].1, panics.to_string());
+    e.ask("continue", r#"{"threadId":1}"#);
+    assert_eq!(e.event("exited").to_string(), r#"{"exitCode":133}"#);
+    e.end().unwrap();
+}
+
+#[test]
+fn what_cannot_be_answered_is_an_error() {
+    let mut e = Editor::new(with(Function::end));
+    e.ask("initialize", r#"{"adapterID":"rok"}"#);
+    assert!(e.refused("next", r#"{"threadId":1}"#).contains("no program yet"));
+    assert!(e.refused("launch", "{}").contains("`program` is missing"));
+    assert!(e.refused("launch", r#"{"program":"/none"}"#).contains("there is no {program} at /none"));
+    assert!(e.refused("attach", r#"{"pid":8}"#).contains("no such process"));
+    e.ask("launch", LAUNCH);
+    assert!(e.refused("launch", LAUNCH).contains("already"));
+    assert!(e.refused("next", r#"{"threadId":1}"#).contains("configurationDone"));
+    assert!(
+        e.refused("setBreakpoints", r#"{"source":{"path":"/w/one.rok"},"breakpoints":[{"line":1,"condition":"x"}]}"#)
+            .contains("conditions")
+    );
+    for (sent, answer) in [
+        (r#"{"seq":1,"type":"request","command":"evaluate"}"#, "doesn't know `evaluate`"),
+        (r#"{"seq":1,"type":"request","command":"\u0000"}"#, r"doesn't know `\\0`"),
+        (r#"{"seq":1,"type":"request","command":"next","arguments":[]}"#, "isn't an object"),
+        (r#"{"seq":1,"type":"request","command":"attach","arguments":{"pid":-7}}"#, "`pid` is -7"),
+        (
+            r#"{"seq":1,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"/w/one.rok"},"breakpoints":[{"line":4294967295}]}}"#,
+            "too large",
+        ),
+        (r#"{"seq":1,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":7}}}"#, "`path` isn't text"),
+        (r#"{"seq":1,"type":"response","command":"next"}"#, "isn't a request"),
+        (r#"{"seq":-1,"type":"request","command":"next"}"#, "isn't a request"),
+        ("[]", "isn't a request"),
+        ("{", "isn't JSON"),
+        ("", "isn't JSON"),
+        ("\u{1}", "isn't JSON"),
+    ] {
+        e.raw(sent.as_bytes());
+        let mut message = e.receive();
+        if message.get("event") == Some(&"initialized".into()) {
+            message = e.receive();
+        }
+        assert!(message.to_string().contains(answer), "{sent}: {message}");
+    }
+    e.raw(&[0xff]);
+    assert!(e.receive().to_string().contains("isn't JSON"));
+    e.end().unwrap();
+}
+
+#[test]
+fn a_broken_connection_ends_the_server_with_an_error() {
+    let serve = |bytes: &[u8]| run(std::io::Cursor::new(bytes.to_vec()), std::io::sink(), &mut Fakes(with(Function::end)));
+    assert!(matches!(serve(b""), Err(ServeError::Closed)));
+    for bad in
+        ["x\r\n\r\n", "Content-Length: 5\n\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1048577\r\n\r\n", "Other: 1\r\n\r\n", "\r\n"]
+    {
+        assert!(matches!(serve(bad.as_bytes()), Err(ServeError::Framing(_))), "{bad:?}");
+    }
+    assert!(matches!(serve(&[b'a'; 5000]), Err(ServeError::Framing(_))));
+    assert!(matches!(serve(b"Content-Length: 9\r\n\r\n{}"), Err(ServeError::Io(_))));
+}
+
+/// Remembers everything written, for the test to read afterwards.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn random_messages_never_panic_and_every_answer_fits_the_schema() {
+    let mut rng = Rng(16);
+    let schema = Schema::new();
+    let commands =
+        ["initialize", "launch", "attach", "configurationDone", "setBreakpoints", "setExceptionBreakpoints", "threads", "stackTrace"];
+    let more = ["scopes", "variables", "continue", "next", "stepIn", "stepOut", "pause", "evaluate", "continue", "next", "stepIn"];
+    let commands = [&commands[..], &more].concat();
+    let values =
+        ["0", "1", "2", "7", "-1", "1.5", "99999999999999999999", "null", "true", "\"x\"", "[]", "{}", "\"/w/build/one\"", "\"path\""];
+    let more = [r#"{"path":"/w/one.rok"}"#, r#"[{"line":3},{"line":5}]"#, r#"[{"line":12}]"#];
+    let values = [&values[..], &more].concat();
+    let fields = [
+        "threadId",
+        "frameId",
+        "variablesReference",
+        "program",
+        "pid",
+        "source",
+        "breakpoints",
+        "startFrame",
+        "levels",
+        "stopOnEntry",
+        "pathFormat",
+    ];
+    let (mut answers, mut good, mut stops) = (0, 0, 0);
+    for round in 0..60 {
+        let mut input = Vec::new();
+        for seq in 1..=120 {
+            let mut arguments = Vec::new();
+            for field in fields {
+                if rng.below(3) > 0 {
+                    arguments.push(format!("\"{field}\":{}", values[rng.below(values.len())]));
+                }
+            }
+            let command = commands[rng.below(commands.len())];
+            let arguments = match (command, rng.below(3)) {
+                ("launch", 0) => LAUNCH.to_string(),
+                ("continue" | "next" | "stepIn" | "stepOut" | "stackTrace", 1..) => r#"{"threadId":1}"#.to_string(),
+                _ => format!("{{{}}}", arguments.join(",")),
+            };
+            let mut body = format!(r#"{{"seq":{seq},"type":"request","command":"{command}","arguments":{arguments}}}"#).into_bytes();
+            if rng.below(20) == 0 {
+                let at = rng.below(body.len());
+                body[at] = rng.next().to_le_bytes()[0];
+            }
+            input.extend(format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes());
+            input.extend(body);
+        }
+        let (mut linked, ..) = random(&mut Rng(round));
+        linked.files[0].path = "/w/one.rok".into();
+        let out = Written::default();
+        assert!(matches!(run(std::io::Cursor::new(input), out.clone(), &mut Fakes(linked)), Err(ServeError::Closed)));
+        let out = out.0.lock().unwrap().clone();
+        let mut rest = out.as_slice();
+        while !rest.is_empty() {
+            let end = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let length: usize = std::str::from_utf8(&rest[16..end]).unwrap().parse().unwrap();
+            let message = object(std::str::from_utf8(&rest[end + 4..end + 4 + length]).unwrap());
+            schema.check(&message).unwrap_or_else(|why| panic!("{why}: {message}"));
+            answers += usize::from(message.get("type") == Some(&"response".into()));
+            good += usize::from(message.get("success") == Some(&true.into()));
+            stops += usize::from(message.get("event") == Some(&"stopped".into()));
+            rest = &rest[end + 4 + length..];
+        }
+    }
+    assert!(answers > 6000 && good > 800 && stops > 100, "{answers} answers, {good} good, {stops} stops");
+}
