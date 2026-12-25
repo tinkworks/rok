@@ -8,8 +8,8 @@ use super::words::Word;
 use crate::check::{Scalar, ScalarKind, Ty};
 use crate::codegen::arm64::asm::{Int, Operand as By, Trap};
 use crate::codegen::arm64::encode::{
-    Cond, Inst, Load, Shift, Store, W32, W64, add, and, asrv, cmp, csel, cset, eor, lslv, lsrv, mov, msub, mul, mvn, neg, orr, sdiv, sub,
-    subs_imm, sxtb, sxth, sxtw, udiv, uxtb, uxth,
+    Cond, Inst, Load, Shift, Store, W32, W64, add, and, asr, asrv, cmp, csel, cset, csneg, eor, lslv, lsr, lsrv, mov, msub, mul, mvn, neg,
+    orr, sdiv, sub, subs, subs_imm, sxtb, sxth, sxtw, udiv, uxtb, uxth,
 };
 use crate::codegen::arm64::reg::{Reg, RegZr, X16, X17, ZR};
 use crate::mir::{BinOp, CmpOp, Fit, InstId, Op, Operand, Overflow, Use};
@@ -117,14 +117,13 @@ impl Emit<'_, '_> {
 
     pub(super) fn binary(&mut self, id: InstId, op: BinOp, overflow: Overflow, ty: Ty, left: Operand, right: Operand) {
         let num = self.num(ty);
-        let by = self.num(self.ty_of(right));
         let (mut x, mut y) = (self.take(left).first, self.take(right).first);
         let commutes = matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor);
         if commutes && matches!(x, Word::Number(_)) {
             std::mem::swap(&mut x, &mut y);
         }
         match op {
-            BinOp::Shl | BinOp::Shr => self.shift(id, op, overflow, (num, by), x, y),
+            BinOp::Shl | BinOp::Shr => self.shift(id, op, overflow, num, x, y),
             BinOp::Div | BinOp::Rem => self.divide(id, op, overflow, num, x, y),
             BinOp::And | BinOp::Or | BinOp::Xor => {
                 let (n, m) = (self.reg(x), self.by(y));
@@ -141,6 +140,21 @@ impl Emit<'_, '_> {
                 self.reached(id, goal);
             }
             _ if num.bits == 64 => self.sum(id, op, overflow, num.int(), x, y),
+            // The processor's own check of 32 bits. Unsigned, it leaves the rest of the register 0, as it has to be.
+            BinOp::Add | BinOp::Sub if num.bits == 32 && overflow == Overflow::Stops => {
+                let (n, m) = (self.reg(x), self.by(y));
+                let goal = self.goal(id);
+                let (d, int) = (goal.reg, if num.signed { Int::I32 } else { Int::U32 });
+                if op == BinOp::Add {
+                    self.a.add_checked(int, d, n, m);
+                } else {
+                    self.a.sub_checked(int, d, n, m);
+                }
+                if num.signed {
+                    self.a.put(sxtw(d, d));
+                }
+                self.reached(id, goal);
+            }
             _ => {
                 let (n, m) = (self.reg(x), self.reg(y));
                 let goal = self.goal(id);
@@ -174,7 +188,39 @@ impl Emit<'_, '_> {
         self.reached(id, goal);
     }
 
+    /// By 2 to the `k`, without a division: that takes several times as long.
+    fn divide_by_power(&mut self, id: InstId, op: BinOp, signed: bool, x: Word, k: u32) {
+        let n = self.reg(x);
+        let goal = self.goal(id);
+        let d = goal.reg;
+        let rest = (1 << k) - 1;
+        match (op, signed) {
+            (BinOp::Rem, false) => self.a.and_imm(W64, d, n, rest),
+            (_, false) => self.a.put_fitting(lsr(W64, d, n, k)),
+            (BinOp::Rem, true) => {
+                // The remainder of the number or of its opposite, whichever isn't below 0, with the number's sign.
+                self.a.put(subs(W64, X17, ZR, n));
+                self.a.and_imm(W64, X17, X17, rest);
+                self.a.and_imm(W64, d, n, rest);
+                self.a.put(csneg(W64, d, d, X17, Cond::Mi));
+            }
+            (_, true) => {
+                // A shift rounds down, so a number below 0 has 2^k - 1 added first.
+                self.a.put_fitting(asr(W64, X17, n, 63));
+                self.a.put_fitting(add(W64, X17, n, X17).shifted(Shift::Lsr, 64 - k));
+                self.a.put_fitting(asr(W64, d, X17, k));
+            }
+        }
+        self.reached(id, goal);
+    }
+
     fn divide(&mut self, id: InstId, op: BinOp, overflow: Overflow, num: Num, x: Word, y: Word) {
+        if let Word::Number(by @ 2..) = y
+            && by.is_power_of_two()
+            && !(num.signed && by >> 63 == 1)
+        {
+            return self.divide_by_power(id, op, num.signed, x, by.trailing_zeros());
+        }
         let (n, m) = (self.reg(x), self.reg(y));
         // By a number that can't go wrong there is nothing to check.
         let fine = matches!(y, Word::Number(by) if by != 0 && (!num.signed || by != u64::MAX));
@@ -207,7 +253,7 @@ impl Emit<'_, '_> {
         self.reached(id, goal);
     }
 
-    fn shift(&mut self, id: InstId, op: BinOp, overflow: Overflow, (num, by): (Num, Num), x: Word, y: Word) {
+    fn shift(&mut self, id: InstId, op: BinOp, overflow: Overflow, num: Num, x: Word, y: Word) {
         let bits = u64::from(num.bits);
         let n = self.reg(x);
         let kind = match (op, num.signed) {
@@ -249,7 +295,6 @@ impl Emit<'_, '_> {
                 });
             }
         }
-        debug_assert!(by.bits >= 8, "a shift's amount is an integer");
         if op == BinOp::Shl && bits < 64 {
             self.a.put(num.widened(d, d));
         }

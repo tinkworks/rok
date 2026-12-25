@@ -41,7 +41,21 @@ It refuses vectors, and integers of other sizes than 8, 16, 32 and 64 bits, with
 - **Nothing in a loop that this back end writes itself,** for a large copy or a `fill`, may make room for a register: `reserve` does it before.
 
 One operation ahead, it sees that a comparison is only branched on (`cmp`, `b.cond`), and that a result is only set to a local, returned, or
-passed to the call that comes next. Then it is made where it goes.
+passed to the call that comes next. Then it is made where it goes. And if the next operation is arithmetic on what a call returned, it reads that from x0.
+
+### What isn't done twice
+
+`Known` in `words.rs`. In `all[i].by.x = all[i].by.x + 1`, the second check and the second address cost nothing:
+
+- **A check that passed** (`checked`, up to eight): this local's register is below that length. **An element's address**
+  (`elements`, the last two), made from a base, an index and a size, stays in its register of x9 to x15.
+- Only what locals in registers hold counts, since nothing else changes them unseen: `detach`, which comes before each change, forgets what
+  is made from that register.
+- **At the start of a loop, at an `else` and at the end of a region all is forgotten,** because the code there is reached in more than one way.
+  Inside an `if`, what was known before it stays known.
+- A call loses the addresses, and an address makes room before any value does. So remembering one never sends a value to the frame.
+
+A division by a power of two, signed or not, takes one to four instructions instead of `sdiv`.
 
 ### Calls
 
