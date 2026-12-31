@@ -325,9 +325,7 @@ monomorphize, generate code) as a memoized query, and revalidates them red-green
   over 10 s for one. It names rebuilt workspace crates, linking from scratch and derive macros expanded
   again every build [R4].
 
-The Cranelift back end makes debug builds faster where much code is generated: tinkworks/brrrlift
-**measured** a clean build 26.5% faster on a 52-crate workspace, and an incremental rebuild no faster
-[R6, R7]. rustc-perf shows steady gains of about 3% a period, not steps [R5, R8]. The 2026 roadmap aims
+The Cranelift back end makes debug builds faster where much code is generated [R6]. rustc-perf shows steady gains of about 3% a period, not steps [R5, R8]. The 2026 roadmap aims
 at a TPDE back end, relinking instead of rebuilding, and incremental linking with Wild [R9].
 
 The language features that cost the most compile time are the ones rok leaves out or limits:

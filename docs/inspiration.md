@@ -63,7 +63,6 @@ references and algebraic effects, not anomalyco's.
 | R4 | Rust blog, "Rust compiler performance survey 2025 results", 2025-09-10, https://blog.rust-lang.org/2025/09/10/rust-compiler-performance-survey-2025-results/ | as R1 | Survey figures |
 | R5 | rustc-perf dashboard, https://perf.rust-lang.org/dashboard.html | MIT/Apache-2.0 (rust-lang/rustc-perf) | Pointer only |
 | R6 | rust-lang/rustc_codegen_cranelift, https://github.com/rust-lang/rustc_codegen_cranelift | MIT and Apache-2.0 | The Cranelift back end for rustc |
-| R7 | tinkworks/brrrlift, https://github.com/tinkworks/brrrlift | FSL-1.1 (tinkworks) | Cranelift measured on a 52-crate workspace |
 | R8 | Nicholas Nethercote, "How to speed up the Rust compiler in December 2025", https://nnethercote.github.io/2025/12/05/how-to-speed-up-the-rust-compiler-in-december-2025.html | No stated license | perf.rust-lang.org figures by period |
 | R9 | Rust Project Goals 2026, "Fast Builds" roadmap, https://goals.rust-lang.org/2026/roadmap-fast-builds.html | MIT (rust-lang/rust-project-goals) | TPDE, Wild, relinking instead of rebuilding |
 | R10 | Rust Compiler Development Guide, https://rustc-dev-guide.rust-lang.org/ | MIT/Apache-2.0 | Queries and red-green incremental compilation |
